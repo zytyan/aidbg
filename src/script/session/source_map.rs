@@ -11,16 +11,17 @@ struct Position {
 
 pub(super) struct SourceMap {
     lines: Vec<Vec<Position>>,
+    source: String,
     pub request_id: Option<u64>,
 }
 
 impl SourceMap {
-    pub fn parse(map: &str, request_id: Option<u64>) -> Result<Self> {
+    pub fn parse(map: &str, source: String, request_id: Option<u64>) -> Result<Self> {
         let map: serde_json::Value = serde_json::from_str(map)?;
         let mappings = map["mappings"]
             .as_str()
             .ok_or_else(|| error("missing source map mappings"))?;
-        let (mut source, mut line, mut column) = (0i64, 0i64, 0i64);
+        let (mut file_index, mut line, mut column) = (0i64, 0i64, 0i64);
         let mut lines = Vec::new();
         for generated_line in mappings.split(';') {
             let mut generated = 0i64;
@@ -31,10 +32,10 @@ impl SourceMap {
                 if segment.len() == 0 {
                     continue;
                 }
-                source += vlq(&mut segment)?;
+                file_index += vlq(&mut segment)?;
                 line += vlq(&mut segment)?;
                 column += vlq(&mut segment)?;
-                if source == 0 && generated >= 0 && line >= 0 && column >= 0 {
+                if file_index == 0 && generated >= 0 && line >= 0 && column >= 0 {
                     positions.push(Position {
                         generated: generated as u64,
                         line: line as u64 + 1,
@@ -44,18 +45,28 @@ impl SourceMap {
             }
             lines.push(positions);
         }
-        Ok(Self { lines, request_id })
+        Ok(Self {
+            lines,
+            source,
+            request_id,
+        })
     }
 
-    fn original(&self, line: u64, column: u64) -> Option<(u64, u64)> {
+    pub fn source_line(&self, line: u64) -> Option<&str> {
+        crate::script_types::source_line(&self.source, line)
+    }
+
+    fn original(&self, line: u64, column: Option<u64>) -> Option<(u64, u64)> {
         // The injected console binding occupies one generated line.
         let positions = self
             .lines
             .get(usize::try_from(line.checked_sub(2)?).ok()?)?;
-        let index = positions
-            .partition_point(|position| position.generated < column)
-            .checked_sub(1)?;
-        let position = positions[index];
+        let index = column.map_or(0, |column| {
+            positions
+                .partition_point(|position| position.generated < column)
+                .saturating_sub(1)
+        });
+        let position = positions.get(index)?;
         Some((position.line, position.column))
     }
 }
@@ -121,8 +132,7 @@ pub(super) fn remap(
                 .and_then(|column| column.as_str().parse().ok());
             let (line, column) = maps
                 .get(&id)
-                .and_then(|map| map.original(line, column.unwrap_or(1)))
-                .or_else(|| maps.get(&id).and_then(|map| map.original(line, u64::MAX)))
+                .and_then(|map| map.original(line, column))
                 .map_or((line.saturating_sub(1).max(1), column), |(line, column)| {
                     (line, Some(column))
                 });

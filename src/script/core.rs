@@ -767,6 +767,7 @@ impl Target {
         offset: usize,
         limit: usize,
         deadline: Instant,
+        module_filter: Option<&str>,
     ) -> Result<Vec<(String, crate::symbols::inspect::type_graph::Graph)>> {
         let mut result = Vec::new();
         let mut skip = offset;
@@ -783,6 +784,9 @@ impl Target {
             .collect::<Vec<_>>();
         images.extend(self.dwarf.iter().cloned());
         for module in &self.file_modules {
+            if module_filter.is_some_and(|filter| !crate::symbols::path_matches(module, filter)) {
+                continue;
+            }
             if self.dwarf.is_some() && main.is_some_and(|main| std::ptr::eq(main, module)) {
                 continue;
             }
@@ -794,6 +798,11 @@ impl Target {
             }
         }
         for dwarf in images {
+            if module_filter
+                .is_some_and(|filter| !crate::symbols::matches_module_path(&dwarf.path, filter))
+            {
+                continue;
+            }
             let (rows, matched) = dwarf.type_graphs(
                 pattern,
                 name_match,

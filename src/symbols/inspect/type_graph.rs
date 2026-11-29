@@ -100,6 +100,7 @@ pub(crate) fn live_type_graphs(
     offset: usize,
     limit: usize,
     deadline: Instant,
+    module_filter: Option<&str>,
 ) -> Result<Vec<(String, Graph)>> {
     let exe = fs::metadata(root.join("exe")).ok();
     let mut images = modules::read(root)?;
@@ -111,6 +112,9 @@ pub(crate) fn live_type_graphs(
     for module in images {
         if Instant::now() >= deadline {
             break;
+        }
+        if module_filter.is_some_and(|filter| !super::super::path_matches(&module, filter)) {
+            continue;
         }
         let Ok(cached) = cache::live_image(root, &module, exe.as_ref()) else {
             continue;

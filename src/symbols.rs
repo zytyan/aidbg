@@ -57,7 +57,10 @@ impl Process {
 }
 
 pub(crate) fn path_matches(module: &Module, filter: &str) -> bool {
-    let path = module.path();
+    matches_module_path(&module.path(), filter)
+}
+
+pub(crate) fn matches_module_path(path: &Path, filter: &str) -> bool {
     path == Path::new(filter) || path.file_name() == Some(OsStr::new(filter))
 }
 
@@ -1238,7 +1241,7 @@ impl ResolvedAddress {
             "name": symbol.name, "address": hex(address.checked_sub(offset)?),
             "demangledName": symbol.names.demangled_name,
             "offset": hex(offset), "module": self.module, "kind": symbol.kind,
-            "section": self.section,
+            "section": self.section, "size": symbol.size,
             "match": if self.symbol.is_none() { "nearest" } else if offset == 0 { "exact" } else { "within" },
         }))
     }
@@ -1331,7 +1334,7 @@ pub(crate) fn image_symbol_match(
     Some(serde_json::json!({
         "name":name,"address":hex(address.checked_sub(offset)?),"offset":hex(offset),
         "demangledName":crate::cpp_names::names(name).demangled_name,
-        "module":module,"kind":format!("{:?}", symbol.kind()).to_lowercase(),
+        "module":module,"kind":format!("{:?}", symbol.kind()).to_lowercase(),"size":symbol.size(),
         "section":section.and_then(|section| section.name().ok()),
         "match":if nearest { "nearest" } else if offset == 0 { "exact" } else { "within" }
     }))

@@ -482,6 +482,12 @@ impl State {
             origin = script;
             report["stack"] = json!(stack);
             if let Some(location) = location {
+                if let Some(line) = script
+                    .and_then(|id| self.source_maps.get(&id))
+                    .and_then(|map| map.source_line(location.line))
+                {
+                    report["sourceLine"] = json!(line);
+                }
                 report["file"] = json!(location.file);
                 report["line"] = json!(location.line);
                 report["column"] = json!(location.column);
@@ -1292,7 +1298,7 @@ fn run(
                         };
                         let mut current = state.borrow_mut();
                         if current.source_maps.len()>=512 {current.source_maps.pop_first();}
-                        current.source_maps.insert(id,source_map::SourceMap::parse(&map,_timing.as_ref().and_then(|t|t.request_id()))?);
+                        current.source_maps.insert(id,source_map::SourceMap::parse(&map,src,_timing.as_ref().and_then(|t|t.request_id()))?);
                         drop(current);
                         let js = format!("const [console, fmt] = globalThis.__aidbgOutput({id}, {generation}, {text_output});\n{js}");
                         deadline.set(Instant::now() + SCRIPT_SLICE);
@@ -1727,7 +1733,23 @@ fn pump<'js>(
 }
 
 fn script_hint(message: &str) -> Option<&'static str> {
-    if message.contains("MemoryMapping") && message.contains("base") {
+    if message.contains("'frames' does not exist on type 'BreakpointHit'") {
+        Some(
+            " In the breakpoint callback, call hit.thread.backtrace() to read the stopped thread's frames.",
+        )
+    } else if message.contains("'resume' does not exist on type 'Debugger'") {
+        Some(
+            " Use dbg.resumeAll() to resume all threads, or await dbg.continueForStop(dbg.pid) to resume the main thread and await a stop.",
+        )
+    } else if message.contains("'error' does not exist on type 'Console'") {
+        Some(
+            " Use console.log(value) for script output. Throw new Error(message) to fail the script.",
+        )
+    } else if message.contains("Cannot find name 'process'") {
+        Some(
+            " aidbg scripts run in the debugger host. Use dbg.pid for the target PID, dbg.waitExit() to observe its exit, or dbg.kill() to terminate it.",
+        )
+    } else if message.contains("MemoryMapping") && message.contains("base") {
         Some(" Use mapping.start and mapping.end for this address range.")
     } else if message.contains("Thread")
         && ["step", "next", "resume"]

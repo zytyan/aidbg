@@ -300,6 +300,14 @@ impl rmcp::ServerHandler for Mcp {
             _ => return Ok(mcp_text::error("output_format must be text or structured").into()),
         };
         let name = request.name.clone();
+        if !Self::tool_router().has_route(&name) && !Connection::tool_router().has_route(&name) {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!(
+                    "Unknown aidbg tool {name:?}. Discover tool names and arguments with tools/list. Use gdb for debugger commands, script_run for TypeScript, or docs for API examples."
+                ),
+                None,
+            ));
+        }
         let source = request
             .arguments
             .as_ref()

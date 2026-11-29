@@ -43,3 +43,23 @@ pub fn section(name: &str) -> Option<String> {
     let (_, title, body) = HELP.iter().find(|(key, _, _)| *key == name)?;
     Some(format!("{title}\n\n```ts\n{body}\n```"))
 }
+
+/// Return a one-based source line using TypeScript line terminators.
+pub fn source_line(source: &str, line: u64) -> Option<&str> {
+    let mut remaining = line.checked_sub(1)?;
+    let mut start = 0;
+    for (end, separator) in source.match_indices(['\r', '\n', '\u{2028}', '\u{2029}']) {
+        if end < start {
+            continue; // The LF in a CRLF pair was already consumed.
+        }
+        if remaining == 0 {
+            return Some(&source[start..end]);
+        }
+        remaining -= 1;
+        start = end + separator.len();
+        if separator == "\r" && source.as_bytes().get(start) == Some(&b'\n') {
+            start += 1;
+        }
+    }
+    (remaining == 0).then(|| &source[start..])
+}

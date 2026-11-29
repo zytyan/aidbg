@@ -51,6 +51,8 @@ struct Node nodes[] = {{&nodes[1], 12}, {NULL, 29}};
 struct Packet packet = {3, {.word = 0x12345678}, nodes, {4, 9, 15}, 5};
 const uint64_t fixture_wide = UINT64_MAX;
 volatile int duplicate_global = 2;
+struct LookupFixtureType { int first; int second; };
+volatile struct LookupFixtureType fixture_lookup_type;
 volatile uint32_t watched = 33;
 volatile uint32_t watched_copy;
 volatile sig_atomic_t signal_count;
@@ -122,6 +124,20 @@ __attribute__((noinline)) void fixture_stop(struct Packet *argument) {
     asm volatile("" : : "r"(argument) : "memory");
 }
 
+// A symbol whose first instruction is already a debugger software trap.
+asm(".pushsection .text\n"
+    ".balign 4\n"
+    ".globl fixture_existing_trap\n"
+    ".type fixture_existing_trap, %function\n"
+    "fixture_existing_trap:\n"
+#if defined(__aarch64__)
+    "brk #0\n"
+#elif defined(__x86_64__)
+    "int3\n"
+#endif
+    ".size fixture_existing_trap, .-fixture_existing_trap\n"
+    ".popsection\n");
+
 static void on_signal(int number) {
     (void)number;
     signal_count++;
@@ -164,6 +180,17 @@ static __attribute__((noinline)) int inline_fixture(void) {
 static int child_fixture(void) {
     fixture_stop(&packet);
     return 23;
+}
+
+static __attribute__((noinline)) unsigned frame_inner(void) {
+    volatile struct Packet local = {.length = 17};
+    fixture_stop(&packet);
+    return local.length;
+}
+
+static __attribute__((noinline)) unsigned frame_outer(void) {
+    volatile struct Packet local = {.length = 42};
+    return frame_inner() + local.length;
 }
 
 static __attribute__((noinline)) int memory_fixture(void) {
@@ -220,6 +247,8 @@ static void *paused_worker(void *unused) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "frame-fields") == 0)
+        return frame_outer() == 59 ? 23 : 99;
     if (argc >= 3 && argc <= 4 && strcmp(argv[1], "storage") == 0)
         return storage_fixture(argc, argv);
     if (argc == 4 && strcmp(argv[1], "simultaneous") == 0)

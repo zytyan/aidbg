@@ -598,10 +598,38 @@ fn runtime_error(heading: &str, value: &Value) -> String {
             .or(value["error"].as_str())
             .unwrap_or("Unknown error")
     );
+    if let (Some(file), Some(line), Some(excerpt)) = (
+        value["file"].as_str(),
+        value["line"].as_u64(),
+        value["sourceLine"].as_str(),
+    ) {
+        write!(text, "\n{file}:{line}").unwrap();
+        if let Some(column) = value["column"].as_u64() {
+            write!(text, ":{column}").unwrap();
+            append_source_excerpt(&mut text, excerpt, column, 1);
+        } else {
+            write!(text, "\n  {excerpt}").unwrap();
+        }
+    }
     if let Some(stack) = value["stack"].as_str().filter(|s| !s.is_empty()) {
         write!(text, "\n{stack}").unwrap();
     }
     text
+}
+
+fn append_source_excerpt(text: &mut String, excerpt: &str, column: u64, width: u64) {
+    let mut remaining = column.saturating_sub(1);
+    let mut prefix = String::new();
+    for ch in excerpt.chars() {
+        if remaining == 0 {
+            break;
+        }
+        remaining = remaining.saturating_sub(ch.len_utf16() as u64);
+        prefix.push(if ch == '\t' { '\t' } else { ' ' });
+    }
+    let available = excerpt.chars().count().saturating_sub(prefix.len());
+    let width = width.min(available as u64).max(1) as usize;
+    write!(text, "\n  {excerpt}\n  {prefix}{}", "^".repeat(width)).unwrap();
 }
 
 fn diagnostics(script: Option<u64>, rows: &[Value], source: Option<&str>) -> String {
@@ -638,21 +666,9 @@ fn diagnostics(script: Option<u64>, rows: &[Value], source: Option<&str>) -> Str
         .unwrap();
         if let Some((line, col)) = location
             && (file == "script.ts" || file.ends_with("/script.ts"))
-            && let Some(excerpt) = source.and_then(|src| {
-                line.checked_sub(1)
-                    .and_then(|i| src.lines().nth(i as usize))
-            })
+            && let Some(excerpt) =
+                source.and_then(|src| aidbg::script_types::source_line(src, line))
         {
-            let prefix: String = excerpt
-                .chars()
-                .scan(col.saturating_sub(1), |left, ch| {
-                    if *left == 0 {
-                        return None;
-                    }
-                    *left = left.saturating_sub(ch.len_utf16() as u64);
-                    Some(if ch == '\t' { '\t' } else { ' ' })
-                })
-                .collect();
             let width = if range["end_line"] == line {
                 range["end_column"]
                     .as_u64()
@@ -661,16 +677,7 @@ fn diagnostics(script: Option<u64>, rows: &[Value], source: Option<&str>) -> Str
             } else {
                 1
             };
-            let available = excerpt
-                .chars()
-                .count()
-                .saturating_sub(prefix.chars().count());
-            write!(
-                text,
-                "\n  {excerpt}\n  {prefix}{}",
-                "^".repeat((width as usize).min(available).max(1))
-            )
-            .unwrap();
+            append_source_excerpt(&mut text, excerpt, col, width);
         }
     }
     text
