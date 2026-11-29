@@ -409,7 +409,7 @@ pub fn capabilities_for(pid: i32) -> Result<serde_json::Value> {
         {
             return Err(error("expected a native process leader"));
         }
-        let mut trace = Trace::new(pid, &root, start_ticks(&root)?);
+        let mut trace = Trace::new(pid, &root, start_ticks(&root)?)?;
         let counts = trace
             .freeze(Instant::now() + CONTROL_BUDGET)
             .and_then(|()| hardware::counts(pid));
@@ -964,7 +964,7 @@ impl<'a> Session<'a> {
             }
         };
 
-        let mut trace = Trace::new(pid, &root, start);
+        let mut trace = Trace::new(pid, &root, start)?;
         trace.monitor();
         let mut session = Session::new(pid, &root, start, trace, publish, false);
         loop {

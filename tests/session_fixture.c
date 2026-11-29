@@ -1,4 +1,6 @@
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -164,7 +166,25 @@ static __attribute__((noinline)) int memory_fixture(void) {
     return 23;
 }
 
+static __attribute__((noinline)) int simultaneous_fixture(const char *gate_path, const char *ready_path) {
+    int gate = open(gate_path, O_RDONLY);
+    int ready = open(ready_path, O_WRONLY);
+    char token;
+    if (gate < 0 || ready < 0) return 97;
+    while (write(ready, "R", 1) == 1 && read(gate, &token, 1) == 1) {
+        if (token == 'O') {
+            printf("output %ld\n", (long)getpid());
+            fflush(stdout);
+        } else {
+            fixture_stop(&packet);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "simultaneous") == 0)
+        return simultaneous_fixture(argv[2], argv[3]);
     if (argc > 1 && argv[1][0] == 'i') return inline_fixture();
     if (argc > 1 && argv[1][0] == 'c') return child_fixture();
     if (argc > 1 && argv[1][0] == 'm') return memory_fixture();

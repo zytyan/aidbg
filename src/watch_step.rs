@@ -63,7 +63,7 @@ pub fn run(req: StepWatchRequest) -> Result<Report> {
     let start = start_ticks(&root)?;
     let deadline = Instant::now() + Duration::from_millis(budget.into());
     let (decoder, width) = disassembly::decoder(regs::ARCH)?;
-    let mut trace = Trace::new(req.pid, &root, start);
+    let mut trace = Trace::new(req.pid, &root, start)?;
     let mut report = Report {
         pid: req.pid,
         tid,
@@ -117,7 +117,9 @@ pub fn run(req: StepWatchRequest) -> Result<Report> {
             let Some(instruction) = decoded.iter().next() else {
                 return Ok("instruction_boundary");
             };
-            if instruction.mnemonic().is_none_or(step_barrier) {
+            if disassembly::instruction_flow(regs::ARCH, instruction.id())
+                == disassembly::Flow::Barrier
+            {
                 return Ok("instruction_boundary");
             }
             let stop = trace.step_one(tid, deadline)?;
@@ -165,11 +167,4 @@ pub fn run(req: StepWatchRequest) -> Result<Report> {
         report.status = "cleanup_failed";
     }
     Ok(report)
-}
-
-pub(crate) fn step_barrier(name: &str) -> bool {
-    matches!(
-        name,
-        "syscall" | "sysenter" | "int" | "int1" | "int3" | "svc" | "hvc" | "smc" | "brk"
-    )
 }

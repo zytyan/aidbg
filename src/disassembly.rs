@@ -29,12 +29,52 @@ pub struct Window {
     pub(crate) warnings: Vec<crate::Diagnostic>,
 }
 
-pub(crate) fn is_call(mnemonic: &str) -> bool {
-    mnemonic.starts_with("call")
-        || matches!(
-            mnemonic,
-            "lcall" | "bl" | "blr" | "blraa" | "blrab" | "blraaz" | "blrabz"
-        )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Call,
+    Jump,
+    Return,
+    Barrier,
+    Other,
+}
+
+impl Flow {
+    pub(crate) fn is_branch(self) -> bool {
+        matches!(self, Self::Call | Self::Jump | Self::Return)
+    }
+}
+
+// Instruction IDs are architecture-specific. Reading the ID does not require
+// Capstone detail mode (operand and register-access decoding).
+pub(crate) fn instruction_flow(architecture: &str, id: capstone::InsnId) -> Flow {
+    if architecture == "aarch64" {
+        use arch::arm64::Arm64Insn::{self, *};
+        match Arm64Insn::from(id.0) {
+            ARM64_INS_BL | ARM64_INS_BLR | ARM64_INS_BLRAA | ARM64_INS_BLRAB | ARM64_INS_BLRAAZ
+            | ARM64_INS_BLRABZ => Flow::Call,
+            ARM64_INS_RET | ARM64_INS_RETAA | ARM64_INS_RETAB => Flow::Return,
+            ARM64_INS_B | ARM64_INS_BC | ARM64_INS_BR | ARM64_INS_BRAA | ARM64_INS_BRAB
+            | ARM64_INS_BRAAZ | ARM64_INS_BRABZ | ARM64_INS_CBZ | ARM64_INS_CBNZ
+            | ARM64_INS_TBZ | ARM64_INS_TBNZ => Flow::Jump,
+            ARM64_INS_SVC | ARM64_INS_HVC | ARM64_INS_SMC | ARM64_INS_BRK => Flow::Barrier,
+            _ => Flow::Other,
+        }
+    } else {
+        use arch::x86::X86Insn::{self, *};
+        match X86Insn::from(id.0) {
+            X86_INS_CALL | X86_INS_LCALL => Flow::Call,
+            X86_INS_RET | X86_INS_RETF | X86_INS_RETFQ => Flow::Return,
+            X86_INS_JMP | X86_INS_LJMP | X86_INS_JAE | X86_INS_JA | X86_INS_JBE | X86_INS_JB
+            | X86_INS_JCXZ | X86_INS_JECXZ | X86_INS_JE | X86_INS_JGE | X86_INS_JG
+            | X86_INS_JLE | X86_INS_JL | X86_INS_JNE | X86_INS_JNO | X86_INS_JNP | X86_INS_JNS
+            | X86_INS_JO | X86_INS_JP | X86_INS_JRCXZ | X86_INS_JS | X86_INS_LOOP
+            | X86_INS_LOOPE | X86_INS_LOOPNE => Flow::Jump,
+            X86_INS_SYSCALL | X86_INS_SYSENTER | X86_INS_INT | X86_INS_INT1 | X86_INS_INT3 => {
+                Flow::Barrier
+            }
+            _ => Flow::Other,
+        }
+    }
 }
 
 pub(crate) fn decoder(architecture: &str) -> Result<(Capstone, u64)> {
@@ -662,24 +702,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_calls_for_stepping() -> Result<()> {
-        let (decoder, _) = decoder("aarch64")?;
-        // blraaz x0; blrabz x1
-        let bytes = [0x1f, 0x08, 0x3f, 0xd6, 0x3f, 0x0c, 0x3f, 0xd6];
-        let decoded = decoder.disasm_all(&bytes, 0)?;
-        assert_eq!(decoded.len(), 2);
-        assert!(
-            decoded
-                .iter()
-                .all(|insn| is_call(insn.mnemonic().unwrap_or_default()))
-        );
-        for name in [
-            "call", "callq", "lcall", "bl", "blr", "blraa", "blrab", "blraaz", "blrabz",
+    fn classifies_stepping_flow_without_detail() -> Result<()> {
+        use Flow::*;
+        for (arch, bytes, expected) in [
+            (
+                "aarch64",
+                &[
+                    0x1f, 0x08, 0x3f, 0xd6, 0x3f, 0x0c, 0x3f, 0xd6, // blraaz, blrabz
+                    0x00, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x54, // bl, b.eq
+                    0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x36, // cbz, tbz
+                    0xc0, 0x03, 0x5f, 0xd6, 0x01, 0x00, 0x00, 0xd4, // ret, svc
+                    0x1f, 0x20, 0x03, 0xd5, // nop
+                ][..],
+                &[Call, Call, Call, Jump, Jump, Jump, Return, Barrier, Other][..],
+            ),
+            (
+                "x86_64",
+                &[
+                    0xff, 0xd0, 0xff, 0x18, 0x75, 0x00, 0xe2, 0x00, 0xeb, 0x00, 0xc3, 0x0f, 0x05,
+                    0x90,
+                ][..],
+                &[Call, Call, Jump, Jump, Jump, Return, Barrier, Other][..],
+            ),
         ] {
-            assert!(is_call(name), "{name}");
-        }
-        for name in ["jmp", "b", "br", "ret", "syscall"] {
-            assert!(!is_call(name), "{name}");
+            let (decoder, _) = decoder(arch)?;
+            let decoded = decoder.disasm_all(bytes, 0)?;
+            let actual: Vec<_> = decoded
+                .iter()
+                .map(|i| instruction_flow(arch, i.id()))
+                .collect();
+            assert_eq!(actual, expected, "{arch}");
         }
         Ok(())
     }

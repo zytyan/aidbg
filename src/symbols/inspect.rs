@@ -2163,7 +2163,7 @@ pub fn inspect(
     expand: Option<crate::rpc::InspectExpansion>,
 ) -> Result<Report> {
     let process = Process::open(pid)?;
-    let mut trace = Trace::new(pid, &process.root, start_ticks(&process.root)?);
+    let mut trace = Trace::new(pid, &process.root, start_ticks(&process.root)?)?;
     let mut report = inspect_with_trace(
         pid,
         tid,

@@ -27,10 +27,14 @@ pub(crate) fn fork_for_exec(
     });
     let (gate, release) = io::pipe()?;
     let (report, writer) = io::pipe()?;
+    let child_mask = crate::wait::child_signal_mask();
     let pid = Errno::result(unsafe { libc::fork() })?;
     if pid == 0 {
         // Only async-signal-safe operations until exec or _exit.
         unsafe {
+            if let Some(mask) = &child_mask {
+                libc::sigprocmask(libc::SIG_UNBLOCK, mask.as_ref(), std::ptr::null_mut());
+            }
             libc::close(release.as_raw_fd());
             libc::close(report.as_raw_fd());
             let mut token = 0u8;

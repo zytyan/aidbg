@@ -86,7 +86,6 @@ pub(super) struct Live {
     pub(super) trace: Trace,
     launched: bool,
     exit_reported: bool,
-    pub(super) stdio: Option<super::process_io::ProcessIo>,
     pub paused: BTreeSet<i32>,
     initial_attach: BTreeSet<i32>,
     pub callbacks: BTreeSet<i32>,
@@ -182,7 +181,6 @@ impl Live {
             trace,
             launched,
             exit_reported: false,
-            stdio: None,
             paused: BTreeSet::new(),
             initial_attach: BTreeSet::new(),
             callbacks: BTreeSet::new(),
@@ -219,7 +217,7 @@ impl Live {
         if crate::machine(&root)? != regs::ARCH {
             return Err(error("target ABI does not match the debugger"));
         }
-        let mut trace = Trace::new(pid, &root, start);
+        let mut trace = Trace::new(pid, &root, start)?;
         trace.monitor();
         trace.freeze(Instant::now() + DEADLINE)?;
         let mut live = Self::new(pid, root, start, trace, false);
@@ -255,7 +253,7 @@ impl Live {
         let root = PathBuf::from(format!("/proc/{pid}"));
         let launched = (|| {
             let start = procfs::start_ticks(&root)?;
-            let mut trace = Trace::new(pid, &root, start);
+            let mut trace = Trace::new(pid, &root, start)?;
             trace.seize_launched(false)?;
             release.write_all(&[1])?;
             drop(release);
@@ -268,7 +266,7 @@ impl Live {
                     }
                     trace.threads.get_mut(&pid).unwrap().stop = Some(Stop::ExecBoundary);
                     let mut live = Self::new(pid, root, start, trace, true);
-                    live.stdio = Some(stdio);
+                    live.trace.watch_output(stdio)?;
                     live.paused.insert(pid);
                     return Ok(live);
                 }
@@ -286,7 +284,7 @@ impl Live {
                 if Instant::now() >= deadline {
                     return Err(error("timed out waiting for exec"));
                 }
-                thread::sleep(Duration::from_millis(1));
+                trace.wait_for_change(deadline)?;
             }
         })();
         if launched.is_err() {
@@ -1568,7 +1566,7 @@ impl Live {
     }
 
     pub fn drain_io(&mut self) -> Result<()> {
-        if let Some(stdio) = &mut self.stdio {
+        if let Some(stdio) = &mut self.trace.stdio {
             stdio.drain()?;
         }
         Ok(())
@@ -1582,7 +1580,9 @@ impl Live {
                 let old_threads = self.tids();
                 let mut child = Self::new(pid, root, start, trace, false);
                 child.paused.insert(pid);
-                child.stdio = self.stdio.take();
+                if let Some(io) = self.trace.take_output()? {
+                    child.trace.watch_output(io)?;
+                }
                 child.dwarf = std::mem::take(&mut self.dwarf);
                 if let Some(catch) = self.syscall_catches.get(&None).copied() {
                     child.syscall_catches.insert(None, catch);
@@ -1931,6 +1931,15 @@ impl Live {
             })
     }
 
+    pub(super) fn software_step_ready(&self) -> bool {
+        self.trace.threads.iter().any(|(&tid, thread)| {
+            thread.stop.is_some()
+                && !self.paused.contains(&tid)
+                && !self.callbacks.contains(&tid)
+                && self.traced(tid)
+        })
+    }
+
     fn next_software_thread(&mut self) -> Option<i32> {
         let eligible = |&&tid: &&i32| {
             !self.paused.contains(&tid)
@@ -1985,9 +1994,9 @@ impl Live {
             if !matches!(stop?,Some(Stop::Step)) { return Ok(Vec::new()); }
             if let Some((_,all)) = live.branch_record.get(&tid)
                 && let Some(insn) = &decoded
-                && branch_instruction(&insn.mnemonic)
-                && let Ok(next) = regs::read(tid).and_then(|reg| reg.stack.get(regs::PC))
+                && insn.flow.is_branch()
                 && live.branches.len() < 256
+                && let Ok((next, _)) = regs::pc_sp(tid)
             {
                 let mut registers = state.general;
                 if !all {
@@ -2092,10 +2101,10 @@ impl Live {
         if self.launched {
             let pid = Pid::from_raw(self.pid);
             if self.trace.exit.is_none() {
-                let mut stdio = self.stdio.take();
+                let mut stdio = self.trace.take_output()?;
                 if let Some(io) = &mut stdio {
                     let _ = io.drain();
-                    self.stdio = Some(io.archive_output());
+                    self.trace.stdio = Some(io.archive_output());
                 }
                 let _ = thread::Builder::new()
                     .name("aidbg-reap".into())
@@ -2712,7 +2721,7 @@ impl Target {
             }
             "stdio" => {
                 let live = self.live()?;
-                let io = live.stdio.as_mut().ok_or_else(|| {
+                let io = live.trace.stdio.as_mut().ok_or_else(|| {
                     error("NotSupport: process I/O is only available for launched targets")
                 })?;
                 Ok(match args["operation"].as_str() {
@@ -3399,104 +3408,130 @@ impl Live {
         if !(1..=10_000).contains(&count) {
             return Err(error("step count must be in 1..=10000"));
         }
-        let until = matches!(mode, "until" | "untilFrame")
-            .then(|| parse_address(&args["at"]))
-            .transpose()?;
-        let caller_sp = (mode == "untilFrame")
-            .then(|| parse_address(&args["sp"]))
-            .transpose()?;
-        let (decoder, width) = disassembly::decoder(regs::ARCH)?;
-        self.with_frozen(|live| {
-            let mut remaining = count;
-            let mut return_address = None;
-            loop {
-                let state = regs::read(tid)?.stack;
-                let pc = state.get(regs::PC)?;
-                if until == Some(pc)
-                    && caller_sp.is_none_or(|sp| state.get(regs::SP).ok() == Some(sp))
-                {
-                    return Ok(());
+        self.with_frozen_until(deadline, |live| {
+            if mode == "step" {
+                for _ in 0..count {
+                    while !live.controlled_step(tid, deadline)? {}
                 }
-                let mut bytes = vec![0; width as usize];
-                let got = live.trace.read_code_prefix(pc, &mut bytes)?;
-                let insns = decoder
-                    .disasm_count(&bytes[..got], pc, 1)
-                    .map_err(|e| error(e.to_string()))?;
-                let insn = insns
+                return Ok(());
+            }
+            if matches!(mode, "until" | "untilFrame") {
+                let target = parse_address(&args["at"])?;
+                let frame_sp = (mode == "untilFrame")
+                    .then(|| parse_address(&args["sp"]))
+                    .transpose()?;
+                loop {
+                    let (pc, sp) = live.step_position(tid)?;
+                    if pc == target && frame_sp.is_none_or(|target_sp| sp == target_sp) {
+                        return Ok(());
+                    }
+                    live.controlled_step(tid, deadline)?;
+                }
+            }
+            use disassembly::Flow;
+            if !matches!(mode, "next" | "call" | "branch" | "finish") {
+                return Err(error("unknown step mode"));
+            }
+            let follow = args["follow"] == true;
+            let (decoder, width) = disassembly::decoder(regs::ARCH)?;
+            let mut bytes = [0; 15];
+            let mut remaining = count;
+            loop {
+                let (pc, _) = live.step_position(tid)?;
+                let got = live
+                    .trace
+                    .read_code_prefix(pc, &mut bytes[..width as usize])?;
+                let decoded = decoder.disasm_count(&bytes[..got], pc, 1)?;
+                let insn = decoded
                     .iter()
                     .next()
                     .ok_or_else(|| error("could not decode instruction"))?;
-                let mnemonic = insn.mnemonic().unwrap_or_default();
-                let call = disassembly::is_call(mnemonic);
-                let ret = mnemonic.starts_with("ret");
-                let branch = branch_instruction(mnemonic);
-                if (mode == "branch" && branch)
-                    || (mode == "call" && call && args["follow"] != true)
+                let flow = disassembly::instruction_flow(regs::ARCH, insn.id());
+                if (mode == "branch" && flow.is_branch())
+                    || (mode == "call" && flow == Flow::Call && !follow)
                 {
                     remaining -= 1;
                     if remaining == 0 {
                         return Ok(());
                     }
                 }
-                if mode == "next" && call && return_address.is_none() {
-                    return_address = Some(pc + insn.bytes().len() as u64);
-                }
-                let stop = live.trace.threads[&tid].stop;
-                match stop {
-                    Some(Stop::Software { address, .. }) => {
-                        live.trace.step_software(tid, address, deadline)?;
-                    }
-                    Some(Stop::Breakpoint { .. }) => {
-                        breakpoint::disarm(tid)?;
-                        let stepped = live.trace.step_one(tid, deadline);
-                        if live
-                            .trace
-                            .threads
-                            .get(&tid)
-                            .is_some_and(|thread| thread.stop.is_some())
+                if mode == "next" && flow == Flow::Call {
+                    let return_pc = pc + insn.bytes().len() as u64;
+                    loop {
+                        if live.controlled_step(tid, deadline)?
+                            && live.step_position(tid)?.0 == return_pc
                         {
-                            live.program(tid)?;
+                            break;
                         }
-                        stepped?;
                     }
-                    _ => {
-                        live.trace.step_one(tid, deadline)?;
-                    }
-                }
-                live.handled_stops.remove(&tid);
-                if live.suppress.contains(&tid)
-                    && matches!(
-                        live.trace.threads.get(&tid).and_then(|thread| thread.stop),
-                        Some(Stop::Software { .. } | Stop::Breakpoint { .. })
-                    )
-                {
+                } else if !live.controlled_step(tid, deadline)? {
                     continue;
                 }
-                if !matches!(
-                    live.trace.threads.get(&tid).and_then(|thread| thread.stop),
-                    Some(Stop::Step | Stop::Interrupt)
-                ) {
-                    return Err(error(
-                        "step interrupted by a signal, breakpoint or target exit",
-                    ));
-                }
-                if mode == "finish" && ret {
+                if mode == "finish" && flow == Flow::Return {
                     return Ok(());
                 }
-                if mode == "step"
-                    || (mode == "call" && call && args["follow"] == true)
-                    || (mode == "next"
-                        && (return_address.is_none()
-                            || return_address == Some(regs::read(tid)?.stack.get(regs::PC)?)))
-                {
+                if mode == "next" || (mode == "call" && follow && flow == Flow::Call) {
                     remaining -= 1;
-                    return_address = None;
                     if remaining == 0 {
                         return Ok(());
                     }
                 }
             }
         })
+    }
+
+    fn step_position(&self, tid: i32) -> Result<(u64, u64)> {
+        let (pc, sp) = regs::pc_sp(tid)?;
+        // x86 reports the address after INT3. step_software executes the original instruction.
+        let pc = match self.trace.threads[&tid].stop {
+            Some(Stop::Software { address, .. }) => address,
+            _ => pc,
+        };
+        Ok((pc, sp))
+    }
+
+    // False means that a suppressed breakpoint still has to be stepped over.
+    fn controlled_step(&mut self, tid: i32, deadline: Instant) -> Result<bool> {
+        let stop = self.trace.threads[&tid].stop;
+        match stop {
+            Some(Stop::Software { address, .. }) => {
+                self.trace.step_software(tid, address, deadline)?;
+            }
+            Some(Stop::Breakpoint { .. }) => {
+                breakpoint::disarm(tid)?;
+                let stepped = self.trace.step_one(tid, deadline);
+                if self
+                    .trace
+                    .threads
+                    .get(&tid)
+                    .is_some_and(|thread| thread.stop.is_some())
+                {
+                    self.program(tid)?;
+                }
+                stepped?;
+            }
+            _ => {
+                self.trace.step_one(tid, deadline)?;
+            }
+        }
+        self.handled_stops.remove(&tid);
+        if self.suppress.contains(&tid)
+            && matches!(
+                self.trace.threads.get(&tid).and_then(|thread| thread.stop),
+                Some(Stop::Software { .. } | Stop::Breakpoint { .. })
+            )
+        {
+            return Ok(false);
+        }
+        if !matches!(
+            self.trace.threads.get(&tid).and_then(|thread| thread.stop),
+            Some(Stop::Step | Stop::Interrupt)
+        ) {
+            return Err(error(
+                "step interrupted by a signal, breakpoint or target exit",
+            ));
+        }
+        Ok(true)
     }
 
     fn coredump(
@@ -3542,17 +3577,6 @@ impl Live {
             Ok(())
         })
     }
-}
-
-fn branch_instruction(mnemonic: &str) -> bool {
-    disassembly::is_call(mnemonic)
-        || mnemonic.starts_with('j')
-        || mnemonic.starts_with("ret")
-        || mnemonic.starts_with("b.")
-        || matches!(
-            mnemonic,
-            "b" | "br" | "cbz" | "cbnz" | "tbz" | "tbnz" | "loop" | "loope" | "loopne"
-        )
 }
 
 fn inferior_expression(expression: &str) -> Option<(&str, Vec<&str>)> {

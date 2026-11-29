@@ -139,8 +139,19 @@ struct Pending<'js> {
     reject: Function<'js>,
 }
 
-#[derive(Default)]
-pub(super) struct Jobs<'js>(RefCell<Vec<Pending<'js>>>);
+pub(super) struct Jobs<'js> {
+    pending: RefCell<Vec<Pending<'js>>>,
+    wake: std::sync::Arc<crate::wait::Wake>,
+}
+
+impl Jobs<'_> {
+    pub fn new(wake: std::sync::Arc<crate::wait::Wake>) -> Self {
+        Self {
+            pending: RefCell::default(),
+            wake,
+        }
+    }
+}
 
 // The only JavaScript references are the promise callbacks in Pending.
 unsafe impl<'js> JsLifetime<'js> for Jobs<'js> {
@@ -151,7 +162,7 @@ pub(super) fn poll(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
     // Release the borrow before calling JS promise functions.
     let mut ready = Vec::new();
-    jobs.0.borrow_mut().retain_mut(|job| {
+    jobs.pending.borrow_mut().retain_mut(|job| {
         let result = match job.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return true,
@@ -197,7 +208,8 @@ impl ModuleDef for Files {
                 ctx.clone(),
                 |ctx: Ctx<'js>, op: String, path: String, Opt(option): Opt<i32>| {
                     let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
-                    let mut jobs = jobs.0.borrow_mut();
+                    let wake = jobs.wake.clone();
+                    let mut jobs = jobs.pending.borrow_mut();
                     if jobs.len() >= 16 {
                         return Err(Exception::throw_range(
                             &ctx,
@@ -210,6 +222,7 @@ impl ModuleDef for Files {
                         .name("aidbg-fs".into())
                         .spawn(move || {
                             let _ = send.send(operate(&op, &path, option));
+                            wake.notify();
                         })
                         .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
                     jobs.push(Pending {

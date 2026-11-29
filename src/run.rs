@@ -272,7 +272,7 @@ pub fn execute(
     drop((stdout_writer, stderr_writer));
     let root = PathBuf::from(format!("/proc/{pid}"));
     let start = start_ticks(&root)?;
-    let mut trace = Trace::new(pid, &root, start);
+    let mut trace = Trace::new(pid, &root, start)?;
     trace.seize_launched(request.exit_coredump)?;
     release.write_all(&[1])?;
     drop(release);
