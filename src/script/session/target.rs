@@ -30,7 +30,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
         unix::fs::OpenOptionsExt,
     },
@@ -239,37 +239,19 @@ impl Live {
             .into_iter()
             .map(CString::new)
             .collect::<std::result::Result<_, _>>()?;
-        let argv: Vec<_> = std::iter::once(path.as_ptr())
-            .chain(arguments.iter().map(|arg| arg.as_ptr()))
-            .chain(std::iter::once(std::ptr::null()))
-            .collect();
-        let (gate, mut release) = io::pipe()?;
         let (stdio, child_io) = super::process_io::ProcessIo::new()?;
-        let (report, exec_error) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
-        // Only async-signal-safe operations are used in the fork child.
-        let pid = Errno::result(unsafe { libc::fork() })?;
-        if pid == 0 {
-            unsafe {
-                libc::close(release.as_raw_fd());
-                let mut token = 0u8;
-                if libc::read(gate.as_raw_fd(), (&mut token as *mut u8).cast(), 1) != 1 {
-                    libc::_exit(127);
-                }
-                libc::close(gate.as_raw_fd());
-                libc::close(report.as_raw_fd());
-                if libc::dup2(child_io.stdin.as_raw_fd(), 0) >= 0
-                    && libc::dup2(child_io.stdout.as_raw_fd(), 1) >= 0
-                    && libc::dup2(child_io.stderr.as_raw_fd(), 2) >= 0
-                {
-                    libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-                    libc::execv(path.as_ptr(), argv.as_ptr());
-                }
-                let errno = Errno::last_raw().to_ne_bytes();
-                libc::write(exec_error.as_raw_fd(), errno.as_ptr().cast(), errno.len());
-                libc::_exit(127);
-            }
-        }
-        drop((gate, exec_error, child_io));
+        let (pid, mut release, mut report) = crate::run::launch::fork_for_exec(
+            &path,
+            &arguments,
+            None,
+            None,
+            [
+                child_io.stdin.as_fd(),
+                child_io.stdout.as_fd(),
+                child_io.stderr.as_fd(),
+            ],
+        )?;
+        drop(child_io);
         let root = PathBuf::from(format!("/proc/{pid}"));
         let launched = (|| {
             let start = procfs::start_ticks(&root)?;
@@ -293,7 +275,7 @@ impl Live {
                 if trace.threads.is_empty() {
                     use std::io::Read;
                     let mut errno = [0; 4];
-                    File::from(report).read_exact(&mut errno)?;
+                    report.read_exact(&mut errno)?;
                     return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)).into());
                 }
                 if let Some(thread) = trace.threads.get(&pid)
@@ -1060,11 +1042,15 @@ impl Live {
             .zip(frame_registers)
             .map(|(frame, registers)| {
                 let inline_frames = if Instant::now() < deadline {
-                    self.dwarf.iter().rev().find_map(|attached| {
-                        let link = attached.link_address(frame.lookup_address)?;
-                        let frames = attached.image.inline_frames(link, deadline).ok()?;
-                        (!frames.is_empty()).then_some(frames)
-                    }).unwrap_or(frame.inline_frames.clone())
+                    self.dwarf
+                        .iter()
+                        .rev()
+                        .find_map(|attached| {
+                            let link = attached.link_address(frame.lookup_address)?;
+                            let frames = attached.image.inline_frames(link, deadline).ok()?;
+                            (!frames.is_empty()).then_some(frames)
+                        })
+                        .unwrap_or(frame.inline_frames.clone())
                 } else {
                     frame.inline_frames.clone()
                 };
@@ -1075,24 +1061,25 @@ impl Live {
                     cfa: frame.cfa,
                 };
                 let lookup_address = frame.lookup_address;
+                let method = frame.method;
                 let frame = serde_json::to_value(frame)?;
-                let fp = registers.get(regs::FP).ok().map(hex);
                 let source = (Instant::now() < deadline)
-                    .then(|| {
-                        self.attached_source(lookup_address)
-                            .ok()
-                            .flatten()
-                    })
+                    .then(|| self.attached_source(lookup_address).ok().flatten())
                     .flatten();
-                let (file, line) = source.map_or_else(
-                    || (frame["file"].clone(), frame["line"].clone()),
-                    |source| (json!(source.file), json!(source.line)),
+                let row = super::super::frame::SessionFrame::from_site(
+                    &frame,
+                    super::super::frame::FrameSymbols {
+                        symbol_match: &frame["symbol_match"],
+                        demangled_name: &frame["demangled_name"],
+                        missing_debug_sections: &frame["missing_debug_sections"],
+                    },
+                    registers,
+                    lookup_address,
+                    method,
+                    source,
+                    inline_frames,
                 );
-                Ok((json!({"pc":frame["pc"],"lookupPc":frame["lookup_pc"],
-                    "sp":frame["sp"],"fp":fp,"symbol":frame["function"],
-                    "demangledName":frame["demangled_name"],"symbolMatch":frame["symbol_match"],
-                    "file":file,"line":line,"unwindMethod":frame["method"],
-                    "missingDebugSections":frame["missing_debug_sections"], "inlineFrames":inline_frames}), variable_frame))
+                Ok((serde_json::to_value(row)?, variable_frame))
             })
             .collect()
     }
@@ -1152,6 +1139,7 @@ impl Live {
         image.bias = bias;
         let pc = registers.get(regs::PC)?;
         let frame = crate::unwind::OfflineFrame {
+            method: "registers",
             regs: registers,
             pc,
             link: Some(link),
@@ -1174,6 +1162,7 @@ impl Live {
                 && attached.uniform_bias().is_some()
             {
                 let frame = crate::unwind::OfflineFrame {
+                    method: "registers",
                     regs: registers,
                     pc,
                     link: Some(link),
@@ -3438,10 +3427,7 @@ impl Live {
                     .next()
                     .ok_or_else(|| error("could not decode instruction"))?;
                 let mnemonic = insn.mnemonic().unwrap_or_default();
-                let call = matches!(
-                    mnemonic,
-                    "call" | "lcall" | "bl" | "blr" | "blraa" | "blrab"
-                );
+                let call = disassembly::is_call(mnemonic);
                 let ret = mnemonic.starts_with("ret");
                 let branch = branch_instruction(mnemonic);
                 if (mode == "branch" && branch)
@@ -3559,26 +3545,13 @@ impl Live {
 }
 
 fn branch_instruction(mnemonic: &str) -> bool {
-    mnemonic.starts_with('j')
+    disassembly::is_call(mnemonic)
+        || mnemonic.starts_with('j')
         || mnemonic.starts_with("ret")
         || mnemonic.starts_with("b.")
         || matches!(
             mnemonic,
-            "call"
-                | "lcall"
-                | "bl"
-                | "blr"
-                | "blraa"
-                | "blrab"
-                | "b"
-                | "br"
-                | "cbz"
-                | "cbnz"
-                | "tbz"
-                | "tbnz"
-                | "loop"
-                | "loope"
-                | "loopne"
+            "b" | "br" | "cbz" | "cbnz" | "tbz" | "tbnz" | "loop" | "loope" | "loopne"
         )
 }
 

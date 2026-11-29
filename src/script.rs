@@ -2,6 +2,7 @@ pub(crate) mod breakpoint;
 mod compiler;
 mod core;
 mod debugger;
+mod frame;
 pub(crate) use core::memory::{live_missing_memory, pointer_chain_with, read_range};
 pub use core::memory::{pointer_chain_live, read_live, search_live};
 pub(crate) mod live;
@@ -87,6 +88,8 @@ pub struct RunResult {
     pub execute_us: Option<u64>,
 }
 
+/// Compatibility API for standalone scripts. New debugger clients use the session worker.
+#[deprecated(note = "use script::session::Worker for the session debugger API")]
 #[derive(Default)]
 pub struct Scripts {
     remote_limit: Option<u32>,
@@ -97,6 +100,7 @@ pub struct Scripts {
     targets: Mutex<BTreeMap<String, Arc<Target>>>,
 }
 
+#[allow(deprecated)]
 impl Scripts {
     pub fn remote(max_open_cores: u32) -> Self {
         Self {

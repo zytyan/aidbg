@@ -24,7 +24,7 @@ use std::{
     ffi::CString,
     io::{self, PipeReader, Read, Seek, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsFd, AsRawFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Path, PathBuf},
@@ -37,6 +37,7 @@ const MAX_EVENTS: usize = 32;
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const MAX_TIMEOUT_MS: u32 = 300_000;
 
+pub(crate) mod launch;
 mod request;
 pub use request::{RunId, RunRequest};
 
@@ -185,6 +186,8 @@ pub struct RunControl {
 }
 
 /// Spawn and trace a single process, including its threads, on this OS thread.
+/// Compatibility entry point for bounded, one-shot runs.
+#[deprecated(note = "use script::session::Worker with Command::Run for session debugging")]
 pub fn execute(
     request: RunRequest,
     js: Option<&str>,
@@ -215,10 +218,6 @@ pub fn execute(
         .into_iter()
         .map(CString::new)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let argv = std::iter::once(executable.as_ptr())
-        .chain(arguments.iter().map(|arg| arg.as_ptr()))
-        .chain(std::iter::once(std::ptr::null()))
-        .collect::<Vec<_>>();
     let mut env = std::env::vars_os().collect::<std::collections::BTreeMap<_, _>>();
     for (name, value) in request.env {
         if name.is_empty() || name.contains('=') {
@@ -237,11 +236,6 @@ pub fn execute(
             CString::new(entry)
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let envp = environment
-        .iter()
-        .map(|entry| entry.as_ptr())
-        .chain(std::iter::once(std::ptr::null()))
-        .collect::<Vec<_>>();
     let mut handlers = js.map(Handlers::load).transpose()?;
     if cancelled() {
         return Err(
@@ -249,8 +243,6 @@ pub fn execute(
         );
     }
 
-    let (gate, mut release) = io::pipe()?;
-    let (mut exec_error, exec_error_writer) = io::pipe()?;
     let (stdout, stdout_writer) = io::pipe()?;
     let (stderr, stderr_writer) = io::pipe()?;
     let mut stdout = Output::new(stdout)?;
@@ -266,37 +258,18 @@ pub fn execute(
     } else {
         std::fs::File::open("/dev/null")?
     };
-    // The child uses only async-signal-safe libc calls until exec.
-    let pid = Errno::result(unsafe { libc::fork() })?;
-    if pid == 0 {
-        unsafe {
-            let input = gate.as_raw_fd();
-            let report = exec_error_writer.as_raw_fd();
-            libc::close(release.as_raw_fd());
-            let mut token = 0u8;
-            if libc::read(input, (&mut token as *mut u8).cast(), 1) != 1 || token != 1 {
-                libc::_exit(127);
-            }
-            if libc::dup2(stdin.as_raw_fd(), libc::STDIN_FILENO) >= 0
-                && libc::dup2(stdout_writer.as_raw_fd(), libc::STDOUT_FILENO) >= 0
-                && libc::dup2(stderr_writer.as_raw_fd(), libc::STDERR_FILENO) >= 0
-                && cwd
-                    .as_ref()
-                    .is_none_or(|path| libc::chdir(path.as_ptr()) == 0)
-            {
-                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-                libc::execve(executable.as_ptr(), argv.as_ptr(), envp.as_ptr());
-            }
-            let errno = Errno::last_raw().to_ne_bytes();
-            libc::write(report, errno.as_ptr().cast(), errno.len());
-            libc::_exit(127);
-        }
-    }
+    let (pid, mut release, mut exec_error) = launch::fork_for_exec(
+        &executable,
+        &arguments,
+        Some(&environment),
+        cwd.as_deref(),
+        [stdin.as_fd(), stdout_writer.as_fd(), stderr_writer.as_fd()],
+    )?;
     let mut child = Child {
         pid: Pid::from_raw(pid),
         reaped: false,
     };
-    drop((gate, exec_error_writer, stdout_writer, stderr_writer));
+    drop((stdout_writer, stderr_writer));
     let root = PathBuf::from(format!("/proc/{pid}"));
     let start = start_ticks(&root)?;
     let mut trace = Trace::new(pid, &root, start);

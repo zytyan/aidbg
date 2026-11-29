@@ -1291,8 +1291,9 @@
         if (kind === "ptr") word(value);
         else if (kind === "i64" || kind === "u64") {
             if (typeof value !== "bigint") throw new TypeError("expected bigint");
-            const normalized = kind === "i64" ? BigInt.asIntN(64,value) : BigInt.asUintN(64,value);
-            if (value !== normalized) throw new RangeError("integer does not fit the C type");
+            const min = kind === "i64" ? -0x8000000000000000n : 0n;
+            const max = kind === "i64" ? 0x7fffffffffffffffn : maxAddress;
+            if (value < min || value > max) throw new RangeError("integer does not fit the C type");
         } else {
             if (typeof value !== "number") throw new TypeError("expected number");
             if (kind[0] !== "f") {

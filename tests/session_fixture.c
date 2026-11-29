@@ -38,6 +38,7 @@ struct Header global_context = {42, 2, context_data};
 
 struct Node nodes[] = {{&nodes[1], 12}, {NULL, 29}};
 struct Packet packet = {3, {.word = 0x12345678}, nodes, {4, 9, 15}, 5};
+const uint64_t fixture_wide = UINT64_MAX;
 volatile uint32_t watched = 33;
 volatile uint32_t watched_copy;
 volatile sig_atomic_t signal_count;

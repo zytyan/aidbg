@@ -874,27 +874,49 @@ impl Target {
                 .zip(metadata)
                 .take(limit)
                 .map(|(frame, site)| {
-                    let values = self.session_frame_values(frame, deadline).unwrap_or(Value::Null);
-                    let source = self.attached_frame(frame.lookup_pc).and_then(|(dwarf,link)| dwarf.image.line(link).ok().flatten());
+                    let values = self
+                        .session_frame_values(frame, deadline)
+                        .unwrap_or(Value::Null);
+                    let source = self
+                        .attached_frame(frame.lookup_pc)
+                        .and_then(|(dwarf, link)| dwarf.image.line(link).ok().flatten());
                     let inline_frames = if Instant::now() < deadline {
                         self.attached_frame(frame.lookup_pc)
-                            .and_then(|(dwarf, link)| dwarf.image.inline_frames(link, deadline).ok())
-                            .or_else(|| self.frame_dwarf(frame).ok()?.inline_frames(frame.link?, deadline).ok())
+                            .and_then(|(dwarf, link)| {
+                                dwarf.image.inline_frames(link, deadline).ok()
+                            })
+                            .or_else(|| {
+                                self.frame_dwarf(frame)
+                                    .ok()?
+                                    .inline_frames(frame.link?, deadline)
+                                    .ok()
+                            })
                             .unwrap_or_default()
                     } else {
                         Vec::new()
                     };
-                    let (file,line) = source.map_or_else(
-                        || (site["file"].clone(),site["line"].clone()),
-                        |source| (json!(source.file),json!(source.line)),
-                    );
-                    json!({"pc":hex(frame.pc), "lookupPc":hex(frame.lookup_pc),
-                        "sp":frame.regs.get(regs::SP).ok().map(hex), "fp":frame.regs.get(regs::FP).ok().map(hex),
-                        "symbol":site["function"], "symbolMatch":site["symbolMatch"],
-                        "demangledName":site["demangledName"], "file":file, "line":line,
-                        "missingDebugSections":site["missingDebugSections"], "inlineFrames":inline_frames,
-                        "locals":values["locals"], "parameters":values["parameters"],
-                        "unavailableLocals":values["unavailableLocals"], "unavailableParameters":values["unavailableParameters"]})
+                    let mut row = json!(super::frame::SessionFrame::from_site(
+                        site,
+                        super::frame::FrameSymbols {
+                            symbol_match: &site["symbolMatch"],
+                            demangled_name: &site["demangledName"],
+                            missing_debug_sections: &site["missingDebugSections"],
+                        },
+                        frame.regs,
+                        frame.lookup_pc,
+                        frame.method,
+                        source,
+                        inline_frames,
+                    ));
+                    for key in [
+                        "locals",
+                        "parameters",
+                        "unavailableLocals",
+                        "unavailableParameters",
+                    ] {
+                        row[key] = values[key].clone();
+                    }
+                    row
                 })
                 .collect::<Vec<_>>()
         ))

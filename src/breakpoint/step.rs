@@ -69,12 +69,7 @@ impl Session<'_> {
         let return_site = match mode {
             Mode::Step => None,
             Mode::Next => decode(start)?.and_then(|(instruction, width)| {
-                (instruction.starts_with("call")
-                    || matches!(
-                        instruction.as_str(),
-                        "bl" | "blr" | "blraa" | "blrab" | "blraaz" | "blrabz"
-                    ))
-                .then(|| (start + width, sp))
+                disassembly::is_call(&instruction).then(|| (start + width, sp))
             }),
             Mode::Out => {
                 let maps = modules::read(self.root)?;
