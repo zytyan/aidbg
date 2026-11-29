@@ -1112,7 +1112,7 @@ fn run(
         script_types::declarations(),
         script_types::NODE_DECLARATIONS
     );
-    let mut compiler = Compiler::with_session_api(&declarations, true);
+    let mut compiler = Compiler::new(&declarations);
     let result = context.with(|ctx| {
         ctx.store_userdata(files::Jobs::new(wake.clone())).map_err(|_| error("cannot initialize filesystem jobs"))?;
         let mut pending = Vec::new();

@@ -614,7 +614,7 @@ impl Live {
             .map(CString::new)
             .collect::<std::result::Result<_, _>>()?;
         let (stdio, child_io) = super::process_io::ProcessIo::new()?;
-        let (pid, mut release, mut report) = crate::run::launch::fork_for_exec(
+        let (pid, mut release, mut report) = crate::launch::fork_for_exec(
             &path,
             &arguments,
             None,

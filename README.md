@@ -102,16 +102,6 @@ dbg.resumeAll();
 
 软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 
-## 桌面调试
-
-已启动服务端时，可以用 Python 3 和 Tk 打开桌面客户端。
-
-```sh
-python3 gui/aidbg.py --client target/release/aidbg --socket "$state_dir/aidbg.sock"
-```
-
-使用 `--endpoint` 可连接远程服务端，`--session` 可加入已有会话。暂停后可选择线程和栈帧，查看对应的源码和局部变量，也可在控制台输入 GDB 风格命令。
-
 ## 测试
 
 ```sh
@@ -123,4 +113,4 @@ npm --prefix tests/types test
 
 集成测试使用本机 Unix 套接字及 ptrace。GCC 编译 DWARF 4 fixture，有 Clang 时同时编译 DWARF 5 版本。加上 `--lease` 会额外等待会话租约过期并检查目标已被释放。
 
-当前会话 API 的集成入口是 `tests/run.sh`。旧 CLI 和 MCP 协议的测试保存在 `tests/legacy/`，用于核对历史行为。
+当前会话 API 的集成入口是 `tests/run.sh`。官方 dsh 的手动评测在 `tests/dsh/`。

@@ -191,7 +191,7 @@ D04、release 客户端和服务端。本轮使用 `tests/snapshot_timing.py`，
 
 ### libuv 独立 agent 实测（2026-11-29）
 
-`tests/model_agent.py` 使用 DeepSeek 官方 tool-calling 接口。模型自行选择受限的 aidbg `gdb` 检查命令，启动跟踪题还可指定 A/B 模式和要观察的 libuv 函数。每次启动创建独立会话。每题每档重复两次，最多八次模型请求，每次输出上限 2048 tokens。模型请求前延迟包括网络往返；同一请求中的多个工具调用只计一次调用前延迟。运行记录保存最终答复、实际命令与调试器返回，供应方返回的推理正文只在多轮请求期间驻留内存。该样本衡量上述命令集和预算下的表现。接口的思考强度和工具调用重放要求见 [DeepSeek 官方说明](https://api-docs.deepseek.com/guides/thinking_mode/)。
+历史版本 `4635d60` 中的 `tests/model_agent.py` 使用 DeepSeek 官方 tool-calling 接口。模型自行选择受限的 aidbg `gdb` 检查命令，启动跟踪题还可指定 A/B 模式和要观察的 libuv 函数。每次启动创建独立会话。每题每档重复两次，最多八次模型请求，每次输出上限 2048 tokens。模型请求前延迟包括网络往返；同一请求中的多个工具调用只计一次调用前延迟。运行记录保存最终答复、实际命令与调试器返回，供应方返回的推理正文只在多轮请求期间驻留内存。该样本衡量上述命令集和预算下的表现。接口的思考强度和工具调用重放要求见 [DeepSeek 官方说明](https://api-docs.deepseek.com/guides/thinking_mode/)。
 
 本机 WSL x86-64，`deepseek-flash`，libuv v1.50.0。题组分别使用带 DWARF 和仅保留动态符号的构建。
 
@@ -216,15 +216,7 @@ D04、release 客户端和服务端。本轮使用 `tests/snapshot_timing.py`，
 
 典型错误包括向仅接受裸变量名的命令提交表达式、在当前帧用 `ptype` 查全局类型，以及正常对照退出后继续检查原进程。缺少某个局部变量的合理探测单独记为 `probe`。正式统计排除了早期一次错误转发空 MCP 文本的试跑。工具操作题的调用前延迟中位数/P95，low 为 721/791 ms，high 为 1072/1491 ms。每档只有两次工具操作题运行。
 
-本机复跑示例（输出路径必须是新文件）：
-
-```sh
-python3 tests/model_agent.py --key-file ~/dskey --bin target/debug --fixtures "$kits" --suite late --output late.jsonl
-python3 tests/model_agent.py --key-file ~/dskey --bin target/debug --fixtures "$kits" --suite startup --output startup.jsonl
-python3 tests/model_report.py late.jsonl
-```
-
-`kits` 是 `tests/real-projects/libuv/prepare.sh` 生成的题包目录。对远程 Linux 目标，额外传入 `--ssh-host` 和 `--remote-runner`，后者为目标上的此脚本路径，同目录放置 `session.py`。`--bin` 和 `--fixtures` 使用目标上的路径。API 认证由本机完成。
+该历史评测驱动可在提交 `4635d60` 中查阅。当前官方 dsh 评测的运行入口为 `tests/dsh/trial.py`。
 
 ### 树莓派上的同题对照
 

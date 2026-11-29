@@ -11,7 +11,7 @@ use crate::{
     error, hex,
     modules::{Backing, Mapping, Module},
     regs::{self, Registers},
-    symbols::inspect::offline::{DwarfImage, Validation},
+    symbols::inspect::offline::DwarfImage,
     unwind::{MissingMemory, OfflineFrame, OfflineImage, UnwindMemory, offline_frames},
 };
 use object::{Object, ObjectSection, ObjectSegment, elf};
@@ -66,7 +66,6 @@ struct Segment {
 struct Thread {
     stop_signal: u16,
     regs: Registers,
-    flags: u64,
     general: std::collections::BTreeMap<String, String>,
     fp: Option<Vec<u8>>,
     frames: OnceLock<Vec<OfflineFrame>>,
@@ -593,7 +592,6 @@ impl Target {
                             4,
                         ) as i32;
                         let regs = core_registers(desc)?;
-                        let flags = core_flags(desc)?;
                         if tid <= 0
                             || self.threads.len() >= 4096
                             || self
@@ -603,7 +601,6 @@ impl Target {
                                     Thread {
                                         stop_signal: uint(desc, 12, 2) as u16,
                                         regs,
-                                        flags,
                                         general: regs::general_from_bytes(&desc[112..])?,
                                         fp: None,
                                         frames: OnceLock::new(),
@@ -1069,30 +1066,6 @@ impl Target {
         Value::Array(self.threads.keys().map(|tid| json!({"tid": tid})).collect())
     }
 
-    pub(super) fn observe_threads(
-        &self,
-        request: crate::script_observation::Request,
-    ) -> Result<Value> {
-        use super::synchronization::{self, ThreadState};
-        synchronization::core(
-            request,
-            || {
-                Ok(self
-                    .threads
-                    .iter()
-                    .map(|(&tid, thread)| ThreadState {
-                        tid,
-                        state: "captured".into(),
-                        wait_channel: None,
-                        pc: thread.regs.get(crate::regs::PC).ok().map(hex),
-                        futex: None,
-                    })
-                    .collect())
-            },
-            |address| self.read_word(address, 4),
-        )
-    }
-
     fn frame_metadata(&self, tid: i32) -> Result<&[Value]> {
         let frames = self
             .frames_for(tid)
@@ -1152,31 +1125,6 @@ impl Target {
         Ok(metadata)
     }
 
-    pub fn frames(&self, tid: i32, deadline: Instant) -> Result<Value> {
-        let mut metadata = self.frame_metadata(tid)?.to_vec();
-        if let Some(first) = metadata.first_mut()
-            && let Some(frame) = self.frames_for(tid).and_then(|frames| frames.first())
-        {
-            first["args"] = self.frame_arguments(frame, deadline);
-        }
-        Ok(Value::Array(metadata))
-    }
-
-    pub fn modules(&self) -> Value {
-        Value::Array(self.modules.clone())
-    }
-
-    fn dwarf(&self) -> Result<&DwarfImage> {
-        self.dwarf.as_ref().ok_or_else(|| {
-            Diagnostic::new(
-                "NO_DWARF",
-                "No verified DWARF image is available",
-                Some("Supply a matching executable and debug symbols."),
-            )
-            .into()
-        })
-    }
-
     fn frame_dwarf(&self, frame: &OfflineFrame) -> Result<DwarfImage> {
         if let Some(image) = self.image_at(frame.lookup_pc)
             && let Some(dwarf) = image.dwarf(self)?
@@ -1189,68 +1137,6 @@ impl Target {
             Some("Supply matching debug information for the frame's module."),
         )
         .into())
-    }
-
-    pub fn locals(
-        &self,
-        handle: &str,
-        offset: usize,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Value> {
-        let frame = self
-            .frame(handle)
-            .filter(|frame| frame.link.is_some())
-            .ok_or_else(|| {
-                Diagnostic::new(
-                    "NO_FRAME_CONTEXT",
-                    "Frame is absent or its PC has no verified image",
-                    Some("Select a current frame from dbg.frames(tid)."),
-                )
-            })?;
-        self.frame_dwarf(frame)?
-            .variables(self, Some(frame), "*", offset, limit, deadline)
-    }
-
-    pub fn globals(
-        &self,
-        pattern: &str,
-        offset: usize,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Value> {
-        self.dwarf()?
-            .variables(self, None, pattern, offset, limit, deadline)
-    }
-
-    pub fn types(
-        &self,
-        pattern: &str,
-        offset: usize,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Value> {
-        self.dwarf()?.types(pattern, offset, limit, deadline)
-    }
-
-    pub fn into_images(self) -> Result<Vec<(String, Vec<u8>)>> {
-        self.image()?;
-        let mut images = vec![("executable".to_owned(), self.image.unwrap().into_bytes())];
-        if let Some(debug) = self.debug_image {
-            images.push(("executable.debug".to_owned(), debug.bytes));
-        }
-        Ok(images)
-    }
-
-    fn image(&self) -> Result<&OfflineImage> {
-        self.image.as_ref().ok_or_else(|| {
-            Diagnostic::new(
-                "NO_SYMBOL_IMAGE",
-                "No verified executable is available",
-                Some("Open the core with its executable."),
-            )
-            .into()
-        })
     }
 
     fn missing_memory(&self, address: u64) -> Diagnostic {
@@ -1481,31 +1367,6 @@ impl Target {
         Some(json!({"address": hex(address), "name": name, "offset": offset, "display": display}))
     }
 
-    fn frame_arguments(&self, frame: &OfflineFrame, deadline: Instant) -> Value {
-        let args = self.frame_dwarf(frame).and_then(|dwarf| {
-            if frame.link.is_none() {
-                return Err(Diagnostic::new(
-                    "NO_FRAME_CONTEXT",
-                    "No DWARF image for this frame",
-                    None,
-                )
-                .into());
-            }
-            if Instant::now() >= deadline {
-                return Err(Diagnostic::new(
-                    "LIMIT_REACHED",
-                    "Argument capture deadline reached",
-                    None,
-                )
-                .into());
-            }
-            dwarf.parameters(self, frame, 8, deadline)
-        });
-        crate::symbols::inspect::enrich_arguments(args, deadline, |address| {
-            self.address_symbol(address)
-        })
-    }
-
     fn default_tid(&self) -> Option<i32> {
         if self.threads.len() == 1 {
             return self.threads.keys().next().copied();
@@ -1516,62 +1377,6 @@ impl Target {
             .filter(|(_, thread)| thread.stop_signal != 0);
         let tid = *signaled.next()?.0;
         signaled.next().is_none().then_some(tid)
-    }
-
-    fn default_frame_handle(&self) -> Result<String> {
-        let tid = self.default_tid().ok_or_else(|| {
-            Diagnostic::new(
-                "THREAD_REQUIRED",
-                "Select a core frame when the captured thread is ambiguous",
-                None,
-            )
-        })?;
-        Ok(format!("{}:{tid}:0", self.id))
-    }
-
-    pub fn inspect_request(&self, request: crate::rpc::InspectRequest) -> Result<Value> {
-        let invalid = |message| Diagnostic::new("INVALID_ARGUMENT", message, None);
-        if request.pid != 0
-            || request.run_id.is_some()
-            || request.module.is_some()
-            || request.instance.is_some()
-        {
-            return Err(invalid("Select core frames with target_id, tid and frame_index").into());
-        }
-        let batch = !request.expressions.is_empty();
-        if batch && (!request.expression.is_empty() || request.expressions.len() > 16) {
-            return Err(invalid("Supply a single expression or at most 16 expressions").into());
-        }
-        let timeout = request.timeout_ms.unwrap_or(1000);
-        if !(1..=5000).contains(&timeout) {
-            return Err(invalid("timeout_ms must be between 1 and 5000").into());
-        }
-        let deadline = Instant::now() + std::time::Duration::from_millis(u64::from(timeout));
-        let tid = request.tid.or_else(|| self.default_tid()).ok_or_else(|| {
-            Diagnostic::new(
-                "THREAD_REQUIRED",
-                "Select the thread to inspect in this core",
-                None,
-            )
-        })?;
-        let index = request.frame_index.unwrap_or_default();
-        let handle = format!("{}:{tid}:{index}", self.id);
-        let frame = self.frame(&handle).ok_or_else(|| {
-            Diagnostic::new(
-                "NO_FRAME_CONTEXT",
-                "Thread or frame is absent from this core target",
-                None,
-            )
-        })?;
-        let mut value = crate::symbols::inspect::inspect_batch(&request, |text| {
-            self.inspect(text, &handle, deadline, request.expand.clone())
-        });
-        let mut metadata = self.frame_metadata(tid)?[index as usize].clone();
-        metadata["args"] = self.frame_arguments(frame, deadline);
-        metadata["tid"] = json!(tid);
-        metadata["index"] = json!(index);
-        value["frame"] = metadata;
-        Ok(value)
     }
 
     pub fn inspect(
@@ -1644,83 +1449,6 @@ impl Target {
         }
         report
     }
-
-    pub fn preflight(&self, text: &str, handle: Option<&str>) -> Validation {
-        if let Some(handle) = handle {
-            let Some(frame) = self.frame(handle) else {
-                return Validation::unchecked("UNKNOWN_FRAME");
-            };
-            return self.frame_dwarf(frame).map_or_else(
-                |_| Validation::unchecked("NO_DWARF"),
-                |dwarf| dwarf.preflight(text, self, frame.link),
-            );
-        }
-        self.dwarf.as_ref().map_or_else(
-            || Validation::unchecked("NO_DWARF"),
-            |dwarf| dwarf.preflight(text, self, None),
-        )
-    }
-}
-
-impl super::debugger::Debugger for Target {
-    fn threads(&self) -> Result<Value> {
-        Ok(self.threads())
-    }
-
-    fn frames(&self, tid: i32, deadline: Instant) -> Result<Value> {
-        self.frames(tid, deadline)
-    }
-
-    fn modules(&self) -> Result<Value> {
-        Ok(self.modules())
-    }
-
-    fn read_prefix(&self, address: u64, bytes: &mut [u8]) -> Result<usize> {
-        self.read_prefix(address, bytes)
-    }
-
-    fn discover(
-        &self,
-        kind: crate::symbols::inspect::Discovery,
-        frame: Option<&str>,
-        pattern: &str,
-        (offset, limit): (usize, usize),
-        deadline: Instant,
-    ) -> Result<Value> {
-        use crate::symbols::inspect::Discovery;
-        match kind {
-            Discovery::Locals => {
-                let handle = frame
-                    .map(str::to_owned)
-                    .map_or_else(|| self.default_frame_handle(), Ok)?;
-                self.locals(&handle, offset, limit, deadline)
-            }
-            Discovery::Globals => self.globals(pattern, offset, limit, deadline),
-            Discovery::Types => self.types(pattern, offset, limit, deadline),
-            Discovery::Parameters => unreachable!("parameters are exposed through frames"),
-        }
-    }
-
-    fn inspect(
-        &self,
-        expression: String,
-        frame: Option<&str>,
-        expand: Option<crate::rpc::InspectExpansion>,
-        deadline: Instant,
-    ) -> Result<Value> {
-        let handle = match frame
-            .map(str::to_owned)
-            .map_or_else(|| self.default_frame_handle(), Ok)
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                return Ok(json!({
-                    "status": "invalid_frame", "result": null, "code": "THREAD_REQUIRED", "issue": error.to_string(),
-                }));
-            }
-        };
-        Ok(self.inspect(&expression, &handle, deadline, expand))
-    }
 }
 
 impl UnwindMemory for Target {
@@ -1749,19 +1477,4 @@ fn core_registers(desc: &[u8]) -> Result<Registers> {
         registers.set(gimli::Register(dwarf as u16), Some(uint(bytes, 0, 8)));
     }
     Ok(registers)
-}
-
-fn core_flags(desc: &[u8]) -> Result<u64> {
-    #[cfg(target_arch = "x86_64")]
-    let index = 18;
-    #[cfg(target_arch = "aarch64")]
-    let index = 33;
-    let start = 112 + index * 8;
-    let bytes = desc
-        .get(start..start + 8)
-        .ok_or_else(|| error("truncated NT_PRSTATUS flags"))?;
-    let flags = uint(bytes, 0, 8);
-    #[cfg(target_arch = "aarch64")]
-    let flags = flags & 0xf000_0000;
-    Ok(flags)
 }

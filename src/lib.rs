@@ -21,6 +21,8 @@ mod cpp_names;
 #[cfg(target_os = "linux")]
 pub mod disassembly;
 #[cfg(target_os = "linux")]
+mod launch;
+#[cfg(target_os = "linux")]
 mod modules;
 #[cfg(target_os = "linux")]
 pub mod perf;
@@ -31,8 +33,6 @@ mod procfs;
 #[cfg(target_os = "linux")]
 mod regs;
 pub mod rpc;
-#[cfg(target_os = "linux")]
-pub mod run;
 #[cfg(target_os = "linux")]
 pub mod script;
 pub mod script_observation;
@@ -54,13 +54,6 @@ mod unwind;
 mod wait;
 #[cfg(target_os = "linux")]
 pub mod watch_step;
-
-#[cfg(target_os = "windows")]
-#[path = "run/request.rs"]
-pub mod run;
-#[cfg(target_os = "windows")]
-#[path = "script/api.rs"]
-pub mod script;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_REVISION: Option<&str> = option_env!("AIDBG_BUILD_REVISION");
@@ -498,59 +491,6 @@ impl Snapshot {
                 .into_owned(),
         );
         Ok(())
-    }
-
-    fn from_run(
-        pid: i32,
-        mode: rpc::FreezeMode,
-        root: &Path,
-        trace: &mut trace::Trace,
-        run_deadline: Instant,
-    ) -> Self {
-        if mode == rpc::FreezeMode::Never {
-            return Self::run(pid, mode);
-        }
-        let mut result = Self::new(pid, mode);
-        let started = Instant::now();
-        let deadline = run_deadline.min(started + Duration::from_millis(500));
-        let capture = (|| -> Result<()> {
-            let identity = start_ticks(root)?;
-            result.process.start_time_ticks_since_boot = Some(identity.to_string());
-            let before = Status::read(root)?;
-            result.process.name = before.name();
-            result.process.state_before = before.state();
-            result.read_identity(root);
-            match trace.freeze(deadline) {
-                Ok(()) => result.all_threads_stopped_during_capture = true,
-                Err(error) => result.issue("attach", None, error),
-            }
-            result.freeze_achieved = if result.all_threads_stopped_during_capture {
-                "all"
-            } else if trace.threads.values().any(|thread| thread.stop.is_some()) {
-                "some"
-            } else {
-                "none"
-            };
-            if mode == rpc::FreezeMode::Required && !result.all_threads_stopped_during_capture {
-                return Ok(());
-            }
-            let (maps, images, exe) = result.collect_stopped(trace, root, deadline, None, true);
-            result.finish_symbols(Some(root), maps, images, exe.as_ref());
-            result.status = if result.all_threads_stopped_during_capture && result.issues.is_empty()
-            {
-                "complete"
-            } else {
-                "partial"
-            };
-            Ok(())
-        })();
-        if let Err(error) = capture {
-            result.issue("process", None, error);
-        }
-        // The run loop handles any pending signal stops before resuming its threads.
-        result.trace_window_ms = Some(started.elapsed().as_millis() as u64);
-        result.capture_finished_unix_ms = epoch_ms();
-        result
     }
 
     pub fn run(pid: i32, mode: rpc::FreezeMode) -> Self {

@@ -1,4 +1,4 @@
-use crate::procfs::{Status, epoch_ms, start_ticks, task_ids, task_path};
+use crate::procfs::{Status, start_ticks, task_ids, task_path};
 use crate::{Result, error, modules, software_breakpoint as software};
 use nix::errno::Errno;
 use nix::libc;
@@ -27,17 +27,8 @@ pub enum Stop {
     Delivery(Signal),
     UnnamedDelivery(i32),
     Event(Signal, i32),
-    Breakpoint {
-        slots: u64,
-        address: Option<u64>,
-        observed: Instant,
-        unix_ms: u64,
-    },
-    Software {
-        address: u64,
-        observed: Instant,
-        unix_ms: u64,
-    },
+    Breakpoint { slots: u64, address: Option<u64> },
+    Software { address: u64 },
     Step,
 }
 
@@ -532,8 +523,6 @@ impl Trace {
                 {
                     let info = ptrace::getsiginfo(Pid::from_raw(tid)).ok();
                     let code = info.as_ref().map(|info| info.si_code);
-                    let observed = Instant::now();
-                    let unix_ms = epoch_ms();
                     match code {
                         Some(libc::TRAP_TRACE) if thread.stepping && !self.monitored => {
                             Some(Stop::Step)
@@ -554,27 +543,19 @@ impl Trace {
                                     address: info
                                         .as_ref()
                                         .map(|info| unsafe { info.si_addr() } as u64),
-                                    observed,
-                                    unix_ms,
                                 }),
                                 Err(e) => {
                                     failure.get_or_insert(e);
                                     Some(Stop::Breakpoint {
                                         slots: 0,
                                         address: None,
-                                        observed,
-                                        unix_ms,
                                     })
                                 }
                             }
                         }
                         Some(libc::SI_KERNEL | libc::TRAP_BRKPT) => software::trap_address(tid)
                             .filter(|address| self.patches.contains_key(address))
-                            .map(|address| Stop::Software {
-                                address,
-                                observed,
-                                unix_ms,
-                            })
+                            .map(|address| Stop::Software { address })
                             .or(Some(Stop::Delivery(Signal::SIGTRAP))),
                         _ => Some(Stop::Delivery(Signal::SIGTRAP)),
                     }
@@ -793,36 +774,6 @@ impl Trace {
         self.restore_byte(tid, address, &self.patches[&address], &self.root)?;
         self.patches.remove(&address);
         Ok(())
-    }
-
-    pub(crate) fn with_unpatched<T>(
-        &mut self,
-        capture: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let mut restored = Vec::new();
-        let result = (|| {
-            if !self.patches.is_empty() {
-                let tid = self.stopped_tid()?;
-                for (&address, patch) in &self.patches {
-                    self.restore_byte(tid, address, patch, &self.root)?;
-                    restored.push(address);
-                }
-            }
-            capture(self)
-        })();
-        let mut failure = None;
-        for address in restored {
-            if let Err(issue) = self.rearm_software(address) {
-                failure.get_or_insert(issue);
-            }
-        }
-        if let Some(issue) = failure {
-            self.close();
-            return Err(error(format!(
-                "failed to restore software breakpoints after coredump: {issue}"
-            )));
-        }
-        result
     }
 
     fn restore_byte(&self, tid: i32, address: u64, patch: &Patch, root: &Path) -> Result<()> {
