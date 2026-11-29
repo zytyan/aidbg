@@ -1,0 +1,177 @@
+"""Render a self-contained HTML report from dsh provider metering records."""
+
+import argparse
+import json
+from collections import Counter
+from datetime import datetime
+from html import escape
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+LABELS = {
+    "system": "系统提示",
+    "schemas": "工具定义",
+    "results": "工具结果",
+    "calls": "工具调用",
+    "thinking": "思考",
+    "assistant": "助手历史文本",
+    "user": "用户输入与上下文",
+    "answer": "答复文本",
+    "tool_round": "含工具调用的请求",
+    "text_round": "无工具调用的请求",
+}
+COLORS = dict(
+    zip(
+        LABELS,
+        [
+            "#285c85",
+            "#dc8500",
+            "#2d7965",
+            "#8260a6",
+            "#a34955",
+            "#6885a0",
+            "#646968",
+            "#307391",
+            "#8260a6",
+            "#307391",
+        ],
+    )
+)
+
+
+def chart(values):
+    total = sum(values.values())
+    if not total:
+        return "<p>无可分配样本</p>"
+    items = [(k, v / total * 100) for k, v in values.items() if v]
+    bar = "".join(
+        f'<i style="width:{pct:.6f}%;background:{COLORS[k]}"></i>' for k, pct in items
+    )
+    labels = " · ".join(
+        f'<b style="color:{COLORS[k]}">{LABELS[k]} {pct:.1f}%</b>' for k, pct in items
+    )
+    return f'<div class="bar">{bar}</div><div class="legend">{labels}</div>'
+
+
+def local_time(t):
+    return (
+        datetime.fromisoformat(t)
+        .astimezone(ZoneInfo("Asia/Shanghai"))
+        .strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+
+def classify(text):
+    text = text.lower()
+    for keys, label in [
+        (
+            [
+                "typescript",
+                "check failed",
+                "check_failed",
+                "does not exist on type",
+                " ts23",
+            ],
+            "脚本类型检查",
+        ),
+        (
+            ["unsupported", "unknown command", "not supported", "not implemented"],
+            "命令或能力不受支持",
+        ),
+        (["invalid", "argument", "parameter", "schema"], "参数或调用格式"),
+        (["timed out", "timeout", "deadline"], "等待或查询超时"),
+        (
+            ["paused", "not stopped", "no target", "no active", "target exited"],
+            "目标或线程状态",
+        ),
+        (
+            ["symbol", "dwarf", "variable", "unavailable", "not found"],
+            "符号、变量或信息不可用",
+        ),
+    ]:
+        if any(k in text for k in keys):
+            return label
+    return "其他工具诊断"
+
+
+def render(root, commit_time):
+    blocks = []
+    table = []
+    revisions = set()
+    for mode in ("none", "low", "high"):
+        trial = root / mode
+        meta = json.loads((trial / "meta.json").read_text())
+        revisions.add(meta["commit"])
+        rows = [json.loads(x) for x in (trial / "usage.jsonl").read_text().splitlines()]
+        requests = [r for r in rows if r["type"] == "usage"]
+        names = {r["id"]: r["name"] for r in rows if r["type"] == "call"}
+        results = {r["id"]: r for r in rows if r["type"] == "result"}
+        si = so = hits = 0
+        inputs = Counter()
+        outputs = Counter()
+        exact_in = Counter()
+        exact_out = Counter()
+        for r in requests:
+            u = r["usage"]
+            cached = u.get("cache_read_input_tokens", 0)
+            it = u["input_tokens"] + cached + u.get("cache_creation_input_tokens", 0)
+            ot = u["output_tokens"]
+            si += it
+            so += ot
+            hits += cached
+            key = "tool_round" if r["reason"] == "tool_use" else "text_round"
+            exact_in[key] += it
+            exact_out[key] += ot
+            for total, weights, counter in [
+                (it, r["inputBytes"], inputs),
+                (ot, r["outputBytes"], outputs),
+            ]:
+                denom = sum(weights.values())
+                if denom:
+                    for k, v in weights.items():
+                        counter[k] += total * v / denom
+        errors = [
+            (names.get(id, "未知"), r["diagnostic"])
+            for id, r in results.items()
+            if r["error"]
+        ]
+        calls = Counter(names.values())
+        causes = Counter(classify(s) for _, s in errors)
+        table.append(
+            f"<tr><th>{mode}</th><td>{len(requests)}</td><td>{si:,}</td><td>{hits:,}</td><td>{so:,}</td><td>{len(names)}</td><td>{len(errors)}</td><td>{len(names.keys() - results.keys())}</td></tr>"
+        )
+        summary = " · ".join(
+            f"{escape(k.removeprefix('mcp__aidbg__'))} × {v}"
+            for k, v in calls.most_common()
+        )
+        details = "".join(
+            f"<li><b>{escape(n)} · {classify(s)}</b><pre>{escape(s)}</pre></li>"
+            for n, s in errors
+        )
+        answer = (trial / "answer.txt").read_text(errors="replace")
+        blocks.append(f"""<section><h2>{mode}</h2><p>{local_time(meta["start"])} 至 {local_time(meta["end"])}，北京时间。dsh 退出码 {meta["exit"]}。</p>
+<h3>官方用量按请求用途分组</h3><p>输入</p>{chart(exact_in)}<p>输出</p>{chart(exact_out)}
+<h3>内容用途占比估算</h3><p>输入</p>{chart(inputs)}<p>输出</p>{chart(outputs)}
+<h3>工具调用与错误</h3><p>{summary}</p><p>{"；".join(f"{k} {v} 次" for k, v in causes.most_common()) or "已观察到的返回中未识别出工具错误。"}</p><ol>{details}</ol>
+<details><summary>本档最终答复</summary><pre>{escape(answer)}</pre></details></section>""")
+    if len(revisions) != 1:
+        raise ValueError("trial builds differ")
+    sha = revisions.pop()
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>aidbg · dsh 三档评测</title>
+<style>body{{font:16px/1.6 system-ui,sans-serif;color:#1b3041;margin:2em auto;max-width:62rem;padding:0 1rem;background:#fafaf8}}h1,h2{{line-height:1.2}}h2{{margin-top:2em}}table{{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}}td,th{{padding:.4em;border-bottom:1px solid #bbc6c9;text-align:right}}th:first-child{{text-align:left}}.table{{overflow:auto}}.bar{{display:flex;height:1.3rem;border-radius:.25rem;overflow:hidden}}.legend{{font-size:.86rem}}pre,code{{white-space:pre-wrap;overflow-wrap:anywhere}}section{{border-top:1px solid #bbc6c9;margin-top:2em}}summary{{cursor:pointer}}</style>
+<h1>aidbg 调试能力评测 · 官方 dsh</h1><p>被测提交 <code>{escape(sha)}</code>，提交时间 {local_time(commit_time)}（北京时间）。目标 {escape(meta["arch"])}，Linux {escape(meta["kernel"])}，Node {escape(meta["node"])}，官方 dsh {escape(meta["dsh"])}，模型 deepseek-flash。</p>
+<p>每档一次，独立会话运行同一份带 DWARF 的 libuv v1.50.0 题包。A 正常退出，B 输出 ready 后持续等待。输入/输出预算分别为 none、low 各 40M / 100K，high 为 80M / 500K。none 使用官方 off 档。每档样本量为一，结果反映这三次运行。</p>
+<div class="table"><table><thead><tr><th>思考档</th><th>模型请求</th><th>输入</th><th>其中缓存命中</th><th>输出</th><th>工具调用</th><th>错误</th><th>返回未观察</th></tr></thead><tbody>{"".join(table)}</tbody></table></div>
+<p>输入包含官方 Messages 的 input_tokens、cache_read_input_tokens、cache_creation_input_tokens，输出取 output_tokens。按请求用途的图以实际 stop_reason 分组，整次请求的用量归入其组。内容用途图按各次请求内相应 UTF-8 字节占比分摊官方 token 总量；协议未逐块提供用途 token 数，汉字、代码和 JSON 的编码密度会影响估算。工具调用按 provider 发出的 tool_use ID 去重，错误按回传的 is_error 或可识别的脚本诊断统计。诊断类别用于定位改进方向，无法单靠工具错误计数判断最终答复正确性。</p>
+{"".join(blocks)}
+<p>二进制与题包 SHA-256 <code>{escape(json.dumps(meta["sha256"], ensure_ascii=False))}</code></p>
+<p><a href="https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v{escape(meta["dsh"])}">DeepSeek 官方 dsh 源码</a></p></html>"""
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("root", type=Path)
+    p.add_argument("html", type=Path)
+    p.add_argument("--commit-time", required=True)
+    a = p.parse_args()
+    a.html.write_text(render(a.root, a.commit_time))

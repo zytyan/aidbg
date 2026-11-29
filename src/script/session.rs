@@ -1139,7 +1139,8 @@ fn run(
         let initialize: Function = api.get("initialize")?;
         let generation_state = state.clone();
         let generation = Function::new(ctx.clone(), move || generation_state.borrow().generation)?;
-        initialize.call::<_, ()>((operation, regs::ARCH, generation))?;
+        let background = snapshot_worker(&ctx,state.clone())?;
+        initialize.call::<_, ()>((operation, regs::ARCH, generation, background))?;
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
         let event_result: Function = api.get("eventResult")?;
@@ -1343,6 +1344,22 @@ fn run(
         let _ = ctx.remove_userdata::<files::Jobs>();
     });
     result
+}
+
+fn snapshot_worker<'js>(
+    ctx: &Ctx<'js>,
+    state: Rc<RefCell<State>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| {
+        let state = state.borrow();
+        let job = state
+            .target
+            .as_ref()
+            .ok_or_else(no_target)
+            .and_then(|t| t.resolve_in_background(&id))
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
+        files::submit_snapshot(&ctx, job)
+    })
 }
 
 fn sync_generation(

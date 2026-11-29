@@ -12,6 +12,7 @@ use std::{
 
 const MAX_IMAGE: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(in crate::script) struct AttachedDwarf {
     pub image: DwarfImage,
     regions: Vec<(Range<u64>, u64)>,

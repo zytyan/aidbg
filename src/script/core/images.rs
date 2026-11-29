@@ -310,7 +310,7 @@ impl Target {
     pub(crate) fn script_line_address(&self, file: &Path, line: u64) -> Result<Option<u64>> {
         use std::collections::BTreeSet;
         let mut attached_addresses = BTreeSet::new();
-        for attached in &self.attached_dwarf {
+        for attached in self.attached_dwarf.read().unwrap().iter() {
             for link in attached.image.line_addresses(file, line)? {
                 attached_addresses.extend(attached.runtime_address(link));
             }
