@@ -1079,11 +1079,12 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     rich_symbols = {f["symbol"] for f in rich_core["threads"][0]["frames"] if f.get("symbol")}
     derived_symbols = {f["symbol"] for f in resolved_core["threads"][0]["frames"] if f.get("symbol")}
     assert rich_symbols & derived_symbols, (rich_core["threads"], resolved_core["threads"])
-    assert logs(client.script("""
+    capture = client.tool("script_run", wait_ms=10000, src="""
         const a = await dbg.snapshot();
         const b = dbg.snapshotSync();
         console.log(a.symbolStatus, b.symbolStatus, a.threads[0].frames[0].pc === b.threads[0].frames[0].pc);
-    """)) == [["resolved","resolved",True]]
+    """)
+    assert logs(capture) == [["resolved","resolved",True]], capture
     core_frames = logs(client.script(frame_probe))
     assert [f[:3] for f in core_frames] == [f[:3] for f in live_frames], (core_frames, live_frames)
     assert core_frames[0][3] == "registers" and core_frames[1][3], core_frames
