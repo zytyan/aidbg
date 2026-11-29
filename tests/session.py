@@ -15,7 +15,7 @@ import tempfile
 import time
 
 TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "send_input", "interrupt_input",
-         "snapshot", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "syscall_table"}
+         "snapshot", "snapshot_symbols", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "syscall_table"}
 
 
 class Client:
@@ -151,6 +151,38 @@ def validate_types_and_input(client):
         }
     """)
     assert logs(wide) == [[True, True], [True], [True], [True]], wide
+    timed = client.tool("script_run",wait_ms=5000,src="""
+        const a = dbg.measure(() => 7);
+        const b = await dbg.measure(async () => { await sleep(5); return 9; });
+        console.log(a.value, b.value, a.elapsedMs >= 0, b.elapsedMs >= 1);
+    """)
+    assert logs(timed) == [[7,9,True,True]], timed
+    # Each continuation is well inside the two-second uninterrupted-JS limit.
+    # The whole chain exceeds it without using timers or debugger RPCs to yield.
+    slices = client.tool("script_run", wait_ms=8000, src="""
+        for (let i=0; i<8; ++i) {
+            await Promise.resolve();
+            const end = Date.now() + 300;
+            while (Date.now() < end) {}
+        }
+        console.log("finished chain");
+    """)
+    assert slices["result"]["status"] == "completed" and logs(slices) == [["finished chain"]], slices
+    pair = client.script("""
+        const Chain = m.template(T => m.class({value:T, next:m.pointer(m.self())}));
+        const chain = Chain.of(m.i32());
+        function recursiveField(): number { return chain.at(0n).next.$deref().value.$read(); }
+        const Pair = m.template((T,U) => m.class({first:T, items:m.array(U,2)}, {name:"Pair"}));
+        const concrete = Pair.of(m.i32(),m.u64());
+        function fieldTypes() {
+            const n: number = concrete.at(0n).first.$read();
+            const b: bigint = concrete.at(0n).items[1].$read();
+            return [n,b];
+        }
+        console.log(concrete.$size, concrete.offsetOf("items"), concrete.layout().includes("class Pair"));
+    """)
+    assert logs(pair) == [[24,8,True]], pair
+    client.script('m.template(T => m.class({field:T})).at(0n);', invalid=True)
     client.script('$.triple("wrong")', invalid=True)
     client.script("function f() { let $ = 1; return $; }", invalid=True)
     client.script("const Packet = m.struct({len: m.u32(), data: m.array(m.u8(), ctx => ctx.lne)});", invalid=True)
@@ -344,8 +376,9 @@ def validate_quick_start(client, fixture, owned):
                     "info symbol main", "x/16xb main", "disassemble main"):
         reply = client.tool("gdb", command=command)
         assert reply["result"]["status"] == "completed", (command, reply)
-    inline = re.findall(r"`(await dbg\.\w+\([^`]*?\))`", client.quick_start)
-    trace, detach, kill = inline
+    examples = {name: src for src, name in re.findall(
+        r"`(await dbg\.(traceHits|detach|kill)\([^`]*?\))`", client.quick_start)}
+    trace, detach, kill = (examples[name] for name in ("traceHits", "detach", "kill"))
     client.script(kill + ";")
     owned.remove(pid)
 
@@ -549,7 +582,46 @@ def validate_spec03(client, fixture, owned):
         const stop = await dbg.continueForStop();
         if (stop.kind !== "breakpoint" || stop.reason !== "breakpoint") throw new Error("stop reason");
         const address = (await dbg.getSymbol("spec03_packet"))!.address;
+        const {resources} = dbg;
+        if (!resources.fds().items.some(item => item.fd === 1) || !resources.fd(1).target ||
+            !resources.fd(2147483647).issues?.length) throw Error("fd resources");
+        const map = resources.mapping(address,{pages:true});
+        if (!map?.permissions.includes("w") || !map.pages?.Rss) throw Error("mapping sample");
+        const sample = resources.pressure();
+        const delta = resources.pressure(dbg.pid,sample).delta;
+        if (delta?.cpuRunNs == null || (sample.swapInDelayNs != null ? delta.swapInDelayNs == null :
+            !sample.issues.some(s => s.includes("taskstats")))) throw Error(dbg.stringify(sample));
+        const ipc = resources.ipc();
+        const locks = resources.locks(1);
+        if (!ipc.namespace || !ipc.sharedMemory || !ipc.messageQueues || !ipc.semaphores ||
+            !locks.inode || !resources.locks(2147483647).issues.length) throw Error(dbg.stringify({ipc,locks}));
+        const process = resources.context();
+        if (!process.namespaces?.mnt || !process.limits?.["Max open files"] || !process.fdCount ||
+            !resources.thread(dbg.pid).state) throw Error("process resource sample");
+        const global = (await dbg.getSymbol("global_context"))!;
+        const locator = m.storageLocation(global.address);
+        const raw = m.fromDwarf("Header");
+        const identity = m.dwarfIdentity(raw)!;
+        const refined = m.refineType(raw,identity,{type:m.u32().enum({ANSWER:42})});
+        if (m.fromDwarf("Header") !== refined || !refined.at(global.address).$format().includes("ANSWER")) throw Error("DWARF identity");
+        const base = m.annotate({buildId:locator.buildId,symbol:"global_context"},m.u32());
+        if (base !== global.address || m.storageAt(base)?.$format() !== "42" ||
+            m.typeOfVar("global_context")?.$size !== 4 || !dbg.symbolAt(base)?.annotation) throw Error("annotation precedence");
+        if (m.annotate(locator,m.i32()) !== base) throw Error("ELF offset rule");
+        let stale = false;
+        try { m.annotate({...locator,buildId:"00112233"},m.u32()); } catch { stale = true; }
+        if (!stale) throw Error("old build ID accepted");
         const value = Type.at(address);
+        if (Type.fromField("type", address + BigInt(Type.offsetOf("type"))).ack.$read() !== 1) throw Error("fromField");
+        const flexValue = m.fromDwarf("FlexibleRecord").at((await dbg.getSymbol("flexible_record"))!.address) as import("aidbg").Value.Base;
+        const flex = flexValue.$format();
+        if (!flex.includes("count: 7") || !flex.includes("data: <array length unknown>")) throw Error(flex);
+        const extended = m.typeOfVar("extended_number")!;
+        if (extended.$size !== 16 || !extended.layout().includes("long double")) throw Error(extended.layout());
+        const wide = m.typeOfVar("wide_character")!.at((await dbg.getSymbol("wide_character"))!.address) as import("aidbg").Value.Base;
+        if (wide.$format({wchar:"character"}) !== '"λ"' || wide.$format() !== "955") throw Error(wide.$format());
+        const atomic = m.typeOfVar("atomic_counter")!.at((await dbg.getSymbol("atomic_counter"))!.address) as import("aidbg").Value.Base;
+        if (atomic.$format() !== "19") throw Error(atomic.$format());
         if (value.ack.$read() !== 1 || value.req.$read() !== 13 || value.ipv4.$read() !== 0x12345678) throw new Error("read bits");
         const original = Type.$readBytes(address);
         value.req.$write(2);
@@ -770,12 +842,104 @@ def validate_xref(client):
                            ["instruction_reference", "branch_target", "main", True, True, None]], reply
 
 
+def assert_raw_snapshot(result):
+    assert result["symbolStatus"] == "deferred" and isinstance(result["snapshotId"], str) and result["snapshotId"]
+    assert not result.get("modules") and not result.get("mappings")
+    for thread in result["threads"]:
+        assert thread["registers"] and thread["frames"], thread
+        assert not thread.get("locals")
+        for frame in thread["frames"]:
+            assert frame["pc"] and frame["sp"], frame
+            for field in ("symbol", "symbolMatch", "demangledName", "module", "file", "line",
+                          "inlineFrames", "locals", "parameters", "unavailableLocals", "unavailableParameters"):
+                assert not frame.get(field), (field, frame)
+
+
+def assert_resolved_capture(raw, resolved):
+    assert resolved["symbolStatus"] == "resolved", resolved.get("symbolStatus")
+    assert resolved["snapshotId"] == raw["snapshotId"] and resolved["timestamp"] == raw["timestamp"]
+    def identity(result):
+        return [(t["tid"], t["registers"], t["frames"][0]["pc"], t["frames"][0]["sp"]) for t in result["threads"]]
+    assert identity(resolved) == identity(raw), (resolved["snapshotId"], raw["snapshotId"])
+
+
+def validate_deferred_snapshot(client, fixture, owned):
+    pid = client.tool("run", pause=True, path=fixture, arg=["memory"])["result"]["pid"]
+    owned.add(pid)
+    stop = client.tool("script_run", wait_ms=10000, src='''
+        dbg.softwareBreakpoint("fixture_stop");
+        const stop = await dbg.continueForStop();
+        if (stop.kind !== "breakpoint") throw Error("fixture stop not reached");
+    ''')
+    assert stop["result"]["status"] == "completed" and stop["paused_threads"] == [pid], stop
+    raw = client.tool("snapshot")["result"]
+    assert_raw_snapshot(raw)
+    snapshot_id = raw["snapshotId"]
+    synced = client.tool("snapshot", sync_symbols=True)["result"]
+    assert synced["symbolStatus"] == "synchronized", synced
+    rich = synced["threads"][0]["frames"]
+    caller = next(f for f in rich if f.get("symbol") == "memory_fixture")
+    assert "storage" in caller["locals"], caller
+    page = caller["locals"]["page"]
+    address = int(page["address"], 0)
+    moved = client.tool("script_run", wait_ms=10000, src=f"""
+        const slot = {address}n;
+        const old = dbg.memory.readUint64(slot);
+        dbg.memory.writeUint64(slot,old+1n);
+        const thread = await dbg.pauseThread(dbg.pid);
+        await thread.step();
+        console.log(String(thread.backtrace(1)[0].pc),String(old));
+    """)
+    assert int(logs(moved)[0][0]) != int(raw["threads"][0]["frames"][0]["pc"], 0), moved
+    resolved = client.tool("snapshot_symbols", snapshot_id=snapshot_id)["result"]
+    assert_resolved_capture(raw, resolved)
+    frames = resolved["threads"][0]["frames"]
+    assert any(f.get("symbol") == "fixture_stop" for f in frames), resolved
+    recovered = next(f for f in frames if f.get("symbol") == "memory_fixture")
+    assert recovered["locals"]["page"]["value"] == page["value"], (page, recovered)
+    original = int(logs(moved)[0][1])
+    restore = client.script(f"console.log(String(dbg.memory.readUint64({address}n))); "
+                            f"dbg.memory.writeUint64({address}n,{original}n);")
+    assert logs(restore) == [[str(original + 1)]], restore
+
+    script = client.tool("script_run", wait_ms=10000, src='''
+        const capture = dbg.snapshot();
+        if (!capture.snapshotId) throw Error("snapshotId missing");
+        const after = await dbg.snapshotSymbols(capture.snapshotId);
+        const module = after.threads[0].frames[0].module;
+        console.log(capture.symbolStatus, after.symbolStatus, capture.timestamp === after.timestamp,
+                    capture.threads[0].frames[0].pc === after.threads[0].frames[0].pc,
+                    dbg.snapshot({syncSymbols:true}).symbolStatus === "synchronized",
+                    typeof module?.base === "bigint" && typeof module?.size === "number" &&
+                    Boolean(module?.name && module.path));
+    ''')
+    assert logs(script) == [["resolved", "resolved", True, True, True, True]], script
+    stale = client.tool("snapshot_symbols", snapshot_id=snapshot_id, error=True)
+    assert stale["error"] or stale["target_error"], stale
+    # The default text interface must surface a usable handle without requiring structured output.
+    plain = client.rpc("tools/call", name="snapshot", arguments={})["content"][0]["text"]
+    match = re.search(r"Deferred snapshot ID: (\S+)", plain)
+    assert match, plain
+    saved = match.group(1)
+    formatted = client.rpc("tools/call", name="snapshot_symbols", arguments={"snapshot_id": saved})
+    assert not formatted.get("isError") and "fixture_stop" in formatted["content"][0]["text"], formatted
+    # An ID captured on this target must also be rejected after switching targets.
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+    next_pid = client.tool("run", pause=True, path=fixture, arg=["memory"])["result"]["pid"]
+    owned.add(next_pid)
+    stale = client.tool("snapshot_symbols", snapshot_id=saved, error=True)
+    assert stale["error"] or stale["target_error"], stale
+    client.script("await dbg.kill();")
+    owned.remove(next_pid)
+
+
 def validate_debugging(client, fixture, directory, object_file, owned):
     reply = client.tool("run", pause=True, path=fixture, arg=[])
     pid = reply["result"]["pid"]
     owned.add(pid)
     assert reply["paused_threads"] == [pid], reply
-    snapshot = client.tool("snapshot", tid=pid)["result"]
+    snapshot = client.tool("snapshot", tid=pid, sync_symbols=True)["result"]
     assert snapshot["consistency"] == "thread" and snapshot["threads"][0]["tid"] == pid
     assert snapshot["threads"][0]["registers"] and snapshot["mappings"]
     symbols = client.script("""
@@ -895,10 +1059,31 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     assert Path(dump).is_file()
     reply = client.tool("core_open", path=dump, executable=fixture)
     assert not reply["paused_threads"] and reply["result"]["dwarf_available"], reply
-    assert client.tool("snapshot")["result"]["threads"][0]["tid"] == pid
+    raw_core = client.tool("snapshot")["result"]
+    assert_raw_snapshot(raw_core)
+    assert raw_core["threads"][0]["tid"] == pid
+    rich_core = client.tool("snapshot", sync_symbols=True)["result"]
+    assert rich_core["symbolStatus"] == "synchronized"
+    resolved_core = client.tool("snapshot_symbols", snapshot_id=raw_core["snapshotId"])["result"]
+    assert_resolved_capture(raw_core, resolved_core)
+    rich_symbols = {f["symbol"] for f in rich_core["threads"][0]["frames"] if f.get("symbol")}
+    derived_symbols = {f["symbol"] for f in resolved_core["threads"][0]["frames"] if f.get("symbol")}
+    assert rich_symbols & derived_symbols, (rich_core["threads"], resolved_core["threads"])
     core_frames = logs(client.script(frame_probe))
     assert [f[:3] for f in core_frames] == [f[:3] for f in live_frames], (core_frames, live_frames)
     assert core_frames[0][3] == "registers" and core_frames[1][3], core_frames
+    # The same explicitly loaded rule file can be replayed on another verified ELF instance.
+    rule_file = directory / "global-context-rule.ts"
+    location = logs(client.script("""
+        const symbol = (await dbg.getSymbol("global_context"))!;
+        const loc = m.storageLocation(symbol.address);
+        if (!m.storageAt(symbol.address)?.$format().includes("42")) throw Error("core global storage");
+        console.log(loc.buildId, String(loc.offset));
+    """))[0]
+    rule_file.write_text(f'm.annotate({{buildId:{json.dumps(location[0])},offset:{int(location[1])}n}},m.u32());')
+    load = client.tool("script_run",rule_file=str(rule_file),wait_ms=5000)
+    assert load["result"]["status"] == "completed", load
+    assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());')) == [["42"]]
     validate_xref(client)
     reply = client.script("""
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
@@ -1246,6 +1431,84 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             client.close()
 
 
+def validate_storage_rules(client, fixture, library, directory, owned):
+    # Same basename and build ID in two distinct mapped objects. The local
+    # storage symbol and DWARF disappear from the stripped copy.
+    from shutil import copy2
+    first = directory / "with-symbols" / "libstore.so"
+    second = directory / "without-symbols" / "libstore.so"
+    for dest in (first, second):
+        dest.parent.mkdir()
+        copy2(library, dest)
+    subprocess.run(["strip", "--strip-all", second], check=True)
+    sections = subprocess.check_output(["readelf", "-SW", second])
+    assert b".symtab" not in sections and b".debug_info" not in sections
+
+    def launch(*paths):
+        pid = client.tool("run", path=fixture, arg=["storage", *map(str, paths)], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.tool("script_run", wait_ms=15000, src='''
+            dbg.softwareBreakpoint("fixture_stop");
+            if ((await dbg.continueForStop()).kind !== "breakpoint") throw Error("storage fixture stop");
+            const slots = (await dbg.getSymbol("storage_words"))!.address;
+            const firstWord = dbg.memory.readPointer(slots);
+            const locator = m.storageLocation(firstWord);
+            console.log(String(firstWord),locator.buildId,String(locator.offset));
+        ''')
+        assert reply["result"]["status"] == "completed", reply
+        address, build, offset = logs(reply)[0]
+        return pid, int(address), build, int(offset)
+
+    def finish(pid):
+        client.script("await dbg.kill();")
+        owned.remove(pid)
+
+    pid, original, build, offset = launch(first)
+    rule = directory / "storage-offset.ts"
+    rule.write_text(f'const addr = m.annotate({{buildId:"{build}",offset:{offset}n}},m.u32());'
+                    'console.log(String(addr),m.storageAt(addr)?.$format());')
+    finish(pid)
+    pid, stripped, build2, offset2 = launch(second)
+    assert (build, offset) == (build2, offset2)
+    # This test also runs on hosts where ASLR is disabled.
+    replay = client.tool("script_run", rule_file=str(rule), wait_ms=5000)
+    assert logs(replay) == [[str(stripped), "305419896"]], replay
+    finish(pid)
+    multi_probe = '''
+        const slots = (await dbg.getSymbol("storage_words"))!.address;
+        const a = dbg.memory.readPointer(slots), b = dbg.memory.readPointer(slots+8n);
+        const loc = m.storageLocation(a), locB = m.storageLocation(b);
+        if (!loc.offset || loc.buildId !== locB.buildId || loc.offset !== locB.offset || a === b) throw Error("fixture layout");
+        const offset = loc.offset;
+        let ambiguous = false, symbolAmbiguous = false;
+        try { m.annotate(loc,m.u32()); } catch { ambiguous = true; }
+        try { m.annotate({buildId:loc.buildId,symbol:"duplicate_global"},m.u32()); } catch { symbolAmbiguous=true; }
+        const baseA = a - offset, baseB = b - offset;
+        const aa = m.annotate({...loc,instance:baseA},m.u32());
+        const bb = m.annotate({...loc,instance:baseB},m.u8());
+        const named = m.annotate({buildId:loc.buildId,symbol:"duplicate_global",instance:baseB},m.i32());
+        console.log(ambiguous,symbolAmbiguous,aa===a,bb===b,m.storageAt(a)?.$format(),
+                    m.storageAt(b)?.$format(),m.storageAt(named)?.$format());
+    '''
+    expected = [[True, True, True, True, "305419896", "121", "1"]]
+    pid, _, _, _ = launch(first, second)
+    reply = client.tool("script_run", src=multi_probe, wait_ms=10000)
+    assert logs(reply) == expected, reply
+    finish(pid)
+    # glibc can map the very same file twice in separate link namespaces.
+    if "CS_GNU_LIBC_VERSION" in os.confstr_names and os.confstr("CS_GNU_LIBC_VERSION"):
+        pid, _, _, _ = launch(second, second)
+        reply = client.tool("script_run", src=multi_probe, wait_ms=10000)
+        assert logs(reply) == expected, reply
+        dump = str(directory / "storage-instances.zst")
+        client.tool("script_run", src=f'dbg.coredump({json.dumps(dump)},"full");', wait_ms=15000)
+        finish(pid)
+        client.tool("core_open", path=dump, executable=fixture)
+        replay = client.tool("script_run", src=multi_probe, wait_ms=10000)
+        assert logs(replay) == expected, replay
+    print(f"verified storage rule replay: module relocated={original != stripped}, two instances", flush=True)
+
+
 def validate_process_lifecycle(client, fixture, library, owned):
     def launch(*args):
         result = client.tool("run", pause=True, path=fixture, arg=list(args))
@@ -1290,12 +1553,15 @@ def validate_process_lifecycle(client, fixture, library, owned):
             if (hit.kind !== "breakpoint") throw new Error(hit.kind);
             console.log(hit.breakpointId === point.id && hit.address === point.address, hit.hitCount);
             if (i === 1) {
-                if (m.typeOfVar("input")?.$size !== 4 || m.typeOfVar("global_context") !== undefined) {
+                if (m.typeOfVar("input")?.$size !== 4 || m.typeOfVar("global_context")?.$size !== 16) {
                     throw Error("incorrect lookup in the shared-library frame");
                 }
-                let crossModule = false;
-                try { dbg.thread(hit.tid).eval("global_context.type"); crossModule = true; } catch {}
-                if (crossModule) throw Error("a local miss searched the executable's global DWARF");
+                let ambiguous = false;
+                try { m.typeOfVar("duplicate_global"); } catch (e) { ambiguous = String(e).includes("definitions"); }
+                if (!ambiguous) throw Error("duplicate global definitions must be diagnosed");
+                if (Number(dbg.thread(hit.tid).eval("global_context.type").value) !== 42) {
+                    throw Error("cross-module value lookup");
+                }
                 await fmt.gdb("up");
                 if (m.typeOfVar("library")?.$size !== 8 || m.typeOfVar("input") !== undefined) {
                     throw Error("typeOfVar ignored the selected caller frame");
@@ -1473,6 +1739,45 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
             const value = m.fromDwarf(type).at((await dbg.getSymbol(symbol))!.address) as Value.Base;
             return value.$format({maxStringLength});
         }
+        if (await preview("std::vector<bool>", "stdlib_bits") !== "[true, false, true, false, false, true, false, true, true]") {
+            throw Error("bit-packed vector: " + await preview("std::vector<bool>", "stdlib_bits"));
+        }
+        const object = (await dbg.getSymbol("stdlib_poly"))!.address;
+        const secondary = dbg.memory.readPointer((await dbg.getSymbol("stdlib_secondary"))!.address);
+        const dynamic = dbg.rtti(secondary);
+        if (secondary === object || dynamic?.object !== object || dynamic.typeName !== "app::Derived" ||
+            dynamic.offsetToTop !== object - secondary || dbg.rtti(object)?.offsetToTop !== 0n)
+            throw Error(dbg.stringify(dynamic));
+        const ordered = await preview("std::map<int, int>", "stdlib_map");
+        const unordered = await preview("std::unordered_map<int, int>", "stdlib_hash");
+        if (!ordered.includes("second: 30") || !ordered.includes("second: 10")) throw Error(ordered);
+        if (!unordered.includes("second: 70") || !unordered.includes("second: 90")) throw Error(unordered);
+        if (ordered.indexOf("first: 1") > ordered.indexOf("first: 3")) throw Error(ordered);
+        for (const [sig, symbol, expected] of [
+            ["set<int>", "set", "[5, 11, 13]"], ["list<int>", "list", "[4, 8, 16]"],
+            ["forward_list<int>", "forward", "[1, 2, 3]"],
+            ["deque<int>", "deque", "[1022, 1023, 1024, 1025, 1026, 1027, 1028, 1029]"],
+            ["set<int>", "empty_set", "[]"], ["list<int>", "empty_list", "[]"],
+            ["forward_list<int>", "empty_forward", "[]"], ["deque<int>", "empty_deque", "[]"],
+            ["optional<int>", "optional", "optional(17)"], ["optional<int>", "none", "nullopt"],
+            ["variant<int, long>", "variant", "variant[1](31)"], ["tuple<int, long>", "tuple", "(7, 9)"],
+        ]) {
+            const result = await preview("std::"+sig, "stdlib_"+symbol);
+            if (result !== expected) throw Error(sig + ": " + result);
+        }
+        const hashSet = await preview("std::unordered_set<int>", "stdlib_hash_set");
+        if (!["[7, 19]", "[19, 7]"].includes(hashSet)) throw Error(hashSet);
+        const deque = m.fromDwarf("std::deque<int>").at((await dbg.getSymbol("stdlib_deque"))!.address) as Value.Base;
+        if (deque.$format({maxElements:2}) !== "[1022, 1023, … 6 more elements]") throw Error("deque truncation");
+        const unique = await preview("std::unique_ptr<int>", "stdlib_unique");
+        const shared = await preview("std::shared_ptr<int>", "stdlib_shared");
+        const weak = await preview("std::weak_ptr<int>", "stdlib_weak");
+        if (!unique.endsWith(" -> 44)") || !shared.endsWith(" -> 55)") || !/^weak_ptr[(]0x[0-9a-f]+[)]$/.test(weak))
+            throw Error([unique,shared,weak].join(", "));
+        if (await preview("std::wstring","stdlib_wide") !== '"wide"' ||
+            await preview("std::u16string_view","stdlib_utf16") !== '"读🙂"' ||
+            await preview("std::u16string_view","stdlib_utf16",2) !== '"读" … (truncated)' ||
+            await preview("std::u32string","stdlib_utf32") !== '"🙂"') throw Error("wide and UTF previews");
         console.log(await preview("std::string", "stdlib_text"));
         console.log(await preview("std::string", "stdlib_long", 4));
         console.log(await preview("std::string_view", "stdlib_view"));
@@ -1485,9 +1790,29 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
                     m.fromDwarf("std::vector<app::MyType>") !==
                         m.fromDwarf("std::vector<app::MyType, app::Allocator<app::MyType>>"));
     """)
+    # A cold DWARF scan on small ARM boards can span several MCP wait windows.
+    # Keep the whole script transcript and a finite deadline for stuck scripts.
+    output = list(reply["output"])
+    deadline = time.monotonic() + 120
+    while reply["result"]["status"] == "wait_timeout" and time.monotonic() < deadline:
+        reply = client.tool("script_wait", script_id=reply["result"]["script_id"], wait_ms=10000)
+        output.extend(reply["output"])
+    reply["output"] = output
     assert reply["result"]["status"] == "completed", reply
     assert logs(reply) == [['"hello"'], ['"xxxx" … (truncated)'], ['"world"'], ['[3, 4, 5]'],
                            [True, True, True, True]], reply
+    # Capture test-oracle offsets while symbols exist. Only the harness gets these
+    # addresses. The stripped RTTI lookup receives just a subobject address.
+    oracle = client.tool("script_run", wait_ms=10000, src="""
+        const values = [];
+        for (const symbol of ["main","stdlib_poly","stdlib_secondary"]) {
+            const row = (await dbg.getSymbol(symbol))!;
+            values.push(String(m.storageLocation(row.address).offset));
+        }
+        console.log(values);
+    """)
+    assert oracle["result"]["status"] == "completed", oracle
+    offsets = logs(oracle)[0][0]
     if other_fixture is not None:
         ambiguity = client.tool("script_run", wait_ms=5000, src=f"""
             dbg.attachDwarf({json.dumps(other_fixture)}, 0n);
@@ -1500,6 +1825,32 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
         assert logs(ambiguity) == [[True]], ambiguity
     client.script("await dbg.kill();")
     owned.remove(pid)
+
+    with tempfile.TemporaryDirectory(prefix="aidbg-stripped-rtti-") as directory:
+        derived = Path(directory) / "fixture"
+        subprocess.run(["objcopy","--strip-all",fixture,derived],check=True)
+        sections = subprocess.check_output(["readelf","-SW",derived])
+        assert b".symtab" not in sections and b".debug_info" not in sections
+        pid = client.tool("run",pause=True,path=str(derived),arg=[])["result"]["pid"]
+        owned.add(pid)
+        probe = client.tool("script_run",wait_ms=12000,src=f"""
+            const base = dbg.mappings().find(map=>map.offset === 0n && map.name === {json.dumps(str(derived))})!.start;
+            const [entry,object,slot] = {json.dumps(offsets)}.map(s=>base+BigInt(s));
+            dbg.softwareBreakpoint(entry);
+            if ((await dbg.continueForStop()).kind !== "breakpoint") throw Error("missing stripped fixture stop");
+            const secondary = dbg.memory.readPointer(slot);
+            const primaryInfo = dbg.rtti(object,{{allowStripped:true}});
+            const info = dbg.rtti(secondary,{{allowStripped:true}});
+            if (dbg.rtti(secondary) !== null || secondary === object || primaryInfo?.typeName !== "app::Derived" ||
+                info?.typeName !== "app::Derived" || info.vtable !== null || info.object !== object ||
+                info.offsetToTop !== object-secondary || primaryInfo.typeInfo !== info.typeInfo ||
+                dbg.rtti(slot,{{allowStripped:true}}) !== null)
+                throw Error(dbg.stringify({{primaryInfo,info}}));
+            console.log(info.typeName);
+        """)
+        assert logs(probe) == [["app::Derived"]],probe
+        client.script("await dbg.kill();")
+        owned.remove(pid)
 
 
 def main():
@@ -1538,9 +1889,11 @@ def main():
                 validate_types_and_input(client)
                 validate_quick_start(client, fixtures[0], owned)
                 validate_presentation(client, fixtures[0], owned)
+                validate_deferred_snapshot(client, fixtures[0], owned)
                 validate_session_extensions(client, fixtures[0], owned)
                 validate_inline_frames(client, fixtures[0], owned)
-                validate_spec03(client, fixtures[0], owned)
+                for fixture in fixtures:
+                    validate_spec03(client, fixture, owned)
                 if args.stripped and args.debug_image:
                     validate_automatic_dwarf(client, (fixtures[0], os.path.abspath(args.stripped)),
                                              os.path.abspath(args.debug_image), directory, owned)
@@ -1553,6 +1906,7 @@ def main():
                 if args.cases:
                     validate_debug_cases(client, args.cases.resolve(), owned)
                 if args.library:
+                    validate_storage_rules(client, fixtures[0], os.path.abspath(args.library), directory, owned)
                     validate_process_lifecycle(client, fixtures[0], os.path.abspath(args.library), owned)
                 for fixture in fixtures:
                     validate_debugging(client, fixture, directory, object_file, owned)

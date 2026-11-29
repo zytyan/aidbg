@@ -3,13 +3,16 @@
 
 import argparse
 import json
+import math
+import statistics
 import os
+import platform
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 
-from session import Client
+from session import Client, assert_raw_snapshot, assert_resolved_capture
 
 PREFIX = "aidbg snapshot timing "
 
@@ -25,32 +28,63 @@ def run_target(client, fixture):
     raise RuntimeError(f"D04 did not start both workers (PID {pid})")
 
 
-def snapshot(client, round_number, kind):
+def memory_kib(pid):
+    result = {}
+    for file, fields in [("status", {"VmHWM": "peak_rss"}), ("smaps_rollup", {"Pss": "pss", "Rss": "rss"})]:
+        try:
+            for line in Path(f"/proc/{pid}/{file}").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in fields:
+                    result[fields[key]] = int(value.split()[0])
+        except OSError as error:
+            result[file + "_error"] = str(error)
+    return result
+
+
+def snapshot(client, round_number, kind, symbols):
     start = time.monotonic_ns()
-    reply = client.tool("snapshot")
-    elapsed = time.monotonic_ns() - start
-    result = reply["result"]
-    assert not reply["paused_threads"], reply["paused_threads"]
-    assert result["threadCount"] == len(result["threads"]) == 3, result.get("incomplete")
+    reply = client.tool("snapshot", **({"sync_symbols": True} if symbols == "sync" else {}))
+    received = time.monotonic_ns()
+    captured = reply["result"]
+    assert not reply["paused_threads"], reply
+    assert captured["threadCount"] == len(captured["threads"]) == 3, captured.get("incomplete")
+    symbols_ns = None
+    if symbols == "deferred":
+        snapshot_id = captured["snapshotId"]
+        lookup_start = time.monotonic_ns()
+        reply = client.tool("snapshot_symbols", snapshot_id=snapshot_id)
+        finished = time.monotonic_ns()
+        symbols_ns = finished - lookup_start
+        result = reply["result"]
+        assert not reply["paused_threads"], reply
+        assert_raw_snapshot(captured)
+        assert_resolved_capture(captured, result)
+    else:
+        finished = received
+        result = captured
+        assert result["symbolStatus"] == "synchronized"
     assert "State: running" in client.tool("status")["result"]
-    frames = [frame for thread in result["threads"] for frame in thread["frames"]]
-    assert {"refresh", "reconcile"} <= {frame.get("symbol") for frame in frames}
-    return {"round": round_number, "kind": kind, "client_ns": elapsed,
-            "threads": len(result["threads"]), "frames": len(frames),
+    frames = [f for thread in result["threads"] for f in thread["frames"]]
+    assert {"refresh", "reconcile"} <= {f.get("symbol") for f in frames}, result.get("incomplete")
+    return {"round": round_number, "kind": kind, "symbol_mode": symbols,
+            "client_ns": received - start, "symbols_client_ns": symbols_ns, "total_client_ns": finished - start,
+            "threads": len(captured["threads"]), "frames": sum(len(t["frames"]) for t in captured["threads"]),
+            "resolved_frames": len(frames), "named_frames": sum(bool(f.get("symbol")) for f in frames),
             "readable_variables": sum(len(frame.get(key) or {}) for frame in frames
                                       for key in ("locals", "parameters")),
             "source_frames": sum(bool(frame.get("file")) and frame.get("line") is not None
                                  for frame in frames),
+            "capture_partial_stages": sorted({row["stage"] for row in captured.get("incomplete", [])}),
             "partial_stages": sorted({row["stage"] for row in result.get("incomplete", [])})}
 
 
-def run_round(args, round_number, mode):
+def run_round(args, round_number, mode, symbols):
     timing = mode != "0"
     with tempfile.TemporaryDirectory(prefix="aidbg-timing-") as directory:
         work = Path(directory)
         socket = work / "server.sock"
         log = work / "stderr"
-        env = {**os.environ, "AIDBG_SNAPSHOT_TIMING": mode}
+        env = {**os.environ, "AIDBG_SNAPSHOT_TIMING": mode, "AIDBG_REQUEST_TIMING": "0"}
         with log.open("w") as output, subprocess.Popen(
             [args.server, "--state-dir", work, "--socket", socket], env=env, stderr=output
         ) as daemon:
@@ -62,12 +96,17 @@ def run_round(args, round_number, mode):
                     time.sleep(0.02)
                 client = Client(args.client, str(socket), "snapshot-timing-session-000001")
                 try:
-                    run_target(client, args.fixture)
-                    rows = [snapshot(client, round_number, "cold")]
-                    rows.extend(snapshot(client, round_number, "warm") for _ in range(4))
+                    pid = run_target(client, args.fixture)
+                    def sample(kind):
+                        row = snapshot(client, round_number, kind, symbols)
+                        row["memory_kib"] = {role: memory_kib(process) for role, process in
+                                             [("server", daemon.pid), ("client", client.process.pid), ("target", pid)]}
+                        return row
+                    rows = [sample("cold")]
+                    rows.extend(sample("warm") for _ in range(4))
                     client.tool("script_run", src="await dbg.kill();", wait_ms=5000)
-                    run_target(client, args.fixture)
-                    rows.append(snapshot(client, round_number, "new_target"))
+                    pid = run_target(client, args.fixture)
+                    rows.append(sample("new_target"))
                     client.tool("script_run", src="await dbg.kill();", wait_ms=5000)
                 finally:
                     client.close()
@@ -76,17 +115,25 @@ def run_round(args, round_number, mode):
                 daemon.wait(timeout=5)
         reports = [json.loads(line[len(PREFIX):]) for line in log.read_text().splitlines()
                    if line.startswith(PREFIX)]
-        assert len(reports) == (len(rows) if timing else 0), log.read_text()
+        records_per_sample = 2 if symbols == "deferred" else 1
+        assert len(reports) == (len(rows) * records_per_sample if timing else 0), log.read_text()
         for index, row in enumerate(rows):
             if timing:
-                report = reports[index]
-                assert report["baseline"] == (mode == "baseline")
-                assert report["scope_baseline"] == (mode in {"baseline", "scope-baseline"})
-                assert sum(report["phases_ns"].values()) == report["worker_ns"]
-                assert report["details"]["restore_ok"]
-                assert report["details"]["stopped_before"] == report["details"]["stopped_after"]
-                row.update(report)
+                capture = reports[index * records_per_sample]
+                records = reports[index * records_per_sample:(index + 1) * records_per_sample]
+                for report in records:
+                    assert report["baseline"] == (mode == "baseline")
+                    assert report["scope_baseline"] == (mode in {"baseline", "scope-baseline"})
+                    assert sum(report["phases_ns"].values()) == report["worker_ns"]
+                assert capture["details"]["restore_ok"]
+                assert capture["details"]["stopped_before"] == capture["details"]["stopped_after"]
+                row.update(capture)
+                if symbols == "deferred":
+                    forbidden = {"elf_image", "elf_names", "dwarf_lines", "dwarf_inline", "variables", "dwarf_sections"}
+                    assert not (forbidden & capture["phases_ns"].keys()), capture
+                    row["symbol_timing"] = records[1]
             print(json.dumps({"timing": timing, "mode": mode, **row}), flush=True)
+        return rows
 
 
 def main():
@@ -97,17 +144,33 @@ def main():
     parser.add_argument("--control-rounds", type=int, default=3)
     parser.add_argument("--baseline-rounds", type=int, default=0)
     parser.add_argument("--scope-baseline-rounds", type=int, default=0)
+    parser.add_argument("--symbol-mode", choices=("both", "deferred", "sync"), default="both",
+                        help="Use a separate fresh daemon for each symbol mode in every round.")
     args = parser.parse_args()
     rounds = max(args.rounds, args.control_rounds, args.baseline_rounds, args.scope_baseline_rounds)
+    samples = {}
+    symbol_modes = ("deferred", "sync") if args.symbol_mode == "both" else (args.symbol_mode,)
     for index in range(rounds):
-        if index < args.rounds:
-            run_round(args, index + 1, "1")
-        if index < args.baseline_rounds:
-            run_round(args, index + 1, "baseline")
-        if index < args.scope_baseline_rounds:
-            run_round(args, index + 1, "scope-baseline")
-        if index < args.control_rounds:
-            run_round(args, index + 1, "0")
+        # Alternate launch order across rounds to reduce ordering bias on shared hosts.
+        for symbols in symbol_modes[::1 if index % 2 == 0 else -1]:
+            for mode, count in [("1", args.rounds), ("baseline", args.baseline_rounds),
+                                ("scope-baseline", args.scope_baseline_rounds), ("0", args.control_rounds)]:
+                if index >= count:
+                    continue
+                for row in run_round(args, index + 1, mode, symbols):
+                    samples.setdefault((mode, symbols, row["kind"]), []).append(row)
+
+    for (mode, symbols, kind), rows in samples.items():
+        summary = {"summary": True, "mode": mode, "symbol_mode": symbols, "kind": kind,
+                   "samples": len(rows), "fixture": str(args.fixture), "server": str(args.server),
+                   "client": str(args.client), "arch": platform.machine(), "kernel": platform.release()}
+        for field in ("client_ns", "symbols_client_ns", "total_client_ns"):
+            times = sorted(row[field] for row in rows if row[field] is not None)
+            if times:
+                stem = field.removesuffix("_ns")
+                summary[stem + "_median_ns"] = statistics.median(times)
+                summary[stem + "_p95_ns"] = times[math.ceil(.95 * len(times)) - 1]
+        print(json.dumps(summary))
 
 
 if __name__ == "__main__":

@@ -3,12 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 profile=${AIDBG_TEST_PROFILE:-debug}
-if [[ $profile == release ]]; then
-  cargo build --locked --release --bins
-else
-  cargo build --locked --bins
+binaries=${AIDBG_TEST_BIN_DIR:-"${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$profile"}
+if [[ -z ${AIDBG_TEST_BIN_DIR:-} ]]; then
+  if [[ $profile == release ]]; then
+    cargo build --locked --release --bins
+  else
+    cargo build --locked --bins
+  fi
 fi
-binaries="${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$profile"
 fixtures=$(mktemp -d)
 trap 'rm -rf -- "$fixtures"' EXIT
 
@@ -18,14 +20,21 @@ flags=(-Wall -Wextra -Werror -g -O0 -fno-omit-frame-pointer -pthread)
   -fasynchronous-unwind-tables -rdynamic tests/session_fixture.c -ldl -o "$fixtures/stripped-fixture"
 objcopy --only-keep-debug "$fixtures/stripped-fixture" "$fixtures/manual.debug"
 strip --strip-all "$fixtures/stripped-fixture"
-"${CC:-gcc}" -O0 -fno-pic -c tests/session_link.c -o "$fixtures/link.o"
+"${CC:-gcc}" -O0 -fno-pic -DAIDBG_LINK_OBJECT -c tests/session_link.c -o "$fixtures/link.o"
 "${CC:-gcc}" -O0 -g -shared -fPIC tests/session_link.c -o "$fixtures/session-test.so"
 targets=("$fixtures/gcc-fixture")
+cpp_targets=(--cpp-types "$fixtures/libstdcxx-fixture")
+# Exercise ELF layouts where immutable type names share an RX segment with code.
+"${CXX:-g++}" -std=c++17 -g -O0 -Wl,-z,noseparate-code tests/session_stdlib.cc -o "$fixtures/libstdcxx-fixture"
+if command -v clang++ >/dev/null && clang++ -std=c++17 -stdlib=libc++ -E -x c++ -include vector /dev/null >/dev/null 2>&1; then
+  clang++ -std=c++17 -stdlib=libc++ -g -O0 tests/session_stdlib.cc -o "$fixtures/libcxx-fixture"
+  cpp_targets+=(--cpp-types "$fixtures/libcxx-fixture")
+fi
 make -C tests/debug-cases OUT="$fixtures/cases" "$fixtures/cases"/{D02,D04,D05,D06,D08,D09,D10}
 if command -v clang >/dev/null; then
   clang "${flags[@]}" -gdwarf-5 tests/session_fixture.c -ldl -o "$fixtures/clang-fixture"
   targets+=("$fixtures/clang-fixture")
 fi
 python3 tests/session.py "$binaries/aidbg" "$binaries/aidbg-server" \
-  "${targets[@]}" --object "$fixtures/link.o" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \
+  "${targets[@]}" "${cpp_targets[@]}" --object "$fixtures/link.o" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \
   --stripped "$fixtures/stripped-fixture" --debug-image "$fixtures/manual.debug" "$@"

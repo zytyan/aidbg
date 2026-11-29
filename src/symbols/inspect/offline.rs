@@ -646,6 +646,18 @@ impl DwarfImage {
         deadline: Instant,
         expand: Option<crate::rpc::InspectExpansion>,
     ) -> Json {
+        Self::inspect_images(text, memory, regs, cfa, deadline, expand, &[(self, pc)])
+    }
+
+    pub(crate) fn inspect_images(
+        text: &str,
+        memory: &dyn UnwindMemory,
+        regs: Registers,
+        cfa: Option<u64>,
+        deadline: Instant,
+        expand: Option<crate::rpc::InspectExpansion>,
+        images: &[(&Self, Option<u64>)],
+    ) -> Json {
         let outcome = inspect_projection(text, expand, deadline, |text| {
             if text.is_empty() || text.len() > 512 {
                 return Err(failure(
@@ -664,20 +676,48 @@ impl DwarfImage {
                         "expression exceeds 16 variable lookups",
                     ));
                 }
-                self.lookup(target, pc, None, deadline, |dwarf, unit, candidate| {
-                    let eval = Eval {
-                        dwarf,
-                        unit,
-                        memory,
-                        regs,
-                        link_pc: pc,
-                        cfa,
-                        bias: i128::from(self.bias),
-                        preview_deadline: Some(deadline),
-                    };
-                    evaluate_candidate(&eval, &candidate, operations, self.path.clone())
-                })?
-                .ok_or_else(|| failure("not_found", "variable not found in the selected scope"))
+                let mut global = None;
+                for &(image, pc) in images {
+                    image.data.schedule();
+                    let dwarf = image.data.borrow();
+                    let found = image.data.lookup(
+                        &dwarf,
+                        target,
+                        pc,
+                        None,
+                        deadline,
+                        |dwarf, unit, candidate| {
+                            let eval = Eval {
+                                dwarf,
+                                unit,
+                                memory,
+                                regs,
+                                link_pc: pc,
+                                cfa: pc.and(cfa),
+                                bias: i128::from(image.bias),
+                                preview_deadline: Some(deadline),
+                            };
+                            evaluate_candidate(&eval, &candidate, operations, image.path.clone())
+                        },
+                    )?;
+                    if let Some((priority, value)) = found {
+                        if priority > 0 {
+                            return value;
+                        }
+                        if global.replace(value).is_some() {
+                            return Err(failure(
+                                "ambiguous",
+                                format!("multiple modules define {target}"),
+                            ));
+                        }
+                    }
+                }
+                global.unwrap_or_else(|| {
+                    Err(failure(
+                        "not_found",
+                        "variable not found in the selected scope",
+                    ))
+                })
             })
         });
         json!(outcome)

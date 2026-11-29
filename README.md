@@ -33,11 +33,12 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。目标默认继续运行，`pause: true` 在 exec 后暂停。结果包含当前目标状态。 |
 | `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable` 和 `debug_symbols`。 |
-| `script_run` | `src` 是 TypeScript 模块源码。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒。传入 `wait_ms: 0` 可立即收集当前进度。 |
+| `script_run` | 传入 TypeScript 模块源码 `src` 或服务端的 `.ts` 规则文件 `rule_file`。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒。传入 `wait_ms: 0` 可立即收集当前进度。 |
 | `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 5 秒。超时后脚本继续执行。 |
 | `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
-| `snapshot` | 可传入 `tid` 获取指定线程的快照。默认暂停预算为 1 秒，超时可返回部分结果。采集时先保存已暂停线程的寄存器，再分配栈展开预算。`stop_timeout_ms: 0` 仅采集已暂停线程。`context: true` 会附上 live 目标的状态、syscall、文件描述符和等待点。 |
+| `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。可用 `tid` 选择线程，`context: true` 附加进程状态。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `sync_symbols: true`。 |
+| `snapshot_symbols` | 传入 `snapshot_id`，用采集时的寄存器和栈、解析时的模块映射补全符号。目标可继续运行，期间装卸模块可能影响归属。每个目标保留最近一次快速采集，新的快速采集会替换它。 |
 | `send_input` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
 | `interrupt_input` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
 | `perf` | 传入 `pid`，选择 `hotspot` 或 `stack`。可选 `tid`、`duration_ms`、`frequency_hz`。 |
@@ -100,6 +101,16 @@ dbg.resumeAll();
 `dbg.coredump` 将压缩 core 写到服务端路径。使用 `core_open` 可以重新打开它。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
 
 软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
+
+## 桌面调试
+
+已启动服务端时，可以用 Python 3 和 Tk 打开桌面客户端。
+
+```sh
+python3 gui/aidbg.py --client target/release/aidbg --socket "$state_dir/aidbg.sock"
+```
+
+使用 `--endpoint` 可连接远程服务端，`--session` 可加入已有会话。暂停后可选择线程和栈帧，查看对应的源码和局部变量，也可在控制台输入 GDB 风格命令。
 
 ## 测试
 

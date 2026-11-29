@@ -128,11 +128,9 @@ pub(crate) fn live_data_at(
     hit: &serde_json::Value,
     deadline: Instant,
 ) -> Option<serde_json::Value> {
-    use serde_json::json;
     if hit["kind"] != "data" || hit["match"] == "nearest" {
         return None;
     }
-    let name = hit["name"].as_str()?;
     let path = std::path::Path::new(hit["module"]["path"].as_str()?);
     let space = modules::address_space(root).ok()?;
     let exe = fs::metadata(root.join("exe")).ok();
@@ -159,13 +157,26 @@ pub(crate) fn live_data_at(
             .or(cached.primary.as_ref())?
             .clone(),
     };
+    symbol_data_type(&dwarf, memory, hit, deadline)
+}
+
+pub(crate) fn symbol_data_type(
+    dwarf: &offline::DwarfImage,
+    memory: &dyn crate::unwind::UnwindMemory,
+    hit: &serde_json::Value,
+    deadline: Instant,
+) -> Option<serde_json::Value> {
+    if hit["kind"] != "data" || hit["match"] == "nearest" {
+        return None;
+    }
+    let name = hit["name"].as_str()?;
     let value = dwarf.inspect(name, memory, Registers::empty(), None, None, deadline, None);
     let value = value.get("result")?;
     if value["address"] != hit["address"] {
         return None;
     }
     let graph = dwarf.variable_type_graph(name, None, deadline).ok()??;
-    Some(json!({"type":value["type"]["name"],"graph":graph}))
+    Some(serde_json::json!({"type":value["type"]["name"],"graph":graph}))
 }
 
 pub(crate) fn live_variable_image(
@@ -233,14 +244,86 @@ pub(crate) fn variable_type_at_pc(
     local_only: bool,
     deadline: Instant,
 ) -> Result<Option<type_graph::Graph>> {
-    match mapped_dwarf(root, pc)? {
-        Some(frame) => {
+    let frame = mapped_dwarf(root, pc)?;
+    if let Some(frame) = &frame
+        && let Some(local) =
             frame
                 .dwarf
-                .scoped_variable_type_graph(name, Some(frame.link), local_only, deadline)
-        }
-        None => Ok(None),
+                .scoped_variable_type_graph(name, Some(frame.link), true, deadline)?
+    {
+        return Ok(Some(local));
     }
+    if local_only {
+        return Ok(None);
+    }
+    let exe = fs::metadata(root.join("exe")).ok();
+    let mut found = None;
+    for module in modules::read(root)? {
+        if Instant::now() >= deadline {
+            return Err(failure(
+                "limit_reached",
+                "DWARF module search exceeded its capture budget",
+            ));
+        }
+        let Ok(cached) = cache::live_image(root, &module, exe.as_ref()) else {
+            continue;
+        };
+        let Some(data) = cached.separate.as_ref().or(cached.primary.as_ref()) else {
+            continue;
+        };
+        if module.executable_at(pc).is_none()
+            && !data.may_define_global(name)
+            && !global_candidate(cached.bytes.as_slice(), name)
+        {
+            continue;
+        }
+        let dwarf = offline::DwarfImage {
+            data: data.clone(),
+            bias: 0,
+            path: module.path(),
+        };
+        collect_global_type(&mut found, &dwarf, name, deadline)?;
+    }
+    Ok(found)
+}
+
+pub(crate) fn global_candidate(bytes: &[u8], name: &str) -> bool {
+    let Ok(image) = object::File::parse(bytes) else {
+        return false;
+    };
+    let name = name.strip_prefix("::").unwrap_or(name);
+    image.symbol_table().is_none()
+        || name.contains("::")
+        || image
+            .symbols()
+            .chain(image.dynamic_symbols())
+            .any(|symbol| {
+                !symbol.is_undefined()
+                    && symbol.kind() == SymbolKind::Data
+                    && symbol.name().ok() == Some(name)
+            })
+}
+
+pub(crate) fn collect_global_type(
+    found: &mut Option<type_graph::Graph>,
+    dwarf: &offline::DwarfImage,
+    name: &str,
+    deadline: Instant,
+) -> Result<()> {
+    if let Some(graph) = dwarf.variable_type_graph(name, None, deadline)? {
+        if let Some(previous) = found {
+            return Err(failure(
+                "ambiguous",
+                format!(
+                    "global {name} has definitions in {} and {}",
+                    previous.module.display(),
+                    graph.module.display()
+                ),
+            ));
+        }
+        *found = Some(graph);
+    }
+    Ok(())
 }
 
 pub(crate) fn variable_query_limited(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -1979,7 +2062,6 @@ enum LiveModules<'a> {
         instance: Option<u64>,
     },
     FrameFirst,
-    FrameOnly,
 }
 
 struct Query<'a> {
@@ -2053,14 +2135,11 @@ impl Query<'_> {
     fn read_process(&mut self, root: &Path, selection: LiveModules<'_>) -> Result<Datum> {
         let (filter, selected_instance) = match selection {
             LiveModules::Filter { module, instance } => (module, instance),
-            LiveModules::FrameFirst | LiveModules::FrameOnly => (None, None),
+            LiveModules::FrameFirst => (None, None),
         };
         let pc = self.registers.get(PC)?;
         let exe = fs::metadata(root.join("exe")).ok();
         let mut modules = modules::read(root)?;
-        if matches!(selection, LiveModules::FrameOnly) {
-            modules.retain(|module| module.executable_at(pc).is_some());
-        }
         modules.sort_by_key(|module| module.executable_at(pc).is_none());
         let mut global = None;
         let mut eligible_debug = false;
@@ -2094,11 +2173,19 @@ impl Query<'_> {
                 continue;
             }
             eligible_debug = true;
+            if current.is_none()
+                && matches!(selection, LiveModules::FrameFirst)
+                && !cached
+                    .separate
+                    .iter()
+                    .chain(&cached.primary)
+                    .any(|data| data.may_define_global(self.target))
+                && !global_candidate(cached.bytes.as_slice(), self.target)
+            {
+                continue;
+            }
             for instance in layout.instances {
-                if selected_instance.is_some_and(|base| base != instance.base)
-                    || (matches!(selection, LiveModules::FrameOnly)
-                        && current.is_none_or(|(active, _)| active.base != instance.base))
-                {
+                if selected_instance.is_some_and(|base| base != instance.base) {
                     continue;
                 }
                 let link_pc = current
@@ -2122,9 +2209,7 @@ impl Query<'_> {
                     }
                 }
                 if let Some(found) = found {
-                    if found.priority > 0
-                        || (matches!(selection, LiveModules::FrameFirst) && link_pc.is_some())
-                    {
+                    if found.priority > 0 {
                         return found.value;
                     }
                     if global.is_some() {
@@ -2412,7 +2497,7 @@ pub(crate) fn inspect_stopped(
         evaluate_live(
             parse_live(text, None)?,
             root,
-            LiveModules::FrameOnly,
+            LiveModules::FrameFirst,
             memory,
             registers,
             deadline,

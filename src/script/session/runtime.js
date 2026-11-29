@@ -356,8 +356,7 @@
             const request = typeof options === "object" ? {...options} : {tid:options};
             request.frameLimit = 25;
             request.presentation = true;
-            const raw = rpc("snapshot", request);
-            const row = snapshot(raw);
+            const row = captureSnapshot(request);
             const lines = [row.incomplete?.length ? "Snapshot: partial" : "Snapshot",
                 "Captured threads: " + row.threads.length + "/" + (row.threadCount ?? row.threads.length)];
             let size = 0, shown = 0;
@@ -368,7 +367,7 @@
                 lines.push(...group);
                 shown++;
             }
-            const remaining = row.threads.length - shown + (raw.threadsOmitted ?? 0);
+            const remaining = row.threads.length - shown + (row.threadsOmitted ?? 0);
             if (remaining > 0) lines.push("* Output truncated: " + remaining + " more threads.");
             for (const item of row.incomplete ?? []) {
                 lines.push((item.tid ? "Thread " + item.tid + ": " : "") + item.stage + ": " + item.error);
@@ -387,7 +386,7 @@
             status() { print(rpc("sessionStatus")); },
             snapshot:snapshotText,
             backtrace(tid = currentTid()) { print(["Thread " + tid,...frames(trace(tid))].join("\n")); },
-            backtraceAll:snapshotText,
+            backtraceAll:() => snapshotText({syncSymbols:true}),
             locals() { print(variables("Locals:",localsOf(currentFrame())).join("\n")); },
             args() { print(variables("Arguments:",parametersOf(currentFrame())).join("\n")); },
             frame() {
@@ -412,7 +411,10 @@
                 const row = dbg.symbolAt(address);
                 const typed = row?.kind === "data" && row.match !== "nearest"
                     ? rpc("dataAt",{address:word(address)}) : null;
-                const data = typed ? describeDataAddress(row,typed) : [];
+                const rule = annotationAt(address);
+                const data = rule ? ["Annotation: " + jsonText(rule.location),
+                    "Type: " + rule.type.layout(), ...(typed ? ["DWARF type: " + typed.type] : []),
+                    "Value: " + rule.type.at(address).$format()] : typed ? describeDataAddress(row,typed) : [];
                 print(["Address: " + location(address,row),
                     ...(row?.match === "nearest" ? ["Nearest preceding symbol: " + row.name + "+" + word(row.offset)] : []),
                     ...(row?.section ? ["Section: " + row.section] : []),
@@ -444,7 +446,8 @@
                 }
                 print([...paths].map(([path,address]) => word(address) + "  " + path).join("\n"));
             },
-            async symbols({pattern = /.*/, limit = 32, functionsOnly = false} = {}) {
+            async symbols(options = {}) {
+                let {pattern = /.*/, limit = 32, functionsOnly = false} = typeof options === "string" ? {pattern:options} : options;
                 if (typeof pattern === "string") pattern = new RegExp(pattern);
                 integer(limit, "invalid symbol limit");
                 if (limit > 128) throw new RangeError("symbol limit exceeds 128");
@@ -749,7 +752,7 @@
         const variables = values => values == null ? undefined : Object.freeze(
             Object.fromEntries(Object.entries(values).map(([name, item]) => [name, Object.freeze(variable(item))]))
         );
-        return Object.freeze({...row, pc:BigInt(raw.pc), sp:BigInt(raw.sp ?? 0), fp:BigInt(raw.fp ?? 0),
+        return Object.freeze({...row, module:raw.module == null ? undefined : Object.freeze({...raw.module, base:BigInt(raw.module.base)}), pc:BigInt(raw.pc), sp:BigInt(raw.sp ?? 0), fp:BigInt(raw.fp ?? 0),
             lookupPc:BigInt(raw.lookupPc ?? raw.pc), locals:variables(raw.locals), parameters:variables(raw.parameters),
             unavailableLocals:variables(raw.unavailableLocals), unavailableParameters:variables(raw.unavailableParameters),
             inlineFrames:raw.inlineFrames == null ? undefined : Object.freeze(raw.inlineFrames.map(Object.freeze)),
@@ -758,8 +761,15 @@
             symbolMatch:addressSymbol(raw.symbolMatch), demangledName:optional(raw.demangledName),
             symbol:optional(raw.symbol), file:optional(raw.file), line:optional(raw.line)});
     }
+    function captureSnapshot(options) {
+        const request = typeof options === "object" ? options : {tid:options};
+        const raw = rpc("snapshot", request);
+        // Rust restores only temporary stops before this first RPC returns.
+        return snapshot(raw.symbolStatus === "deferred"
+            ? rpc("snapshotSymbols", {snapshotId:raw.snapshotId}) : raw);
+    }
     function snapshot(raw) {
-        return Object.freeze({...raw, mappings:Object.freeze(raw.mappings.map(mapping)),
+        return Object.freeze({...raw, mappings:Object.freeze((raw.mappings ?? []).map(mapping)),
             threads:Object.freeze(raw.threads.map(thread => Object.freeze({...thread,
                 registers:Object.freeze(registers(thread.registers)), frames:Object.freeze(thread.frames.map(frame)),
                 locals:Object.freeze(thread.locals.map(variable)),
@@ -967,6 +977,22 @@
         return point;
     }
 
+    const annotations = new Map();
+    const refinements = new Map();
+    const dwarfIdentities = new WeakMap();
+    function storageAddress(rule) {
+        return BigInt(rpc("resolveStorage",{buildId:rule.buildId,offset:word(rule.offset ?? 0n),symbol:rule.symbol,
+            instance:rule.instance === undefined ? undefined : word(rule.instance)}));
+    }
+    function annotationAt(address) {
+        if (!annotations.size) return;
+        const loc = rpc("storageLocation",{address:word(address)});
+        if (!loc) return;
+        const matches = annotations.get(loc.buildId + ":" + loc.offset);
+        if (!matches) return;
+        const rule = matches.get(loc.instance) ?? matches.get("*");
+        if (rule && storageAddress(rule.location) === address) return rule;
+    }
     const symbol = row => Object.freeze({...row, address:BigInt(row.address), module:optional(row.module),
         demangledName:optional(row.demangledName)});
     const addressSymbol = row => row == null ? undefined : Object.freeze({
@@ -989,16 +1015,51 @@
         endian:"le",
         get pid() { return rpc("pid"); },
         process:processIo,
+        selection:() => ({tid:callbackTid ?? selectedTid ?? dbg.pid,index:callbackTid === undefined ? selectedFrame : 0}),
+        monotonicMs:() => rpc("monotonic"),
+        measure(operation) {
+            const start = dbg.monotonicMs();
+            const finish = value => ({value,elapsedMs:dbg.monotonicMs() - start});
+            const result = operation();
+            return typeof result?.then === "function" ? Promise.resolve(result).then(finish) : finish(result);
+        },
+        resources:Object.freeze({
+            context:() => rpc("resourceContext"),
+            pressure(tid = dbg.pid, previous) {
+                const sample = rpc("resourcePressure",{tid:integer(tid,"invalid tid")});
+                if (previous !== undefined) {
+                    if (!sample.startTicks || previous.startTicks !== sample.startTicks || previous.tid !== tid)
+                        throw new Error("delay samples must identify the same thread instance");
+                    sample.delta = {};
+                    for (const key of ["cpuRunNs","cpuWaitNs","cpuTimeslices","blockIoDelayTicks","cpuDelayNs","blockIoDelayNs","swapInDelayNs","reclaimDelayNs"]) {
+                        if (previous[key] != null && sample[key] != null) {
+                            const diff = BigInt(sample[key]) - BigInt(previous[key]);
+                            if (diff >= 0n) sample.delta[key] = diff.toString();
+                        }
+                    }
+                }
+                return sample;
+            },
+            ipc:() => rpc("resourceIpc"),
+            locks:fd => rpc("resourceLocks",{fd:integer(fd,"invalid fd")}),
+            fds:() => rpc("resourceFds"),
+            thread:tid => rpc("resourceThread",{tid:integer(tid,"invalid tid")}),
+            mapping:(address, {pages = false} = {}) => rpc("resourceMapping",{address:word(address),pages}),
+            fd(fd) {
+                const {items,issues} = rpc("resourceFds", {fd:integer(fd,"invalid fd")});
+                const item = items[0];
+                if (issues.length) item.issues = [...(item.issues ?? []),...issues];
+                return item;
+            },
+        }),
         memory,
         thread:tid => makeThread(tid),
         threads:() => Object.freeze(rpc("threads").map(tid => makeThread(tid))),
         mappings:() => Object.freeze(rpc("mappings").map(mapping)),
-        async snapshot(options) {
-            const request = typeof options === "object" ? options : {tid:options};
-            return snapshot(rpc("snapshot", request));
-        },
+        snapshot:captureSnapshot,
+        async snapshotSymbols(snapshotId) { return snapshot(rpc("snapshotSymbols", {snapshotId})); },
         async backtraceAll() {
-            const {threads, incomplete} = await dbg.snapshot();
+            const {threads, incomplete} = await dbg.snapshot({syncSymbols:true});
             return Object.freeze({threads, incomplete});
         },
         async traceHits(at, {tid, timeoutMs, limit = 1024} = {}) {
@@ -1101,9 +1162,64 @@
             const result = rpc("lineToAddr",{file,line});
             return result == null ? null : BigInt(result);
         },
+        rtti(address, {allowStripped = false} = {}) {
+            const vptr = memory.readPointer(address);
+            if (vptr < 16n || vptr % 8n) return null;
+            const table = dbg.symbolAt(vptr);
+            if (table?.match === "within" && table.offset >= 16n && table.name.startsWith("_ZTV")) {
+                const typeInfo = memory.readPointer(vptr - 8n);
+                if (!typeInfo) return null;
+                const info = dbg.symbolAt(typeInfo);
+                if (info?.match === "exact" && info.name === "_ZTI" + table.name.slice(4)) {
+                    const offsetToTop = memory.readInt64(vptr - 16n);
+                    const object = address + offsetToTop;
+                    if (object < 0n || object > 0xffffffffffffffffn) return null;
+                    return {object,offsetToTop,vptr,vtable:table.address,typeInfo,typeSymbol:info.name,
+                        typeName:info.demangledName?.replace(/^typeinfo for /,"")};
+                }
+            }
+            if (!allowStripped) return null;
+            const maps = dbg.mappings();
+            const readOnly = (at, bytes) => maps.find(m => m.prot.startsWith("r--") &&
+                m.name.startsWith("/") && m.start <= at && at + bytes <= m.end);
+            if (!readOnly(vptr-16n,24n)) return null;
+            try {
+                const typeInfo = memory.readPointer(vptr-8n);
+                if (!readOnly(typeInfo,16n)) return null;
+                const meta = dbg.symbolAt(memory.readPointer(typeInfo));
+                if (meta?.match !== "within" || meta.offset !== 16n ||
+                    !/^_ZTVN10__cxxabiv1(?:17__class_type_info|20__si_class_type_info|21__vmi_class_type_info)E$/.test(meta.name))
+                    return null;
+                const offsetToTop = memory.readInt64(vptr-16n), object = address + offsetToTop;
+                if (offsetToTop > 0n || object < 0n ||
+                    !maps.some(m => m.prot.startsWith("r") && m.start <= object && address + 8n <= m.end)) return null;
+                const primary = memory.readPointer(object);
+                if (primary < 16n || !readOnly(primary-16n,24n) ||
+                    memory.readInt64(primary-16n) !== 0n || memory.readPointer(primary-8n) !== typeInfo) return null;
+                const namePtr = memory.readPointer(typeInfo+8n);
+                // AArch64 linkers can place .rodata in the same RX LOAD as .text.
+                const nameMap = maps.find(m => m.prot.startsWith("r-") && m.name.startsWith("/") &&
+                    m.start <= namePtr && namePtr < m.end);
+                if (!nameMap) return null;
+                const size = Number(nameMap.end-namePtr > 1024n ? 1024n : nameMap.end-namePtr);
+                const bytes = rpc("readPrefix",{address:word(namePtr),length:size});
+                const end = bytes.indexOf(0);
+                if (end < 1) return null;
+                // libstdc++ may prefix a non-unique type name with '*'.
+                const encoded = fromUtf8(bytes.slice(0,end)).replace(/^\*/,"");
+                const typeName = rpc("rttiTypeName",{encoded});
+                if (!typeName) return null;
+                return {object,offsetToTop,vptr,vtable:null,typeInfo,typeSymbol:"_ZTI"+encoded,typeName};
+            } catch {
+                // Missing core pages and stale live observations cannot confirm RTTI.
+                return null;
+            }
+        },
         symbolAt(address) {
             const row = rpc("symbolAt", {address:word(address)});
-            return addressSymbol(row) ?? null;
+            const symbol = addressSymbol(row);
+            const rule = annotationAt(address);
+            return symbol && rule ? Object.freeze({...symbol,annotation:rule.location}) : symbol ?? null;
         },
         substitutePath(from,to) {
             if (typeof from !== "string" || typeof to !== "string" || !from || !to) {
@@ -1119,7 +1235,10 @@
         },
         async getSymbol(name) {
             const rows = rpc("symbols", {pattern:name});
-            return rows.length ? symbol(rows[0]) : null;
+            if (!rows.length) return null;
+            const found = symbol(rows[0]);
+            const rule = annotationAt(found.address);
+            return rule ? Object.freeze({...found,annotation:rule.location}) : found;
         },
         async *iterSymbols(pattern) {
             if (!(pattern instanceof RegExp)) throw new TypeError("expected a regular expression");
@@ -1335,6 +1454,12 @@
             if (bytes.length !== staticStorageSize(type)) throw new RangeError("byte length differs from C storage size");
             if (bytes.length) writeBytes(address, bytes);
         },
+        fromField(type,path,address,tid) {
+            word(address);
+            const offset = BigInt(fieldOffset(type,path));
+            if (address < offset) throw new RangeError("field address precedes containing object");
+            return typeMethods.at(type,address - offset,tid);
+        },
         offsetOf: fieldOffset,
         layout: describeType,
         align(type,value) {
@@ -1397,7 +1522,7 @@
             const entries = info.entries === repackFromMembers
                 ? Object.fromEntries(Object.keys(info.fields).map(name => [name, info.members[info.fields[name] + memberType]]))
                 : info.entries;
-            return aggregate(info.kind, entries, {pack:value,align:info.explicitAlign});
+            return aggregate(info.kind, entries, {pack:value,align:info.explicitAlign}, info.className);
         },
     };
 
@@ -1424,7 +1549,7 @@
         const properties = {
             $size:typeProperties.$size, $align:typeProperties.$align, at:typeProperties.at,
             $readBytes:typeProperties.$readBytes, $writeBytes:typeProperties.$writeBytes,
-            offsetOf:typeProperties.offsetOf, layout:typeProperties.layout, withFormatter:typeProperties.withFormatter,
+            fromField:typeProperties.fromField, offsetOf:typeProperties.offsetOf, layout:typeProperties.layout, withFormatter:typeProperties.withFormatter,
         };
         if (info.align && info.kind !== "bitfield") properties.align = typeProperties.align;
         if (info.kind === "scalar" && info.size > 1) {
@@ -1483,7 +1608,7 @@
                 seen.add(type);
                 const indent = "    ".repeat(depth + 1);
                 const {members} = info;
-                const lines = [align + info.kind + " {"];
+                const lines = [align + (info.className === undefined ? info.kind : "class " + info.className) + " {"];
                 let occupied = 0;
                 for (let i = 0; i < members.length; i += memberStride) {
                     const name = members[i];
@@ -1501,9 +1626,9 @@
                 if (info.pack !== undefined) lines.unshift("#pragma pack(" + info.pack + ")");
                 return lines.join("\n");
             }
-            const base = info.char ? "char" : info.scalar ? (info.scalar[0] === "f" ?
+            const base = info.wideCharacter ? "wchar_t" : info.char ? "char" : info.scalar ? (info.scalar[0] === "f" ?
                 (info.size === 4 ? "float" : "double") :
-                (info.scalar[0] === "u" ? "uint" : "int") + info.scalar.slice(1) + "_t") : info.kind;
+                (info.scalar[0] === "u" ? "uint" : "int") + info.scalar.slice(1) + "_t") : info.name ?? info.kind;
             const enumValues = info.enumerators ? " enum {" + Object.entries(info.enumerators).map(([key,value]) => key + " = " + value).join(", ") + "}" : "";
             return align + base + enumValues + label + (info.bit ? " : " + info.bit[1] : "") + order;
         }
@@ -1640,7 +1765,7 @@
         }
     }
 
-    function aggregate(kind, fields, option = {}) {
+    function aggregate(kind, fields, option = {}, className) {
         const pack = option.pack === undefined || option.pack === 0 ? Infinity : alignment(option.pack);
         if (pack !== Infinity && pack > 16) throw new RangeError("GCC packing must be 0, 1, 2, 4, 8 or 16");
         const entries = Reflect.ownKeys(fields).filter(key => Object.prototype.propertyIsEnumerable.call(fields,key));
@@ -1704,7 +1829,7 @@
         const packEntries = originalEntries.every(([name,type]) =>
             Object.hasOwn(layout,name) && members[layout[name] + memberType] === type)
             ? repackFromMembers : Object.fromEntries(originalEntries);
-        return descriptor({kind, fields:layout, tail, size, align, explicitAlign,
+        return descriptor({kind, className, name:className, fields:layout, tail, size, align, explicitAlign,
             pack:packOption, members, overlaps, entries:packEntries});
     }
 
@@ -1728,6 +1853,23 @@
     const m = {
         void: () => voidType,
         struct: (fields, options) => aggregate("struct",fields,options),
+        class(fields, options = {}) {
+            if (options.name !== undefined && typeof options.name !== "string") throw new TypeError("expected class name");
+            return aggregate("struct", fields, options, options.name ?? "<anonymous>");
+        },
+        template(factory) {
+            if (typeof factory !== "function") throw new TypeError("expected a template definition");
+            return Object.freeze({
+                layout: () => "template " + Function.prototype.toString.call(factory),
+                of(...args) {
+                    if (args.length !== factory.length) throw new TypeError("expected " + factory.length + " template arguments");
+                    for (const type of args) typeInfo(type);
+                    const result = factory(...args);
+                    if (typeInfo(result).className === undefined) throw new TypeError("template definition must return m.class()");
+                    return result;
+                },
+            });
+        },
         union: (fields, options) => aggregate("union",fields,options),
         array: (type,length) => sequence("array",type,length),
         opaque: length => sequence("array",scalar("u8"),integer(length,"invalid opaque byte count")),
@@ -1747,7 +1889,51 @@
         },
         lazy(getter) { return descriptor({kind:"lazy",getter}); },
         self() { return selfType; },
+        dwarfIdentity(type) { return dwarfIdentities.get(type); },
+        refineType(original,expected,fields) {
+            const actual = dwarfIdentities.get(original);
+            if (!actual || actual.buildId !== expected.buildId || actual.identity !== expected.identity)
+                throw new TypeError("DWARF rule identity mismatch; inspect the current module and migrate the rule");
+            const refined = refine(original,fields);
+            refinements.set(actual.buildId + ":" + actual.identity,refined);
+            dwarfIdentities.set(refined,actual);
+            return refined;
+        },
+        storageLocation(address) {
+            const loc = rpc("storageLocation",{address:word(address)});
+            if (!loc) throw new Error("address has no verified ELF build ID");
+            return Object.freeze({buildId:loc.buildId,offset:BigInt(loc.offset)});
+        },
+        annotate(location,type) {
+            typeInfo(type);
+            const rule = Object.freeze({...location});
+            const address = storageAddress(rule);
+            const loc = rpc("storageLocation",{address:word(address)});
+            if (!loc || loc.buildId !== rule.buildId.toLowerCase()) throw new Error("storage module changed during query");
+            const key = loc.buildId + ":" + loc.offset;
+            const matches = annotations.get(key) ?? new Map();
+            matches.set(rule.instance === undefined ? "*" : word(rule.instance), {location:rule,type});
+            annotations.set(key,matches);
+            return address;
+        },
+        storageAt(address) {
+            const rule = annotationAt(address);
+            if (rule) return rule.type.at(address);
+            const typed = rpc("dataAt",{address:word(address)});
+            const symbol = dbg.symbolAt(address);
+            if (typed && symbol?.address === address) return dwarfType(typed).at(address);
+        },
         typeOfVar(name) {
+            if (annotations.size) {
+                const local = rpc("typeOfVar",{name,tid:callbackTid ?? selectedTid,frame:callbackTid === undefined ? selectedFrame : 0,localOnly:true});
+                if (local) return dwarfType({graph:local});
+                const globals = rpc("exactSymbols",{name}).filter(row => row.name === name && row.kind === "data");
+                const addresses = new Set(globals.map(row => row.address));
+                if (addresses.size === 1) {
+                    const rule = annotationAt(BigInt(globals[0].address));
+                    if (rule) return rule.type;
+                }
+            }
             const graph = rpc("typeOfVar", {name, tid:callbackTid ?? selectedTid,
                 frame:callbackTid === undefined ? selectedFrame : 0});
             return graph == null ? undefined : dwarfType({graph});
@@ -1957,13 +2143,15 @@
         const defaults = {indent:2, maxDepth:4, maxElements:32, maxFields:32, maxStringLength:256, maxNodes:200, deref:2};
         const enums = options?.enums === undefined ? "name" : options.enums;
         if (enums !== "name" && enums !== "raw") throw new TypeError("invalid enums format option");
+        const wchar = options?.wchar ?? "number";
+        if (!["number","character"].includes(wchar)) throw new TypeError("invalid wchar format option");
         return {...Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
             const option = options?.[key];
             const n = integer(option === undefined || (key === "deref" && option === true) ? fallback : option, "invalid " + key);
             const max = ["maxElements", "maxFields", "maxStringLength", "maxNodes"].includes(key) ? 4096 : 32;
             if (n > max) throw new RangeError(key + " exceeds the format limit");
             return [key,n];
-        })), enums};
+        })), enums, wchar};
     }
 
     class UnreadableValue extends Error {
@@ -1984,6 +2172,9 @@
     }
 
     function formatScalar(value, info, options) {
+        if (info.wideCharacter && options.wchar === "character" && value >= 0 && value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)) {
+            return JSON.stringify(String.fromCodePoint(Number(value)));
+        }
         const name = options.enums !== "raw" && info.enumerators &&
             Object.entries(info.enumerators).find(([, n]) => BigInt(n) === BigInt(value))?.[0];
         return name || (info.kind === "ptr" || info.kind === "fn" ? word(value) : String(value));
@@ -2087,7 +2278,7 @@
                 }
             }
             if (depth >= options.maxDepth) return (annotate ? annotate() + " " : "") + "<max depth>";
-            if (kind === "array" && length === undefined) throw new TypeError("array length is unknown");
+            if (kind === "array" && length === undefined) return "<array length unknown>";
             if (kind === "array" && scalar?.char && scalar.size === 1 &&
                 !scalar.formatter && !prettyPrinters.has(element)) {
                 if (length === 0) return '""';
@@ -2111,7 +2302,15 @@
             try {
                 if (info.fields) {
                     const preview = standardPreviews.get(type)?.(base, options, (element, start, count) =>
-                        descend(() => m.array(element, count).at(start)));
+                        descend(() => m.array(element, count).at(start)), (start, length) => {
+                            const count = Math.min(length, options.maxElements, remaining);
+                            const data = count ? presentationRead("read", start, Math.ceil(count / 8)) : [];
+                            const values = Array.from({length:count}, (_, i) => String(Boolean(data[i >> 3] & (1 << (i & 7)))));
+                            if (count < Math.min(length, options.maxElements)) exhausted = true;
+                            remaining -= count;
+                            if (count < length) values.push(crop(length - count,"elements"));
+                            return "[" + values.join(", ") + "]";
+                        }, (type, address) => noBudget() ? undefined : descend(() => type.at(address)));
                     if (preview !== undefined) return preview;
                     const names = Object.keys(info.fields);
                     const lines = [];
@@ -2551,43 +2750,35 @@
     function standardPreview(name, nodes, root, typeAt) {
         const layout = nodes[root];
         if (!name || layout.kind !== "aggregate") return;
-        function field(id, keys, offset = 0, depth = 0) {
-            if (depth > 8) return;
+        function field(id, keys, offset = 0, depth = 0, limit = nodes[id].size) {
+            if (depth > 24) return;
             const info = nodes[id];
             for (const member of info.fields ?? []) {
                 const at = offset + member.offset;
                 if (member.name == null && !member.bit) {
-                    const result = field(member.ty, keys, at, depth + 1);
+                    const result = field(member.ty, keys, at, depth + 1, limit);
                     if (result) return result;
                 }
                 if (member.name !== keys[0]) continue;
                 if (keys.length === 1) {
                     const type = typeAt(member.ty);
                     const extent = member.bit ? Math.ceil((member.bit[0] + member.bit[1]) / 8) : type.$size;
-                    if (extent !== undefined && at + extent <= layout.size) {
-                        return {at,type,info:nodes[member.ty],bit:member.bit};
+                    if (extent !== undefined && at + extent <= limit) {
+                        return {at,type,id:member.ty,info:nodes[member.ty],bit:member.bit};
                     }
                 } else {
-                    const result = field(member.ty, keys.slice(1), at, depth + 1);
+                    const result = field(member.ty, keys.slice(1), at, depth + 1, limit);
                     if (result) return result;
                 }
             }
             for (const [at, base] of info.bases ?? []) {
-                const result = field(base, keys, offset + at, depth + 1);
+                const result = field(base, keys, offset + at, depth + 1, limit);
                 if (result) return result;
             }
         }
         const find = (...paths) => paths.map(path => field(root, path)).find(Boolean);
         const read = (slot, base) => slot.type.at(valueOffset(base,slot.at)).$read();
-        const charPointer = slot => slot?.info.kind === "pointer" && nodes[slot.info.element].character;
         const sizeSlot = slot => !slot?.bit && slot?.info.kind === "scalar" && slot.info.scalar === "u64";
-        const readText = (start, length, maxLength) => {
-            if (start === 0n && length !== 0n) return;
-            const limit = BigInt(maxLength);
-            const count = Number(length < limit ? length : limit);
-            const bytes = count ? presentationRead("read", start, count) : [];
-            return JSON.stringify(fromUtf8(bytes)) + (BigInt(count) < length ? " … (truncated)" : "");
-        };
         if (name.startsWith("std::array<")) {
             const data = find(["_M_elems"], ["__elems_"]);
             if (data?.info.kind !== "array" || data.at !== 0 || data.type.$size !== layout.size) return;
@@ -2596,25 +2787,58 @@
                 return sequence(typeAt(data.info.element), base, data.info.dimensions[0]);
             };
         }
-        if (name === "std::string" || name === "std::string_view") {
+        const stringName = /^std::(w|u8|u16|u32)?string(_view)?$/.exec(name);
+        if (stringName) {
             const data = find(["_M_dataplus", "_M_p"], ["_M_str"], ["__data_"]);
+            const long = ["__r_", "__value_", "__l"];
+            const longData = field(root,[...long,"__data_"]);
+            const slot = data ?? longData;
+            if (slot?.info.kind !== "pointer") return;
+            const width = typeAt(slot.info.element).$size;
+            const widths = {w:[2,4],u8:[1],u16:[2],u32:[4]};
+            if (!(widths[stringName[1]] ?? [1]).includes(width)) return;
+            const character = id => nodes[id].kind === "scalar" && typeAt(id).$size === width &&
+                (stringName[1] === "w" ? nodes[id].wide_character : stringName[1] || nodes[id].character);
+            const charPointer = slot => slot?.info.kind === "pointer" && character(slot.info.element);
+            function readText(start,length,maxLength) {
+                if (!start && length) return;
+                const count = Number(length < BigInt(maxLength) ? length : BigInt(maxLength));
+                const bytes = count ? presentationRead("read", start, count*width) : [];
+                const truncated = BigInt(count) < length;
+                let text = "";
+                if (width === 1) text = fromUtf8(bytes);
+                else {
+                    const data = view(Uint8Array.from(bytes));
+                    for (let i = 0; i < count; ++i) {
+                        let cp = width === 2 ? data.getUint16(i*2,true) : data.getUint32(i*4,true);
+                        if (width === 2 && cp >= 0xd800 && cp <= 0xdbff) {
+                            if (i+1 === count && truncated) break;
+                            const low = i+1 < count ? data.getUint16((i+1)*2,true) : 0;
+                            if (low >= 0xdc00 && low <= 0xdfff) {
+                                cp = 0x10000 + ((cp-0xd800)<<10) + low-0xdc00;
+                                ++i;
+                            }
+                        }
+                        text += String.fromCodePoint(cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? cp : 0xfffd);
+                    }
+                }
+                return JSON.stringify(text) + (truncated ? " … (truncated)" : "");
+            }
             const size = find(["_M_string_length"], ["_M_len"], ["__size_"]);
             if (charPointer(data) && sizeSlot(size)) {
                 return (base, options) => readText(read(data,base), read(size,base), options.maxStringLength);
             }
-            if (name !== "std::string") return;
+            if (stringName[2]) return;
             const short = ["__r_", "__value_", "__s"];
-            const long = ["__r_", "__value_", "__l"];
             const shortSize = field(root, [...short, "__size_"]);
             const shortData = field(root, [...short, "__data_"]);
             const shortFlag = field(root, [...short, "__is_long_"]);
-            const longData = field(root, [...long, "__data_"]);
             const longSize = field(root, [...long, "__size_"]);
             const longFlag = field(root, [...long, "__is_long_"]);
             if (!shortFlag || shortFlag.at !== longFlag?.at || shortFlag.bit?.[1] !== 1 ||
                 shortFlag.bit[0] !== longFlag.bit?.[0] || shortSize?.at !== shortFlag.at ||
                 shortSize.bit?.[1] !== 7 || shortSize.bit[0] + shortSize.bit[1] > 8 ||
-                shortData?.info.kind !== "array" || !nodes[shortData.info.element].character ||
+                shortData?.info.kind !== "array" || !character(shortData.info.element) ||
                 !charPointer(longData) || !sizeSlot(longSize)) return;
             return (base, options) => {
                 const byte = presentationRead("read", valueOffset(base,shortFlag.at), 1)[0];
@@ -2622,8 +2846,254 @@
                     return readText(read(longData,base), read(longSize,base), options.maxStringLength);
                 }
                 const length = (byte >> shortSize.bit[0]) & 0x7f;
-                if (length >= shortData.type.$size) return;
+                if (length >= shortData.type.$size / width) return;
                 return readText(valueOffset(base,shortData.at), BigInt(length), options.maxStringLength);
+            };
+        }
+        const isPtr = slot => slot?.info.kind === "pointer";
+        const storageType = (slot, id) => slot && id != null && typeAt(id).$size === slot.type.$size;
+        function related(id, key) {
+            const info = nodes[id];
+            if (info.related?.[key] !== undefined) return info.related[key];
+            for (const [, base] of info.bases ?? []) {
+                const result = related(base, key);
+                if (result !== undefined) return result;
+            }
+        }
+        const pointee = id => nodes[id]?.kind === "pointer" ? nodes[id].element : id;
+        function elements(length, options, addressAt, render, element) {
+            if (length < 0n || length > BigInt(Number.MAX_SAFE_INTEGER)) return;
+            const count = Number(length), values = [];
+            for (let i = 0; i < Math.min(count,options.maxElements); ++i) {
+                const at = addressAt(i);
+                if (at === undefined) return;
+                const v = render(element,at);
+                if (v === undefined) break;
+                values.push(v);
+            }
+            if (values.length < count) values.push("… " + (count-values.length) + " more elements");
+            return "[" + values.join(", ") + "]";
+        }
+        if (/^std::(?:unordered_)?(?:map|set)</.test(name)) {
+            const tree = !name.startsWith("std::unordered_");
+            const container = tree ? find(["_M_t"],["__tree_"]) : find(["_M_h"],["__table_"]);
+            if (!container) return;
+            const types = container.info.related ?? {};
+            const node = pointee(types._Link_type ?? types.__node_type ?? types.__node_ptr ?? types.__node_pointer);
+            if (nodes[node]?.kind !== "aggregate") return;
+            const first = tree ? find(["_M_t","_M_impl","_M_header","_M_parent"],["__tree_","__pair1_","__value_","__left_"]) :
+                find(["_M_h","_M_before_begin","_M_nxt"],["__table_","__p1_","__value_","__next_"]);
+            const size = tree ? find(["_M_t","_M_impl","_M_node_count"],["__tree_","__pair3_","__value_"]) :
+                find(["_M_h","_M_element_count"],["__table_","__p2_","__value_"]);
+            const next = tree ? field(node,["_M_left"]) ?? field(node,["__left_"]) :
+                field(node,["_M_nxt"]) ?? field(node,["__next_"]);
+            const right = tree ? field(node,["_M_right"]) ?? field(node,["__right_"]) : undefined;
+            const storage = field(node,["_M_storage"]) ?? field(node,["__value_","__cc_"]) ??
+                field(node,["__value_","__cc"]) ?? field(node,["__value_"]);
+            const element = layout.related?.value_type ?? container.info.related?.value_type;
+            if (!storageType(storage,element) || !sizeSlot(size) || !isPtr(first) || !isPtr(next) || (tree && !isPtr(right))) return;
+            return (base, options, sequence, bits, render) => {
+                const stack = [], seen = new Set();
+                let cursor = read(first,base);
+                return elements(read(size,base), options, () => {
+                    if (tree) {
+                        while (cursor) {
+                            // A valid red-black tree with at most 2^53 elements has depth below 107.
+                            if (stack.length >= 108 || seen.has(cursor)) return;
+                            seen.add(cursor);
+                            stack.push(cursor);
+                            cursor = read(next,cursor);
+                        }
+                        cursor = stack.pop();
+                    } else {
+                        if (seen.has(cursor)) return;
+                        seen.add(cursor);
+                    }
+                    if (!cursor) return;
+                    const address = valueOffset(cursor,storage.at);
+                    cursor = read(tree ? right : next,cursor);
+                    return address;
+                },render,typeAt(element));
+            };
+        }
+        if (/^std::(?:forward_)?list</.test(name)) {
+            const head = find(["_M_impl","_M_node"],["_M_impl","_M_head"],["__end_"],["__before_begin_","__value_"]);
+            if (!head) return;
+            const first = field(head.id,["_M_next"]) ?? field(head.id,["__next_"]);
+            if (!isPtr(first)) return;
+            const node = pointee(related(root,"_Node") ?? related(root,"__node_pointer") ?? first.info.element);
+            const storage = field(node,["_M_storage"]) ?? field(node,["__value_"]) ?? field(node,["_M_data"]);
+            const next = field(node,["_M_next"]) ?? field(node,["__next_"]);
+            const element = related(root,"value_type") ?? (storage?.info.kind === "scalar" ? storage.id : undefined);
+            if (!storageType(storage,element) || !isPtr(next)) return;
+            return (base, options, sequence, bits, render) => {
+                const sentinel = valueOffset(base,head.at);
+                const end = name.startsWith("std::forward_list") ? 0n : sentinel;
+                let cursor = read(first,sentinel);
+                const values = [], seen = new Set();
+                while (cursor !== end && values.length < options.maxElements) {
+                    if (!cursor || seen.has(cursor)) return;
+                    seen.add(cursor);
+                    const value = render(typeAt(element),valueOffset(cursor,storage.at));
+                    if (value === undefined) break;
+                    values.push(value);
+                    cursor = read(next,cursor);
+                }
+                if (cursor !== end) values.push("…");
+                return "[" + values.join(", ") + "]";
+            };
+        }
+        if (name.startsWith("std::deque<")) {
+            const map = find(["_M_impl","_M_map"],["__map_","__begin_"]);
+            if (!isPtr(map) || nodes[map.info.element].kind !== "pointer") return;
+            const element = typeAt(nodes[map.info.element].element);
+            if (!element.$size) return;
+            const width = BigInt(element.$size);
+            const mapEnd = find(["__map_","__end_"]);
+            const start = find(["__start_"]);
+            const size = find(["__size_","__value_"]);
+            const iterator = nodes[related(root,"iterator")];
+            // libc++ records the block element count in its iterator's last template argument.
+            const extent = iterator?.name?.match(/^__deque_iterator<.*,\s*(\d+)[lLuU]*>$/)?.[1];
+            function bounds(base) {
+                if (extent && sizeSlot(size) && sizeSlot(start) && isPtr(mapEnd)) {
+                    const blocks = BigInt(extent), first = read(map,base), last = read(mapEnd,base);
+                    const offset = read(start,base), length = read(size,base);
+                    if (blocks && last >= first && (last-first)%8n === 0n &&
+                        offset+length <= (last-first)/8n*blocks) return {first,offset,length,blocks};
+                    return;
+                }
+                const begin = find(["_M_impl","_M_start"]), finish = find(["_M_impl","_M_finish"]);
+                if (!begin || begin.id !== finish?.id) return;
+                const slots = ["_M_node","_M_first","_M_cur","_M_last"].map(key => field(begin.id,[key]));
+                if (!slots.every(isPtr) || slots[0].id !== map.id || !slots.slice(1).every(s=>s.id === map.info.element)) return;
+                const [first,block,cur,last] = slots.map(s=>read(s,valueOffset(base,begin.at)));
+                const [end,endBlock,endCur,endLast] = slots.map(s=>read(s,valueOffset(base,finish.at)));
+                const mapBase = read(map,base), capacity = find(["_M_impl","_M_map_size"]);
+                if (!sizeSlot(capacity) || first < mapBase || end < first || (first-mapBase)%8n || (end-first)%8n ||
+                    end >= mapBase + read(capacity,base)*8n || cur < block || cur >= last || endCur < endBlock ||
+                    endCur >= endLast || last-block !== endLast-endBlock || (last-block)%width || (cur-block)%width ||
+                    (endCur-endBlock)%width) return;
+                const blocks = (last-block)/width, offset = (cur-block)/width;
+                return {first,blocks,offset,length:(end-first)/8n*blocks+(endCur-endBlock)/width-offset};
+            }
+            return (base, options, sequence, bits, render) => {
+                const b = bounds(base);
+                if (!b) return;
+                let previous, block;
+                return elements(b.length,options,i=>{
+                    const position = b.offset + BigInt(i), index = position / b.blocks;
+                    if (index !== previous) {
+                        block = typeAt(map.info.element).at(valueOffset(b.first,index*8n)).$read();
+                        previous = index;
+                    }
+                    if (block) return valueOffset(block,(position % b.blocks)*width);
+                },render,element);
+            };
+        }
+        if (name.startsWith("std::optional<")) {
+            const engaged = find(["_M_payload","_M_engaged"],["__engaged_"]);
+            const value = find(["_M_payload","_M_payload","_M_value"],["__val_"]);
+            if (!engaged?.info.boolean || !value) return;
+            return (base, options, sequence, bits, render) =>
+                read(engaged,base) ? "optional(" + (render(value.type,valueOffset(base,value.at)) ?? "…") + ")" : "nullopt";
+        }
+        if (name.startsWith("std::variant<")) {
+            const tag = find(["_M_index"],["__impl_","__index"]);
+            const data = find(["_M_u"],["__impl_","__data"]);
+            if (!data?.info.union || !/^u(?:8|16|32|64)$/.test(tag?.info.scalar)) return;
+            const alternatives = [];
+            for (let part = data; part?.info.union && alternatives.length < nodes.length;) {
+                const leaf = field(part.id,["_M_first","_M_storage"]) ?? field(part.id,["__head","__value"]);
+                if (!leaf) break;
+                alternatives.push({at:part.at + leaf.at,type:leaf.type});
+                const tail = field(part.id,["_M_rest"]) ?? field(part.id,["__tail"]);
+                part = tail && {...tail,at:part.at + tail.at};
+            }
+            if (!alternatives.length) return;
+            return (base, options, sequence, bits, render) => {
+                const index = BigInt(read(tag,base));
+                if (index === (1n << BigInt(tag.type.$size*8)) - 1n) return "variant(valueless)";
+                const item = alternatives[Number(index)];
+                if (item) return "variant[" + index + "](" + (render(item.type,valueOffset(base,item.at)) ?? "…") + ")";
+            };
+        }
+        function tupleSlots(id) {
+            const slots = [];
+            function collect(id, offset) {
+                const info = nodes[id];
+                const index = /^(?:__tuple_leaf|_Head_base)<(\d+)[uUlL]*,/.exec(info.name ?? "");
+                if (index) {
+                    const value = field(id,["_M_head_impl"]) ?? field(id,["__value_"]);
+                    if (value) slots.push({index:Number(index[1]),type:value.type,at:offset+value.at});
+                    else if (info.bases?.length === 1) {
+                        const [at, base] = info.bases[0];
+                        slots.push({index:Number(index[1]),type:typeAt(base),at:offset+at});
+                    }
+                    return;
+                }
+                for (const [at,base] of info.bases ?? []) collect(base,offset+at);
+            }
+            const base = field(id,["__base_"]);
+            collect(base?.id ?? id,base?.at ?? 0);
+            slots.sort((a,b)=>a.index-b.index);
+            if (slots.every((s,i)=>s.index === i)) return slots;
+        }
+        if (name.startsWith("std::tuple<")) {
+            const slots = tupleSlots(root);
+            if (!slots?.length && name !== "std::tuple<>") return;
+            return (base, options, sequence, bits, render) => {
+                const values = [];
+                for (const slot of slots.slice(0,options.maxElements)) {
+                    const value = render(slot.type,valueOffset(base,slot.at));
+                    if (value === undefined) break;
+                    values.push(value);
+                }
+                if (values.length < slots.length) values.push("… " + (slots.length-values.length) + " more elements");
+                return "(" + values.join(", ") + ")";
+            };
+        }
+        if (/^std::(?:unique|shared|weak)_ptr</.test(name)) {
+            let ptr = find(["_M_ptr"],["__ptr_","__value_"],["__ptr_"]);
+            if (!isPtr(ptr) && name.startsWith("std::unique_ptr<")) {
+                const storage = find(["_M_t","_M_t"]);
+                const first = storage && tupleSlots(storage.id)?.[0];
+                if (first && typeInfo(first.type).kind === "ptr") ptr = {...first,at:storage.at+first.at};
+            } else if (!isPtr(ptr)) return;
+            if (!ptr || typeInfo(ptr.type).kind !== "ptr") return;
+            return (base, options, sequence, bits, render) => {
+                const at = valueOffset(base,ptr.at);
+                if (name.startsWith("std::weak_ptr<")) {
+                    // The target can already be destroyed. Never follow a weak pointer.
+                    return "weak_ptr(" + word(ptr.type.at(at).$read()) + ")";
+                }
+                return (name.startsWith("std::shared_ptr<") ? "shared_ptr(" : "unique_ptr(") +
+                    (render(ptr.type,at) ?? "…") + ")";
+            };
+        }
+        if (/^std::vector<bool(?:,|>)/.test(name)) {
+            const begin = find(["_M_impl","_M_start","_M_p"], ["__begin_"]);
+            if (begin?.info.kind !== "pointer" || nodes[begin.info.element].scalar !== "u64") return;
+            const end = find(["_M_impl","_M_finish","_M_p"]);
+            const offset = find(["_M_impl","_M_finish","_M_offset"]);
+            const capacity = find(["_M_impl","_M_end_of_storage"]);
+            if (end?.info.kind === "pointer" && end.info.element === begin.info.element &&
+                capacity?.info.kind === "pointer" && capacity.info.element === begin.info.element && offset?.info.scalar === "u32") {
+                return (base, options, sequence, bits) => {
+                    const start = read(begin,base), finish = read(end,base), limit = read(capacity,base);
+                    const tail = read(offset,base);
+                    if (tail > 63 || finish < start || limit < finish || (finish - start) % 8n ||
+                        (finish === limit && tail) || (!start && limit)) return;
+                    const length = (finish - start) * 8n + BigInt(tail);
+                    if (length <= BigInt(Number.MAX_SAFE_INTEGER)) return bits(start, Number(length));
+                };
+            }
+            const size = find(["__size_"]);
+            if (!sizeSlot(size)) return;
+            return (base, options, sequence, bits) => {
+                const start = read(begin,base), length = read(size,base);
+                if ((!start && length) || length > BigInt(Number.MAX_SAFE_INTEGER)) return;
+                return bits(start, Number(length));
             };
         }
         if (name.startsWith("std::vector<") && !/^std::vector<bool(?:,|>)/.test(name)) {
@@ -2646,7 +3116,9 @@
     }
 
     function dwarfType(row) {
-        const {nodes,root,identity,module,standardName} = row.graph;
+        const {nodes,root,identity,module,standardName,buildId} = row.graph;
+        const refined = buildId && identity && refinements.get(buildId + ":" + identity);
+        if (refined) return refined;
         const key = identity == null ? undefined : stringify([module,identity]);
         const cached = dwarfTypes.get(key)?.deref();
         const cache = new Map();
@@ -2658,7 +3130,7 @@
             case "void": type = voidType; break;
             case "scalar": {
                 type = scalar(info.scalar);
-                if (info.boolean || info.character) type = descriptor({...typeInfo(type), boolean:info.boolean, char:info.character});
+                if (info.boolean || info.character || info.wide_character) type = descriptor({...typeInfo(type), boolean:info.boolean, char:info.character, wideCharacter:info.wide_character});
                 if (info.enumerators) {
                     const storage = typeInfo(type);
                     const normalize = info.scalar.startsWith("i") ? BigInt.asIntN : BigInt.asUintN;
@@ -2697,8 +3169,9 @@
             case "function":
                 type = m.function({args:info.args.map(node),returns:node(info.returns),variadic:info.variadic});
                 break;
+            case "incomplete": type = descriptor({kind:"void",name:info.name,align:1}); break;
             case "opaque":
-                type = descriptor({kind:"opaque",size:info.size,align:info.align});
+                type = descriptor({kind:"opaque",name:info.name,size:info.size,align:info.align});
                 break;
             }
             cache.set(id,type);
@@ -2709,6 +3182,7 @@
             const preview = standardPreview(standardName,nodes,root,node);
             if (preview) standardPreviews.set(type,preview);
         }
+        if (buildId && identity && typeInfo(type).fields) dwarfIdentities.set(type,Object.freeze({buildId,identity}));
         if (cached !== undefined) return cached;
         if (key !== undefined) {
             const ref = new WeakRef(type);
@@ -2786,6 +3260,8 @@
             signals.clear();
             prettyPrinters = new WeakMap();
             dwarfTypes.clear();
+            annotations.clear();
+            refinements.clear();
             for (const key of Object.keys(exports)) delete exports[key];
         },
     };

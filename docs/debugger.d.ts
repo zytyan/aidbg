@@ -12,6 +12,7 @@
 // 基础枚举与通用类型
 // ============================================================================
 
+// mcp help: debugger | Targets, registers, stack frames and execution control
 export type Arch = "x86_64" | "aarch64";
 
 export type Endian = "le" | "be";
@@ -65,7 +66,16 @@ export interface Module {
     readonly size: number;
 }
 
+export interface StorageLocation {
+    readonly buildId: string;
+    readonly symbol?: string;
+    readonly offset?: bigint;
+    readonly instance?: bigint;
+}
+export interface DwarfIdentity {readonly buildId:string; readonly identity:string}
+
 export interface SymbolInfo {
+    readonly annotation?: StorageLocation;
     readonly kind?: string;
     readonly name: string;
     readonly demangledName?: string;
@@ -75,6 +85,7 @@ export interface SymbolInfo {
 }
 
 export interface SymbolMatch {
+    readonly annotation?: StorageLocation;
     readonly name: string;
     readonly demangledName?: string;
     /** Start address of the matched symbol. */
@@ -87,6 +98,7 @@ export interface SymbolMatch {
 }
 
 export interface ModuleAddressMatch {
+    readonly annotation?: StorageLocation;
     /** The address passed to symbolAt. */
     readonly address: bigint;
     readonly module: { readonly path: string };
@@ -307,6 +319,10 @@ export interface SourceListing {
 }
 
 export interface DebugSnapshot {
+    readonly snapshotId: string;
+    readonly symbolStatus: "deferred" | "synchronized" | "resolved";
+    /** Live 快照开始后补符号的时间（Unix 毫秒）。timestamp 始终是原始采集时间。 */
+    readonly symbolsTimestamp?: number;
     readonly threadCount: number;
     readonly timestamp: number;
     readonly threads: readonly ThreadSnapshot[];
@@ -336,7 +352,33 @@ export interface WaitOutputResult {
 }
 
 /** 回调可使用 await；通过 hit.pause() 或 hit.continue() 指定回调结束后的线程状态。 */
+// mcp help: breakpoints | Breakpoints, watchpoints and callbacks
 export type BreakpointCallback = (hit: BreakpointHit) => void | Promise<void>;
+
+export interface Debugger {
+    /** 按原始 ELF 符号持续绑定软件断点。映像或共享库尚未加载时 address 为 null。 */
+    pendingBreakpoint(name: string, callback: BreakpointCallback | null, options?: { module?: string }): PendingBreakpoint;
+    hardwareBreakpoint(
+        at: bigint | string,
+        cb?: BreakpointCallback | null,
+        options?: number | BreakpointOptions
+    ): Breakpoint;
+    softwareBreakpoint(
+        at: bigint | string,
+        cb?: BreakpointCallback | null,
+        options?: number | BreakpointOptions
+    ): Breakpoint;
+    hardwareWatchpoint(
+        at: bigint | string,
+        cb: WatchpointCallback | null,
+        opt: WatchpointOptions
+    ): Breakpoint;
+    softwareWatchpoint(
+        at: bigint | string,
+        cb: WatchpointCallback | null,
+        opt: WatchpointOptions
+    ): Breakpoint;
+}
 
 export interface BreakpointOptions {
     readonly tid?: number;
@@ -383,6 +425,7 @@ export interface WatchpointHit extends BreakpointHit {
 
 export type WatchpointCallback = (hit: WatchpointHit) => void | Promise<void>;
 
+// mcp help: events | Signals, stop events and waits
 export type SignalCallback = (hit: SignalHit) => void | Promise<void>;
 
 export interface SignalHit {
@@ -400,6 +443,7 @@ export interface SignalHit {
     removeThisHandler(): void;
 }
 
+// mcp help: debugger
 // ============================================================================
 // 核心类型：Thread 与 ControlledThread
 // ============================================================================
@@ -584,19 +628,84 @@ interface WatchpointOptions {
 // ============================================================================
 
 /** live 和 core 共用此接口。core 中的目标写入和执行控制会抛出 NotSupport。 */
+export interface ResourcePressure {
+    readonly tid: number;
+    readonly startTicks?: string;
+    readonly cpuRunNs?: string;
+    readonly cpuWaitNs?: string;
+    readonly cpuTimeslices?: string;
+    readonly cpuDelayNs?: string;
+    readonly blockIoDelayNs?: string;
+    readonly swapInDelayNs?: string;
+    readonly reclaimDelayNs?: string;
+    readonly blockIoDelayTicks?: string;
+    readonly ticksPerSecond?: number;
+    readonly cgroup?: string;
+    readonly groupCounters?: Readonly<Record<string,string>>;
+    readonly delta?: Readonly<Record<string,string>>;
+    readonly issues: readonly string[];
+}
+export interface ResourceMapping {
+    readonly start: string;
+    readonly end: string;
+    readonly offset: string;
+    readonly addressOffset: string;
+    readonly permissions: string;
+    readonly inode: string;
+    readonly device: string;
+    readonly path: string;
+    readonly pages?: Readonly<Record<string,string>>;
+    readonly issues?: readonly string[];
+}
+
+export interface FileDescriptor {
+    readonly fd: number;
+    readonly kind?: "file" | "directory" | "socket" | "device" | "fifo" | "pipe" | "anonymous" | "other";
+    readonly target?: string;
+    readonly inode?: string;
+    readonly deleted?: boolean;
+    readonly access?: "read" | "write" | "read-write" | "path" | "unknown";
+    readonly info?: Readonly<Record<string,string>>;
+    readonly eventCount?: string;
+    readonly signalMask?: string;
+    readonly timer?: {clock:string | null; remaining:string | null; interval:string | null};
+    readonly watches?: readonly {fd: number | null; events: string | null; eventNames:readonly string[]; inode: string | null; device: string | null; association: "matched" | "closed" | "reused" | "unknown"}[];
+    readonly marks?: readonly string[];
+    readonly socket?: {protocol:string; local?:string; peer?:string; state:string; path?:string; txQueue?:number; rxQueue?:number} | null;
+    readonly issues?: readonly string[];
+}
+
 export interface Debugger {
+    selection(): {tid:number; index:number};
+    monotonicMs(): number;
+    measure<T>(operation: () => PromiseLike<T>): Promise<{value:T; elapsedMs:number}>;
+    measure<T>(operation: () => T): {value:T; elapsedMs:number};
+    readonly resources: {
+        pressure(tid?:number, previous?:ResourcePressure):ResourcePressure;
+        context(): {namespaces?:Readonly<Record<string,string>>; credentials?:Readonly<Record<string,string>>;
+            limits?: Readonly<Record<string,{soft:string; hard:string; units:string}>>; fdCount?:number;
+            mounts?:readonly Readonly<Record<string,string>>[]; cgroups?:readonly {hierarchy:string; controllers:string; path:string}[];
+            signals?:Readonly<Record<string,string | null>>; issues:readonly string[]};
+        /** Linux sysvipc columns are decimal strings, including 64-bit sizes and timestamps. */
+        ipc(): {scope:"namespace"; namespace?:string; sharedMemory?:readonly Readonly<Record<string,string>>[];
+            messageQueues?:readonly Readonly<Record<string,string>>[]; semaphores?:readonly Readonly<Record<string,string>>[]; issues:readonly string[]};
+        /** Kernel lock IDs group holders and waiters within this sample. OFD locks may have no PID. */
+        locks(fd:number): {fd:number; device?:string; inode?:string; items:readonly {id:string; waiting:boolean; kind:string;
+            policy:string; access:string; pid:number | null; start:string; end:string}[]; issues:readonly string[]};
+        fds(): {items: readonly FileDescriptor[]; issues: readonly string[]};
+        fd(fd: number): FileDescriptor;
+        thread(tid: number): {tid:number; state?:string; wchan?:string; signals?:Readonly<Record<string,string | null>>;
+            syscall?: {raw:string; number:number | null; name?:string; args?:readonly {name:string; raw:string; resource?:FileDescriptor; mapping?:ResourceMapping | null}[]};
+            issues:readonly string[]};
+        mapping(address: bigint, options?: {pages?: boolean}): ResourceMapping | null;
+    };
     detach(): Promise<void>;
-    /** 普通 fork 默认跟踪父进程。child 模式切换至子进程并暂停在 fork 边界。both 需要多实例支持。 */
-    setForkPolicy(mode: "parent" | "child" | "both"): void;
+    /** 普通 fork 默认跟踪父进程。child 模式切换至子进程并暂停在 fork 边界。 */
+    setForkPolicy(mode: "parent" | "child"): void;
     /** Load additional DWARF for the active target. An explicit position may be needed for cores. */
     attachDwarf(file: string, position?: bigint | Readonly<Record<string, bigint>>): void;
-    /** 设置或移除指定范围的系统调用捕获。省略回调时命中会保持暂停。 */
-    catchSyscall(tid: number | "all", phase: "entry" | "exit" | "both" | null,
-        callback?: (hit: SyscallCaught) => void | Promise<void>): void;
     /** 分离调试器并丢弃待投递信号，再发送指定信号。默认 SIGKILL。 */
     kill(signal?: number): Promise<void>;
-    /** 消费进程退出事件。正常退出或信号退出都作为结果返回。 */
-    waitExit(timeoutMs?: number): Promise<WaitResult<ExitEvent>>;
     /** 在 MCP 回包中携带 payload 和 handler，等待 send_input 提供字符串。默认 180 秒。 */
     ask(payload: object, timeoutMs?: number): Promise<string>;
     readonly process: Process;
@@ -613,8 +722,13 @@ export interface Debugger {
      * 已有 scratchpad 时可仅令当前线程执行 eval 与 injectSyscall；否则需暂停所有其他线程。
      */
     prepareScratchPad(): Promise<void>;
-    /** 可在 live 目标运行时采集。检查 incomplete 了解未完成阶段；stopTimeoutMs 为 0 时仅采样已暂停线程。 */
-    snapshot(options?: number | { tid?: number; context?: boolean; stopTimeoutMs?: number }): Promise<DebugSnapshot>;
+    /**
+     * 默认保存寄存器和原始栈。Live 栈从 SP 起每线程最多 64 KiB，所有线程共享 8 MiB 预算。
+     * 默认在恢复临时暂停的线程后解析符号，脚本同步得到完整结果。syncSymbols 为 true 时在停点内解析。stopTimeoutMs 为 0 时仅采样已暂停线程。
+     */
+    snapshot(options?: number | { tid?: number; context?: boolean; stopTimeoutMs?: number; syncSymbols?: boolean }): DebugSnapshot;
+    /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
+    snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
     /** 记录指定断点的命中并自动继续，直到退出、超时、达到命中上限或遇到其他暂停事件。 */
     traceHits(at: bigint | string, options?: { tid?: number; timeoutMs?: number; limit?: number }): Promise<{
@@ -627,36 +741,10 @@ export interface Debugger {
     mappings(): readonly MemoryMapping[];
     prepare(): Promise<void>;
 
-    /** 回调必须明确调用 passToTarget 才会处理待投递信号。 */
-    onSignal(signal: number | string, cb: SignalCallback | null): void;
-
     /** 依次查找 ELF 原名、完整 C++ 签名、唯一 C++ 函数名。C++ 匹配有歧义时抛错。 */
     getSymbol(name: string): Promise<SymbolInfo | null>;
     /** 流式遍历符号（模糊搜索、全量扫描） */
     iterSymbols(pattern: RegExp): AsyncIterableIterator<SymbolInfo>;
-    /** 按原始 ELF 符号持续绑定软件断点。映像或共享库尚未加载时 address 为 null。 */
-    pendingBreakpoint(name: string, callback: BreakpointCallback | null, options?: { module?: string }): PendingBreakpoint;
-    hardwareBreakpoint(
-        at: bigint | string,
-        cb?: BreakpointCallback | null,
-        options?: number | BreakpointOptions
-    ): Breakpoint;
-    softwareBreakpoint(
-        at: bigint | string,
-        cb?: BreakpointCallback | null,
-        options?: number | BreakpointOptions
-    ): Breakpoint;
-    hardwareWatchpoint(
-        at: bigint | string,
-        cb: WatchpointCallback | null,
-        opt: WatchpointOptions
-    ): Breakpoint;
-    softwareWatchpoint(
-        at: bigint | string,
-        cb: WatchpointCallback | null,
-        opt: WatchpointOptions
-    ): Breakpoint;
-
     // 使用 Unicorn 做模拟执行，复杂度高暂不实现，保留接口占位：
     // unicornBreakpoint(at: bigint | string, cb: BreakpointCallback, tid?: number): Breakpoint;
     // unicornWatchpoint(at: bigint | string, cb: BreakpointCallback, tid?: number): Breakpoint;
@@ -677,16 +765,21 @@ export interface Debugger {
     resumeThread(tid: number): void;
     /** 立即恢复所有线程。 */
     resumeAll(): void;
-    /** 先取最早匹配的排队事件。没有时先登记等待，再恢复指定范围。 */
-    continueForStop(tid?: number | "all", options?: ContinueOptions): Promise<WaitResult<StopEvent>>;
-    /** 等待并消费一批已排队的停点，不恢复线程。默认最多 16 条。 */
-    waitStops(limit?: number, timeoutMs?: number): Promise<WaitResult<StopBatch | ExitEvent>>;
     iterDwarfTypes(pattern: RegExp): AsyncIterableIterator<Type.Base<unknown>>;
     getDwarfTypes(name: string): AsyncIterableIterator<Type.Base<unknown>>;
 
     /** 返回唯一匹配的运行时地址。无匹配或存在多个地址时返回 null。 */
     lineToAddr(file: string, line: number): bigint | null;
     /** Resolve a symbol or its containing module. Returns null when neither can be identified. */
+    /** Inspect a polymorphic subobject using Linux Itanium ABI vtable and typeinfo symbols.
+     * Returns null for unrecognized layouts. Unreadable target memory raises a read error. */
+    rtti(address:bigint): {object:bigint; offsetToTop:bigint; vptr:bigint; vtable:bigint; typeInfo:bigint;
+        typeSymbol:string; typeName?:string} | null;
+    /** Also accepts stripped binaries when class type_info, read-only metadata, and
+     * the primary vptr corroborate the subobject. A missing vtable group symbol
+     * yields vtable:null. In that case typeSymbol is reconstructed from type_info. */
+    rtti(address:bigint, options:{allowStripped:boolean}): {object:bigint; offsetToTop:bigint; vptr:bigint;
+        vtable:bigint | null; typeInfo:bigint; typeSymbol:string; typeName?:string} | null;
     symbolAt(addr: bigint): AddressSymbol | null;
     substitutePath(from: string, to: string): void;
     addrToLine(addr: bigint): { file: string; line: number } | null;
@@ -697,8 +790,32 @@ export interface Debugger {
     stringify(value: unknown): string | undefined;
 }
 
+// mcp help: events
 /** 按 kind 区分事件、超时及等待结束；目标退出也可作为 exit 事件返回。 */
 export type WaitResult<T> = T | { readonly kind: "timeout" } | { readonly kind: "ended" };
+
+export interface Debugger {
+    /** 先取最早匹配的排队事件。没有时先登记等待，再恢复指定范围。 */
+    continueForStop(tid?: number | "all", options?: ContinueOptions): Promise<WaitResult<StopEvent>>;
+    /** 等待并消费一批已排队的停点，不恢复线程。默认最多 16 条。 */
+    waitStops(limit?: number, timeoutMs?: number): Promise<WaitResult<StopBatch | ExitEvent>>;
+}
+
+export interface Debugger {
+    /** 设置或移除指定范围的系统调用捕获。省略回调时命中会保持暂停。 */
+    catchSyscall(tid: number | "all", phase: "entry" | "exit" | "both" | null,
+        callback?: (hit: SyscallCaught) => void | Promise<void>): void;
+}
+
+export interface Debugger {
+    /** 消费进程退出事件。正常退出或信号退出都作为结果返回。 */
+    waitExit(timeoutMs?: number): Promise<WaitResult<ExitEvent>>;
+}
+
+export interface Debugger {
+    /** 回调必须明确调用 passToTarget 才会处理待投递信号。 */
+    onSignal(signal: number | string, cb: SignalCallback | null): void;
+}
 
 export interface ContinueOptions {
     /** 只交付仍暂停的停点及退出结果。已恢复的记录保留给其他等待接口。 */
@@ -771,6 +888,7 @@ export type StoppedEvent =
 
 export type StopEvent = StoppedEvent | ExitEvent;
 
+// mcp help: debugger
 export interface ProcessOutput {
     readonly text: string;
     readonly eof: boolean;
@@ -796,6 +914,7 @@ export interface Process {
     readonly combinedOutErr: Readable;
 }
 
+// mcp help: format | Console, formatting and value presentation
 // ============================================================================
 // 核心类型：GlobalScope ($) 与 Console
 // ============================================================================
@@ -835,9 +954,9 @@ export interface Format {
     hexdump(data: Uint8Array, options?: HexdumpOptions): string;
     bytesFromHex(text: string): Uint8Array;
     pVar(...values: unknown[]): void;
-    pType(...typesOrValues: (Type.Base<unknown> | Value.Base)[]): void;
+    pType(...typesOrValues: (Type.Base<unknown> | Value.Base | {layout(): string})[]): void;
     status(): void;
-    snapshot(options?: number | { tid?: number; context?: boolean; stopTimeoutMs?: number }): void;
+    snapshot(options?: number | { tid?: number; context?: boolean; stopTimeoutMs?: number; syncSymbols?: boolean }): void;
     backtrace(tid?: number): void;
     backtraceAll(): void;
     locals(): void;
@@ -850,6 +969,7 @@ export interface Format {
     disassemble(at: bigint | string, count: number): void;
     modules(): void;
     /** A string pattern is interpreted as a JavaScript regular expression. */
+    symbols(pattern: string): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean }): Promise<void>;
     diff(before: unknown, after: unknown): void;
     gdb(command: string): Promise<void>;
@@ -862,6 +982,8 @@ export interface Format {
  * automatically following pointers anywhere in their members.
  */
 export interface ValueFormatOptions {
+    /** Render a valid wchar_t Unicode scalar as a quoted character. Defaults to number. */
+    wchar?: "number" | "character";
     /** Show known enum names by default, or use "raw" to show numeric values. */
     enums?: "name" | "raw";
     /** Spaces per level. Default 2, integer 0–32. */
@@ -900,6 +1022,7 @@ export type PlainValue = number | bigint | boolean | string | null | PlainValue[
 // 核心类型：TypeSystem（声明式 C/内存类型系统）
 // ============================================================================
 
+// mcp help: types | Type definitions, memory layouts and DWARF
 declare const valueBrand: unique symbol;
 declare const charBrand: unique symbol;
 
@@ -989,6 +1112,7 @@ export interface Sized {
 
 // Value：运行时值，按能力组合
 
+// mcp help: value | Typed values, memory access and conversions
 export declare namespace Value {
     export interface Base {
         readonly $type: Type.Base<unknown>;
@@ -1068,6 +1192,7 @@ export declare function __assign<
 
 // Type：类型描述符
 
+// mcp help: types
 export declare namespace Type {
     export interface Base<V> {
         readonly [valueBrand]: V;
@@ -1083,6 +1208,8 @@ export declare namespace Type {
         at(address: bigint, tid?: number): V;
         $readBytes(address: bigint): Uint8Array;
         $writeBytes(address: bigint, data: Uint8Array): void;
+        /** Recover the containing value from the address of a statically located member. */
+        fromField(path: string, address: bigint, tid?: number): V;
         offsetOf(path: string): number;
         layout(): string;
     }
@@ -1158,6 +1285,14 @@ export declare namespace Type {
 // TypeSystem：声明式类型构造接口
 
 export interface TypeSystem {
+    dwarfIdentity(type: Type.Base<unknown>): DwarfIdentity | undefined;
+    refineType<F extends Fields, const P extends Fields>(original:Type.Aggregate<F>, expected:DwarfIdentity,
+        fields:P & Record<Exclude<keyof P,keyof F>,never>): Type.Aggregate<RefinedFields<F,P>>;
+    storageLocation(address:bigint): StorageLocation;
+    annotate(location:StorageLocation, type:Type.Base<unknown>):bigint;
+    storageAt(address:bigint):Value.Base | undefined;
+    class<F extends Fields>(fields: F, options?: AggregateOptions & {name?: string}): Type.Aggregate<F>;
+    template<F extends (...args: Type.Base<unknown>[]) => Type.Base<unknown>>(factory: F): { of: F; layout(): string };
     void(): Type.Base<void>;
 
     u8(): Type.Integer<number>;
@@ -1209,7 +1344,7 @@ export interface TypeSystem {
     /**
      * Get a variable type in the selected frame, or the callback thread’s top
      * frame inside a callback. The default is the main thread’s top frame.
-     * Lookup is limited to the frame’s module.
+     * Locals take precedence over globals. Global lookup can search other modules and reports ambiguous definitions.
      * Missing DWARF, no match, and exhausted lookups return undefined. An
      * exhausted lookup also emits a diagnostic to the debugger output.
      */
@@ -1217,6 +1352,7 @@ export interface TypeSystem {
     typeOfVar(name: string): Type.Base<unknown> | undefined;
 }
 
+// mcp help: events
 export type ExitEvent = {
     readonly kind: "exit";
     readonly sequence: number;
@@ -1229,6 +1365,7 @@ export type ExitEvent = {
     | { readonly reason: "unknown" }
 );
 
+// mcp help: debugger
 export interface ScriptError {
     message: string;
     stack?: string;

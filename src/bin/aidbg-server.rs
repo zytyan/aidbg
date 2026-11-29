@@ -139,10 +139,7 @@ impl Debugger for Service {
             .await
     }
     async fn script_run(&self, request: Request<RunScriptRequest>) -> Reply {
-        self.command(request, |args| {
-            Command::Script(args.src, args.wait_ms, args.run)
-        })
-        .await
+        self.command(request, |args| Command::Script(args)).await
     }
     async fn script_wait(&self, request: Request<WaitScriptRequest>) -> Reply {
         self.command(request, |args| {
@@ -168,9 +165,18 @@ impl Debugger for Service {
     }
     async fn snapshot(&self, request: Request<SessionSnapshotRequest>) -> Reply {
         self.command(request, |args| {
-            Command::Snapshot(args.tid, args.context, args.stop_timeout_ms.unwrap_or(1000))
+            Command::Snapshot(
+                args.tid,
+                args.context,
+                args.stop_timeout_ms.unwrap_or(1000),
+                args.sync_symbols,
+            )
         })
         .await
+    }
+    async fn snapshot_symbols(&self, request: Request<SessionSnapshotSymbolsRequest>) -> Reply {
+        self.command(request, |args| Command::SnapshotSymbols(args.snapshot_id))
+            .await
     }
     async fn ps(&self, request: Request<ProcessListRequest>) -> Reply {
         self.command(request, Command::Processes).await

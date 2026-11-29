@@ -1,7 +1,11 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <dlfcn.h>
+#ifdef __GLIBC__
+#include <link.h>
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -36,11 +40,17 @@ struct Header {
 };
 
 static uint32_t context_data[2] = {1, 2};
+struct FlexibleRecord { unsigned count; unsigned data[]; };
+struct FlexibleRecord flexible_record = {7};
+long double extended_number = 1.0L;
+wchar_t wide_character = 0x03bb;
+_Atomic unsigned atomic_counter = 19;
 struct Header global_context = {42, 2, context_data};
 
 struct Node nodes[] = {{&nodes[1], 12}, {NULL, 29}};
 struct Packet packet = {3, {.word = 0x12345678}, nodes, {4, 9, 15}, 5};
 const uint64_t fixture_wide = UINT64_MAX;
+volatile int duplicate_global = 2;
 volatile uint32_t watched = 33;
 volatile uint32_t watched_copy;
 volatile sig_atomic_t signal_count;
@@ -182,7 +192,36 @@ static __attribute__((noinline)) int simultaneous_fixture(const char *gate_path,
     return 0;
 }
 
+unsigned *storage_words[2];
+
+static int storage_fixture(int argc, char **argv) {
+    for (int i = 2; i < argc; i++) {
+        void *handle;
+#ifdef __GLIBC__
+        if (i == 3 && !strcmp(argv[2], argv[3]))
+            handle = dlmopen(LM_ID_NEWLM, argv[i], RTLD_NOW | RTLD_LOCAL);
+        else
+#endif
+            handle = dlopen(argv[i], RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return 94;
+        unsigned *(*get_word)(void) = (unsigned *(*)(void))dlsym(handle, "fixture_storage");
+        if (!get_word) return 95;
+        storage_words[i - 2] = get_word();
+        *storage_words[i - 2] += (unsigned)(i - 2);
+    }
+    fixture_stop(&packet);
+    return 0;
+}
+
+static void *paused_worker(void *unused) {
+    (void)unused;
+    for (;;) pause();
+    return NULL;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 3 && argc <= 4 && strcmp(argv[1], "storage") == 0)
+        return storage_fixture(argc, argv);
     if (argc == 4 && strcmp(argv[1], "simultaneous") == 0)
         return simultaneous_fixture(argv[2], argv[3]);
     if (argc > 1 && argv[1][0] == 'i') return inline_fixture();
@@ -222,6 +261,10 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && argv[1][0] == 'a') {
         if (prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) < 0) return errno;
+        if (strcmp(argv[1], "attach-threads") == 0) {
+            pthread_t worker;
+            if (pthread_create(&worker, NULL, paused_worker, NULL)) return 91;
+        }
         puts("ready");
         fflush(stdout);
         for (;;) pause();

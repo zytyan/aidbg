@@ -1105,6 +1105,12 @@ pub struct ResolvedAddress {
 }
 
 impl ResolvedAddress {
+    pub(crate) fn storage_location(&self) -> Option<serde_json::Value> {
+        Some(
+            serde_json::json!({"buildId":self.module.as_ref()?.build_id.as_ref()?, "offset":self.module_offset.as_ref()?, "instance":self.instance.as_ref()?}),
+        )
+    }
+
     pub(crate) fn replay_location(&self) -> serde_json::Value {
         serde_json::json!({
             "module": self.module,
@@ -1739,17 +1745,30 @@ mod tests {
 
     #[test]
     fn discovers_and_verifies_build_id_debug_files() -> Result<()> {
-        let path = std::env::current_exe()?;
+        let root = tempfile::tempdir()?;
+        // The Rust test executable itself may be stripped or lack a build ID
+        // (for example with Zig's musl linker). Give the fixture both explicitly.
+        let path = root.path().join("module.so");
+        let source = root.path().join("module.c");
+        fs::write(&source, "int build_id_fixture;\n")?;
+        let status = std::process::Command::new("cc")
+            .args([
+                "-g",
+                "-shared",
+                "-fPIC",
+                "-nostdlib",
+                "-Wl,--build-id=sha1",
+                "-o",
+            ])
+            .arg(&path)
+            .arg(source)
+            .status()?;
+        assert!(status.success(), "failed to compile the build-ID fixture");
         let bytes = fs::read(&path)?;
         let image = object::File::parse(&*bytes)?;
         let id = image
             .build_id()?
-            .ok_or_else(|| error("test executable lacks a build ID"))?;
-        let module = modules::read(Path::new("/proc/self"))?
-            .into_iter()
-            .find(|module| module.path() == path)
-            .ok_or_else(|| error("test executable is missing from proc maps"))?;
-        let root = tempfile::tempdir()?;
+            .ok_or_else(|| error("test fixture lacks a build ID"))?;
         let hex = id_hex(id);
         let candidate = PathBuf::from(format!(
             "usr/lib/debug/.build-id/{}/{}.debug",
@@ -1771,7 +1790,7 @@ mod tests {
         let discover = || {
             find_external_debug(
                 Some(&root.path().join("root")),
-                &module.path(),
+                &path,
                 &image,
                 bytes.len() as u64,
             )

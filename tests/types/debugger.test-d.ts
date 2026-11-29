@@ -1,11 +1,18 @@
 import { expectError, expectType } from "tsd";
 import { __assign, dbg, m } from "../../docs/debugger";
-import type { ControlledThread, Thread, Type, Value } from "../../docs/debugger";
+import type { ControlledThread, DebugSnapshot, Thread, Type, Value } from "../../docs/debugger";
 
 expectType<Type.EndianInteger<number>>(m.u32());
 expectType<Type.EndianInteger<number>>(m.u32().be().le());
 expectType<bigint>(m.i64().value(-1n).$read());
 expectError(m.u64().value(1));
+expectType<DebugSnapshot>(dbg.snapshot({ syncSymbols: true }));
+{
+    const sample = dbg.snapshot();
+    expectType<"deferred" | "synchronized" | "resolved">(sample.symbolStatus);
+    expectType<number | undefined>(sample.symbolsTimestamp);
+    expectType<Promise<DebugSnapshot>>(dbg.snapshotSymbols(sample.snapshotId));
+}
 expectType<Thread>(dbg.thread(17));
 expectType<Promise<ControlledThread>>(dbg.pauseThread(17));
 expectType<Promise<ControlledThread[]>>(dbg.pauseAll());

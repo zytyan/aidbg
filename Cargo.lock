@@ -22,6 +22,7 @@ name = "aidbg"
 version = "0.8.1"
 dependencies = [
  "capstone",
+ "cc",
  "clap",
  "cpp_demangle",
  "crc32fast",

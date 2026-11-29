@@ -35,6 +35,7 @@ pub(super) struct Request {
 }
 
 struct Wait {
+    timing: Option<crate::snapshot_timing::AsyncWait>,
     kind: Kind,
     script_id: Option<u64>,
     paused_only: bool,
@@ -173,6 +174,7 @@ impl Queue {
     pub fn register(
         &mut self,
         request: &Request,
+        timing: Option<crate::snapshot_timing::AsyncWait>,
         held: impl Fn(i32, u64) -> bool,
     ) -> Result<(u64, bool)> {
         if self.waiters.len() == MAX_WAITERS {
@@ -189,6 +191,7 @@ impl Queue {
             return Err(error("event batch limit must be in 1..=64"));
         }
         let wait = Wait {
+            timing,
             kind: request.kind,
             script_id: request.script_id,
             paused_only: request.paused_only == Some(true),
@@ -260,12 +263,19 @@ impl Queue {
                 result = Some(json!({"kind":"timeout"}));
             }
             if let Some(result) = result {
-                completed.push(id);
+                let outcome = match result["kind"].as_str() {
+                    Some("timeout") => "timeout",
+                    Some("ended") => "ended",
+                    _ => "event",
+                };
+                completed.push((id, outcome));
                 results.push((id, result));
             }
         }
-        for id in completed {
-            self.waiters.remove(&id);
+        for (id, outcome) in completed {
+            if let Some(mut timing) = self.waiters.remove(&id).and_then(|w| w.timing) {
+                timing.finish(outcome);
+            }
         }
         results
     }

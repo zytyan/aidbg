@@ -79,9 +79,124 @@ struct VariableFrame {
     cfa: Option<u64>,
 }
 
+// Saved bytes are private to the latest successful capture. Delayed CFI must
+// never substitute the target's newer stack after it resumes.
+struct CapturedThread {
+    regs: regs::Registers,
+    stack_start: u64,
+    stack: Vec<u8>,
+    code_start: u64,
+    code: Vec<u8>,
+}
+
+impl crate::unwind::UnwindMemory for CapturedThread {
+    fn read_word(&self, address: u64, size: usize) -> Result<u64> {
+        if !(1..=8).contains(&size) {
+            return Err(error("invalid unwind read width"));
+        }
+        for (start, bytes) in [
+            (self.stack_start, &self.stack),
+            (self.code_start, &self.code),
+        ] {
+            if let Some(slice) = address
+                .checked_sub(start)
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| bytes.get(n..)?.get(..size))
+            {
+                let mut word = [0; 8];
+                word[..size].copy_from_slice(slice);
+                return Ok(u64::from_le_bytes(word));
+            }
+        }
+        Err(error(
+            "address outside captured stack and instruction bytes",
+        ))
+    }
+}
+
+impl CapturedThread {
+    fn capture(pid: i32, registers: regs::Registers, budget: usize, deadline: Instant) -> Self {
+        let stack_start = registers.get(regs::SP).unwrap_or(0);
+        let mut stack = vec![0; budget];
+        let count = if budget == 0 || Instant::now() >= deadline {
+            0
+        } else {
+            crate::trace::read_process_memory(pid, stack_start, &mut stack)
+                .or_else(|_| {
+                    read_process_prefix(pid, stack_start, &mut stack, || Instant::now() < deadline)
+                })
+                .unwrap_or(0)
+        };
+        stack.truncate(count);
+        // The x86 syscall-return unwinder checks the two-byte opcode before PC
+        // and a potential RET at PC. Keep these bytes from the same stop.
+        let code_start = registers
+            .get(regs::PC)
+            .ok()
+            .and_then(|pc| pc.checked_sub(2))
+            .unwrap_or(0);
+        let mut code = Vec::new();
+        if cfg!(target_arch = "x86_64") && code_start != 0 && Instant::now() < deadline {
+            let mut bytes = [0; 3];
+            if let Ok(count) = crate::trace::read_process_memory(pid, code_start, &mut bytes) {
+                code.extend_from_slice(&bytes[..count]);
+            }
+        }
+        Self {
+            regs: registers,
+            stack_start,
+            stack,
+            code_start,
+            code,
+        }
+    }
+
+    fn raw_frames(&self, limit: usize) -> Vec<Value> {
+        use crate::unwind::UnwindMemory;
+        let Ok(mut pc) = self.regs.get(regs::PC) else {
+            return Vec::new();
+        };
+        let mut sp = self.stack_start;
+        let mut fp = self.regs.get(regs::FP).ok();
+        let mut frames = Vec::new();
+        for index in 0..limit {
+            if pc == 0 {
+                break;
+            }
+            frames.push(json!({"pc":hex(pc),"lookupPc":hex(pc-u64::from(index>0)),
+                "sp":hex(sp),"fp":fp.map(hex),"unwindMethod":if index==0 {"registers"} else {"frame_pointer"}}));
+            let Some(record) = fp.filter(|at| *at >= sp && *at % 8 == 0) else {
+                break;
+            };
+            let Some(after) = record.checked_add(16) else {
+                break;
+            };
+            let (Ok(previous), Ok(ret)) = (self.read_word(record, 8), self.read_word(after - 8, 8))
+            else {
+                break;
+            };
+            if previous != 0 && previous < after {
+                break;
+            }
+            pc = ret & !self.regs.instruction_pac_mask();
+            sp = after;
+            fp = Some(previous);
+        }
+        frames
+    }
+}
+
+struct RawSnapshot {
+    id: String,
+    report: Value,
+    threads: Vec<CapturedThread>,
+    limit: usize,
+}
+
 pub(super) struct Live {
     pub pid: i32,
     start: u64,
+    raw_snapshot: Option<RawSnapshot>,
     pub root: PathBuf,
     pub(super) trace: Trace,
     launched: bool,
@@ -180,6 +295,7 @@ impl Live {
             root,
             trace,
             launched,
+            raw_snapshot: None,
             exit_reported: false,
             paused: BTreeSet::new(),
             initial_attach: BTreeSet::new(),
@@ -652,6 +768,30 @@ impl Live {
         limit: usize,
         thread_limit: Option<usize>,
     ) -> Result<Value> {
+        self.capture_snapshot(None, tid, context, stop_timeout_ms, limit, thread_limit)
+    }
+
+    pub(super) fn snapshot_raw(
+        &mut self,
+        id: &str,
+        tid: Option<i32>,
+        context: bool,
+        stop_timeout_ms: u32,
+        limit: usize,
+        thread_limit: Option<usize>,
+    ) -> Result<Value> {
+        self.capture_snapshot(Some(id), tid, context, stop_timeout_ms, limit, thread_limit)
+    }
+
+    fn capture_snapshot(
+        &mut self,
+        raw_id: Option<&str>,
+        tid: Option<i32>,
+        context: bool,
+        stop_timeout_ms: u32,
+        limit: usize,
+        thread_limit: Option<usize>,
+    ) -> Result<Value> {
         self.verify()?;
         if let Some(tid) = tid {
             self.identity(tid)?;
@@ -691,7 +831,8 @@ impl Live {
         // Keep the complete operation inside the script slice while allowing
         // more time for collection when stopping the target was fast.
         let deadline = started + Duration::from_millis(1800);
-        let collect = |live: &mut Self| -> Result<_> {
+        let mut captured_raw = None;
+        let mut collect = |live: &mut Self| -> Result<_> {
             live.trace.rewind_software_stops()?;
             let mut incomplete = Vec::new();
             if let Err(err) = &stop {
@@ -724,76 +865,112 @@ impl Live {
                 }
             }
             drop(registers_phase);
-            let mappings = match crate::snapshot_timing::measure("mappings", || live.mappings()) {
-                Ok(mappings) => mappings,
-                Err(err) => {
-                    incomplete.push(json!({"stage":"mappings","error":err.to_string()}));
-                    json!([])
-                }
-            };
-            let mut variable_images = None;
-            if !captured.is_empty() {
-                match crate::snapshot_timing::measure("mappings", || live.frame_images()) {
-                    Ok(mut images) => {
-                        images.reuse_variable_context = stop.is_ok() && tid.is_none();
-                        let count = captured.len();
-                        for (index, (tid, registers, frames)) in captured.iter_mut().enumerate() {
-                            let now = Instant::now();
-                            let share =
-                                deadline.saturating_duration_since(now) / (count - index) as u32;
-                            if share.is_zero() {
-                                incomplete.push(json!({"tid":tid,"stage":"frames","error":"snapshot deadline reached"}));
-                                continue;
-                            }
-                            let frame_deadline = now + share;
-                            match live.unwind_frames(
-                                registers.stack,
-                                limit,
-                                frame_deadline,
-                                &mut images,
-                            ) {
-                                Ok(rows) => {
-                                    *frames = rows;
-                                    if Instant::now() >= frame_deadline {
-                                        incomplete.push(json!({"tid":tid,"stage":"frames","error":"snapshot unwind budget exhausted"}));
-                                    }
-                                }
-                                Err(err) => incomplete.push(
-                                    json!({"tid":tid,"stage":"frames","error":err.to_string()}),
-                                ),
-                            }
-                        }
-                        variable_images = Some(images);
-                    }
-                    Err(err) => incomplete.push(json!({"stage":"frames","error":err.to_string()})),
-                }
-            }
+            let timestamp = procfs::epoch_ms();
             let mut threads = Vec::with_capacity(captured.len());
-            for (tid, registers, frames) in captured {
-                let mut rows = Vec::with_capacity(frames.len());
-                let mut skipped = false;
-                for (mut row, stack) in frames {
-                    if Instant::now() < deadline {
-                        crate::snapshot_timing::measure("variables", || {
-                            if let Some(images) = variable_images.as_mut() {
-                                live.add_frame_values(&mut row, stack, images, deadline);
-                            }
-                        });
-                    } else {
-                        skipped = true;
+            let mappings = if raw_id.is_some() {
+                const MAX_STACK_PER_THREAD: usize = 64 * 1024;
+                const MAX_STACK_TOTAL: usize = 8 * 1024 * 1024;
+                let budget = (MAX_STACK_TOTAL / captured.len().max(1)).min(MAX_STACK_PER_THREAD);
+                let mut saved = Vec::with_capacity(captured.len());
+                let _phase = crate::snapshot_timing::phase("raw_stack");
+                for (tid, registers, _) in captured {
+                    let stack =
+                        CapturedThread::capture(live.pid, registers.stack, budget, deadline);
+                    if stack.stack.is_empty() {
+                        incomplete.push(json!({"tid":tid,"stage":"stack","error":"stack bytes unavailable at capture"}));
                     }
-                    rows.push(row);
+                    threads.push(
+                        json!({"tid":tid,"registers":regs::api_general(registers.general)?,
+                        "frames":stack.raw_frames(limit),"locals":[]}),
+                    );
+                    saved.push(stack);
                 }
-                if skipped {
-                    incomplete.push(
+                captured_raw = Some(saved);
+                None
+            } else {
+                let mappings = match crate::snapshot_timing::measure("mappings", || live.mappings())
+                {
+                    Ok(mappings) => mappings,
+                    Err(err) => {
+                        incomplete.push(json!({"stage":"mappings","error":err.to_string()}));
+                        json!([])
+                    }
+                };
+                let mut variable_images = None;
+                if !captured.is_empty() {
+                    match crate::snapshot_timing::measure("mappings", || live.frame_images()) {
+                        Ok(mut images) => {
+                            images.reuse_variable_context = stop.is_ok() && tid.is_none();
+                            let count = captured.len();
+                            for (index, (tid, registers, frames)) in captured.iter_mut().enumerate()
+                            {
+                                let now = Instant::now();
+                                let share = deadline.saturating_duration_since(now)
+                                    / (count - index) as u32;
+                                if share.is_zero() {
+                                    incomplete.push(json!({"tid":tid,"stage":"frames","error":"snapshot deadline reached"}));
+                                    continue;
+                                }
+                                let frame_deadline = now + share;
+                                match live.unwind_frames(
+                                    &live.trace,
+                                    registers.stack,
+                                    limit,
+                                    frame_deadline,
+                                    &mut images,
+                                ) {
+                                    Ok((rows, _)) => {
+                                        *frames = rows;
+                                        if Instant::now() >= frame_deadline {
+                                            incomplete.push(json!({"tid":tid,"stage":"frames","error":"snapshot unwind budget exhausted"}));
+                                        }
+                                    }
+                                    Err(err) => incomplete.push(
+                                        json!({"tid":tid,"stage":"frames","error":err.to_string()}),
+                                    ),
+                                }
+                            }
+                            variable_images = Some(images);
+                        }
+                        Err(err) => {
+                            incomplete.push(json!({"stage":"frames","error":err.to_string()}))
+                        }
+                    }
+                }
+                for (tid, registers, frames) in captured {
+                    let mut rows = Vec::with_capacity(frames.len());
+                    let mut skipped = false;
+                    for (mut row, stack) in frames {
+                        if Instant::now() < deadline {
+                            crate::snapshot_timing::measure("variables", || {
+                                if let Some(images) = variable_images.as_mut() {
+                                    live.add_frame_values(&mut row, stack, images, deadline);
+                                }
+                            });
+                        } else {
+                            skipped = true;
+                        }
+                        rows.push(row);
+                    }
+                    if skipped {
+                        incomplete.push(
                         json!({"tid":tid,"stage":"variables","error":"snapshot deadline reached"}),
                     );
+                    }
+                    let locals = rows.first().map(flatten_frame_values).unwrap_or_default();
+                    threads.push(json!({"tid":tid,"registers":regs::api_general(registers.general)?,"frames":rows,"locals":locals}));
                 }
-                let locals = rows.first().map(flatten_frame_values).unwrap_or_default();
-                threads.push(json!({"tid":tid,"registers":regs::api_general(registers.general)?,"frames":rows,"locals":locals}));
-            }
-            let mut snapshot = json!({"timestamp":procfs::epoch_ms(),"threads":threads, "mappings":mappings, "threadCount":threads_requested.len(),
+                Some(mappings)
+            };
+            let mut snapshot = json!({"timestamp":timestamp,"threads":threads,"threadCount":threads_requested.len(),
                 "consistency":if stop.is_err() { "partial" } else if tid.is_some() { "thread" } else { "all-stopped" }});
+            if let Some(mappings) = mappings {
+                snapshot["mappings"] = mappings;
+            }
+            if let Some(id) = raw_id {
+                snapshot["snapshotId"] = json!(id);
+                snapshot["symbolStatus"] = json!("deferred");
+            }
             if thread_limit.is_some() {
                 snapshot["frameLimit"] = json!(limit);
             }
@@ -844,7 +1021,110 @@ impl Live {
             }
             detail
         });
-        result.and_then(|snapshot| cleanup.map(|()| snapshot))
+        let snapshot = result.and_then(|snapshot| cleanup.map(|()| snapshot))?;
+        if let (Some(id), Some(threads)) = (raw_id, captured_raw) {
+            self.raw_snapshot = Some(RawSnapshot {
+                id: id.to_owned(),
+                report: snapshot.clone(),
+                threads,
+                limit,
+            });
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) fn resolve_snapshot(&self, id: &str) -> Result<Value> {
+        let raw = self
+            .raw_snapshot
+            .as_ref()
+            .filter(|capture| capture.id == id)
+            .ok_or_else(|| error("snapshot ID is unavailable or superseded"))?;
+        let mut result = raw.report.clone();
+        result["symbolStatus"] = json!("resolved");
+        result["symbolsTimestamp"] = json!(procfs::epoch_ms());
+        let mut issues = result
+            .get_mut("incomplete")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        // Losing the process or its images does not invalidate the original bytes.
+        let images = self.verify().and_then(|_| {
+            result["mappings"] = self.mappings()?;
+            self.frame_images()
+        });
+        match images {
+            Err(e) => issues.push(json!({"stage":"mappings","error":e.to_string()})),
+            Ok(mut images) => {
+                let deadline = Instant::now() + Duration::from_millis(1800);
+                let count = raw.threads.len();
+                for (index, thread) in raw.threads.iter().enumerate() {
+                    let row = &mut result["threads"][index];
+                    let now = Instant::now();
+                    let share = deadline.saturating_duration_since(now) / (count - index) as u32;
+                    if share.is_zero() {
+                        issues.push(json!({"tid":row["tid"],"stage":"frames","error":"resolution deadline reached"}));
+                        continue;
+                    }
+                    let until = now + share;
+                    let (resolved, issue) = match self.unwind_frames(
+                        thread,
+                        thread.regs,
+                        raw.limit,
+                        until,
+                        &mut images,
+                    ) {
+                        Ok(result) => result,
+                        Err(e) => {
+                            issues.push(
+                                json!({"tid":row["tid"],"stage":"frames","error":e.to_string()}),
+                            );
+                            continue;
+                        }
+                    };
+                    if let Some(reason) = issue {
+                        issues.push(json!({"tid":row["tid"],"stage":"frames","error":reason}));
+                    }
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                    let mut frames = Vec::with_capacity(resolved.len());
+                    for (mut frame, context) in resolved {
+                        if Instant::now() < until
+                            && let (Some(module), Some(link), Some(cfa)) =
+                                (context.module, context.link, context.cfa)
+                            && let Ok(pc) = context.registers.get(regs::PC)
+                            && let Some(bias) = pc.checked_sub(link)
+                            && let Ok(Value::Object(fields)) = self.unwound_frame_values(
+                                thread,
+                                context.registers,
+                                &mut images,
+                                module,
+                                link,
+                                bias,
+                                cfa,
+                                until,
+                            )
+                        {
+                            for (key, value) in fields {
+                                if !value.is_null() {
+                                    frame[key] = value;
+                                }
+                            }
+                        }
+                        frames.push(frame);
+                    }
+                    if frames.iter().any(|frame| frame["symbol"].is_null()) {
+                        issues.push(json!({"tid":row["tid"],"stage":"symbols","error":"some captured frames could not be named"}));
+                    }
+                    row["locals"] = json!(flatten_frame_values(&frames[0]));
+                    row["frames"] = Value::Array(frames);
+                }
+            }
+        }
+        if !issues.is_empty() {
+            result["incomplete"] = Value::Array(issues);
+        }
+        Ok(result)
     }
 
     fn process_context(&self) -> Value {
@@ -998,7 +1278,8 @@ impl Live {
         let regs = regs::read(tid)?.stack;
         let mut images = self.frame_images()?;
         Ok(self
-            .unwind_frames(regs, limit, deadline, &mut images)?
+            .unwind_frames(&self.trace, regs, limit, deadline, &mut images)?
+            .0
             .into_iter()
             .map(|(mut row, registers)| {
                 self.add_frame_values(&mut row, registers, &mut images, deadline);
@@ -1009,15 +1290,16 @@ impl Live {
 
     fn unwind_frames(
         &self,
+        memory: &dyn crate::unwind::UnwindMemory,
         regs: regs::Registers,
         limit: usize,
         deadline: Instant,
         loaded: &mut FrameImages,
-    ) -> Result<Vec<(Value, VariableFrame)>> {
+    ) -> Result<(Vec<(Value, VariableFrame)>, Option<String>)> {
         let mut frame_registers = Vec::new();
         let unwind = crate::snapshot_timing::phase("unwind");
         let mut stack = loaded.images.walk_registers(
-            &self.trace,
+            memory,
             regs,
             &loaded.modules,
             &self.root,
@@ -1026,6 +1308,8 @@ impl Live {
             |_, registers| frame_registers.push(registers),
         );
         drop(unwind);
+        let issue =
+            (!stack.complete && stack.frames.len() < limit).then(|| stack.stop_reason.clone());
         stack.frames.truncate(limit);
         loaded.images.symbolize_until(
             &mut stack,
@@ -1034,7 +1318,7 @@ impl Live {
             &loaded.modules,
             loaded.executable.as_ref(),
         );
-        stack
+        let rows = stack
             .frames
             .into_iter()
             .zip(frame_registers)
@@ -1077,9 +1361,22 @@ impl Live {
                     source,
                     inline_frames,
                 );
-                Ok((serde_json::to_value(row)?, variable_frame))
+                let mut row = serde_json::to_value(row)?;
+                if let Some(id) = variable_frame.module
+                    && let Some(module) =
+                        loaded
+                            .images
+                            .frame_module(id, &loaded.modules[id], lookup_address)
+                {
+                    if row["symbolMatch"].is_object() {
+                        row["symbolMatch"]["module"] = json!({"path":module["path"]});
+                    }
+                    row["module"] = module;
+                }
+                Ok((row, variable_frame))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((rows, issue))
     }
 
     fn add_frame_values(
@@ -1097,7 +1394,16 @@ impl Live {
             && let Ok(pc) = frame.registers.get(regs::PC)
             && let Some(bias) = pc.checked_sub(link)
         {
-            self.unwound_frame_values(frame.registers, images, module, link, bias, cfa, deadline)
+            self.unwound_frame_values(
+                &self.trace,
+                frame.registers,
+                images,
+                module,
+                link,
+                bias,
+                cfa,
+                deadline,
+            )
         } else {
             crate::snapshot_timing::count("variable_context_fallback");
             self.frame_values(frame.registers, deadline)
@@ -1113,6 +1419,7 @@ impl Live {
 
     fn unwound_frame_values(
         &self,
+        memory: &dyn crate::unwind::UnwindMemory,
         registers: regs::Registers,
         images: &mut FrameImages,
         module: usize,
@@ -1146,7 +1453,7 @@ impl Live {
         };
         crate::snapshot_timing::count("variable_context_reused");
         drop(context);
-        image.frame_values(&self.trace, &frame, 64, deadline)
+        image.frame_values(memory, &frame, 64, deadline)
     }
 
     fn frame_values(&self, registers: regs::Registers, deadline: Instant) -> Result<Value> {
@@ -1618,6 +1925,7 @@ impl Live {
             self.branch_record.clear();
             self.linked.clear();
             self.dwarf.clear();
+            self.raw_snapshot = None;
             self.scratch = None;
             self.paused
                 .retain(|tid| self.trace.threads.contains_key(tid));
@@ -2183,43 +2491,111 @@ impl Target {
         stop_timeout_ms: u32,
         limit: usize,
         thread_limit: Option<usize>,
+        sync_symbols: bool,
     ) -> Result<Value> {
         if stop_timeout_ms > 1000 || !(1..=64).contains(&limit) {
             return Err(error(
                 "snapshot requires a stop budget of 0..=1000 ms and a frame limit of 1..=64",
             ));
         }
-        match self {
-            Self::Live(live) => live.snapshot(tid, context, stop_timeout_ms, limit, thread_limit),
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
+        if !sync_symbols && let Self::Live(live) = self {
+            return live.snapshot_raw(&id, tid, context, stop_timeout_ms, limit, thread_limit);
+        }
+        let mut snapshot = match self {
+            Self::Live(live) => {
+                live.snapshot(tid, context, stop_timeout_ms, limit, thread_limit)?
+            }
             Self::Core(core) => {
-                let tids: Vec<_> = match tid {
-                    Some(tid) => vec![tid],
-                    None => serde_json::from_value::<Vec<ThreadId>>(core.threads())?
-                        .into_iter()
-                        .map(|row| row.tid)
-                        .collect(),
-                };
-                let mut threads = Vec::new();
-                let thread_count = tids.len();
-                for tid in tids.into_iter().take(thread_limit.unwrap_or(usize::MAX)) {
-                    let frames = core.session_frames(tid, limit)?;
-                    let locals = flatten_frame_values(&frames[0]);
-                    threads.push(json!({"tid":tid,"registers":core.session_registers(tid,false)?,"frames":frames,"locals":locals}));
+                let snapshot = Self::core_snapshot(core, tid, limit, thread_limit, sync_symbols)?;
+                if !sync_symbols {
+                    core.last_snapshot = Some(core::SnapshotSelection {
+                        id: id.clone(),
+                        timestamp: snapshot["timestamp"].clone(),
+                        tid,
+                        frame_limit: limit,
+                        thread_limit,
+                    });
                 }
-                let mut snapshot = json!({"timestamp":procfs::epoch_ms(), "threads":threads,
-                    "mappings":core.session_mappings(), "threadCount":thread_count,
-                    "consistency":if tid.is_some() { "thread" } else { "all-stopped" }});
-                if thread_limit.is_some() {
-                    snapshot["frameLimit"] = json!(limit);
-                }
-                if let Some(limit) = thread_limit
-                    && thread_count > limit
-                {
-                    snapshot["threadsOmitted"] = json!(thread_count - limit);
-                }
+                snapshot
+            }
+        };
+        snapshot["snapshotId"] = json!(id);
+        snapshot["symbolStatus"] = json!(if sync_symbols {
+            "synchronized"
+        } else {
+            "deferred"
+        });
+        Ok(snapshot)
+    }
+
+    pub fn snapshot_symbols(&self, id: &str) -> Result<Value> {
+        match self {
+            Self::Live(live) => live.resolve_snapshot(id),
+            Self::Core(core) => {
+                let capture = core
+                    .last_snapshot
+                    .as_ref()
+                    .filter(|capture| capture.id == id)
+                    .ok_or_else(|| error("snapshot ID expired or unknown"))?;
+                let mut snapshot = Self::core_snapshot(
+                    core,
+                    capture.tid,
+                    capture.frame_limit,
+                    capture.thread_limit,
+                    true,
+                )?;
+                snapshot["snapshotId"] = json!(id);
+                snapshot["timestamp"] = capture.timestamp.clone();
+                snapshot["symbolStatus"] = json!("resolved");
                 Ok(snapshot)
             }
         }
+    }
+
+    fn core_snapshot(
+        core: &Core,
+        tid: Option<i32>,
+        limit: usize,
+        thread_limit: Option<usize>,
+        symbols: bool,
+    ) -> Result<Value> {
+        let tids: Vec<_> = match tid {
+            Some(tid) => vec![tid],
+            None => serde_json::from_value::<Vec<ThreadId>>(core.threads())?
+                .into_iter()
+                .map(|row| row.tid)
+                .collect(),
+        };
+        let mut threads = Vec::new();
+        let thread_count = tids.len();
+        for tid in tids.into_iter().take(thread_limit.unwrap_or(usize::MAX)) {
+            let frames = if symbols {
+                core.session_frames(tid, limit)?
+            } else {
+                core.raw_snapshot_frames(tid, limit)?
+            };
+            let locals = if symbols {
+                flatten_frame_values(&frames[0])
+            } else {
+                Vec::new()
+            };
+            threads.push(json!({"tid":tid,"registers":core.session_registers(tid,false)?,"frames":frames,"locals":locals}));
+        }
+        let mut snapshot = json!({"timestamp":procfs::epoch_ms(), "threads":threads,
+                    "mappings":if symbols {core.session_mappings()} else {json!([])}, "threadCount":thread_count,
+                    "consistency":if tid.is_some() { "thread" } else { "all-stopped" }});
+        if thread_limit.is_some() {
+            snapshot["frameLimit"] = json!(limit);
+        }
+        if let Some(limit) = thread_limit
+            && thread_count > limit
+        {
+            snapshot["threadsOmitted"] = json!(thread_count - limit);
+        }
+        Ok(snapshot)
     }
 
     pub fn read(&self, address: u64, length: usize) -> Result<Vec<u8>> {
@@ -2276,7 +2652,7 @@ impl Target {
             })?,
         };
         let mut rows:Vec<_> = report["matches"].as_array().into_iter().flatten().map(|item| json!({
-            "name":item["name"],"demangledName":item["demangled_name"],
+            "name":item["name"],"demangledName":item["demangled_name"], "kind":item["kind"],
             "address":item["runtime_address"],"size":item["size"],"module":item["module"]["path"]
         })).collect();
         if let Self::Live(live) = self {
@@ -2461,14 +2837,135 @@ impl Target {
                     }))
                 }
             },
+            "storageLocation" => {
+                let at = parse_address(&args["address"])?;
+                Ok(json!(match self {
+                    Self::Live(live) => {
+                        live.verify()?;
+                        symbols::resolve(live.pid, at, &[])?.storage_location()
+                    }
+                    Self::Core(core) => core.storage_location(at)?,
+                }))
+            }
+            "resolveStorage" => {
+                let id = args["buildId"]
+                    .as_str()
+                    .filter(|id| id.len() <= 128 && symbols::may_be_build_id(id))
+                    .ok_or_else(|| error("expected ELF build ID"))?;
+                let name = args
+                    .get("symbol")
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| error("expected symbol name"))
+                    })
+                    .transpose()?;
+                let offset = parse_address(&args["offset"])?;
+                let instance = args.get("instance").map(parse_address).transpose()?;
+                let address = match self {
+                    Self::Live(live) => {
+                        live.verify()?;
+                        let (base, offset) = if let Some(name) = name {
+                            let (base, offset) = symbols::symbol_module_offset(
+                                live.pid, id, name, instance, offset,
+                            )?;
+                            (Some(base), offset)
+                        } else {
+                            (instance, offset)
+                        };
+                        symbols::resolve_module_offset(&live.root, id, offset, false, base)?
+                    }
+                    Self::Core(core) => core.resolve_storage(id, name, offset, instance)?,
+                };
+                // Module paths and build IDs share the underlying symbol filter. Verify the build explicitly.
+                let verified = match self {
+                    Self::Live(live) => {
+                        symbols::resolve(live.pid, address, &[])?.storage_location()
+                    }
+                    Self::Core(core) => core.storage_location(address)?,
+                };
+                if !verified
+                    .as_ref()
+                    .and_then(|v| v["buildId"].as_str())
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(id))
+                {
+                    return Err(error(
+                        "storage rule build ID mismatch; verify or migrate the rule",
+                    ));
+                }
+                Ok(json!(hex(address)))
+            }
+            "resourcePressure" => {
+                let live = self.live()?;
+                live.verify()?;
+                Ok(super::resources::pressure(&live.root, tid()?))
+            }
+            "rttiTypeName" => {
+                let name = args["encoded"].as_str().unwrap_or_default();
+                if name.is_empty()
+                    || name.len() > 1024
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+                {
+                    return Ok(Value::Null);
+                }
+                let decoded = crate::cpp_names::names(&format!("_ZTI{name}")).demangled_name;
+                Ok(json!(
+                    decoded
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("typeinfo for "))
+                ))
+            }
+            "resourceIpc" | "resourceLocks" => {
+                let live = self.live()?;
+                live.verify()?;
+                if op == "resourceIpc" {
+                    Ok(super::resources::ipc(&live.root))
+                } else {
+                    Ok(super::resources::locks(
+                        &live.root,
+                        u32::try_from(number(&args, "fd")?)?,
+                    ))
+                }
+            }
+            "resourceContext" => {
+                let live = self.live()?;
+                live.verify()?;
+                Ok(super::resources::context(&live.root))
+            }
+            "resourceThread" | "resourceMapping" => {
+                let live = self.live()?;
+                live.verify()?;
+                if op == "resourceThread" {
+                    super::resources::thread(&live.root, tid()?)
+                } else {
+                    super::resources::mapping(
+                        &live.root,
+                        parse_address(&args["address"])?,
+                        args["pages"] == true,
+                    )
+                }
+            }
+            "resourceFds" => {
+                let live = self.live()?;
+                live.verify()?;
+                let fd = args
+                    .get("fd")
+                    .map(|_| number(&args, "fd").and_then(|n| Ok(u32::try_from(n)?)))
+                    .transpose()?;
+                super::resources::descriptors(&live.root, fd)
+            }
             "mappings" => match self {
                 Self::Live(live) => live.mappings(),
                 Self::Core(core) => Ok(core.session_mappings()),
             },
             "dataAt" => {
                 let address = parse_address(&args["address"])?;
-                let Self::Live(live) = self else {
-                    return Ok(Value::Null);
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let live = match self {
+                    Self::Core(core) => return Ok(json!(core.data_at(address, deadline))),
+                    Self::Live(live) => live,
                 };
                 live.verify()?;
                 let Some(hit) = symbols::symbol_at(live.pid, address)? else {
@@ -2479,7 +2976,7 @@ impl Target {
                     &live.trace,
                     address,
                     &hit,
-                    Instant::now() + Duration::from_millis(200),
+                    deadline,
                 )))
             }
             "symbolAt" => {
@@ -2498,6 +2995,12 @@ impl Target {
                 u32::try_from(args["stopTimeoutMs"].as_u64().unwrap_or(1000))?,
                 usize::try_from(args["frameLimit"].as_u64().unwrap_or(64))?,
                 (args["presentation"] == true).then_some(32),
+                args["syncSymbols"] == true,
+            ),
+            "snapshotSymbols" => self.snapshot_symbols(
+                args["snapshotId"]
+                    .as_str()
+                    .ok_or_else(|| error("snapshotId must be a string"))?,
             ),
             "read" | "readPrefix" => {
                 let length = usize::try_from(number(&args, "length")?)?;
@@ -2837,6 +3340,12 @@ impl Target {
                 }
                 Self::Core(_) => json!([]),
             }),
+            "exactSymbols" => {
+                let name = args["name"]
+                    .as_str()
+                    .ok_or_else(|| error("expected symbol name"))?;
+                self.symbols(name, SymbolMatch::Exact, 2)
+            }
             "symbols" => {
                 let pattern = args["pattern"]
                     .as_str()

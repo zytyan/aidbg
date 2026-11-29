@@ -17,11 +17,21 @@ thread_local! {
     static CURRENT: RefCell<Option<Timing>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct Report;
+pub(crate) struct Report {
+    request: Option<(&'static str, u64, Option<u64>)>,
+}
 
-pub(crate) fn begin() -> Option<Report> {
-    let mode = std::env::var("AIDBG_SNAPSHOT_TIMING").ok()?;
-    let baseline = match mode.as_str() {
+pub(crate) fn begin(operation: &'static str, script_id: Option<u64>) -> Option<Report> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let request = std::env::var("AIDBG_REQUEST_TIMING").as_deref() == Ok("1");
+    let mode = if matches!(operation, "snapshot" | "snapshot_symbols") {
+        std::env::var("AIDBG_SNAPSHOT_TIMING").ok()
+    } else {
+        None
+    };
+    let mode = mode.as_deref().unwrap_or(if request { "1" } else { "" });
+    let baseline = match mode {
         "1" | "scope-baseline" => false,
         "baseline" => true,
         _ => return None,
@@ -39,7 +49,50 @@ pub(crate) fn begin() -> Option<Report> {
             details: Value::Null,
         });
     });
-    Some(Report)
+    Some(Report {
+        request: request.then(|| (operation, NEXT.fetch_add(1, Ordering::Relaxed), script_id)),
+    })
+}
+
+impl Report {
+    pub(crate) fn request_id(&self) -> Option<u64> {
+        self.request.map(|(_, id, _)| id)
+    }
+}
+
+// A pending JS promise can outlive the worker request which registered it.
+// Keep this wall-clock interval separate from exclusive worker CPU phases.
+pub(crate) struct AsyncWait {
+    request: u64,
+    script: u64,
+    phase: &'static str,
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl AsyncWait {
+    pub(crate) fn new(request: u64, script: u64, phase: &'static str) -> Self {
+        Self {
+            request,
+            script,
+            phase,
+            started: Instant::now(),
+            outcome: "cancelled",
+        }
+    }
+
+    pub(crate) fn finish(&mut self, outcome: &'static str) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for AsyncWait {
+    fn drop(&mut self) {
+        let record = json!({"operation":"script_async_wait", "request_id":self.request,
+            "script_id":self.script, "phase":self.phase, "outcome":self.outcome,
+            "elapsed_ns":self.started.elapsed().as_nanos() as u64});
+        eprintln!("aidbg request timing {record}");
+    }
 }
 
 fn switch(timing: &mut Timing, next: &'static str, now: Instant) -> &'static str {
@@ -54,13 +107,18 @@ impl Drop for Report {
         if let Some(mut timing) = CURRENT.with_borrow_mut(Option::take) {
             let now = Instant::now();
             switch(&mut timing, "other", now);
-            eprintln!(
-                "aidbg snapshot timing {}",
-                json!({
-                    "baseline": timing.baseline, "scope_baseline": timing.scope_baseline, "worker_ns": now.duration_since(timing.started).as_nanos() as u64,
-                    "phases_ns": timing.phases, "counts": timing.counts, "details": timing.details,
-                })
-            );
+            let mut record = json!({
+                "baseline": timing.baseline, "scope_baseline": timing.scope_baseline, "worker_ns": now.duration_since(timing.started).as_nanos() as u64,
+                "phases_ns": timing.phases, "counts": timing.counts, "details": timing.details,
+            });
+            if let Some((operation, request, script)) = self.request {
+                record["operation"] = json!(operation);
+                record["request_id"] = json!(request);
+                record["script_id"] = json!(script);
+                eprintln!("aidbg request timing {record}");
+            } else {
+                eprintln!("aidbg snapshot timing {record}");
+            }
         }
     }
 }

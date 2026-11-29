@@ -28,7 +28,7 @@ tonic-prost = "0.14"
 [target.'cfg(target_os = "linux")'.dependencies]
 object = { version = "=0.41.0", default-features = false, features = ["elf", "read_core", "std", "compression"] }
 gimli = { version = "=0.34.0", default-features = false, features = ["read-all"] }
-nix = { version = "=0.31.2", features = ["event", "fs", "ptrace", "signal", "uio"] }
+nix = { version = "=0.31.2", features = ["event", "fs", "ptrace", "sched", "signal", "uio"] }
 signal-hook-registry = "1.4"
 num-bigint = "=0.5.1"
 cpp_demangle = "=0.6.0"
@@ -46,6 +46,7 @@ tsrs_vfs = "=7.1.0-beta.tsrs4"
 zstd = { version = "=0.13.3", default-features = false }
 
 [build-dependencies]
+cc = "1"
 prost-build = "0.14"
 protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
