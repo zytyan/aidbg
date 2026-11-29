@@ -255,8 +255,15 @@ fn private_dir(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    aidbg::script::session::start_server_notifications()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> Result<()> {
     let args = Args::parse();
     private_dir(&args.state_dir)?;
     let tcp = match args.listen {

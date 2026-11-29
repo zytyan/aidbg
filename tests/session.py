@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the public MCP entry point using only locally launched fixtures."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -1021,24 +1023,33 @@ def validate_event_queue(client, fixture, owned):
 
 
 def validate_next_call(client, fixture, owned):
-    launched = client.tool("run", pause=True, path=fixture, arg=["child"])
-    pid = launched["result"]["pid"]
-    owned.add(pid)
-    result = client.tool("script_run", wait_ms=5000, src="""
-        dbg.softwareBreakpoint("child_fixture", null);
-        const stop = await dbg.continueForStop("all");
-        if (stop.kind !== "breakpoint") throw new Error(stop.kind);
-        const thread = await dbg.pauseThread(dbg.pid);
-        await thread.nextCall();
-        const pc = thread.backtrace(1)[0].pc;
-        const [call] = dbg.disassemble(pc, 1);
-        if (!["bl", "call"].includes(call.mnemonic)) throw new Error(call.mnemonic);
-        await thread.next();
-        console.log(thread.backtrace(1)[0].pc === pc + BigInt(call.bytes.length));
-    """)
-    assert logs(result) == [[True]], result
-    client.script("await dbg.kill();")
-    owned.remove(pid)
+    checks = {
+        "await thread.next();": "pc + BigInt(call.bytes.length)",
+        "await thread.step();": "callee.address",
+        "await thread.nextCall(1, true);": "callee.address",
+    }
+    for action, expected in checks.items():
+        launched = client.tool("run", pause=True, path=fixture, arg=["child"])
+        pid = launched["result"]["pid"]
+        owned.add(pid)
+        result = client.tool("script_run", wait_ms=5000, src=f"""
+            dbg.softwareBreakpoint("child_fixture", null);
+            const stop = await dbg.continueForStop("all");
+            if (stop.kind !== "breakpoint") throw new Error(stop.kind);
+            const thread = await dbg.pauseThread(dbg.pid);
+            await thread.nextBranch();
+            const pc = thread.backtrace(1)[0].pc;
+            await thread.nextCall();
+            if (thread.backtrace(1)[0].pc !== pc) throw new Error("passed the call");
+            const [call] = dbg.disassemble(pc, 1);
+            const callee = (await dbg.getSymbol("fixture_stop"))!;
+            if (!["bl", "call"].includes(call.mnemonic)) throw new Error(call.mnemonic);
+            {action}
+            console.log(thread.backtrace(1)[0].pc === {expected});
+        """)
+        assert logs(result) == [[True]], (action, result)
+        client.script("await dbg.kill();")
+        owned.remove(pid)
 
 
 def validate_next_hit(client, fixture, owned):
@@ -1128,6 +1139,79 @@ def validate_fault_and_kill(client, fixture, owned):
         finally:
             if target.poll() is None:
                 target.kill()
+
+
+def validate_simultaneous_stops(client_exe, socket, fixture, server_pid, directory, owned):
+    def wait_state(pid, expected):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            line = next(line for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                        if line.startswith("State:"))
+            if line.split()[1] == expected:
+                return
+            time.sleep(.002)
+        raise AssertionError((pid, expected, line))
+
+    with ExitStack() as resources, ThreadPoolExecutor(max_workers=2) as pool:
+        sessions = []
+        for index in range(2):
+            client = Client(client_exe, socket, "concurrent-session-" + os.urandom(16).hex())
+            resources.callback(client.close)
+            paths = [directory / f"{name}-{index}" for name in ("gate", "ready")]
+            pipes = []
+            for path in paths:
+                os.mkfifo(path)
+                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+                resources.callback(os.close, fd)
+                pipes.append(fd)
+            launched = client.tool("run", pause=True, path=fixture, arg=["simultaneous", *map(str, paths)])
+            pid = launched["result"]["pid"]
+            owned.add(pid)
+            client.script('dbg.softwareBreakpoint("fixture_stop", null);')
+            sessions.append((client, pid, *pipes))
+
+        for count in range(1, 9):
+            waits = [pool.submit(client.tool, "script_run", wait_ms=12000, src="""
+                dbg.resumeAll();
+                const stop = await dbg.waitStops(8, 10000);
+                if (stop.kind !== "stops") throw new Error(stop.kind);
+                console.log(stop.events.map(e => [e.kind, e.tid, e.kind === "breakpoint" ? e.hitCount : 0]));
+            """) for client, _, _, _ in sessions]
+            for _, _, _, ready in sessions:
+                assert select.select([ready], [], [], 6)[0] and os.read(ready, 1) == b"R"
+            # Hold every server thread while both targets enter a real ptrace-stop.
+            # SIGCHLD can now coalesce. The pending RPCs must finish without a status poll.
+            os.kill(server_pid, signal.SIGSTOP)
+            try:
+                wait_state(server_pid, "T")
+                for _, _, gate, _ in sessions:
+                    os.write(gate, b"G")
+                for _, pid, _, _ in sessions:
+                    wait_state(pid, "t")
+            finally:
+                os.kill(server_pid, signal.SIGCONT)
+            for (_, pid, _, _), future in zip(sessions, waits):
+                reply = future.result(timeout=4)
+                assert reply["result"]["status"] == "completed" and reply["paused_threads"] == [pid], reply
+                assert logs(reply) == [[[["breakpoint", pid, count]]]], reply
+        # No target stop or subsequent command will wake these scripts. Only
+        # the target's stdout pipe becomes readable, well before its deadline.
+        outputs = [pool.submit(client.tool, "script_run", wait_ms=12000, src="""
+            dbg.resumeAll();
+            const output = await dbg.waitOutput(dbg.pid, 10000);
+            console.log(output.stdout, output.timedOut);
+        """) for client, _, _, _ in sessions]
+        for _, _, _, ready in sessions:
+            assert select.select([ready], [], [], 6)[0] and os.read(ready, 1) == b"R"
+        for _, _, gate, _ in sessions:
+            os.write(gate, b"O")
+        for (_, pid, _, _), future in zip(sessions, outputs):
+            reply = future.result(timeout=4)
+            assert logs(reply) == [[f"output {pid}\n", False]], reply
+        for client, pid, _, _ in sessions:
+            client.script("await dbg.kill();")
+            owned.remove(pid)
+    print("validated simultaneous stops in two sessions (8 rounds)", flush=True)
 
 
 def validate_attach(client, fixture, client_exe, socket, token, lease):
@@ -1449,6 +1533,7 @@ def main():
                 assert Path(socket).exists(), "debugger server did not start"
                 token = "integration-session-" + os.urandom(16).hex()
                 client = Client(client_exe, socket, token)
+                validate_simultaneous_stops(client_exe, socket, fixtures[0], server.pid, directory, owned)
                 validate_text_output(client, fixtures[0], owned)
                 validate_types_and_input(client)
                 validate_quick_start(client, fixtures[0], owned)

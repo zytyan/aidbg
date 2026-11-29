@@ -25,6 +25,8 @@ mod modules;
 #[cfg(target_os = "linux")]
 pub mod perf;
 #[cfg(target_os = "linux")]
+mod process_io;
+#[cfg(target_os = "linux")]
 mod procfs;
 #[cfg(target_os = "linux")]
 mod regs;
@@ -48,6 +50,8 @@ pub mod target_call;
 mod trace;
 #[cfg(target_os = "linux")]
 mod unwind;
+#[cfg(target_os = "linux")]
+mod wait;
 #[cfg(target_os = "linux")]
 pub mod watch_step;
 
@@ -247,7 +251,7 @@ impl Snapshot {
         // mode when registers are unavailable.
         self.read_identity(&root);
         let deadline = Instant::now() + Duration::from_millis(500);
-        let mut trace = trace::Trace::new(pid, &root, start);
+        let mut trace = trace::Trace::new(pid, &root, start)?;
         match trace.freeze(deadline) {
             Ok(()) => self.all_threads_stopped_during_capture = true,
             Err(e) => self.issue("attach", None, e),

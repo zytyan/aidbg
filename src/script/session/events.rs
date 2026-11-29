@@ -90,6 +90,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.waiters.values().map(|wait| wait.deadline).min()
+    }
+
     pub fn reset(&mut self) {
         self.events.clear();
         self.waiters.clear();

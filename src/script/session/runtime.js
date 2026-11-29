@@ -6,6 +6,7 @@
     let callbackTid;
     let callbackContext;
     const eventWaiters = new Map();
+    const outputWaiters = new Set();
     const inputs = new Map();
     const points = new Map();
     const signals = new Map();
@@ -1026,17 +1027,31 @@
             tid = integer(tid, "invalid thread ID");
             timeoutMs = integer(timeoutMs, "invalid output timeout");
             if (timeoutMs > 86400000) throw new RangeError("invalid output timeout");
-            const deadline = rpc("clock") + timeoutMs;
-            for (;;) {
-                const result = rpc("waitOutput", {tid});
-                if (result.stdout || result.stderr || result.truncated || result.released ||
-                    result.ended || result.exitCode !== undefined || result.exitSignal !== undefined) {
-                    return Object.freeze({...result, timedOut:false});
+            return new Promise((resolve, reject) => {
+                let timer;
+                const done = () => {
+                    outputWaiters.delete(check);
+                    if (timer !== undefined) clearTimeout(timer);
+                };
+                const check = (expired = false) => {
+                    if (!outputWaiters.has(check)) return;
+                    try {
+                        const result = rpc("waitOutput", {tid});
+                        const ready = result.stdout || result.stderr || result.truncated || result.released ||
+                            result.ended || result.exitCode !== undefined || result.exitSignal !== undefined;
+                        if (!ready && !expired) return;
+                        done();
+                        resolve(Object.freeze({...result, timedOut:!ready}));
+                    } catch (error) { done(); reject(error); }
+                };
+                outputWaiters.add(check);
+                check(timeoutMs === 0);
+                if (outputWaiters.has(check)) {
+                    try { timer = setTimeout(() => check(true), timeoutMs); }
+                    catch (error) { done(); reject(error); return; }
+                    timers.get(timer).cancel = () => { outputWaiters.delete(check); reject(new Error("target changed")); };
                 }
-                const remaining = deadline - rpc("clock");
-                if (remaining <= 0) return Object.freeze({...result, timedOut:true});
-                await sleep(Math.min(remaining, 20));
-            }
+            });
         },
         async pauseThread(tid) {
             if (scope(tid) === undefined) throw new TypeError("pauseThread requires a numeric thread ID");
@@ -2734,6 +2749,7 @@
                 Object.defineProperty(globalThis,name,{value});
             }
         },
+        pollOutput() { for (const check of outputWaiters) check(); },
         fireTimer(id) {
             const timer = timers.get(id);
             if (!timer) return;

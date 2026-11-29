@@ -147,6 +147,8 @@ impl Cleanup {
 }
 
 pub struct Trace {
+    pub(crate) stdio: Option<crate::process_io::ProcessIo>,
+    pub(crate) stops: crate::wait::Stops,
     pub threads: BTreeMap<i32, Thread>,
     pub observed: BTreeMap<i32, Option<Status>>,
     pub started: Option<Instant>,
@@ -226,8 +228,10 @@ struct Patch {
 }
 
 impl Trace {
-    pub fn new(pid: i32, root: &Path, start_ticks: u64) -> Self {
-        Self {
+    pub fn new(pid: i32, root: &Path, start_ticks: u64) -> Result<Self> {
+        Ok(Self {
+            stops: crate::wait::Stops::new()?,
+            stdio: None,
             threads: BTreeMap::new(),
             observed: BTreeMap::new(),
             started: None,
@@ -245,7 +249,35 @@ impl Trace {
             patches: BTreeMap::new(),
             foreign_software: false,
             _same_thread: PhantomData,
+        })
+    }
+
+    pub(crate) fn watch_output(&mut self, stdio: crate::process_io::ProcessIo) -> Result<()> {
+        for fd in stdio.output_fds() {
+            self.stops.poller.add(fd, 1)?;
         }
+        self.stdio = Some(stdio);
+        Ok(())
+    }
+
+    pub(crate) fn take_output(&mut self) -> Result<Option<crate::process_io::ProcessIo>> {
+        if let Some(io) = &self.stdio {
+            for fd in io.output_fds() {
+                self.stops.poller.remove(fd)?;
+            }
+        }
+        Ok(self.stdio.take())
+    }
+
+    pub(crate) fn wait_for_change(&mut self, deadline: Instant) -> Result<()> {
+        // A stopped instruction can be a write to a full target pipe. Drain
+        // it here too, while the owning worker is inside a synchronous step.
+        if self.stops.poller.wait(Some(deadline))? == Some(1)
+            && let Some(io) = &mut self.stdio
+        {
+            io.drain()?;
+        }
+        Ok(())
     }
 
     pub fn monitor(&mut self) {
@@ -399,7 +431,7 @@ impl Trace {
                 _ if Instant::now() >= deadline => {
                     return Err(error("timed out waiting for thread"));
                 }
-                _ => sleep(Duration::from_millis(1)),
+                _ => self.wait_for_change(deadline)?,
             }
         }
     }
@@ -440,11 +472,12 @@ impl Trace {
             if Instant::now() >= deadline {
                 return Err(error("timed out waiting for ptrace stop"));
             }
-            sleep(Duration::from_millis(1));
+            self.wait_for_change(deadline)?;
         }
     }
 
     pub fn poll(&mut self) -> Result<()> {
+        self.stops.wake.clear()?;
         let mut children = Vec::new();
         let mut exited = Vec::new();
         let mut failure = None;
@@ -452,12 +485,14 @@ impl Trace {
             if thread.stop.is_some() && self.retired.is_none() {
                 continue;
             }
-            let status = wait_for_task(tid, self.launched || self.retired.is_some());
+            let status = loop {
+                match wait_for_task(tid, self.launched || self.retired.is_some()) {
+                    Err(Errno::EINTR) => continue,
+                    status => break status,
+                }
+            };
             // SIGKILL can retire a task even while it is held in a ptrace stop.
-            if matches!(
-                status,
-                Ok(Wait::Named(WaitStatus::StillAlive)) | Err(Errno::EINTR)
-            ) {
+            if matches!(status, Ok(Wait::Named(WaitStatus::StillAlive))) {
                 continue;
             }
             thread.stop = match status {
@@ -574,7 +609,7 @@ impl Trace {
                     exited.push(tid);
                     None
                 }
-                Ok(_) | Err(Errno::EINTR) => None,
+                Ok(_) => None,
                 Err(e) => {
                     failure.get_or_insert_with(|| error(format!("waitpid {tid}: {e}")));
                     None
@@ -594,6 +629,9 @@ impl Trace {
             {
                 self.observed.insert(tid, t.before);
             }
+        }
+        if !children.is_empty() {
+            self.stops.wake.notify();
         }
         for (tid, private_fork) in children {
             self.threads.entry(tid).or_insert_with(|| Thread {
@@ -710,11 +748,11 @@ impl Trace {
                 | ptrace::Options::PTRACE_O_TRACEFORK
                 | ptrace::Options::PTRACE_O_TRACEVFORK,
         )?;
+        let mut child = Self::new(pid, &root, start)?;
         let mut thread = self.threads.remove(&pid).unwrap();
         thread.stop = Some(Stop::Interrupt);
         thread.newborn = false;
         self.follow_child = None;
-        let mut child = Self::new(pid, &root, start);
         child.monitor();
         child.follow_fork = self.follow_fork;
         child.threads.insert(pid, thread);
@@ -915,7 +953,7 @@ impl Trace {
             if Instant::now() >= deadline {
                 return Err(error("single-step deadline reached"));
             }
-            sleep(Duration::from_millis(1));
+            self.wait_for_change(deadline)?;
         }
         let stop = self.threads.get(&tid).and_then(|thread| thread.stop);
         // Some kernels first report the synthetic trap from completing exec.

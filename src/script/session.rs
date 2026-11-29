@@ -1,3 +1,4 @@
+pub use crate::wait::start_server_notifications;
 pub(super) mod dwarf;
 mod events;
 mod files;
@@ -5,7 +6,7 @@ mod inferior;
 mod instruction;
 mod link;
 mod native_value;
-mod process_io;
+use crate::process_io;
 mod source_map;
 mod syscalls;
 mod target;
@@ -39,7 +40,6 @@ const TEXT_OUTPUT_BATCH: usize = 16 * 1024;
 const MAX_GLOBALS: usize = 1024 * 1024;
 const MAX_PENDING: usize = 64;
 const SCRIPT_SLICE: Duration = Duration::from_secs(2);
-const TICK: Duration = Duration::from_millis(5);
 
 fn process_output_size(value: &Value) -> usize {
     value["chunks"]
@@ -73,9 +73,12 @@ pub enum Command {
     Result(Result<Value>),
 }
 
+use crate::wait::{Poller, Wake};
+
 type Message = (Command, oneshot::Sender<ToolReply>, bool);
 
 pub struct Worker {
+    wake: Arc<Wake>,
     queue: mpsc::SyncSender<Message>,
     cancelled: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -85,15 +88,18 @@ impl Worker {
     pub fn start(state_dir: PathBuf, session_id: String) -> Result<Self> {
         let (queue, commands) = mpsc::sync_channel(32);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let wake = Wake::new()?;
+        let worker_wake = wake.clone();
         let flag = cancelled.clone();
         let thread = thread::Builder::new()
             .name("aidbg-session".into())
             .spawn(move || {
-                if let Err(err) = run(state_dir, session_id, commands, flag) {
+                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake) {
                     eprintln!("aidbg session: {err}");
                 }
             })?;
         Ok(Self {
+            wake,
             queue,
             cancelled,
             thread: Some(thread),
@@ -108,11 +114,13 @@ impl Worker {
                 mpsc::TrySendError::Full(_) => error("debugger session queue is full"),
                 mpsc::TrySendError::Disconnected(_) => error("debugger session has ended"),
             })?;
+        self.wake.notify();
         Ok(receive)
     }
 
     pub fn shutdown(mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.wake.notify();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -122,6 +130,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.wake.notify();
     }
 }
 
@@ -133,6 +142,7 @@ struct Waiting {
 }
 
 struct State {
+    wake: Arc<Wake>,
     session_id: String,
     target: Option<Target>,
     released_output: VecDeque<(i32, process_io::ProcessIo, Option<crate::trace::LaunchExit>)>,
@@ -160,7 +170,54 @@ struct State {
     next_timer: u64,
 }
 
+// The inner epoll belongs to the trace (ptrace notifications and open output
+// pipes). The worker adds command/filesystem wakeups. Rebuild only when the
+// target changes, even if Linux reuses its fd number.
+#[derive(Default)]
+struct SessionPoll {
+    active: Option<(u64, Option<i32>, Poller)>,
+}
+
 impl State {
+    fn wait_for_activity(
+        &self,
+        poll: &mut SessionPoll,
+        script_waits: &BTreeMap<u64, ScriptWait>,
+    ) -> Result<()> {
+        let deadline = self
+            .timers
+            .values()
+            .copied()
+            .chain(self.waiting.values().map(|wait| wait.deadline))
+            .chain(self.events.next_deadline())
+            .chain(script_waits.values().map(|wait| wait.until))
+            .min();
+        let live = match &self.target {
+            Some(Target::Live(live)) => Some(live),
+            _ => None,
+        };
+        if self.events.len() < events::QUEUE_LIMIT && live.is_some_and(Live::software_step_ready) {
+            return Ok(());
+        }
+        let pid = live.map(|live| live.pid);
+        if poll
+            .active
+            .as_ref()
+            .is_none_or(|(generation, active_pid, _)| {
+                (*generation, *active_pid) != (self.generation, pid)
+            })
+        {
+            let poller = Poller::new()?;
+            poller.add(&*self.wake, 0)?;
+            if let Some(live) = live {
+                poller.add(&live.trace.stops.poller, 1)?;
+            }
+            poll.active = Some((self.generation, pid, poller));
+        }
+        poll.active.as_ref().unwrap().2.wait(deadline)?;
+        Ok(())
+    }
+
     fn status(&self) -> String {
         use std::fmt::Write;
         let mut text = format!("Session: {}\n", self.session_id);
@@ -230,7 +287,7 @@ impl State {
         let mut released = Vec::new();
         if let Some(Target::Live(mut previous)) = std::mem::replace(&mut self.target, target) {
             released.push(previous.pid);
-            if let Some(stdio) = &mut previous.stdio {
+            if let Some(stdio) = &mut previous.trace.stdio {
                 let _ = stdio.drain();
                 self.released_output
                     .retain(|(pid, _, _)| *pid != previous.pid);
@@ -462,7 +519,8 @@ impl State {
                         if live.pid == tid || live.trace.threads.contains_key(&tid) =>
                     {
                         (
-                            live.stdio
+                            live.trace
+                                .stdio
                                 .as_mut()
                                 .ok_or_else(|| error("target has no captured output"))?,
                             live.trace.exit,
@@ -680,7 +738,7 @@ impl State {
                 });
             let mut stream_budget = if text_output { 8 * 1024 } else { 64 * 1024 };
             let output_cursor = match self.target.as_ref() {
-                Some(Target::Live(live)) => live.stdio.as_ref().map(|stdio| {
+                Some(Target::Live(live)) => live.trace.stdio.as_ref().map(|stdio| {
                     let (mut value, cursor) = stdio.mcp_output(text_output, stream_budget);
                     stream_budget = stream_budget.saturating_sub(process_output_size(&value));
                     value["pid"] = json!(live.pid);
@@ -721,7 +779,7 @@ impl State {
                     }
                     if let Some(cursor) = output_cursor
                         && let Some(Target::Live(live)) = self.target.as_mut()
-                        && let Some(stdio) = &mut live.stdio
+                        && let Some(stdio) = &mut live.trace.stdio
                     {
                         stdio.acknowledge(cursor);
                     }
@@ -974,7 +1032,9 @@ fn run(
     session_id: String,
     commands: mpsc::Receiver<Message>,
     cancelled: Arc<AtomicBool>,
+    wake: Arc<Wake>,
 ) -> Result<()> {
+    let mut poll = SessionPoll::default();
     let deadline = Rc::new(std::cell::Cell::new(Instant::now() + SCRIPT_SLICE));
     let flag = cancelled.clone();
     let runtime = Runtime::new()?;
@@ -988,6 +1048,7 @@ fn run(
     let context = Context::full(&runtime)?;
     let state = Rc::new(RefCell::new(State {
         session_id,
+        wake: wake.clone(),
         target: None,
         released_output: VecDeque::new(),
         follow_fork: false,
@@ -1020,7 +1081,7 @@ fn run(
     );
     let mut compiler = Compiler::with_session_api(&declarations, true);
     let result = context.with(|ctx| {
-        ctx.store_userdata(files::Jobs::default()).map_err(|_| error("cannot initialize filesystem jobs"))?;
+        ctx.store_userdata(files::Jobs::new(wake.clone())).map_err(|_| error("cannot initialize filesystem jobs"))?;
         let mut pending = Vec::new();
         let mut exports = Exports::default();
         let mut next_script = 0;
@@ -1058,14 +1119,17 @@ fn run(
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
         let event_result: Function = api.get("eventResult")?;
+        let poll_output: Function = api.get("pollOutput")?;
         let fire_timer: Function = api.get("fireTimer")?;
         let input: Function = api.get("input")?;
         let publish: Function = api.get("publish")?;
         let reset: Function = api.get("reset")?;
         let mut current_generation = 0;
         while !cancelled.load(Ordering::Relaxed) {
+            wake.clear()?;
             deadline.set(Instant::now() + SCRIPT_SLICE);
             tick(&state, &dispatch, &input, &ctx)?;
+            poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
             files::poll(&ctx)?;
             pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
@@ -1087,10 +1151,15 @@ fn run(
                 state_ref.send_reply(wait.reply, Ok(wait.response), &pending, wait.text_output);
             }
             drop(state_ref);
-            let (command, reply, text_output) = match commands.recv_timeout(TICK) {
+            let (command, reply, text_output) = match commands.try_recv() {
                 Ok(message) => message,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !cancelled.load(Ordering::Relaxed) {
+                        state.borrow().wait_for_activity(&mut poll, &script_waits)?;
+                    }
+                    continue;
+                }
             };
             if cancelled.load(Ordering::Relaxed) || reply.is_closed() { continue; }
             if matches!(command, Command::Status) {
@@ -1207,6 +1276,7 @@ fn run(
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             deadline.set(Instant::now() + SCRIPT_SLICE);
             tick(&state, &dispatch, &input, &ctx)?;
+            poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
             pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
             resolve_events(&state,&event_result)?;
@@ -1296,6 +1366,7 @@ fn tick(
         if let Some(Target::Live(live)) = target {
             let events = live.drain_io().and_then(|()| {
                 if backpressure {
+                    live.trace.stops.wake.clear()?;
                     Ok(Vec::new())
                 } else {
                     let events = live.tick(signals)?;
@@ -1499,10 +1570,17 @@ fn pump<'js>(
     exports: &mut Exports,
     pending: &mut Vec<Pending<'js>>,
 ) -> Result<()> {
+    let mut ran_jobs = false;
     for _ in 0..256 {
         if !ctx.execute_pending_job() {
             break;
         }
+        ran_jobs = true;
+    }
+    // Promise continuations can register an already-satisfied wait or leave
+    // more jobs after the fairness budget. Give commands a turn before pumping again.
+    if ran_jobs {
+        state.borrow().wake.notify();
     }
     let generation = state.borrow().generation;
     pending.retain(|script| {

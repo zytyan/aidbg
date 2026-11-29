@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{self, Read, Write},
-    os::fd::OwnedFd,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
 const LIMIT: usize = 1024 * 1024;
@@ -75,6 +75,12 @@ impl ProcessIo {
                 stderr: child_stderr,
             },
         ))
+    }
+
+    pub(super) fn output_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.readers
+            .iter()
+            .filter_map(|reader| reader.file.as_ref().map(AsFd::as_fd))
     }
 
     pub fn drain(&mut self) -> Result<()> {

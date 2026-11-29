@@ -42,11 +42,7 @@ pub(crate) fn write_instruction(tid: i32, address: u64, instruction: u32) -> Res
 }
 
 pub(crate) fn pc(tid: i32) -> Result<u64> {
-    let regs = ptrace::getregs(Pid::from_raw(tid))?;
-    #[cfg(target_arch = "x86_64")]
-    return Ok(regs.rip);
-    #[cfg(target_arch = "aarch64")]
-    return Ok(regs.pc);
+    Ok(crate::regs::pc_sp(tid)?.0)
 }
 
 pub(crate) fn trap_address(tid: i32) -> Option<u64> {

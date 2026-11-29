@@ -82,6 +82,14 @@ fn regset<const N: usize>(tid: i32, note: usize) -> Result<[u64; N]> {
     Ok(words)
 }
 
+pub(crate) fn pc_sp(tid: i32) -> Result<(u64, u64)> {
+    let raw = nix::sys::ptrace::getregs(nix::unistd::Pid::from_raw(tid))?;
+    #[cfg(target_arch = "x86_64")]
+    return Ok((raw.rip, raw.rsp));
+    #[cfg(target_arch = "aarch64")]
+    return Ok((raw.pc, raw.sp));
+}
+
 pub struct Snapshot {
     pub general: BTreeMap<String, String>,
     pub stack: Registers,

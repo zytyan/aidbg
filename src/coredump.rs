@@ -517,7 +517,7 @@ fn capture(
     let (trace, signal_tid) = match trace {
         Some((trace, tid)) => (trace, tid),
         None => {
-            owned = Trace::new(pid, &root, identity);
+            owned = Trace::new(pid, &root, identity)?;
             (&mut owned, None)
         }
     };

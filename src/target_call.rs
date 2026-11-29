@@ -336,7 +336,7 @@ pub fn run(
     let budget = Duration::from_millis(budget.into());
     let (decoder, width) = disassembly::decoder(regs::ARCH)?;
     let deadline = Instant::now() + budget;
-    let mut trace = Trace::new(req.pid, &root, start_ticks(&root)?);
+    let mut trace = Trace::new(req.pid, &root, start_ticks(&root)?)?;
     let mut report = Report {
         pid: req.pid,
         tid,
@@ -452,9 +452,8 @@ pub fn run(
             let Some(instruction) = instructions.iter().next() else {
                 return Ok("instruction_boundary");
             };
-            if instruction
-                .mnemonic()
-                .is_none_or(crate::watch_step::step_barrier)
+            if disassembly::instruction_flow(regs::ARCH, instruction.id())
+                == disassembly::Flow::Barrier
             {
                 return Ok("instruction_boundary");
             }

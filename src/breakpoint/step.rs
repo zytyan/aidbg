@@ -1,6 +1,9 @@
 use super::*;
 use crate::rpc::{StepRunRequest, step_run_request::Mode};
-use crate::{Diagnostic, disassembly, watch_step::step_barrier};
+use crate::{
+    Diagnostic,
+    disassembly::{self, Flow},
+};
 use serde_json::{Value, json};
 
 impl Session<'_> {
@@ -48,35 +51,18 @@ impl Session<'_> {
             .into());
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
-        let registers = regs::read(tid)?.stack;
-        let start = registers.get(regs::PC)?;
-        let sp = registers.get(regs::SP)?;
-        let (decoder, width) = disassembly::decoder(regs::ARCH)?;
-        let decode = |pc| -> Result<_> {
-            let mut bytes = [0; 15];
-            let size = crate::trace::read_process_prefix(
-                self.pid,
-                pc,
-                &mut bytes[..width as usize],
-                || Instant::now() < deadline,
-            )?;
-            let instructions = decoder.disasm_count(&bytes[..size], pc, 1)?;
-            Ok(instructions.iter().next().and_then(|inst| {
-                inst.mnemonic()
-                    .map(|name| (name.to_owned(), inst.bytes().len() as u64))
-            }))
-        };
-        let return_site = match mode {
-            Mode::Step => None,
-            Mode::Next => decode(start)?.and_then(|(instruction, width)| {
-                disassembly::is_call(&instruction).then(|| (start + width, sp))
-            }),
+        let (start, sp) = regs::pc_sp(tid)?;
+        let decoder = (mode != Mode::Step)
+            .then(|| disassembly::decoder(regs::ARCH))
+            .transpose()?;
+        let mut return_site = match mode {
+            Mode::Step | Mode::Next => None,
             Mode::Out => {
                 let maps = modules::read(self.root)?;
                 let exe = std::fs::metadata(self.root.join("exe")).ok();
                 let stack = unwind::Images::new().walk(
                     &self.trace,
-                    registers,
+                    regs::read(tid)?.stack,
                     &maps,
                     self.root,
                     exe.as_ref(),
@@ -98,17 +84,32 @@ impl Session<'_> {
             if steps == limit {
                 break "step_limit";
             }
-            let here = pc.expect("step requires a live PC");
-            if decode(here)?.is_none_or(|(name, _)| step_barrier(&name)) {
-                break "instruction_boundary";
+            if let Some((decoder, width)) = &decoder {
+                let here = pc.expect("step requires a live PC");
+                let mut bytes = [0; 15];
+                let size = crate::trace::read_process_prefix(
+                    self.pid,
+                    here,
+                    &mut bytes[..*width as usize],
+                    || Instant::now() < deadline,
+                )?;
+                let decoded = decoder.disasm_count(&bytes[..size], here, 1)?;
+                let Some(insn) = decoded.iter().next() else {
+                    break "instruction_boundary";
+                };
+                match disassembly::instruction_flow(regs::ARCH, insn.id()) {
+                    Flow::Barrier => break "instruction_boundary",
+                    Flow::Call if mode == Mode::Next && steps == 0 => {
+                        return_site = Some((here + insn.bytes().len() as u64, sp));
+                    }
+                    _ => {}
+                }
             }
             let stepped = match self.trace.step_one(tid, deadline) {
                 Ok(stepped) => stepped,
                 Err(_) if Instant::now() >= deadline => {
                     self.trace.freeze(Instant::now() + CONTROL_BUDGET)?;
-                    pc = regs::read(tid)
-                        .ok()
-                        .and_then(|r| r.stack.get(regs::PC).ok());
+                    pc = regs::pc_sp(tid).ok().map(|(pc, _)| pc);
                     break "timed_out";
                 }
                 Err(issue) => return Err(issue),
@@ -118,16 +119,14 @@ impl Session<'_> {
                 pc = None;
                 break "thread_exited";
             };
-            let registers = regs::read(tid)?.stack;
-            let current = registers.get(regs::PC)?;
+            let (current, current_sp) = regs::pc_sp(tid)?;
             pc = Some(current);
             if !matches!(stepped, Stop::Step) {
                 break "interrupted";
             }
             steps += 1;
-            if return_site.is_none_or(|(address, depth)| {
-                current == address && registers.get(regs::SP).is_ok_and(|sp| sp >= depth)
-            }) {
+            if return_site.is_none_or(|(address, depth)| current == address && current_sp >= depth)
+            {
                 break "completed";
             }
         };
