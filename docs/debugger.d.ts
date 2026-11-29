@@ -76,6 +76,7 @@ export interface SymbolInfo {
 
 export interface SymbolMatch {
     readonly name: string;
+    readonly demangledName?: string;
     /** Start address of the matched symbol. */
     readonly address: bigint;
     readonly offset: bigint;
@@ -268,6 +269,8 @@ export interface StackFrame {
     readonly module?: Module;
     /** 尝试解析出的函数名 */
     readonly symbol?: string;
+    readonly demangledName?: string;
+    readonly symbolMatch?: SymbolMatch;
     /** 覆盖当前地址的逻辑内联帧，由内向外排列。变量由所属物理帧的作用域解析。 */
     readonly inlineFrames?: readonly {
         readonly symbol: string;
@@ -844,8 +847,10 @@ export interface Format {
     address(at: bigint | string): void;
     memory(at: bigint | string, length: number): void;
     disassemble(at: bigint | string, options?: { count?: number }): void;
+    disassemble(at: bigint | string, count: number): void;
     modules(): void;
-    symbols(options?: { pattern?: RegExp; limit?: number; functionsOnly?: boolean }): Promise<void>;
+    /** A string pattern is interpreted as a JavaScript regular expression. */
+    symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean }): Promise<void>;
     diff(before: unknown, after: unknown): void;
     gdb(command: string): Promise<void>;
 }
@@ -857,6 +862,8 @@ export interface Format {
  * automatically following pointers anywhere in their members.
  */
 export interface ValueFormatOptions {
+    /** Show known enum names by default, or use "raw" to show numeric values. */
+    enums?: "name" | "raw";
     /** Spaces per level. Default 2, integer 0–32. */
     indent?: number;
     /** Aggregate nesting limit independent of pointer hops. Default 4, integer 0–32. */
@@ -874,7 +881,7 @@ export interface ValueFormatOptions {
      * Zero leaves ordinary pointer addresses as-is and retains string and
      * known-length sequence formatting. maxDepth still limits expansion.
      */
-    deref?: number;
+    deref?: number | true;
 }
 
 export interface ValueToJSOptions {
@@ -1064,6 +1071,7 @@ export declare function __assign<
 export declare namespace Type {
     export interface Base<V> {
         readonly [valueBrand]: V;
+        /** Return a new descriptor with this type and the given formatter. */
         withFormatter(formatter: (value: V) => string): this;
         readonly $size: number | undefined;
         readonly $align: number | undefined;
@@ -1194,7 +1202,7 @@ export interface TypeSystem {
     self(): Type.Base<unknown>;
 
     /** 第二遍编译根据 DWARF 信息替换为精确类型 */
-    fromDwarf<const S extends string>(name: S & LiteralString<S>): any;
+    fromDwarf(name: string): Type.Base<unknown>;
     /** 为同一类型描述符注册结构化日志和调试值的格式化函数。 */
     setPrettyPrinter<V>(type: Type.Base<V>, printer: ((value: V) => string | undefined) | null): void;
     findTypes(query: string, options?: { exact?: boolean; module?: string }): readonly { readonly name: string; readonly module: string; readonly size: number | null }[];

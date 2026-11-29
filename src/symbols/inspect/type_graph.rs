@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 #[derive(Clone, Serialize)]
 pub(crate) struct Graph {
     root: usize,
-    identity: Option<String>,
+    pub(crate) identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "qualifiedName")]
+    qualified_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "standardName")]
+    standard_name: Option<String>,
     nodes: Vec<Node>,
     pub(crate) module: std::path::PathBuf,
 }
@@ -28,6 +32,8 @@ enum Node {
         scalar: String,
         boolean: bool,
         character: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        enumerators: Vec<(String, String)>,
     },
     Pointer {
         element: usize,
@@ -42,6 +48,8 @@ enum Node {
         size: usize,
         align: usize,
         fields: Vec<Member>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        bases: Vec<(u64, usize)>,
     },
     Function {
         args: Vec<usize>,
@@ -62,10 +70,23 @@ struct Member {
     bit: Option<(u64, u64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeNameMatch {
+    Exact,
+    Glob,
+    StandardLibrary,
+}
+
+impl TypeNameMatch {
+    pub(crate) fn from_exact(exact: bool) -> Self {
+        if exact { Self::Exact } else { Self::Glob }
+    }
+}
+
 pub(crate) fn live_type_graphs(
     root: &Path,
     pattern: &str,
-    exact: bool,
+    name_match: TypeNameMatch,
     include_functions: bool,
     offset: usize,
     limit: usize,
@@ -95,7 +116,7 @@ pub(crate) fn live_type_graphs(
         };
         let rows = dwarf.type_graphs(
             pattern,
-            exact,
+            name_match,
             include_functions,
             skip,
             limit.saturating_sub(result.len()),
@@ -119,6 +140,16 @@ impl offline::DwarfImage {
         &self,
         target: &str,
         link_pc: Option<u64>,
+        deadline: Instant,
+    ) -> Result<Option<Graph>> {
+        self.scoped_variable_type_graph(target, link_pc, false, deadline)
+    }
+
+    pub(crate) fn scoped_variable_type_graph(
+        &self,
+        target: &str,
+        link_pc: Option<u64>,
+        local_only: bool,
         deadline: Instant,
     ) -> Result<Option<Graph>> {
         if Instant::now() >= deadline {
@@ -152,24 +183,27 @@ impl offline::DwarfImage {
                     Ok(Some(Graph {
                         root,
                         identity: graph_identity(self.data.id(), &builder, root),
+                        qualified_name: None,
+                        standard_name: None,
                         nodes: builder.nodes,
                         module: self.path.clone(),
                     }))
                 },
             )?
+            .filter(|(priority, _)| !local_only || *priority > 0)
             .map_or(Ok(None), |(_, result)| result)
     }
 
     pub(crate) fn type_graphs(
         &self,
         pattern: &str,
-        exact: bool,
+        name_match: TypeNameMatch,
         include_functions: bool,
         offset: usize,
         limit: usize,
         deadline: Instant,
     ) -> Result<(Vec<(String, Graph)>, usize)> {
-        let (kind, pattern) = if exact {
+        let (kind, pattern) = if name_match == TypeNameMatch::Exact {
             match pattern.split_once(' ') {
                 Some(("struct", name)) => (Some(gimli::DW_TAG_structure_type), name),
                 Some(("union", name)) => (Some(gimli::DW_TAG_union_type), name),
@@ -180,7 +214,13 @@ impl offline::DwarfImage {
         } else {
             (None, pattern)
         };
-        let matcher = (!exact).then(|| glob::Pattern::new(pattern)).transpose()?;
+        let matcher = (name_match == TypeNameMatch::Glob)
+            .then(|| glob::Pattern::new(pattern))
+            .transpose()?;
+        let qualified = pattern
+            .split('<')
+            .next()
+            .is_some_and(|name| name.contains("::"));
         let dwarf = self.data.borrow();
         let mut units = dwarf.units();
         let mut results = Vec::new();
@@ -189,10 +229,33 @@ impl offline::DwarfImage {
         while let Some(header) = units.next()? {
             let unit = dwarf.unit(header)?;
             let mut entries = unit.entries();
+            let mut scopes = Vec::new();
             while let Some(entry) = entries.next_dfs()? {
                 scanned += 1;
                 if scanned > MAX_DIES || (scanned % 128 == 0 && Instant::now() >= deadline) {
                     return Ok((results, matched));
+                }
+                let depth = entry.depth();
+                while scopes
+                    .last()
+                    .is_some_and(|(scope_depth, _)| *scope_depth >= depth)
+                {
+                    scopes.pop();
+                }
+                if qualified
+                    && matches!(
+                        entry.tag(),
+                        gimli::DW_TAG_namespace
+                            | gimli::DW_TAG_structure_type
+                            | gimli::DW_TAG_class_type
+                            | gimli::DW_TAG_union_type
+                    )
+                    && let Some(scope) = name(&dwarf, &unit, entry)?
+                {
+                    let qualified = scopes
+                        .last()
+                        .map_or_else(|| scope.clone(), |(_, parent)| format!("{parent}::{scope}"));
+                    scopes.push((depth, qualified));
                 }
                 if (!include_functions && entry.tag() == gimli::DW_TAG_subprogram)
                     || kind.is_some_and(|kind| kind != entry.tag())
@@ -212,13 +275,21 @@ impl offline::DwarfImage {
                 {
                     continue;
                 }
-                let Some(name) = name(&dwarf, &unit, entry)? else {
+                let Some(mut name) = name(&dwarf, &unit, entry)? else {
                     continue;
                 };
-                if !matcher
-                    .as_ref()
-                    .map_or(name == pattern, |glob| glob.matches(&name))
+                if qualified
+                    && let Some((_, parent)) = scopes.iter().rev().find(|(scope, _)| *scope < depth)
                 {
+                    name = format!("{parent}::{name}");
+                }
+                let matches = match name_match {
+                    TypeNameMatch::Exact => name == pattern,
+                    TypeNameMatch::Glob => matcher.as_ref().is_some_and(|glob| glob.matches(&name)),
+                    TypeNameMatch::StandardLibrary => standard_alias(&dwarf, &unit, entry, &name)?
+                        .is_some_and(|alias| alias == pattern),
+                };
+                if !matches {
                     continue;
                 }
                 matched += 1;
@@ -235,6 +306,8 @@ impl offline::DwarfImage {
                 let graph = builder.entry(entry.offset(), 0).map(|root| Graph {
                     root,
                     identity: graph_identity(self.data.id(), &builder, root),
+                    qualified_name: qualified.then(|| name.clone()),
+                    standard_name: crate::cpp_names::standard_type_alias(&name),
                     nodes: builder.nodes,
                     module: self.path.clone(),
                 });
@@ -250,6 +323,88 @@ impl offline::DwarfImage {
         }
         Ok((results, matched))
     }
+}
+
+fn standard_alias(
+    dwarf: &Dwarf<Reader<'_>>,
+    unit: &Unit<Reader<'_>>,
+    entry: &Die<'_>,
+    qualified_name: &str,
+) -> Result<Option<String>> {
+    let Some(alias) = crate::cpp_names::standard_type_alias(qualified_name) else {
+        return Ok(None);
+    };
+    let is_array = alias.starts_with("std::array<");
+    if !is_array && !crate::cpp_names::is_short_vector(&alias) {
+        return Ok(Some(alias));
+    }
+
+    let Ok(definition) = underlying(unit, entry.offset()) else {
+        return Ok(Some(alias));
+    };
+    let mut children = unit.entries_at_offset(definition.offset())?;
+    let root_depth = children.next_dfs()?.map_or(0, |root| root.depth());
+    let mut type_arguments = Vec::new();
+    while let Some(child) = children.next_dfs()? {
+        if child.depth() <= root_depth {
+            break;
+        }
+        if child.depth() != root_depth + 1 {
+            continue;
+        }
+        if is_array
+            && child.tag() == gimli::DW_TAG_template_value_parameter
+            && let Some(extent) = child
+                .attr_value(gimli::DW_AT_const_value)
+                .and_then(|value| value.udata_value())
+            && let Some((prefix, _)) = alias.rsplit_once(", ")
+        {
+            return Ok(Some(format!("{prefix}, {extent}>")));
+        }
+        if child.tag() == gimli::DW_TAG_template_type_parameter {
+            type_arguments.push(reference(unit, child.attr_value(gimli::DW_AT_type)));
+            if type_arguments.len() == 2 {
+                break;
+            }
+        }
+    }
+    if !is_array
+        && let [Some(element), Some(allocator)] = type_arguments.as_slice()
+        && let Ok(allocator) = underlying(unit, *allocator)
+    {
+        if let Some(allocator_name) = name(dwarf, unit, &allocator)?
+            && ![
+                "allocator<",
+                "std::allocator<",
+                "std::__1::allocator<",
+                "std::__ndk1::allocator<",
+            ]
+            .iter()
+            .any(|prefix| allocator_name.starts_with(prefix))
+        {
+            return Ok(None);
+        }
+        let mut children = unit.entries_at_offset(allocator.offset())?;
+        let root_depth = children.next_dfs()?.map_or(0, |root| root.depth());
+        while let Some(child) = children.next_dfs()? {
+            if child.depth() <= root_depth {
+                break;
+            }
+            if child.depth() == root_depth + 1
+                && child.tag() == gimli::DW_TAG_template_type_parameter
+            {
+                if let Some(argument) = reference(unit, child.attr_value(gimli::DW_AT_type))
+                    && let (Ok(actual), Ok(expected)) =
+                        (underlying(unit, argument), underlying(unit, *element))
+                    && actual.offset() != expected.offset()
+                {
+                    return Ok(None);
+                }
+                break;
+            }
+        }
+    }
+    Ok(Some(alias))
 }
 
 fn graph_identity(image: &str, builder: &Builder<'_, '_>, root: usize) -> Option<String> {
@@ -288,7 +443,7 @@ impl Builder<'_, '_> {
         let tag = entry.tag();
         let size = type_size(self.unit, &entry, 0).ok();
         let of = |entry: &Die<'_>| reference(self.unit, entry.attr_value(gimli::DW_AT_type));
-        let node = match tag {
+        let mut node = match tag {
             gimli::DW_TAG_pointer_type
             | gimli::DW_TAG_reference_type
             | gimli::DW_TAG_rvalue_reference_type => {
@@ -309,7 +464,15 @@ impl Builder<'_, '_> {
             gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
                 let union = tag == gimli::DW_TAG_union_type;
                 let size = size.ok_or_else(|| error("incomplete DWARF aggregate"))?;
+                let aggregate_name = name(self.dwarf, self.unit, &entry)?;
+                let standard_bases = aggregate_name.as_deref().is_some_and(|name| {
+                    name.starts_with("vector<")
+                        || name.starts_with("_Vector_base<")
+                        || name == "_Vector_impl"
+                        || name.starts_with("__compressed_pair<")
+                });
                 let mut fields = Vec::new();
+                let mut bases = Vec::new();
                 let mut natural = 1;
                 let mut offsets = size as u64;
                 let mut cursor = self.unit.entries_at_offset(offset)?;
@@ -317,6 +480,16 @@ impl Builder<'_, '_> {
                 while let Some(child) = cursor.next_dfs()? {
                     if child.depth() <= root_depth {
                         break;
+                    }
+                    if standard_bases
+                        && child.depth() == root_depth + 1
+                        && child.tag() == gimli::DW_TAG_inheritance
+                        && let Some(offset) = child
+                            .attr_value(gimli::DW_AT_data_member_location)
+                            .and_then(|value| value.udata_value())
+                    {
+                        let base = self.entry(typedef_target(self.unit, child)?, depth + 1)?;
+                        bases.push((offset, base));
                     }
                     if child.depth() != root_depth + 1 || child.tag() != gimli::DW_TAG_member {
                         continue;
@@ -395,11 +568,12 @@ impl Builder<'_, '_> {
                     .filter(|value| value.is_power_of_two())
                     .unwrap_or(layout_align);
                 Node::Aggregate {
-                    name: name(self.dwarf, self.unit, &entry)?,
+                    name: aggregate_name,
                     union,
                     size,
                     align,
                     fields,
+                    bases,
                 }
             }
             gimli::DW_TAG_base_type | gimli::DW_TAG_enumeration_type => {
@@ -429,6 +603,7 @@ impl Builder<'_, '_> {
                             boolean: encoding == gimli::DW_ATE_boolean,
                             character: size == 1
                                 && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("char"),
+                            enumerators: Vec::new(),
                         }
                     } else {
                         Node::Opaque {
@@ -474,6 +649,39 @@ impl Builder<'_, '_> {
                 }
             }
         };
+        if tag == gimli::DW_TAG_enumeration_type
+            && let Node::Scalar { enumerators, .. } = &mut node
+        {
+            let mut cursor = self.unit.entries_at_offset(offset)?;
+            let root_depth = cursor.next_dfs()?.map_or(0, |root| root.depth());
+            while let Some(child) = cursor.next_dfs()? {
+                if child.depth() <= root_depth {
+                    break;
+                }
+                if Instant::now() >= self.deadline {
+                    return Err(failure(
+                        "limit_reached",
+                        "DWARF enum exceeded its capture budget",
+                    ));
+                }
+                if child.depth() != root_depth + 1 || child.tag() != gimli::DW_TAG_enumerator {
+                    continue;
+                }
+                if let (Some(name), Some(value)) = (
+                    name(self.dwarf, self.unit, child)?,
+                    child.attr_value(gimli::DW_AT_const_value),
+                ) {
+                    let value = match value {
+                        AttributeValue::Sdata(value) => value.to_string(),
+                        value => match value.udata_value() {
+                            Some(value) => value.to_string(),
+                            None => continue,
+                        },
+                    };
+                    enumerators.push((name, value));
+                }
+            }
+        }
         self.nodes[id] = node;
         Ok(id)
     }

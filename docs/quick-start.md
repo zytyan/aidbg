@@ -44,6 +44,11 @@ if (main) {
 GDB tool examples include `bt`, `thread apply all bt`, `info registers`,
 `info locals`, `info args`, `info symbol 0x12340000`, `x/16xb 0x12340000`,
 and `disassemble main`. Replace the sample address with a mapped target address.
+`p name` and `ptype name` accept bare names of locals or parameters in the
+selected frame. Use `info locals` or `info args` to list those names.
+
+Use `c` to continue and wait for a stop, `resume` to continue immediately,
+`interrupt` to pause all threads, and `detach` to detach from the target.
 
 ## Inspect typed memory
 
@@ -65,9 +70,40 @@ if (type !== undefined) fmt.pType(type);
 ```
 
 `$format()` provides bounded display and marks unreadable memory inline.
+`deref` defaults to 2 pointer hops. `maxElements` limits sequences and
+`maxFields` limits structure and union fields.
 `$read()` and `$toJS()` read strictly. `$toJS()` returns ordinary JS data,
 including bigint and supported shared or cyclic references. `$toJson()` returns
 JSON text. Setting `pointer: "string"` only changes address-valued pointers.
+
+```ts
+const pointer = m.pointer(m.u32()).value(0n);
+const counter = m.u64().value(42n);
+console.log(pointer.$toJS()); // null
+console.log(pointer.$toJson()); // JSON text containing "0x0"
+console.log(counter.$toJS({pointer: "string"})); // 42n
+console.log(counter.$toJson()); // JSON text containing "42"
+```
+
+If `JSON.stringify(value.$toJS())` throws on a BigInt or a cyclic reference,
+use `value.$toJson()`.
+
+`m.cStr().at(address)` reads a pointer slot. If you have the address of
+the first character, use `dbg.memory.readCString(address, maxLen)`.
+
+`m.fromDwarf(name)` accepts runtime strings and qualified C++ names. For
+standard-library templates, use the full name for a custom allocator. For
+recognized layouts, `$format()` previews `std::string`, `std::string_view`,
+`std::vector<T>`, and `std::array<T, N>`; other layouts use field formatting.
+
+Use `m.self()` for a pointer to the enclosing structure. `withFormatter()`
+returns a new descriptor of the same type.
+
+```ts
+const Node = m.struct({next: m.pointer(m.self()), value: m.i32()});
+const FormattedNode = Node.withFormatter(node => String(node.value.$read()));
+console.log(FormattedNode.layout());
+```
 
 ## Run to a breakpoint
 

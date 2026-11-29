@@ -426,6 +426,8 @@ pub struct Frame {
     module_instance: Option<String>,
     module_offset: Option<String>,
     function: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol_match: Option<serde_json::Value>,
     file: Option<PathBuf>,
     line: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -570,6 +572,7 @@ impl Images {
         // A large DWARF line table must not consume the time available for
         // naming callers whose ELF symbols are already loaded.
         let names = crate::snapshot_timing::phase("elf_names");
+        let mut matches = BTreeMap::new();
         for frame in &mut stack.frames {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return;
@@ -579,10 +582,24 @@ impl Images {
             };
             frame.missing_debug_sections =
                 crate::symbols::missing_debug_sections(&object, debug.as_ref());
-            frame.names = debug
-                .as_ref()
-                .and_then(|debug| modules::symbol(debug, pc))
-                .or_else(|| modules::symbol(&object, pc));
+            frame.symbol_match = matches
+                .entry((frame.module_id, frame.lookup_address))
+                .or_insert_with(|| {
+                    crate::symbols::image_symbol_match(
+                        &object,
+                        debug.as_ref(),
+                        pc,
+                        frame.lookup_address,
+                        None,
+                        true,
+                    )
+                })
+                .clone();
+            frame.names = frame.symbol_match.as_ref().and_then(|row| {
+                (row["match"] != "nearest")
+                    .then(|| row["name"].as_str().map(crate::cpp_names::names))
+                    .flatten()
+            });
             frame.function = frame.names.as_ref().map(|names| {
                 names
                     .demangled_name
@@ -738,6 +755,7 @@ impl Images {
                     module_instance: None,
                     module_offset: None,
                     function: None,
+                    symbol_match: None,
                     file: None,
                     line: None,
                     args: None,

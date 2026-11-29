@@ -754,7 +754,7 @@ impl Target {
     pub(super) fn session_types(
         &self,
         pattern: &str,
-        exact: bool,
+        name_match: crate::symbols::inspect::type_graph::TypeNameMatch,
         include_functions: bool,
         offset: usize,
         limit: usize,
@@ -786,7 +786,7 @@ impl Target {
         for dwarf in images {
             let (rows, matched) = dwarf.type_graphs(
                 pattern,
-                exact,
+                name_match,
                 include_functions,
                 skip,
                 limit.saturating_sub(result.len()),
@@ -890,7 +890,8 @@ impl Target {
                     );
                     json!({"pc":hex(frame.pc), "lookupPc":hex(frame.lookup_pc),
                         "sp":frame.regs.get(regs::SP).ok().map(hex), "fp":frame.regs.get(regs::FP).ok().map(hex),
-                        "symbol":site["function"], "file":file, "line":line,
+                        "symbol":site["function"], "symbolMatch":site["symbolMatch"],
+                        "demangledName":site["demangledName"], "file":file, "line":line,
                         "missingDebugSections":site["missingDebugSections"], "inlineFrames":inline_frames,
                         "locals":values["locals"], "parameters":values["parameters"],
                         "unavailableLocals":values["unavailableLocals"], "unavailableParameters":values["unavailableParameters"]})
@@ -921,22 +922,24 @@ impl Target {
         tid: i32,
         index: usize,
         name: &str,
+        local_only: bool,
         deadline: Instant,
     ) -> Result<Option<crate::symbols::inspect::type_graph::Graph>> {
         let Some(frame) = self.frames_for(tid).and_then(|frames| frames.get(index)) else {
             return Ok(None);
         };
         if let Some((dwarf, link)) = self.attached_frame(frame.lookup_pc)
-            && let Some(graph) = dwarf
-                .image
-                .variable_type_graph(name, Some(link), deadline)?
+            && let Some(graph) =
+                dwarf
+                    .image
+                    .scoped_variable_type_graph(name, Some(link), local_only, deadline)?
         {
             return Ok(Some(graph));
         }
         let Ok(dwarf) = self.frame_dwarf(frame) else {
             return Ok(None);
         };
-        dwarf.variable_type_graph(name, frame.link, deadline)
+        dwarf.scoped_variable_type_graph(name, frame.link, local_only, deadline)
     }
 
     pub(super) fn session_top_values(&self, tid: i32, deadline: Instant) -> Result<Value> {
@@ -1012,19 +1015,25 @@ impl Target {
                     let source = image
                         .as_ref()
                         .and_then(|image| image.line(self, image.link(lookup)?).ok().flatten());
-                    let function = (|| {
+                    let symbol_match = (|| {
                         let image = image.as_ref()?;
                         let link = image.link(lookup)?;
-                        image
+                        let primary = object::File::parse(image.bytes()).ok()?;
+                        let debug = image
                             .debug(self)
-                            .and_then(|debug| object::File::parse(&*debug.bytes).ok())
-                            .and_then(|debug| crate::modules::text_symbol(&debug, link))
-                            .or_else(|| {
-                                let obj = object::File::parse(image.bytes()).ok()?;
-                                crate::modules::text_symbol(&obj, link)
-                            })
-                            .map(|(name, _)| name.to_owned())
+                            .and_then(|debug| object::File::parse(&*debug.bytes).ok());
+                        crate::symbols::image_symbol_match(
+                            &primary,
+                            debug.as_ref(),
+                            link,
+                            lookup,
+                            None,
+                            true,
+                        )
                     })();
+                    let names = symbol_match
+                        .as_ref()
+                        .filter(|row| row["match"] != "nearest");
                     let missing_debug_sections = image.as_ref().and_then(|image| {
                         let primary = object::File::parse(image.bytes()).ok()?;
                         let debug = image
@@ -1037,7 +1046,9 @@ impl Target {
                     });
                     json!({
                         "handle": format!("{}:{tid}:{index}", self.id),
-                        "pc": hex(frame.pc), "function": function,
+                        "pc": hex(frame.pc), "function": names.map(|row| &row["name"]),
+                        "demangledName": names.map(|row| &row["demangledName"]),
+                        "symbolMatch": symbol_match,
                         "file": source.as_ref().map(|line| &line.file),
                         "line": source.as_ref().and_then(|line| line.line),
                         "column": source.as_ref().and_then(|line| line.column),
@@ -1333,6 +1344,7 @@ impl Target {
                 link,
                 address,
                 module.as_ref(),
+                false,
             ) {
                 return Some(row);
             }

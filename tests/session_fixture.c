@@ -96,6 +96,8 @@ const uint32_t spec03_layout[] = {
     sizeof(union Spec03ZeroWidthUnion), _Alignof(union Spec03ZeroWidthUnion),
 };
 static char spec03_text[32] = "old";
+enum Spec03Status { SPEC03_NEGATIVE = -3, SPEC03_READY = 9 };
+enum Spec03Status spec03_status = SPEC03_NEGATIVE;
 char *spec03_string = spec03_text;
 char *spec03_edge;
 

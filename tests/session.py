@@ -319,10 +319,10 @@ def validate_quick_start(client, fixture, owned):
     launched = client.tool("run", pause=True, path=fixture, arg=["child"])
     pid = launched["result"]["pid"]
     owned.add(pid)
-    for i, snippet in enumerate(re.findall(r"```ts\n(.*?)```", client.quick_start, re.S)):
+    for snippet in re.findall(r"```ts\n(.*?)```", client.quick_start, re.S):
         reply = client.tool("script_run", src=snippet, wait_ms=6000)
         assert reply["result"]["status"] == "completed", (snippet, reply)
-        if i == 2:
+        if "await dbg.continueForStop(" in snippet:
             assert logs(reply)[0][0]["kind"] == "breakpoint", reply
     for command in ("bt", "thread apply all bt", "info registers", "info locals", "info args",
                     "info symbol main", "x/16xb main", "disassemble main"):
@@ -353,6 +353,10 @@ def validate_presentation(client, fixture, owned):
     assert not partial["threads"] and any(row.get("tid") == pid for row in partial["incomplete"]), partial
     snapshot = client.tool("snapshot")
     assert not snapshot["paused_threads"] and snapshot["result"]["threads"], snapshot
+    interrupted = client.tool("gdb", command="interrupt")
+    assert interrupted["result"]["status"] == "completed" and interrupted["paused_threads"] == [pid], interrupted
+    resumed = client.tool("gdb", command="resume")
+    assert resumed["result"]["status"] == "completed" and not resumed["paused_threads"], resumed
     client.script("await dbg.kill(15);")
     owned.remove(pid)
 
@@ -371,7 +375,8 @@ def validate_presentation(client, fixture, owned):
                 }
             """)
             assert relocated["result"]["status"] == "completed", relocated
-            client.script("await dbg.detach();")
+            detached = client.tool("gdb", command="detach")
+            assert detached["result"]["status"] == "completed", detached
         finally:
             target.kill()
 
@@ -537,6 +542,20 @@ def validate_spec03(client, fixture, owned):
         Type.$writeBytes(address,original);
         const string = m.cStr().at((await dbg.getSymbol("spec03_string"))!.address);
         if (string.$deref() !== "old") throw new Error("read C string");
+        const chars = m.typeOfVar("spec03_text")!.at((await dbg.getSymbol("spec03_text"))!.address) as
+            ReturnType<ReturnType<typeof m.char>["at"]>;
+        if (chars.$format() !== '"old"' || chars.$format({maxStringLength: 2}) !== '"ol" … (truncated)') {
+            throw new Error("character array formatting");
+        }
+        const bounded = m.array(m.char(), 3).at((await dbg.getSymbol("spec03_text"))!.address);
+        if (bounded.$format() !== '"old"') throw new Error("unterminated character array");
+        const statusAddress = (await dbg.getSymbol("spec03_status"))!.address;
+        const status = m.fromDwarf("enum Spec03Status").at(statusAddress);
+        if (status.$format() !== "SPEC03_NEGATIVE" || status.$format({enums:"raw"}) !== "-3") {
+            throw new Error("DWARF enum formatting");
+        }
+        dbg.memory.writeInt32(statusAddress, 12);
+        if (status.$format() !== "12") throw new Error("unknown enum value");
         if (!string.$writeContents("中文").warning || string.$deref() !== "中文") throw new Error("long C string write");
         const edge = m.cStr().at((await dbg.getSymbol("spec03_edge"))!.address);
         let failed = false;
@@ -750,7 +769,18 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     """)
     assert logs(symbols) == [[["fixture_sum"]]], symbols
     validate_xref(client)
-    client.script('m.fromDwarf("NoSuchType")', invalid=True)
+    reply = client.tool("script_run", wait_ms=5000, src="""
+        function lookup(name: string) { return m.fromDwarf(name); }
+        console.log(lookup("Packet") === m.fromDwarf("Packet"));
+        try {
+            m.fromDwarf("NoSuchType");
+        } catch (error) {
+            console.log(String(error).includes("NoSuchType"));
+        }
+    """)
+    assert logs(reply) == [[True], [True]], reply
+    client.script('function read(name: string) { return m.fromDwarf(name).at(1n).length; } console.log(read);',
+                  invalid=True)
     client.script('m.fromDwarf("Packet").at(1n).noSuchMember', invalid=True)
     reply = client.script("""
         const Packet = m.fromDwarf("Packet");
@@ -1253,6 +1283,12 @@ def validate_debug_cases(client, fixtures, owned):
         if (first.kind !== "breakpoint") throw new Error(first.kind);
         const untypedTid: any = first.tid;
         const thread = await dbg.pauseThread(untypedTid);
+        const frame = thread.backtrace(1)[0];
+        const match = dbg.symbolAt(frame.lookupPc);
+        if (!frame.demangledName?.includes("Reader::read") ||
+            frame.symbolMatch?.name !== match?.name || frame.symbolMatch?.match !== match?.match) {
+            throw new Error("stack frame and symbolAt disagree");
+        }
         if (thread.locals().length !== 0) throw new Error("unreadable locals at entry");
         if ((await dbg.pauseAll()).length !== 1) throw new Error("unexpected thread count");
         await thread.next(1);
@@ -1270,6 +1306,10 @@ def validate_debug_cases(client, fixtures, owned):
         if (stop.kind !== "breakpoint") throw new Error(stop.kind);
         const [callee, caller] = dbg.thread(stop.tid).backtrace(2);
         const listing = dbg.list(caller, 2);
+        const raw = dbg.addrToLine(caller.lookupPc);
+        if (!raw || raw.file !== caller.file || raw.line !== caller.line) {
+            throw new Error("caller source differs from addrToLine at lookupPc");
+        }
         console.log(callee.symbol, caller.symbol, caller.locals?.bytes?.value,
                     listing?.lines.some(row => row.text.includes("blocks_for(bytes)")));
         // Read the same caller PC again before resuming. The scope plan can
@@ -1293,6 +1333,46 @@ def validate_debug_cases(client, fixtures, owned):
     owned.remove(pid)
 
 
+def validate_stdlib(client, fixture, owned, other_fixture=None):
+    pid = client.tool("run", pause=True, path=fixture, arg=[])["result"]["pid"]
+    owned.add(pid)
+    reply = client.tool("script_run", wait_ms=15000, src="""
+        import type { Value } from "aidbg";
+        dbg.softwareBreakpoint("main");
+        if ((await dbg.continueForStop()).kind !== "breakpoint") throw new Error("main");
+        async function preview(type: string, symbol: string, maxStringLength = 256) {
+            const value = m.fromDwarf(type).at((await dbg.getSymbol(symbol))!.address) as Value.Base;
+            return value.$format({maxStringLength});
+        }
+        console.log(await preview("std::string", "stdlib_text"));
+        console.log(await preview("std::string", "stdlib_long", 4));
+        console.log(await preview("std::string_view", "stdlib_view"));
+        console.log(await preview("std::array<int, 3>", "stdlib_array"));
+        const vector = await preview("std::vector<app::MyType>", "stdlib_vector");
+        const custom = await preview("std::vector<app::MyType, app::Allocator<app::MyType>>", "stdlib_custom");
+        console.log(vector.includes("value: 1") && vector.includes("value: 2"),
+                    custom.includes("value: 6") && custom.includes("value: 7"),
+                    m.fromDwarf("app::MyType").$size === 4,
+                    m.fromDwarf("std::vector<app::MyType>") !==
+                        m.fromDwarf("std::vector<app::MyType, app::Allocator<app::MyType>>"));
+    """)
+    assert reply["result"]["status"] == "completed", reply
+    assert logs(reply) == [['"hello"'], ['"xxxx" … (truncated)'], ['"world"'], ['[3, 4, 5]'],
+                           [True, True, True, True]], reply
+    if other_fixture is not None:
+        ambiguity = client.tool("script_run", wait_ms=5000, src=f"""
+            dbg.attachDwarf({json.dumps(other_fixture)}, 0n);
+            try {{
+                m.fromDwarf("std::vector<app::MyType>");
+            }} catch (error) {{
+                console.log(String(error).includes("ambiguous DWARF type"));
+            }}
+        """)
+        assert logs(ambiguity) == [[True]], ambiguity
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("client")
@@ -1304,6 +1384,8 @@ def main():
     parser.add_argument("--library")
     parser.add_argument("--stripped")
     parser.add_argument("--debug-image")
+    parser.add_argument("--cpp-types", action="append", default=[],
+                        help="C++ standard-library fixture built from tests/session_stdlib.cc (repeatable)")
     args = parser.parse_args()
     client_exe, server_exe = map(os.path.abspath, (args.client, args.server))
     fixtures = list(map(os.path.abspath, args.fixtures))
@@ -1344,6 +1426,11 @@ def main():
                 for fixture in fixtures:
                     validate_debugging(client, fixture, directory, object_file, owned)
                     print("validated", Path(fixture).name, flush=True)
+                previous_cpp = None
+                for fixture in args.cpp_types:
+                    validate_stdlib(client, os.path.abspath(fixture), owned, previous_cpp)
+                    print("validated", Path(fixture).name, flush=True)
+                    previous_cpp = os.path.abspath(fixture)
                 validate_attach(client, fixtures[0], client_exe, socket, token, args.lease)
             finally:
                 if client is not None:
