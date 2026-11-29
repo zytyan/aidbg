@@ -59,33 +59,15 @@ enum Access {
     Index(u64),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Discovery {
-    Locals,
-    Parameters,
-    Globals,
-    Types,
-}
-
-pub(crate) fn discover_stopped(
+fn stopped_parameters(
     root: &Path,
     memory: &dyn crate::unwind::UnwindMemory,
     registers: Registers,
-    kind: Discovery,
-    pattern: &str,
-    page: (usize, usize),
+    limit: usize,
     deadline: Instant,
 ) -> Result<serde_json::Value> {
     let (dwarf, frame) = stopped_dwarf(root, memory, registers)?;
-    let (offset, limit) = page;
-    let result = match kind {
-        Discovery::Locals => {
-            dwarf.variables(memory, Some(&frame), pattern, offset, limit, deadline)
-        }
-        Discovery::Parameters => dwarf.parameters(memory, &frame, limit, deadline),
-        Discovery::Globals => dwarf.variables(memory, None, pattern, offset, limit, deadline),
-        Discovery::Types => dwarf.types(pattern, offset, limit, deadline),
-    };
+    let result = dwarf.parameters(memory, &frame, limit, deadline);
     result.map_err(|error| {
         if error
             .downcast_ref::<Failure>()
@@ -418,15 +400,7 @@ pub(crate) fn stopped_arguments(
     deadline: Instant,
 ) -> serde_json::Value {
     let result = if Instant::now() < deadline {
-        discover_stopped(
-            root,
-            memory,
-            registers,
-            Discovery::Parameters,
-            "*",
-            (0, 8),
-            deadline,
-        )
+        stopped_parameters(root, memory, registers, 8, deadline)
     } else {
         Err(failure(
             "limit_reached",
@@ -2327,160 +2301,6 @@ pub(crate) fn inspect_with_trace(
     })();
     let outcome = result.unwrap_or_else(|error| Outcome::from_result(Err(error)));
     Ok(live_report(pid, tid, expression, outcome))
-}
-
-pub(crate) fn inspect_request_with_trace(
-    pid: i32,
-    tid: Option<i32>,
-    request: crate::rpc::InspectRequest,
-    root: &Path,
-    trace: &mut Trace,
-) -> Result<serde_json::Value> {
-    use serde_json::json;
-    let tid = tid.unwrap_or(pid);
-    let timeout = request.timeout_ms.unwrap_or(750);
-    let batch = !request.expressions.is_empty();
-    if !(1..=5000).contains(&timeout) {
-        return Err(crate::Diagnostic::new(
-            "INVALID_ARGUMENT",
-            "inspect timeout_ms must be in 1..=5000",
-            None,
-        )
-        .into());
-    }
-    if batch && (!request.expression.is_empty() || request.expressions.len() > 16) {
-        return Err(crate::Diagnostic::new(
-            "INVALID_ARGUMENT",
-            "Supply a single expression or at most 16 expressions",
-            None,
-        )
-        .into());
-    }
-    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
-    let index = request.frame_index.unwrap_or_default() as usize;
-    let context = (|| -> Result<_> {
-        trace
-            .freeze(deadline)
-            .map_err(|e| failure("read_failed", e))?;
-        if crate::machine(root)? != regs::ARCH {
-            return Err(failure(
-                "unsupported",
-                "target ABI does not match inspection server",
-            ));
-        }
-        if !trace
-            .threads
-            .get(&tid)
-            .is_some_and(|thread| thread.stop.is_some())
-        {
-            return Err(failure(
-                "read_failed",
-                "selected TID is not stopped in the target",
-            ));
-        }
-        let mut registers = regs::read(tid)
-            .map_err(|e| failure("read_failed", e))?
-            .stack;
-        if let Some(crate::trace::Stop::Software { address, .. }) = trace.threads[&tid].stop {
-            registers.set(PC, Some(address));
-        }
-        let mut metadata =
-            json!({"tid": tid, "index": index, "pc": crate::hex(registers.get(PC)?)});
-        if index > 0 {
-            let maps = modules::read(root)?;
-            let exe = fs::metadata(root.join("exe")).ok();
-            let mut found = None;
-            let mut images = crate::unwind::Images::new();
-            let stack = images.walk_registers(
-                trace,
-                registers,
-                &maps,
-                root,
-                exe.as_ref(),
-                deadline,
-                |i, regs| {
-                    if i == index {
-                        found = Some(regs);
-                    }
-                },
-            );
-            registers =
-                found.ok_or_else(|| failure("read_failed", "selected frame was not recovered"))?;
-            if let Some(frame) = stack.frames.get(index) {
-                metadata = json!(frame);
-                metadata["tid"] = tid.into();
-                metadata["index"] = index.into();
-            }
-            registers.set(PC, registers.get(PC).ok().and_then(|pc| pc.checked_sub(1)));
-        }
-        Ok((registers, metadata))
-    })();
-    let module = request.module.as_deref();
-    let selection = if request.run_id.is_some() && module.is_none() && request.instance.is_none() {
-        LiveModules::FrameFirst
-    } else {
-        LiveModules::Filter {
-            module,
-            instance: request.instance,
-        }
-    };
-    let mut evaluate = |text: &str| {
-        let outcome = match &context {
-            Ok((registers, _)) => {
-                let mut outcome =
-                    inspect_projection(text, request.expand.clone(), deadline, |text| {
-                        evaluate_live(
-                            parse_live(text, module)?,
-                            root,
-                            selection,
-                            trace,
-                            *registers,
-                            deadline,
-                        )
-                    });
-                outcome.symbolize_pointer(pid, deadline);
-                outcome
-            }
-            Err(error) => {
-                let code = error
-                    .downcast_ref::<Failure>()
-                    .map_or("read_failed", |issue| issue.0);
-                Outcome::from_result(Err(failure(code, error)))
-            }
-        };
-        json!(live_report(pid, tid, text.to_owned(), outcome))
-    };
-    let mut value = inspect_batch(&request, &mut evaluate);
-    if (batch || request.frame_index.is_some())
-        && let Ok((_, frame)) = context
-    {
-        value["frame"] = frame;
-    }
-    Ok(value)
-}
-
-pub(crate) fn inspect_batch(
-    request: &crate::rpc::InspectRequest,
-    mut evaluate: impl FnMut(&str) -> serde_json::Value,
-) -> serde_json::Value {
-    use serde_json::json;
-    if request.expressions.is_empty() {
-        return evaluate(&request.expression);
-    }
-    let results: Vec<_> = request
-        .expressions
-        .iter()
-        .map(|text| json!({"expression": text, "value": evaluate(text)}))
-        .collect();
-    let status = if results
-        .iter()
-        .all(|result| result["value"]["status"] == "complete")
-    {
-        "complete"
-    } else {
-        "partial"
-    };
-    json!({"status": status, "results": results})
 }
 
 pub(crate) fn inspect_stopped(

@@ -433,7 +433,7 @@ impl Compiler {
         let (assignment_edits, mut policy) = self.assignment_edits(&contextual.text, globals)?;
         contextual.map_diagnostics(source, &mut policy);
         let checked = contextual.edit(assignment_edits);
-        let (mut diagnostics, _) = self.check_with_globals(&checked.text, globals, None, false)?;
+        let mut diagnostics = self.check_with_globals(&checked.text, globals)?;
         checked.map_diagnostics(source, &mut diagnostics);
         diagnostics.extend(policy);
         if diagnostics.iter().any(Diagnostic::is_error) {

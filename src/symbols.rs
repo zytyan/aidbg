@@ -1110,13 +1110,6 @@ impl ResolvedAddress {
             serde_json::json!({"buildId":self.module.as_ref()?.build_id.as_ref()?, "offset":self.module_offset.as_ref()?, "instance":self.instance.as_ref()?}),
         )
     }
-
-    pub(crate) fn replay_location(&self) -> serde_json::Value {
-        serde_json::json!({
-            "module": self.module,
-            "module_offset": self.module_offset,
-        })
-    }
 }
 
 pub(crate) fn resolve_module_offset(

@@ -446,14 +446,7 @@ pub struct Frame {
     pub(crate) lookup_address: u64,
 }
 
-impl Frame {
-    pub(crate) fn return_site(&self) -> Result<(u64, u64)> {
-        Ok((
-            u64::from_str_radix(self.pc.trim_start_matches("0x"), 16)?,
-            u64::from_str_radix(self.sp.trim_start_matches("0x"), 16)?,
-        ))
-    }
-}
+impl Frame {}
 
 #[derive(Serialize)]
 pub struct Stack {
@@ -867,10 +860,6 @@ impl OfflineImage {
 
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.image.bytes
-    }
-
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        Arc::unwrap_or_clone(self.image.bytes)
     }
 
     pub(crate) fn bias(&self) -> u64 {

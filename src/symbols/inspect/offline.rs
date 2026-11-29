@@ -1,7 +1,6 @@
 use super::*;
 use crate::unwind::UnwindMemory;
 use serde_json::{Value as Json, json};
-use std::ops::Range;
 
 const MAX_VISIBLE_PLANS: usize = 256;
 const MAX_VISIBLE_VARIABLES: usize = 128;
@@ -25,33 +24,6 @@ impl UnwindMemory for TimedVariableMemory<'_> {
     fn read_word(&self, address: u64, size: usize) -> Result<u64> {
         crate::snapshot_timing::count("variable_memory_reads");
         crate::snapshot_timing::measure("variable_memory", || self.0.read_word(address, size))
-    }
-}
-
-pub(crate) struct Validation {
-    pub status: &'static str,
-    pub code: &'static str,
-    pub message: String,
-    pub span: Option<Range<usize>>,
-}
-
-impl Validation {
-    pub fn unchecked(code: &'static str) -> Self {
-        Self {
-            status: "unchecked",
-            code,
-            message: String::new(),
-            span: None,
-        }
-    }
-
-    fn invalid(code: &'static str, message: impl Into<String>, span: Range<usize>) -> Self {
-        Self {
-            status: "error",
-            code,
-            message: message.into(),
-            span: Some(span),
-        }
     }
 }
 
@@ -106,22 +78,6 @@ impl DwarfImage {
         .collect())
     }
 
-    fn lookup<'a, T>(
-        &'a self,
-        target: &str,
-        pc: Option<u64>,
-        shadow: Option<&mut bool>,
-        deadline: Instant,
-        evaluate: impl FnMut(&Dwarf<Reader<'a>>, &Unit<Reader<'a>>, Candidate<'a>) -> Result<T>,
-    ) -> Result<Option<T>> {
-        self.data.schedule();
-        let dwarf = self.data.borrow();
-        self.data
-            .lookup(&dwarf, target, pc, shadow, deadline, evaluate)?
-            .map(|(_, value)| value)
-            .transpose()
-    }
-
     pub fn parameters(
         &self,
         memory: &dyn UnwindMemory,
@@ -137,26 +93,6 @@ impl DwarfImage {
             limit,
             deadline,
             VariableMode::Parameters,
-        )
-    }
-
-    pub fn variables(
-        &self,
-        memory: &dyn UnwindMemory,
-        frame: Option<&crate::unwind::OfflineFrame>,
-        pattern: &str,
-        offset: usize,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Json> {
-        self.variable_page(
-            memory,
-            frame,
-            pattern,
-            offset,
-            limit,
-            deadline,
-            VariableMode::Declarations,
         )
     }
 
@@ -561,81 +497,6 @@ impl DwarfImage {
         json!({"items": items, "next_offset": truncated.then_some(offset + limit), "warnings": [], "issue": issue})
     }
 
-    pub fn types(
-        &self,
-        pattern: &str,
-        offset: usize,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Json> {
-        if pattern.len() > 1024 {
-            return Err(crate::Diagnostic::new(
-                "INVALID_ARGUMENT",
-                "Glob exceeds 1024 bytes",
-                None,
-            )
-            .into());
-        }
-        let pattern = glob::Pattern::new(pattern)?;
-        let dwarf = self.data.borrow();
-        let mut units = dwarf.units();
-        let mut items = Vec::new();
-        let mut matched = 0;
-        let mut scanned = 0;
-        while let Some(header) = units.next()? {
-            let unit = dwarf.unit(header)?;
-            let mut entries = unit.entries();
-            while let Some(entry) = entries.next_dfs()? {
-                scanned += 1;
-                if scanned > MAX_DIES || (scanned % 128 == 0 && Instant::now() >= deadline) {
-                    return Err(failure(
-                        "limit_reached",
-                        "DWARF type discovery exceeded its budget",
-                    ));
-                }
-                let kind = match entry.tag() {
-                    gimli::DW_TAG_structure_type => "struct",
-                    gimli::DW_TAG_class_type => "class",
-                    gimli::DW_TAG_union_type => "union",
-                    gimli::DW_TAG_enumeration_type => "enum",
-                    gimli::DW_TAG_typedef => "typedef",
-                    gimli::DW_TAG_base_type => "scalar",
-                    _ => continue,
-                };
-                let Some(name) = name(&dwarf, &unit, entry)?.filter(|name| pattern.matches(name))
-                else {
-                    continue;
-                };
-                matched += 1;
-                if matched <= offset {
-                    continue;
-                }
-                if items.len() == limit {
-                    return Ok(
-                        json!({"items": items, "next_offset": offset + limit, "warnings": []}),
-                    );
-                }
-                let layout = match entry.tag() {
-                    gimli::DW_TAG_structure_type
-                    | gimli::DW_TAG_class_type
-                    | gimli::DW_TAG_union_type => fields(&dwarf, &unit, entry).map(Some),
-                    _ => Ok(None),
-                };
-                let (layout, issue) = match layout {
-                    Ok(fields) => (fields, None),
-                    Err(error) => (None, Some(error.to_string())),
-                };
-                items.push(json!({
-                    "name": name, "kind": kind, "module": self.path,
-                    "fields": layout, "layout_issue": issue,
-                    "byte_size": type_size(&unit, entry, 0).ok(),
-                    "unit_offset": gimli::UnitOffset(0).to_debug_info_offset(&unit.header).map(|offset| offset.0),
-                }));
-            }
-        }
-        Ok(json!({"items": items, "next_offset": null, "warnings": []}))
-    }
-
     pub fn inspect(
         &self,
         text: &str,
@@ -721,143 +582,5 @@ impl DwarfImage {
             })
         });
         json!(outcome)
-    }
-
-    pub fn preflight(&self, text: &str, memory: &dyn UnwindMemory, pc: Option<u64>) -> Validation {
-        if text.is_empty() || text.len() > 512 {
-            return Validation::invalid(
-                "INVALID_EXPRESSION",
-                "expected an expression of 1–512 bytes",
-                0..text.len(),
-            );
-        }
-        let mut parser = Parser::new(text);
-        let target = match parser.expression(0) {
-            Ok(target) if parser.rest.trim().is_empty() => target,
-            _ => return Validation::unchecked("UNSUPPORTED_EXPRESSION"),
-        };
-        let mut shadowed = false;
-        let shadow = (pc.is_none() && !target.starts_with("::")).then_some(&mut shadowed);
-        let result = self.lookup(
-            &target,
-            pc,
-            shadow,
-            Instant::now() + Duration::from_millis(100),
-            |dwarf, unit, candidate| {
-                let entry = unit.entry(candidate.offset)?;
-                let mut ty = typedef_target(unit, &entry)?;
-                let eval = Eval {
-                    dwarf,
-                    unit,
-                    memory,
-                    regs: Registers::empty(),
-                    link_pc: pc,
-                    cfa: None,
-                    bias: 0,
-                    preview_deadline: None,
-                };
-                let mut pointer_index = false;
-                for (operation, span) in parser.operations.iter().zip(parser.spans.iter()) {
-                    let entry = underlying(unit, ty)?;
-                    ty = match operation {
-                        Access::Deref if entry.tag() == gimli::DW_TAG_pointer_type => {
-                            typedef_target(unit, &entry)?
-                        }
-                        Access::Index(index) => match index_type(&eval, &entry, *index, false) {
-                            Ok(Some((element, _))) => {
-                                pointer_index |= entry.tag() == gimli::DW_TAG_pointer_type;
-                                element
-                            }
-                            Err(e)
-                                if e.downcast_ref::<Failure>()
-                                    .is_some_and(|f| f.0 == "out_of_bounds") =>
-                            {
-                                return Ok(Validation::invalid(
-                                    "OUT_OF_BOUNDS",
-                                    "array index exceeds the DWARF bound",
-                                    span.clone(),
-                                ));
-                            }
-                            Err(e) => return Err(e),
-                            Ok(None) => {
-                                return Ok(Validation::invalid(
-                                    "TYPE_MISMATCH",
-                                    "expression operation does not match the DWARF type",
-                                    span.clone(),
-                                ));
-                            }
-                        },
-                        Access::Member(field)
-                            if matches!(
-                                entry.tag(),
-                                gimli::DW_TAG_structure_type
-                                    | gimli::DW_TAG_class_type
-                                    | gimli::DW_TAG_union_type
-                            ) =>
-                        {
-                            if matches!(
-                                entry.attr_value(gimli::DW_AT_declaration),
-                                Some(AttributeValue::Flag(true))
-                            ) {
-                                return Ok(Validation::unchecked("INCOMPLETE_TYPE"));
-                            }
-                            let Some((member, _)) = find_member(&eval, &entry, field, 0, false)?
-                            else {
-                                return Ok(Validation::invalid(
-                                    "UNKNOWN_MEMBER",
-                                    unknown_member(&eval, &entry, field),
-                                    span.clone(),
-                                ));
-                            };
-                            member
-                        }
-                        _ => {
-                            return Ok(Validation::invalid(
-                                "TYPE_MISMATCH",
-                                "expression operation does not match the DWARF type",
-                                span.clone(),
-                            ));
-                        }
-                    };
-                    let entry = underlying(unit, ty)?;
-                    if matches!(
-                        entry.tag(),
-                        gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type
-                    ) {
-                        ty = typedef_target(unit, &entry)?;
-                    }
-                }
-                let entry = underlying(unit, ty)?;
-                if matches!(
-                    entry.attr_value(gimli::DW_AT_declaration),
-                    Some(AttributeValue::Flag(true))
-                ) {
-                    return Ok(Validation::unchecked("INCOMPLETE_TYPE"));
-                }
-                Ok(Validation {
-                    status: "verified",
-                    code: if pointer_index {
-                        "POINTER_BOUNDS_DEFERRED"
-                    } else {
-                        "OK"
-                    },
-                    message: String::new(),
-                    span: None,
-                })
-            },
-        );
-        if shadowed {
-            return Validation::unchecked("NO_FRAME_CONTEXT");
-        }
-        match result {
-            Ok(Some(result)) => result,
-            Ok(None) if pc.is_some() || target.starts_with("::") => Validation::invalid(
-                "UNKNOWN_GLOBAL",
-                "variable not found in the selected DWARF scope",
-                parser.root_span,
-            ),
-            Ok(None) => Validation::unchecked("NO_FRAME_CONTEXT"),
-            Err(_) => Validation::unchecked("INCOMPLETE_TYPE"),
-        }
     }
 }

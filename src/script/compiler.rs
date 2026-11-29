@@ -1,18 +1,11 @@
 mod session;
-use super::{Diagnostic, ExpressionCheck, Range, Target};
+use super::{Diagnostic, Range};
 use crate::{Result, error};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    ops::Range as ByteRange,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 use tsrs_api::{Handler, Response, Session, SessionOptions};
-use tsrs_ast::{
-    Kind as SyntaxKind, Node, NodeFlags, SourceFile, Symbol, get_source_file_of_node,
-    is_declaration_name,
-};
+use tsrs_ast::{Kind as SyntaxKind, Node, NodeFlags, SourceFile, Symbol, is_declaration_name};
 use tsrs_core::{P, context::Context};
 use tsrs_project::ID;
 use tsrs_scanner::{get_ecma_line_and_utf16_character_of_position, skip_trivia};
@@ -31,15 +24,10 @@ pub(super) struct Compiler {
     project: String,
     source: String,
     globals: String,
-    session_api: bool,
 }
 
 impl Compiler {
     pub(super) fn new(declarations: &str) -> Self {
-        Self::with_session_api(declarations, false)
-    }
-
-    pub(super) fn with_session_api(declarations: &str, session_api: bool) -> Self {
         // The session's fallback is another memory FS, so references and imports
         // from submitted scripts cannot access the host's filesystem.
         let lib_dir = bundled::lib_path();
@@ -108,7 +96,7 @@ impl Compiler {
                 "compilerOptions": {
                     "target": "ES2020", "module": "ES2022", "strict": true,
                     "noLib": true, "types": [], "skipLibCheck": true,
-                    "noEmitOnError": !session_api, "sourceMap": session_api, "declaration": session_api, "disableSizeLimit": true
+                    "noEmitOnError": false, "sourceMap": true, "declaration": true, "disableSizeLimit": true
                 },
                 "files": roots,
             })
@@ -121,7 +109,6 @@ impl Compiler {
             project: String::new(),
             source: String::new(),
             globals: String::new(),
-            session_api,
         }
     }
 
@@ -175,22 +162,7 @@ impl Compiler {
         Ok(id)
     }
 
-    pub(super) fn check(
-        &mut self,
-        source: &str,
-        target: Option<&Target>,
-        preflight: bool,
-    ) -> Result<(Vec<Diagnostic>, Vec<ExpressionCheck>)> {
-        self.check_with_globals(source, "", target, preflight)
-    }
-
-    pub(super) fn check_with_globals(
-        &mut self,
-        source: &str,
-        globals: &str,
-        target: Option<&Target>,
-        preflight: bool,
-    ) -> Result<(Vec<Diagnostic>, Vec<ExpressionCheck>)> {
+    fn check_with_globals(&mut self, source: &str, globals: &str) -> Result<Vec<Diagnostic>> {
         let id = self.load(source, globals)?;
         let params = json!({"snapshot": id, "project": self.project});
         let snapshot = self.session.snapshot_data(id)?;
@@ -224,7 +196,7 @@ impl Compiler {
                 Some(directive.range.end()),
             ));
         }
-        if self.session_api {
+        {
             let mut stack = vec![file.as_node()];
             while let Some(node) = stack.pop() {
                 if node.kind() == SyntaxKind::Identifier
@@ -267,32 +239,7 @@ impl Compiler {
         }
         diagnostics.dedup();
 
-        let mut expressions = Vec::new();
-        if preflight && !diagnostics.iter().any(Diagnostic::is_error) {
-            let ctx = Context::background();
-            let mut checker = program.get_type_checker_for_file_exclusive(&ctx, file);
-            let mut stack = vec![file.as_node()];
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while let Some(node) = stack.pop() {
-                let first = stack.len();
-                node.for_each_child(&mut |child| {
-                    stack.push(child);
-                    false
-                });
-                stack[first..].reverse();
-                if let Some(check) = expression_check(
-                    file,
-                    node,
-                    target,
-                    deadline,
-                    &mut |node| checker.get_symbol_at_location_exported(node),
-                    &mut diagnostics,
-                ) {
-                    expressions.push(check);
-                }
-            }
-        }
-        Ok((diagnostics, expressions))
+        Ok(diagnostics)
     }
 
     pub(super) fn emit(&self) -> Result<String> {
@@ -433,133 +380,6 @@ fn string_text(node: P<Node>) -> &'static str {
     }
 }
 
-fn host_method(
-    mut node: P<Node>,
-    symbol_at: &mut impl FnMut(P<Node>) -> Option<P<Symbol>>,
-) -> bool {
-    for _ in 0..16 {
-        let name = match node.kind() {
-            SyntaxKind::PropertyAccessExpression => node.as_property_access_expression().name,
-            SyntaxKind::ElementAccessExpression => {
-                node.as_element_access_expression().argument_expression
-            }
-            SyntaxKind::ParenthesizedExpression => {
-                node = node.as_parenthesized_expression().expression();
-                continue;
-            }
-            SyntaxKind::Identifier => {
-                let Some(initializer) = symbol_at(node).and_then(const_initializer) else {
-                    return false;
-                };
-                node = initializer;
-                continue;
-            }
-            _ => return false,
-        };
-        let text = match name.kind() {
-            SyntaxKind::Identifier => name.as_identifier().text(),
-            SyntaxKind::StringLiteral => name.as_string_literal().text(),
-            _ => return false,
-        };
-        return matches!(text, "inspect" | "printVal")
-            && symbol_at(name).is_some_and(|symbol| {
-                symbol.declarations().iter().any(|&decl| {
-                    get_source_file_of_node(decl).is_some_and(|file| file.file_name() == HOST)
-                })
-            });
-    }
-    false
-}
-
-fn frame_argument(
-    options: P<Node>,
-    symbol_at: &mut impl FnMut(P<Node>) -> Option<P<Symbol>>,
-) -> std::result::Result<Option<&'static str>, ()> {
-    if options.kind() != SyntaxKind::ObjectLiteralExpression {
-        return Err(());
-    }
-    // Computed keys and spreads can override the frame.
-    let mut frame = None;
-    for &node in options.as_object_literal_expression().properties.nodes() {
-        if node.kind() != SyntaxKind::PropertyAssignment {
-            return Err(());
-        }
-        let property = node.as_property_assignment();
-        let name = property.name();
-        let key = match name.kind() {
-            SyntaxKind::Identifier => name.as_identifier().text(),
-            SyntaxKind::StringLiteral => name.as_string_literal().text(),
-            _ => return Err(()),
-        };
-        if key == "frame" {
-            frame = Some(
-                constant_string(property.initializer(), symbol_at)
-                    .map(string_text)
-                    .ok_or(())?,
-            );
-        }
-    }
-    Ok(frame)
-}
-
-// Map a cooked TS substring to the bytes spelling it in the original token.
-fn raw_span(raw: &str, cooked: &str, span: ByteRange<usize>) -> Option<ByteRange<usize>> {
-    if raw == cooked {
-        return Some(span);
-    }
-    let (mut raw_pos, mut cooked_pos) = (0, 0);
-    let (mut start, mut end) = (None, None);
-    while raw_pos < raw.len() {
-        let rest = raw.get(raw_pos..)?;
-        let first = rest.chars().next()?;
-        let (raw_width, cooked_width) = if let Some(tail) = rest.strip_prefix('\\') {
-            let escape = tail.chars().next()?;
-            let newline = matches!(escape, '\r' | '\n' | '\u{2028}' | '\u{2029}');
-            let width = match escape {
-                '\r' if tail.starts_with("\r\n") => 3,
-                'u' if tail.starts_with("u{") => tail.find('}')? + 2,
-                'u' => {
-                    let high = u16::from_str_radix(tail.get(1..5)?, 16).ok()?;
-                    if (0xd800..=0xdbff).contains(&high) && tail.get(5..7) == Some("\\u") {
-                        let low = u16::from_str_radix(tail.get(7..11)?, 16).ok()?;
-                        if (0xdc00..=0xdfff).contains(&low) {
-                            12
-                        } else {
-                            6
-                        }
-                    } else {
-                        6
-                    }
-                }
-                'x' => 4,
-                _ => escape.len_utf8() + 1,
-            };
-            let cooked_width = if newline {
-                0
-            } else {
-                cooked.get(cooked_pos..)?.chars().next()?.len_utf8()
-            };
-            (width, cooked_width)
-        } else if rest.starts_with("\r\n") {
-            (2, 1)
-        } else {
-            (first.len_utf8(), first.len_utf8())
-        };
-        if cooked_width > 0 && cooked_pos == span.start {
-            start = Some(raw_pos);
-        }
-        raw_pos += raw_width;
-        cooked_pos += cooked_width;
-        if cooked_width > 0 && cooked_pos == span.end {
-            end = Some(raw_pos);
-        }
-    }
-    if cooked_pos != cooked.len() {
-        return None;
-    }
-    Some(start?..end?)
-}
-
 fn constant_string(
     mut node: P<Node>,
     symbol_at: &mut impl FnMut(P<Node>) -> Option<P<Symbol>>,
@@ -575,77 +395,4 @@ fn constant_string(
         };
     }
     None
-}
-
-fn expression_check(
-    file: P<SourceFile>,
-    node: P<Node>,
-    target: Option<&Target>,
-    deadline: Instant,
-    symbol_at: &mut impl FnMut(P<Node>) -> Option<P<Symbol>>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<ExpressionCheck> {
-    if node.kind() != SyntaxKind::CallExpression {
-        return None;
-    }
-    let call = node.as_call_expression();
-    if !host_method(call.expression, symbol_at) {
-        return None;
-    }
-    let argument = *call.arguments.nodes().first()?;
-    let start = skip_trivia(file.text(), argument.pos().source_offset()?);
-    let end = argument.end().source_offset()?;
-    let mut check = ExpressionCheck {
-        status: "unchecked",
-        expression: None,
-        code: "DYNAMIC_EXPRESSION",
-        range: range(file, start, end),
-    };
-    let frame = call
-        .arguments
-        .nodes()
-        .get(1)
-        .map_or(Ok(None), |&options| frame_argument(options, symbol_at));
-    if frame.is_err() {
-        check.status = "runtime_only";
-        check.code = "RUNTIME_FRAME";
-    }
-    let Some(literal) = constant_string(argument, symbol_at) else {
-        return Some(check);
-    };
-    let start = skip_trivia(file.text(), literal.pos().source_offset()?) + 1;
-    let end = literal.end().source_offset()?.checked_sub(1)?;
-    let raw = file.text().get(start as usize..end as usize)?;
-    let cooked = string_text(literal);
-    check.expression = Some(cooked.to_owned());
-    check.range = range(file, start, end);
-    let frame = match frame {
-        Ok(frame) => frame,
-        Err(()) => return Some(check),
-    };
-    let Some(target) = target else {
-        check.code = "NO_TARGET";
-        return Some(check);
-    };
-    if Instant::now() >= deadline {
-        check.code = "PREFLIGHT_LIMIT";
-        return Some(check);
-    }
-    let result = target.preflight(cooked, frame);
-    check.status = result.status;
-    check.code = result.code;
-    if let Some(span) = result.span.and_then(|span| raw_span(raw, cooked, span)) {
-        check.range = range(file, start + span.start as u32, start + span.end as u32);
-    }
-    if result.status == "error" {
-        diagnostics.push(Diagnostic {
-            source: "dwarf",
-            code: result.code.into(),
-            severity: "error",
-            message: result.message,
-            file: Some(INPUT.into()),
-            range: Some(check.range),
-        });
-    }
-    Some(check)
 }

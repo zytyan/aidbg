@@ -1,4 +1,4 @@
-use super::{HardwareSlots, Kind, Slots};
+use super::{HardwareSlots, Kind};
 use crate::{Result, error};
 use nix::{errno::Errno, libc};
 
@@ -75,20 +75,6 @@ impl Bank {
         })?;
         Ok(())
     }
-}
-
-pub(super) fn counts(tid: i32) -> Result<(usize, usize)> {
-    Ok((
-        Bank::read(tid, EXEC)?.capacity,
-        Bank::read(tid, WATCH)?.capacity,
-    ))
-}
-
-pub(super) fn program(tid: i32, slots: &Slots) -> Result<()> {
-    program_raw(
-        tid,
-        &slots.map(|rule| rule.map(|rule| (rule.address, rule.kind))),
-    )
 }
 
 pub(super) fn program_raw(tid: i32, slots: &HardwareSlots) -> Result<()> {

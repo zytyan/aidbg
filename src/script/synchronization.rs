@@ -265,11 +265,3 @@ pub fn live(pid: i32, request: Request) -> Result<Value> {
         |addr| crate::trace::read_process_word(pid, addr, 4),
     )
 }
-
-pub(super) fn core(
-    request: Request,
-    threads: impl FnMut() -> Result<Vec<ThreadState>>,
-    owner: impl FnMut(u64) -> Result<u64>,
-) -> Result<Value> {
-    Observation::new(request, false)?.collect("core", threads, owner)
-}
