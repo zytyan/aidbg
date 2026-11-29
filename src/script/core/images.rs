@@ -15,7 +15,7 @@ pub(super) struct SharedImages {
 pub(super) struct SharedImage {
     unwind: OfflineImage,
     debug: Option<DebugFile>,
-    layout: Layout,
+    pub(super) layout: Layout,
     path: PathBuf,
     dwarf: OnceLock<std::result::Result<Option<DwarfImage>, String>>,
 }
@@ -111,7 +111,7 @@ impl Target {
             .find_map(|module| module.mapping_at(address).map(|mapping| (module, mapping)))
     }
 
-    fn shared_image(&self, module: &Module) -> Option<Arc<SharedImage>> {
+    pub(super) fn shared_image(&self, module: &Module) -> Option<Arc<SharedImage>> {
         if !self.use_recorded_symbols {
             return None;
         }
@@ -205,6 +205,106 @@ impl Target {
         let image = self.shared_image(module)?;
         let (instance, _) = image.layout.for_address(map, address)?;
         Some(Image::Shared(image, instance))
+    }
+
+    pub(crate) fn storage_location(&self, address: u64) -> Result<Option<Value>> {
+        let Some(image) = self.image_at(address) else {
+            return Ok(None);
+        };
+        let object = object::File::parse(image.bytes())?;
+        let Some(id) = object.build_id()? else {
+            return Ok(None);
+        };
+        let base = modules::load_segments(&object)
+            .map(|s| s.address & !(self.file_page - 1))
+            .min();
+        let Some(base) = base else { return Ok(None) };
+        let Some(offset) = image
+            .link(address)
+            .and_then(|address| address.checked_sub(base))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            json!({"buildId":modules::id_hex(id),"offset":hex(offset),"instance":image.runtime(base).map(hex)}),
+        ))
+    }
+
+    pub(crate) fn resolve_storage(
+        &self,
+        build_id: &str,
+        symbol: Option<&str>,
+        offset: u64,
+        instance: Option<u64>,
+    ) -> Result<u64> {
+        use object::ObjectSymbol;
+        use std::collections::BTreeSet;
+        let mut addresses = BTreeSet::new();
+        let mut load = |image: Image<'_>| -> Result<()> {
+            let obj = object::File::parse(image.bytes())?;
+            if !obj
+                .build_id()?
+                .is_some_and(|id| modules::id_hex(id).eq_ignore_ascii_case(build_id))
+            {
+                return Ok(());
+            }
+            let Some(base) = modules::load_segments(&obj)
+                .map(|s| s.address & !(self.file_page - 1))
+                .min()
+            else {
+                return Ok(());
+            };
+            if instance.is_some() && instance != image.runtime(base) {
+                return Ok(());
+            }
+            let mut locations = BTreeSet::new();
+            if let Some(symbol) = symbol {
+                let debug = image.debug(self).and_then(DebugFile::parse);
+                for item in obj
+                    .symbols()
+                    .chain(obj.dynamic_symbols())
+                    .chain(debug.iter().flat_map(|d| d.symbols()))
+                {
+                    if item.is_definition() && item.name().ok() == Some(symbol) {
+                        locations.insert(item.address());
+                    }
+                }
+            } else {
+                locations.insert(base);
+            }
+            for link in locations {
+                if let Some(at) = link.checked_add(offset)
+                    && modules::load_segments(&obj)
+                        .any(|s| at.checked_sub(s.address).is_some_and(|x| x < s.memory_size))
+                    && let Some(address) = image.runtime(at)
+                {
+                    addresses.insert(address);
+                }
+            }
+            Ok(())
+        };
+        if let Some(main) = &self.image {
+            load(Image::Main(main))?;
+        }
+        let main = self
+            .entry
+            .and_then(|at| self.mapped_file(at).map(|(m, _)| m));
+        for module in &self.file_modules {
+            if self.image.is_some() && main.is_some_and(|m| std::ptr::eq(m, module)) {
+                continue;
+            }
+            if let Some(shared) = self.shared_image(module) {
+                for &instance in &shared.layout.instances {
+                    load(Image::Shared(shared.clone(), instance))?;
+                }
+            }
+        }
+        if addresses.len() != 1 {
+            return Err(error(
+                "storage rule requires one matching build, symbol and load instance",
+            ));
+        }
+        Ok(*addresses.first().unwrap())
     }
 
     pub(crate) fn script_line_address(&self, file: &Path, line: u64) -> Result<Option<u64>> {

@@ -149,6 +149,7 @@ impl Index {
 
 pub(super) struct Data {
     id: OnceLock<String>,
+    pub(super) build_id: Option<String>,
     sections: DwarfSections<Vec<u8>>,
     index: OnceLock<Option<Index>>,
     index_queued: AtomicBool,
@@ -194,6 +195,7 @@ impl Data {
         })?;
         let data = Arc::new(Self {
             id: OnceLock::new(),
+            build_id: obj.build_id()?.map(crate::modules::id_hex),
             sections,
             index: OnceLock::new(),
             index_queued: AtomicBool::new(false),
@@ -205,6 +207,17 @@ impl Data {
         });
         data.schedule();
         Ok(data)
+    }
+
+    pub(super) fn may_define_global(&self, name: &str) -> bool {
+        self.index
+            .get()
+            .and_then(Option::as_ref)
+            .is_none_or(|index| {
+                index
+                    .globals
+                    .contains_key(name.strip_prefix("::").unwrap_or(name))
+            })
     }
 
     pub(super) fn id(&self) -> &str {
@@ -518,6 +531,7 @@ mod tests {
             path: PathBuf::from("variable-fixture"),
             data: Arc::new(Data {
                 id: OnceLock::new(),
+                build_id: None,
                 sections,
                 index: OnceLock::new(),
                 index_queued: AtomicBool::new(true),

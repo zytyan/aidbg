@@ -422,6 +422,13 @@ pub struct Layout {
 }
 
 impl Layout {
+    pub(crate) fn memory_span(&self) -> Option<u64> {
+        self.segments
+            .iter()
+            .filter_map(|segment| segment.address.checked_add(segment.memory_size))
+            .max()?
+            .checked_sub(self.elf_base)
+    }
     pub fn new<'data>(
         obj: &object::File<'data, impl object::ReadRef<'data>>,
         module: &Module,

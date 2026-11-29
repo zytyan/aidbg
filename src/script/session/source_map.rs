@@ -9,10 +9,13 @@ struct Position {
     column: u64,
 }
 
-pub(super) struct SourceMap(Vec<Vec<Position>>);
+pub(super) struct SourceMap {
+    lines: Vec<Vec<Position>>,
+    pub request_id: Option<u64>,
+}
 
 impl SourceMap {
-    pub fn parse(map: &str) -> Result<Self> {
+    pub fn parse(map: &str, request_id: Option<u64>) -> Result<Self> {
         let map: serde_json::Value = serde_json::from_str(map)?;
         let mappings = map["mappings"]
             .as_str()
@@ -41,12 +44,14 @@ impl SourceMap {
             }
             lines.push(positions);
         }
-        Ok(Self(lines))
+        Ok(Self { lines, request_id })
     }
 
     fn original(&self, line: u64, column: u64) -> Option<(u64, u64)> {
         // The injected console binding occupies one generated line.
-        let positions = self.0.get(usize::try_from(line.checked_sub(2)?).ok()?)?;
+        let positions = self
+            .lines
+            .get(usize::try_from(line.checked_sub(2)?).ok()?)?;
         let index = positions
             .partition_point(|position| position.generated < column)
             .checked_sub(1)?;

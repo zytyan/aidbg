@@ -14,6 +14,7 @@ service Debugger {
   rpc SendInput (SendInputRequest) returns (ToolReply);
   rpc InterruptInput (InterruptInputRequest) returns (ToolReply);
   rpc Snapshot (SessionSnapshotRequest) returns (ToolReply);
+  rpc SnapshotSymbols (SessionSnapshotSymbolsRequest) returns (ToolReply);
   rpc Perf (SessionProfileRequest) returns (ToolReply);
   rpc Ps (ProcessListRequest) returns (ToolReply);
   rpc SetForkPolicy (ForkPolicyRequest) returns (ToolReply);
@@ -31,6 +32,7 @@ message RunScriptRequest {
   string src = 1;
   uint32 wait_ms = 2;
   RunProcessRequest run = 3;
+  optional string rule_file = 4;
 }
 message WaitScriptRequest { uint64 script_id = 1; uint32 wait_ms = 2; }
 message OpenCoreRequest {
@@ -50,7 +52,9 @@ message SessionSnapshotRequest {
   optional int32 tid = 1;
   bool context = 2;
   optional uint32 stop_timeout_ms = 3;
+  bool sync_symbols = 4;
 }
+message SessionSnapshotSymbolsRequest { string snapshot_id = 1; }
 message ProcessListRequest {
   bool threads = 1;
   optional string pattern = 2;

@@ -511,6 +511,21 @@ impl Images {
             .map_err(String::as_str)
     }
 
+    pub(crate) fn frame_module(
+        &self,
+        id: usize,
+        module: &Module,
+        pc: u64,
+    ) -> Option<serde_json::Value> {
+        let image = self.data.get(&id)?.as_ref().ok()?;
+        let (instance, _) = image.layout.for_address(module.executable_at(pc)?, pc)?;
+        let path = module.path();
+        Some(
+            serde_json::json!({"name":path.file_name()?.to_string_lossy(),"path":path,
+            "base":hex(instance.base),"size":image.layout.memory_span()?}),
+        )
+    }
+
     pub fn module_info(
         &self,
         id: usize,

@@ -13,6 +13,14 @@ for TypeScript, and `script_wait({script_id: ...})` if the script is still
 running. Follow stop events and input requests reported in tool responses.
 Snapshot sampling can temporarily stop threads and may report partial results.
 
+For a quick sample, call `snapshot` and keep its `snapshotId`. Call
+`snapshot_symbols` with that ID in `snapshot_id` for symbols, source locations
+and available variables. In scripts `const sample = dbg.snapshot()` synchronously returns the resolved frames after restoring temporary stops. The saved registers and stack
+belong to the original capture. Live module mappings are read when resolving,
+so a library loaded or unloaded in between can change the result. Capture with
+`sync_symbols: true` (script option `syncSymbols: true`) when both must come
+from the same stop. A new quick capture replaces the previous ID.
+
 Scripts execute as TypeScript modules at the top level. A function executes
 when called. Await Promise-returning operations at the top level when the
 script needs their result. Addresses and 64-bit integers use `bigint`.
@@ -53,8 +61,7 @@ Use `c` to continue and wait for a stop, `resume` to continue immediately,
 ## Inspect typed memory
 
 The example looks up a global with this layout. Use a symbol and field layout
-from your target. `typeOfVar` can use matched DWARF for the selected stopped
-frame’s module, and returns `undefined` when the type is unavailable.
+from your target. `typeOfVar` checks the selected frame for locals first and searches loaded modules for globals. It reports ambiguous definitions and returns `undefined` when the type is unavailable.
 
 ```ts
 const Header = m.struct({type: m.u32(), length: m.u32(), data: m.pointer(m.void())});
@@ -93,8 +100,14 @@ the first character, use `dbg.memory.readCString(address, maxLen)`.
 
 `m.fromDwarf(name)` accepts runtime strings and qualified C++ names. For
 standard-library templates, use the full name for a custom allocator. For
-recognized layouts, `$format()` previews `std::string`, `std::string_view`,
-`std::vector<T>`, and `std::array<T, N>`; other layouts use field formatting.
+recognized libstdc++ and libc++ layouts, `$format()` displays strings and
+string views (including wide and UTF aliases), arrays, vectors, deques, lists,
+sets and maps. Linked and segmented containers honor the element and node
+budgets. Ordered maps and sets follow key order. Tuples show fields in tuple
+index order, and variants show the active index and value. Optional values
+show `nullopt` when empty. Shared and unique pointers honor the pointer
+dereference limit. Weak pointers display the stored address. Unknown layouts
+use field formatting.
 
 Use `m.self()` for a pointer to the enclosing structure. `withFormatter()`
 returns a new descriptor of the same type.
@@ -104,6 +117,68 @@ const Node = m.struct({next: m.pointer(m.self()), value: m.i32()});
 const FormattedNode = Node.withFormatter(node => String(node.value.$read()));
 console.log(FormattedNode.layout());
 ```
+
+## Templates and saved type rules
+
+`m.class(fields, {name})` uses the aggregate layout rules. A template accepts
+type descriptors in argument order. Its instances support `layout()`, `at()`
+and `fromField(path, memberAddress)`. The last method returns the containing
+value for a statically located member.
+
+```ts
+const Pair = m.template((T, U) => m.class({first:T, second:U}, {name:"Pair"}));
+fmt.pType(Pair, Pair.of(m.i32(), m.u64()));
+```
+
+To prepare an address rule, use `m.storageLocation(address)` on a verified ELF
+mapping. Save its build ID and offset in a TypeScript file, or use the build ID
+and exact symbol name with an optional byte offset. For example, a rule file
+can call `m.annotate({buildId, symbol:"global_context"}, Header)`, where the
+file defines the recorded build ID and the Header descriptor. Supply an
+instance base when disambiguating several loaded copies of a build.
+`m.storageAt(address)` reads the effective type. `fmt.address(address)` shows
+the annotation and the available DWARF type.
+
+For a field refinement, inspect `m.dwarfIdentity(original)` when authoring the
+rule and save that identity as a literal. On replay call
+`m.refineType(original, savedIdentity, fields)`. The identity includes the
+ELF build ID and the DWARF type record. The session checks field layout before
+applying the refinement. Load the reviewed module explicitly with
+`script_run({rule_file:"/path/on/server/rules.ts", wait_ms:5000})` after
+selecting the target.
+
+For a live polymorphic C++ object, pass a primary or secondary base subobject
+address to `dbg.rtti(address)`. The result includes the dynamic type name,
+the complete object address and the signed `offsetToTop`. This query requires
+recognizable 64-bit Itanium ABI vtable and typeinfo symbols. When application
+symbols have been stripped, pass `{allowStripped:true}` to verify the class
+through the C++ runtime's typeinfo vtable, the type name and the complete
+object's primary vptr. The recovered name appears in `typeName`, and
+`vtable` is null when the symbol for the entire table group is unavailable.
+Unverified layouts return `null`.
+
+## Linux resources and timing
+
+Use `dbg.resources.fd(3)` to inspect one fd, or `dbg.resources.fds()` to list
+descriptors and collection issues. `dbg.resources.thread(tid)` samples thread
+state, the kernel wait point and the current syscall. `mapping(address,
+{pages:true})` on the same resources object adds smaps counters.
+`dbg.resources.context()` includes credentials, limits and namespaces.
+Pass an earlier `dbg.resources.pressure(tid)` sample as the second argument
+to calculate changes in thread counters. When taskstats is available, these
+include CPU, synchronous block I/O, swap-in and reclaim delay in nanoseconds.
+Check `issues` for missing data. The cgroup counters cover the group.
+
+`dbg.resources.locks(fd)` matches kernel file locks by device and inode.
+Holders and their waiters share an ID within the sample. An end of `"EOF"`
+means the range extends to the end of the file. `dbg.resources.ipc()` lists
+shared memory segments, message queues and semaphore sets visible in the
+target IPC namespace, using the kernel's column names and numeric strings.
+
+`dbg.monotonicMs()` returns elapsed milliseconds on the server.
+`dbg.measure(operation)` returns `{value, elapsedMs}` for a synchronous
+operation. Await it for an asynchronous operation. Exceptions and rejected
+promises propagate to the caller.
 
 ## Run to a breakpoint
 

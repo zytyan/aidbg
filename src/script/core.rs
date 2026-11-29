@@ -73,7 +73,16 @@ struct Thread {
     frame_metadata: OnceLock<Vec<Value>>,
 }
 
+pub(super) struct SnapshotSelection {
+    pub id: String,
+    pub timestamp: Value,
+    pub tid: Option<i32>,
+    pub frame_limit: usize,
+    pub thread_limit: Option<usize>,
+}
+
 pub(super) struct Target {
+    pub(super) last_snapshot: Option<SnapshotSelection>,
     id: String,
     pid: Option<i32>,
     file: File,
@@ -220,6 +229,7 @@ impl Target {
             return Err(error("invalid or oversized ELF core program header table"));
         }
         let mut target = Self {
+            last_snapshot: None,
             id: id.clone(),
             pid: None,
             file,
@@ -845,6 +855,40 @@ impl Target {
             .find_map(|dwarf| Some((dwarf, dwarf.link_address(address)?)))
     }
 
+    pub(super) fn raw_snapshot_frames(&self, tid: i32, limit: usize) -> Result<Value> {
+        let thread = self
+            .threads
+            .get(&tid)
+            .ok_or_else(|| error("thread no longer exists"))?;
+        let mut pc = thread.regs.get(regs::PC)?;
+        let mut sp = thread.regs.get(regs::SP)?;
+        let mut fp = thread.regs.get(regs::FP).ok();
+        let mut frames = Vec::new();
+        for index in 0..limit {
+            if pc == 0 {
+                break;
+            }
+            frames.push(json!({"pc":hex(pc),"lookupPc":hex(pc-u64::from(index>0)), "sp":hex(sp),"fp":fp.map(hex),"unwindMethod":if index==0 {"registers"} else {"frame_pointer"}}));
+            let Some(record) = fp.filter(|at| *at >= sp && *at % 8 == 0) else {
+                break;
+            };
+            let Some(after) = record.checked_add(16) else {
+                break;
+            };
+            let (Ok(previous), Ok(ret)) = (self.read_word(record, 8), self.read_word(after - 8, 8))
+            else {
+                break;
+            };
+            if previous != 0 && previous < after {
+                break;
+            }
+            pc = ret & !thread.regs.instruction_pac_mask();
+            sp = after;
+            fp = Some(previous);
+        }
+        Ok(json!(frames))
+    }
+
     pub(super) fn session_registers(&self, tid: i32, full: bool) -> Result<Value> {
         let thread = self
             .threads
@@ -958,10 +1002,31 @@ impl Target {
         {
             return Ok(Some(graph));
         }
-        let Ok(dwarf) = self.frame_dwarf(frame) else {
+        if let Ok(dwarf) = self.frame_dwarf(frame)
+            && let Some(local) =
+                dwarf.scoped_variable_type_graph(name, frame.link, true, deadline)?
+        {
+            return Ok(Some(local));
+        }
+        if local_only {
             return Ok(None);
-        };
-        dwarf.scoped_variable_type_graph(name, frame.link, local_only, deadline)
+        }
+        let mut found = None;
+        if let Some(main) = &self.dwarf {
+            crate::symbols::inspect::collect_global_type(&mut found, main, name, deadline)?;
+        }
+        for module in &self.file_modules {
+            let Some(image) = module.maps.first().and_then(|map| self.image_at(map.start)) else {
+                continue;
+            };
+            if matches!(image, images::Image::Main(_)) {
+                continue;
+            }
+            if let Some(dwarf) = image.dwarf(self)? {
+                crate::symbols::inspect::collect_global_type(&mut found, &dwarf, name, deadline)?;
+            }
+        }
+        Ok(found)
     }
 
     pub(super) fn session_top_values(&self, tid: i32, deadline: Instant) -> Result<Value> {
@@ -1346,6 +1411,12 @@ impl Target {
         Err(self.missing_memory(address).into())
     }
 
+    pub(super) fn data_at(&self, address: u64, deadline: Instant) -> Option<Value> {
+        let hit = self.symbol_at(address)?;
+        let dwarf = self.image_at(address)?.dwarf(self).ok()??;
+        crate::symbols::inspect::symbol_data_type(&dwarf, self, &hit, deadline)
+    }
+
     pub(super) fn symbol_at(&self, address: u64) -> Option<Value> {
         let mapped = self.mapped_file(address);
         let mut module = mapped.map(|(module, _)| json!(module.identity(None)));
@@ -1512,27 +1583,50 @@ impl Target {
         let Some(frame) = self.frame(handle) else {
             return json!({"status": "invalid_frame", "result": null, "issue": "frame is absent from this core target", "code": "NO_FRAME_CONTEXT", "hint": "Select a current frame from dbg.frames(tid)."});
         };
-        let mut result = self.frame_dwarf(frame).map(|dwarf| {
-            dwarf.inspect(
-                text,
-                self,
-                frame.regs,
-                frame.link,
-                frame.cfa,
-                deadline,
-                expand.clone(),
-            )
-        });
-        if let Some(main) = &self.dwarf
-            && (result.is_err()
-                || result
-                    .as_ref()
-                    .is_ok_and(|report| report["status"] == "not_found"))
-            && !matches!(self.image_at(frame.lookup_pc), Some(images::Image::Main(_)))
+        let mut images = Vec::new();
+        if let Some((attached, link)) = self.attached_frame(frame.lookup_pc)
+            && attached.uniform_bias().is_some()
         {
-            result = Ok(main.inspect(text, self, frame.regs, None, None, deadline, expand));
+            images.push((attached.image.clone(), Some(link)));
+        } else if let Ok(image) = self.frame_dwarf(frame) {
+            images.push((image, frame.link));
         }
-        let mut report = result.unwrap_or_else(|error| json!({"status": "no_dwarf", "result": null, "issue": error.to_string(), "code": "NO_DWARF", "hint": "Supply matching executable and debug symbols."}));
+        let current = self.mapped_file(frame.lookup_pc).map(|(module, _)| module);
+        let main = self
+            .entry
+            .and_then(|entry| self.mapped_file(entry).map(|(module, _)| module));
+        if !matches!(self.image_at(frame.lookup_pc), Some(images::Image::Main(_)))
+            && let Some(image) = &self.dwarf
+        {
+            images.push((image.clone(), None));
+        }
+        for module in &self.file_modules {
+            if [current, main]
+                .into_iter()
+                .flatten()
+                .any(|m| std::ptr::eq(module, m))
+            {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return json!({"status":"limit_reached","result":null,"code":"LIMIT_REACHED","issue":"Core module search exceeded its capture budget"});
+            }
+            if let Some(image) = self.shared_image(module) {
+                for &instance in &image.layout.instances {
+                    if let Ok(Some(dwarf)) =
+                        images::Image::Shared(image.clone(), instance).dwarf(self)
+                    {
+                        images.push((dwarf, None));
+                    }
+                }
+            }
+        }
+        let mut report = if images.is_empty() {
+            json!({"status":"no_dwarf","result":null,"code":"NO_DWARF","hint":"Supply matching executable and debug symbols."})
+        } else {
+            let views: Vec<_> = images.iter().map(|(image, pc)| (image, *pc)).collect();
+            DwarfImage::inspect_images(text, self, frame.regs, frame.cfa, deadline, expand, &views)
+        };
         let value = &mut report["result"];
         if Instant::now() < deadline
             && value["type"]["kind"] == "pointer"

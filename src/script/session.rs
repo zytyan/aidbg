@@ -6,6 +6,7 @@ mod inferior;
 mod instruction;
 mod link;
 mod native_value;
+mod resources;
 use crate::process_io;
 mod source_map;
 mod syscalls;
@@ -63,10 +64,11 @@ pub enum Command {
     Attach(i32, bool),
     Status,
     Core(OpenCoreRequest),
-    Script(String, u32, Option<RunProcessRequest>),
+    Script(RunScriptRequest),
     ScriptWait(u64, u32),
     Input(String, std::result::Result<String, String>),
-    Snapshot(Option<i32>, bool, u32),
+    Snapshot(Option<i32>, bool, u32, bool),
+    SnapshotSymbols(String),
     Processes(crate::rpc::ProcessListRequest),
     SyscallTable(Option<u64>, Option<String>),
     SetForkPolicy(String),
@@ -135,6 +137,7 @@ impl Drop for Worker {
 }
 
 struct Waiting {
+    timing: Option<crate::snapshot_timing::AsyncWait>,
     script_id: Option<u64>,
     tid: Option<i32>,
     deadline: Instant,
@@ -267,10 +270,16 @@ impl State {
 
     fn launch(&mut self, args: RunProcessRequest) -> Result<Value> {
         let pause = args.pause;
-        let mut target = Live::launch(args)?;
-        let scratchpad = target
-            .prepare_scratch(None)
-            .or_else(|_| target.prepare_scratch(None));
+        let mut target = crate::snapshot_timing::measure("launch_to_exec", || Live::launch(args))?;
+        let scratchpad =
+            crate::snapshot_timing::measure("scratchpad", || target.prepare_scratch(None)).or_else(
+                |_| {
+                    crate::snapshot_timing::count("scratchpad_retry");
+                    crate::snapshot_timing::measure("scratchpad_retry", || {
+                        target.prepare_scratch(None)
+                    })
+                },
+            );
         if !pause {
             target.resume_initial()?;
         }
@@ -409,11 +418,24 @@ impl State {
         }
     }
 
+    fn wait_timing(
+        &self,
+        script: Option<u64>,
+        phase: &'static str,
+    ) -> Option<crate::snapshot_timing::AsyncWait> {
+        let script = script?;
+        let request = self.source_maps.get(&script)?.request_id?;
+        Some(crate::snapshot_timing::AsyncWait::new(
+            request, script, phase,
+        ))
+    }
+
     fn register_event(&mut self, args: Value) -> Result<Value> {
         let request: events::Request = serde_json::from_value(args.clone())?;
         self.target.as_mut().ok_or_else(no_target)?.live()?;
         let target = &self.target;
-        let (id, resume) = self.events.register(&request, |tid, sequence| {
+        let timing = self.wait_timing(request.script_id, "event");
+        let (id, resume) = self.events.register(&request, timing, |tid, sequence| {
             matches!(target.as_ref(), Some(Target::Live(live)) if live.holds_stop(tid, sequence))
         })?;
         if let Some((tid, token)) = args["handoffTid"].as_i64().zip(args["handoff"].as_u64()) {
@@ -476,6 +498,7 @@ impl State {
         match op {
             "sessionStatus" => Ok(json!(self.status())),
             "clock" => Ok(json!(self.started.elapsed().as_millis() as u64)),
+            "monotonic" => Ok(json!(self.started.elapsed().as_secs_f64() * 1000.0)),
             "reportError" => {
                 self.report_error(
                     None,
@@ -567,6 +590,7 @@ impl State {
                 self.waiting.insert(
                     handler.clone(),
                     Waiting {
+                        timing: self.wait_timing(args["scriptId"].as_u64(), "input"),
                         script_id: args["scriptId"].as_u64(),
                         tid,
                         payload: payload.clone(),
@@ -639,7 +663,7 @@ impl State {
                             "NotSupport: following both processes requires multi-instance debugging",
                         ));
                     }
-                    _ => return Err(error("expected parent, child, or both")),
+                    _ => return Err(error("expected parent or child")),
                 };
                 if let Some(Target::Live(live)) = &mut self.target {
                     live.trace.follow_fork = self.follow_fork;
@@ -1132,9 +1156,9 @@ fn run(
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
             files::poll(&ctx)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             let mut state_ref = state.borrow_mut();
             let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
@@ -1170,12 +1194,20 @@ fn run(
             }
             deadline.set(Instant::now() + SCRIPT_SLICE);
             let wait_ms = match &command {
-                Command::Script(_, ms, _) | Command::ScriptWait(_, ms) => *ms,
+                Command::Script(request) => request.wait_ms,
+                Command::ScriptWait(_,ms) => *ms,
                 _ => 0,
             };
-            let _snapshot_timing = if matches!(&command, Command::Snapshot(..)) {
-                crate::snapshot_timing::begin()
-            } else { None };
+            let (operation,script_id) = match &command {
+                Command::Run(_) => ("run",None), Command::Attach(..) => ("attach",None),
+                Command::Core(_) => ("core_open",None), Command::Snapshot(..) => ("snapshot",None), Command::SnapshotSymbols(_) => ("snapshot_symbols",None),
+                Command::Script(..) => ("script_run",Some(next_script)),
+                Command::ScriptWait(id,_) => ("script_wait",Some(*id)),
+                Command::Input(..) => ("input",None), Command::Processes(_) => ("ps",None),
+                Command::SyscallTable(..) => ("syscall_table",None), Command::SetForkPolicy(_) => ("set_fork_policy",None),
+                Command::Status => ("status",None), Command::Result(_) => ("result",None),
+            };
+            let _timing = crate::snapshot_timing::begin(operation,script_id);
             let result = (|| -> Result<Value> {
                 if wait_ms > 300_000 { return Err(error("wait_ms must be in 0..=300000")); }
                 match command {
@@ -1184,8 +1216,8 @@ fn run(
                     Command::Attach(pid, pause) => {
                         let existing = matches!(&state.borrow().target, Some(Target::Live(live)) if live.pid == pid && live.verify().is_ok());
                         if !existing {
-                            let mut target = Live::attach(pid)?;
-                            let scratchpad = target.prepare_scratch(None);
+                            let mut target = crate::snapshot_timing::measure("attach", || Live::attach(pid))?;
+                            let scratchpad = crate::snapshot_timing::measure("scratchpad", || target.prepare_scratch(None));
                             if !pause { target.resume_initial()?; }
                             let current = target.execution_state();
                             let released = state.borrow_mut().replace(Some(Target::Live(target)));
@@ -1202,32 +1234,40 @@ fn run(
                         info["released"] = json!(state.borrow_mut().replace(Some(target)));
                         Ok(info)
                     }
-                    Command::Snapshot(tid, context, stop_timeout_ms) => {
+                    Command::SnapshotSymbols(id) => state.borrow_mut().target.as_mut().ok_or_else(no_target)?.snapshot_symbols(&id),
+                    Command::Snapshot(tid, context, stop_timeout_ms, sync_symbols) => {
                         let mut state = state.borrow_mut();
-                        state.target.as_mut().ok_or_else(no_target)?.snapshot(tid, context, stop_timeout_ms, if text_output { 13 } else { 64 }, text_output.then_some(32))
+                        state.target.as_mut().ok_or_else(no_target)?.snapshot(tid, context, stop_timeout_ms, if text_output { 13 } else { 64 }, text_output.then_some(32), sync_symbols)
                     }
                     Command::Input(handler, result) => {
-                        if state.borrow_mut().waiting.remove(&handler).is_none() { return Err(error("input handler is not waiting")); }
+                        let wait = state.borrow_mut().waiting.remove(&handler).ok_or_else(||error("input handler is not waiting"))?;
+                        if let Some(mut timing) = wait.timing {timing.finish(if result.is_ok() {"input"} else {"interrupted"});}
                         deliver(&input, &handler, result)?;
                         Ok(json!({"handler":handler}))
                     }
-                    Command::Script(src, _, run) => {
+                    Command::Script(request) => {
+                        let run = request.run;
+                        let src = match request.rule_file {
+                            Some(path) if request.src.is_empty() => files::rule_source(&path)?,
+                            Some(_) => return Err(error("supply exactly one of src or rule_file")),
+                            None => request.src,
+                        };
                         if src.len() > MAX_SOURCE_BYTES { return Err(error("script source exceeds 64 KiB")); }
                         if run.is_none() && pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }
                         let mut response = json!({});
                         if let Some(run) = run {
                             response["run"] = state.borrow_mut().launch(run)?;
                             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-                            pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
+                            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
                         }
                         let generation = current_generation;
                         let id = next_script;
                         next_script += 1;
-                        let (diagnostics, compiled) = compiler.session_compile(&src,&exports.declarations(),id,|name| {
+                        let (diagnostics, compiled) = crate::snapshot_timing::measure("script_check", || compiler.session_compile(&src,&exports.declarations(),id,|name| {
                             let state = state.borrow();
                             let target = state.target.as_ref().ok_or_else(no_target)?;
-                            target.resolve_dwarf_type(name)
-                        })?;
+                            crate::snapshot_timing::measure("dwarf_query", || target.resolve_dwarf_type(name))
+                        }))?;
                         let Some((js,declarations,map)) = compiled else {
                             state.borrow_mut().record_script_outcome(id, "check_failed");
                             response["script_id"] = json!(id);
@@ -1237,13 +1277,13 @@ fn run(
                         };
                         let mut current = state.borrow_mut();
                         if current.source_maps.len()>=512 {current.source_maps.pop_first();}
-                        current.source_maps.insert(id,source_map::SourceMap::parse(&map)?);
+                        current.source_maps.insert(id,source_map::SourceMap::parse(&map,_timing.as_ref().and_then(|t|t.request_id()))?);
                         drop(current);
                         let js = format!("const [console, fmt] = globalThis.__aidbgOutput({id}, {generation}, {text_output});\n{js}");
                         deadline.set(Instant::now() + SCRIPT_SLICE);
                         state.borrow_mut().active_scripts.insert(id);
-                        let evaluated = Module::declare(ctx.clone(), format!("script-{id}.js"), js)
-                            .and_then(|module| module.eval()).catch(&ctx).map_err(|err| error(err.to_string()));
+                        let evaluated = crate::snapshot_timing::measure("script_execute", || Module::declare(ctx.clone(), format!("script-{id}.js"), js)
+                            .and_then(|module| module.eval()).catch(&ctx).map_err(|err| error(err.to_string())));
                         let (module, promise) = evaluated.inspect_err(|_| { state.borrow_mut().active_scripts.remove(&id); })?;
                         pending.push(Pending { id, generation, module, promise, declarations });
                         response["script_id"] = json!(id);
@@ -1278,9 +1318,9 @@ fn run(
             tick(&state, &dispatch, &input, &ctx)?;
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             match result {
                 Ok(response) if wait_ms > 0 && response["status"] == "accepted" => {
@@ -1354,7 +1394,14 @@ fn tick(
         .map(|(handler, _)| handler.clone())
         .collect();
     for handler in expired {
-        state.borrow_mut().waiting.remove(&handler);
+        if let Some(mut timing) = state
+            .borrow_mut()
+            .waiting
+            .remove(&handler)
+            .and_then(|w| w.timing)
+        {
+            timing.finish("timeout");
+        }
         deliver(input, &handler, Err("input timed out".into()))?;
     }
     let events = {
@@ -1569,13 +1616,21 @@ fn pump<'js>(
     publish: &Function<'js>,
     exports: &mut Exports,
     pending: &mut Vec<Pending<'js>>,
+    deadline: &std::cell::Cell<Instant>,
 ) -> Result<()> {
+    // Each promise continuation is a separate JS job. A long sequence of short
+    // jobs must yield to MCP commands without consuming the next job's watchdog.
+    let turn_end = Instant::now() + Duration::from_millis(20);
     let mut ran_jobs = false;
     for _ in 0..256 {
+        deadline.set(Instant::now() + SCRIPT_SLICE);
         if !ctx.execute_pending_job() {
             break;
         }
         ran_jobs = true;
+        if Instant::now() >= turn_end {
+            break;
+        }
     }
     // Promise continuations can register an already-satisfied wait or leave
     // more jobs after the fairness budget. Give commands a turn before pumping again.

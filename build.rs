@@ -2,7 +2,11 @@
 #[cfg(unix)]
 mod engines;
 
+#[path = "build/help.rs"]
+mod help;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    help::generate()?;
     println!("cargo:rerun-if-env-changed=AIDBG_BUILD_REVISION");
     if let Ok(output) = std::process::Command::new("git")
         .args(["rev-parse", "--git-path", "HEAD"])
@@ -61,6 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     #[cfg(unix)]
     if std::env::var("CARGO_CFG_TARGET_OS")?.as_str() == "linux" {
+        let taskstats = "src/script/session/taskstats.c";
+        println!("cargo:rerun-if-changed={taskstats}");
+        cc::Build::new().file(taskstats).compile("aidbg_taskstats");
         engines::build()?;
     }
     Ok(())

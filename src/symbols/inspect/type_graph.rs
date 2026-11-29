@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 pub(crate) struct Graph {
     root: usize,
     pub(crate) identity: Option<String>,
+    #[serde(rename = "buildId", skip_serializing_if = "Option::is_none")]
+    build_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "qualifiedName")]
     qualified_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "standardName")]
@@ -28,10 +30,14 @@ impl Eq for Graph {}
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Node {
     Void,
+    Incomplete {
+        name: Option<String>,
+    },
     Scalar {
         scalar: String,
         boolean: bool,
         character: bool,
+        wide_character: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         enumerators: Vec<(String, String)>,
     },
@@ -50,6 +56,8 @@ enum Node {
         fields: Vec<Member>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         bases: Vec<(u64, usize)>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        related: BTreeMap<String, usize>,
     },
     Function {
         args: Vec<usize>,
@@ -57,6 +65,7 @@ enum Node {
         variadic: bool,
     },
     Opaque {
+        name: Option<String>,
         size: usize,
         align: usize,
     },
@@ -183,6 +192,7 @@ impl offline::DwarfImage {
                     Ok(Some(Graph {
                         root,
                         identity: graph_identity(self.data.id(), &builder, root),
+                        build_id: self.data.build_id.clone(),
                         qualified_name: None,
                         standard_name: None,
                         nodes: builder.nodes,
@@ -306,6 +316,7 @@ impl offline::DwarfImage {
                 let graph = builder.entry(entry.offset(), 0).map(|root| Graph {
                     root,
                     identity: graph_identity(self.data.id(), &builder, root),
+                    build_id: self.data.build_id.clone(),
                     qualified_name: qualified.then(|| name.clone()),
                     standard_name: crate::cpp_names::standard_type_alias(&name),
                     nodes: builder.nodes,
@@ -432,8 +443,30 @@ impl Builder<'_, '_> {
                 "DWARF type graph exceeded its capture budget",
             ));
         }
+        let mut alias = offset;
+        let mut wide_alias = None;
+        for _ in 0..16 {
+            let entry = self.unit.entry(alias)?;
+            if entry.tag() == gimli::DW_TAG_typedef
+                && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("wchar_t")
+            {
+                wide_alias = Some(alias);
+                break;
+            }
+            if !matches!(
+                entry.tag(),
+                gimli::DW_TAG_const_type
+                    | gimli::DW_TAG_volatile_type
+                    | gimli::DW_TAG_atomic_type
+                    | gimli::DW_TAG_restrict_type
+                    | gimli::DW_TAG_typedef
+            ) {
+                break;
+            }
+            alias = typedef_target(self.unit, &entry)?;
+        }
         let entry = underlying(self.unit, offset)?;
-        let offset = entry.offset();
+        let offset = wide_alias.unwrap_or(entry.offset());
         if let Some(&known) = self.seen.get(&offset) {
             return Ok(known);
         }
@@ -461,16 +494,39 @@ impl Builder<'_, '_> {
                     dimensions,
                 }
             }
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
+                if size.is_none()
+                    && entry.attr_value(gimli::DW_AT_declaration)
+                        == Some(AttributeValue::Flag(true)) =>
+            {
+                Node::Incomplete {
+                    name: name(self.dwarf, self.unit, &entry)?,
+                }
+            }
             gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
                 let union = tag == gimli::DW_TAG_union_type;
                 let size = size.ok_or_else(|| error("incomplete DWARF aggregate"))?;
                 let aggregate_name = name(self.dwarf, self.unit, &entry)?;
-                let standard_bases = aggregate_name.as_deref().is_some_and(|name| {
-                    name.starts_with("vector<")
-                        || name.starts_with("_Vector_base<")
-                        || name == "_Vector_impl"
-                        || name.starts_with("__compressed_pair<")
-                });
+                let aggregate = aggregate_name.as_deref().unwrap_or_default();
+                let node_container = [
+                    "_Rb_tree<",
+                    "_Hashtable<",
+                    "__tree<",
+                    "__hash_table<",
+                    "map<",
+                    "unordered_map<",
+                    "set<",
+                    "unordered_set<",
+                    "list<",
+                    "forward_list<",
+                    "_List_base<",
+                    "_Fwd_list_base<",
+                    "__list_imp<",
+                    "__forward_list_base<",
+                ]
+                .iter()
+                .any(|p| aggregate.starts_with(p));
+                let mut related = BTreeMap::new();
                 let mut fields = Vec::new();
                 let mut bases = Vec::new();
                 let mut natural = 1;
@@ -481,8 +537,25 @@ impl Builder<'_, '_> {
                     if child.depth() <= root_depth {
                         break;
                     }
-                    if standard_bases
+                    if (node_container || aggregate.starts_with("deque<"))
                         && child.depth() == root_depth + 1
+                        && child.tag() == gimli::DW_TAG_typedef
+                        && let Some(alias) = name(self.dwarf, self.unit, child)?
+                        && ((aggregate.starts_with("deque<") && alias == "iterator")
+                            || matches!(
+                                alias.as_str(),
+                                "_Node"
+                                    | "_Link_type"
+                                    | "__node_type"
+                                    | "__node_ptr"
+                                    | "__node_pointer"
+                                    | "value_type"
+                            ))
+                        && let Some(target) = of(child)
+                    {
+                        related.insert(alias, self.entry(target, depth + 1)?);
+                    }
+                    if child.depth() == root_depth + 1
                         && child.tag() == gimli::DW_TAG_inheritance
                         && let Some(offset) = child
                             .attr_value(gimli::DW_AT_data_member_location)
@@ -574,6 +647,7 @@ impl Builder<'_, '_> {
                     align,
                     fields,
                     bases,
+                    related,
                 }
             }
             gimli::DW_TAG_base_type | gimli::DW_TAG_enumeration_type => {
@@ -594,19 +668,26 @@ impl Builder<'_, '_> {
                         gimli::DW_ATE_unsigned
                         | gimli::DW_ATE_unsigned_char
                         | gimli::DW_ATE_boolean
-                        | gimli::DW_ATE_address => "u",
+                        | gimli::DW_ATE_address
+                        | gimli::DW_ATE_UTF
+                        | gimli::DW_ATE_UCS
+                        | gimli::DW_ATE_ASCII => "u",
                         _ => "",
                     };
                     if matches!(size, 1 | 2 | 4 | 8) && !prefix.is_empty() {
                         Node::Scalar {
                             scalar: format!("{prefix}{}", size * 8),
                             boolean: encoding == gimli::DW_ATE_boolean,
+                            wide_character: wide_alias.is_some()
+                                || name(self.dwarf, self.unit, &entry)?.as_deref()
+                                    == Some("wchar_t"),
                             character: size == 1
                                 && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("char"),
                             enumerators: Vec::new(),
                         }
                     } else {
                         Node::Opaque {
+                            name: name(self.dwarf, self.unit, &entry)?,
                             size,
                             align: size.next_power_of_two().min(16),
                         }
@@ -644,6 +725,7 @@ impl Builder<'_, '_> {
             _ => {
                 let size = size.ok_or_else(|| error("unsupported DWARF storage type"))?;
                 Node::Opaque {
+                    name: name(self.dwarf, self.unit, &entry)?,
                     size,
                     align: size.next_power_of_two().min(16),
                 }
@@ -816,6 +898,7 @@ impl Graph {
                     key(*returns),
                     variadic
                 ),
+                Node::Incomplete { .. } => format!("{api}.Type.Base<{api}.Value.Base>"),
                 Node::Opaque { .. } => {
                     format!("{api}.Type.Base<{api}.Value.Base & {api}.Address & {api}.Bytes>")
                 }

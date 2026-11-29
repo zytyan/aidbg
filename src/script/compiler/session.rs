@@ -191,7 +191,7 @@ fn key(node: P<Node>) -> Option<&'static str> {
 
 fn aggregate_parent(mut node: P<Node>) -> Option<P<Node>> {
     while let Some(parent) = node.parent() {
-        if method(parent).is_some_and(|(name, _)| matches!(name, "struct" | "union")) {
+        if method(parent).is_some_and(|(name, _)| matches!(name, "struct" | "union" | "class")) {
             return Some(parent);
         }
         node = parent;
@@ -232,6 +232,40 @@ impl Layouts {
             .map(String::as_str)
     }
 
+    fn template_params(mut node: P<Node>) -> Vec<&'static str> {
+        while let Some(parent) = node.parent() {
+            if node.kind() == SyntaxKind::ArrowFunction
+                && method(parent).is_some_and(|(name, _)| name == "template")
+            {
+                return node
+                    .as_arrow_function()
+                    .parameters()
+                    .map(|params| {
+                        params
+                            .nodes()
+                            .iter()
+                            .filter_map(|p| key(p.as_parameter_declaration().name()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            node = parent;
+        }
+        Vec::new()
+    }
+
+    fn aggregate_instance(&self, node: P<Node>) -> Option<String> {
+        let alias = self.aggregate(node)?;
+        let params = Self::template_params(node);
+        if params.is_empty() {
+            return Some(alias.to_owned());
+        }
+        let args: Vec<_> = (0..params.len())
+            .map(|i| format!("__AidbgArg{i}"))
+            .collect();
+        Some(format!("{alias}<{}>", args.join(", ")))
+    }
+
     fn ty(&self, node: P<Node>, depth: usize) -> Option<String> {
         if depth > 32 {
             return None;
@@ -239,11 +273,14 @@ impl Layouts {
         if let Some(ty) = self.dwarf.get(&bounds(self.file, node)?) {
             return Some(ty.clone());
         }
-        if let Some(ty) = self.aggregate(node) {
-            return Some(ty.to_owned());
+        if let Some(ty) = self.aggregate_instance(node) {
+            return Some(ty);
         }
         if node.kind() == SyntaxKind::Identifier {
             let name = node.as_identifier().text();
+            if let Some(index) = Self::template_params(node).iter().position(|n| *n == name) {
+                return Some(format!("__AidbgArg{index}"));
+            }
             return Some(
                 self.variables
                     .get(name)
@@ -262,7 +299,7 @@ impl Layouts {
             "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "f32" | "f64" => {
                 format!("{API}.Type.Scalar<number>")
             }
-            "self" => self.aggregate(aggregate_parent(node)?)?.to_owned(),
+            "self" => self.aggregate_instance(aggregate_parent(node)?)?,
             "array" | "pointer" => {
                 let element = self.ty(*args.first()?, depth + 1)?;
                 let kind = if name == "array" { "Array" } else { "Pointer" };
@@ -313,9 +350,18 @@ impl Layouts {
                     let _ = write!(members, "{key}: {ty}; ");
                 }
             }
+            let parameters = Self::template_params(node);
+            let generics = if parameters.is_empty() {
+                String::new()
+            } else {
+                let declarations: Vec<_> = (0..parameters.len())
+                    .map(|i| format!("__AidbgArg{i} extends {API}.Type.Base<unknown>"))
+                    .collect();
+                format!("<{}>", declarations.join(", "))
+            };
             aliases.insert(
                 alias,
-                format!("type {alias} = {API}.Type.Aggregate<{{ {members} }}>;\n"),
+                format!("type {alias}{generics} = {API}.Type.Aggregate<{{ {members} }}>;\n"),
             );
         }
         let mut output = String::new();
@@ -354,7 +400,7 @@ impl Layouts {
             return None;
         }
         let aggregate = aggregate_parent(node)?;
-        let alias = self.aggregate(aggregate)?;
+        let alias = self.aggregate_instance(aggregate)?;
         let mut text = format!("{API}.Infer<{alias}>");
         if let Some(parent) = self.context(aggregate, depth + 1) {
             let _ = write!(text, " & {{ readonly $parent: {parent} }}");
@@ -436,7 +482,7 @@ impl Compiler {
                 continue;
             };
             let call = node.as_call_expression();
-            if matches!(name, "struct" | "union")
+            if matches!(name, "struct" | "union" | "class")
                 && call
                     .arguments
                     .nodes()
@@ -488,6 +534,56 @@ impl Compiler {
             };
             let call = node.as_call_expression();
             match method {
+                "template" => {
+                    let Some(&callback) = call.arguments.nodes().first() else {
+                        continue;
+                    };
+                    if callback.kind() != SyntaxKind::ArrowFunction {
+                        continue;
+                    }
+                    let arrow = callback.as_arrow_function();
+                    let Some(params) = arrow.parameters() else {
+                        continue;
+                    };
+                    let mut generics = Vec::new();
+                    let mut annotations = Vec::new();
+                    for (index, &param) in params.nodes().iter().enumerate() {
+                        let param = param.as_parameter_declaration();
+                        if param.type_().is_some() || param.name().kind() != SyntaxKind::Identifier
+                        {
+                            break;
+                        }
+                        let Some((start, end)) = bounds(file, param.name()) else {
+                            break;
+                        };
+                        let name = format!("__AidbgArg{index}");
+                        generics.push(format!("{name} extends {API}.Type.Base<unknown>"));
+                        annotations.push((start, end, name));
+                    }
+                    if annotations.len() != params.nodes().len() || annotations.is_empty() {
+                        continue;
+                    }
+                    let Some((begin, _)) = bounds(file, callback) else {
+                        continue;
+                    };
+                    let implicit = !file.text()[begin..annotations[0].0].contains('(');
+                    insert(
+                        &mut edits,
+                        begin,
+                        format!(
+                            "<{}>{}",
+                            generics.join(", "),
+                            if implicit { "(" } else { "" }
+                        ),
+                    );
+                    for (_, end, name) in annotations {
+                        insert(
+                            &mut edits,
+                            end,
+                            format!(": {name}{}", if implicit { ")" } else { "" }),
+                        );
+                    }
+                }
                 "self" => {
                     if let Some((start, end)) = bounds(file, node) {
                         if let Some(ty) = layouts.ty(node, 0) {

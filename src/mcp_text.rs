@@ -235,7 +235,7 @@ impl Presentation {
             "ps" | "syscall_table" if !result.is_null() => {
                 ordinary.push(table(result, tool));
             }
-            "snapshot" => ordinary.push(snapshot_text(result)),
+            "snapshot" | "snapshot_symbols" => ordinary.push(snapshot_text(result)),
             _ if !result.is_null() => ordinary.push(readable(result, true)),
             _ => {}
         }
@@ -833,6 +833,15 @@ fn snapshot_text(result: &Value) -> String {
         "Snapshot ({})\nThreads: {total}",
         scalar(&result["consistency"])
     );
+    if result["symbolStatus"] == "deferred" {
+        writeln!(text).unwrap();
+        write!(
+            text,
+            "Deferred snapshot ID: {}",
+            scalar(&result["snapshotId"])
+        )
+        .unwrap();
+    }
     let mut shown = 0;
     for thread in threads {
         let mut line = readable(thread, true);

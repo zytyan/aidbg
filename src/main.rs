@@ -74,7 +74,7 @@ struct AttachArgs {
 }
 #[derive(Deserialize, JsonSchema)]
 struct DocsArgs {
-    /// Omit for Quick Start. Sections: debugger, types, value, format, events, breakpoints, all.
+    /// Omit for the Quick Start and topic index. Use all for complete declarations.
     section: Option<String>,
 }
 
@@ -85,7 +85,10 @@ struct GdbArgs {
 
 #[derive(Deserialize, JsonSchema)]
 struct ScriptArgs {
-    src: String,
+    /// TypeScript module source. Supply either src or rule_file.
+    src: Option<String>,
+    /// Explicitly load a reviewable .ts rule file from the debugging server.
+    rule_file: Option<String>,
     /// Optional completion wait in milliseconds, up to 300000.
     wait_ms: Option<u32>,
     /// Optionally launch a new target before checking and executing the script.
@@ -114,7 +117,14 @@ struct InterruptArgs {
     msg: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
+struct SnapshotSymbolsArgs {
+    snapshot_id: String,
+}
+#[derive(Deserialize, JsonSchema)]
 struct SnapshotArgs {
+    /// Resolve modules, symbols and locals during capture.
+    #[serde(default)]
+    sync_symbols: bool,
     tid: Option<i32>,
     /// Pause budget in milliseconds, 0 through 1000. Zero samples existing stops.
     stop_timeout_ms: Option<u32>,
@@ -149,7 +159,6 @@ struct SyscallArgs {
 enum ForkPolicy {
     Parent,
     Child,
-    Both,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -584,6 +593,7 @@ impl Connection {
                 .clone()
                 .script_run(self.request(RunScriptRequest {
                     src: format!("await fmt.gdb({});", json!(args.command)),
+                    rule_file: None,
                     wait_ms: 5_000,
                     run: None,
                 }))
@@ -595,11 +605,17 @@ impl Connection {
         description = "Type-check a TypeScript module and execute its top-level code. Exports are available on $ across calls. See docs for the API."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
+        if args.src.is_some() == args.rule_file.is_some() {
+            return mcp_text::document_error(
+                json!({"error":"supply exactly one of src or rule_file"}),
+            );
+        }
         reply(
             self.client
                 .clone()
                 .script_run(self.request(RunScriptRequest {
-                    src: args.src,
+                    src: args.src.unwrap_or_default(),
+                    rule_file: args.rule_file,
                     wait_ms: args.wait_ms.unwrap_or(if self.text_output {
                         100
                     } else if args.run.is_some() {
@@ -673,7 +689,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Read registers, stack frames, local variables and memory mappings of the active target."
+        description = "Capture registers and raw stack frames. Use snapshot_symbols with the returned ID for later symbol lookup, or sync_symbols for synchronized symbols, locals and mappings."
     )]
     async fn snapshot(&self, Parameters(args): Parameters<SnapshotArgs>) -> CallToolResult {
         reply(
@@ -682,7 +698,25 @@ impl Connection {
                 .snapshot(self.request(SessionSnapshotRequest {
                     tid: args.tid,
                     stop_timeout_ms: args.stop_timeout_ms,
+                    sync_symbols: args.sync_symbols,
                     context: args.context,
+                }))
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Resolve the latest deferred snapshot using its captured stack and current module mappings."
+    )]
+    async fn snapshot_symbols(
+        &self,
+        Parameters(args): Parameters<SnapshotSymbolsArgs>,
+    ) -> CallToolResult {
+        reply(
+            self.client
+                .clone()
+                .snapshot_symbols(self.request(SessionSnapshotSymbolsRequest {
+                    snapshot_id: args.snapshot_id,
                 }))
                 .await,
         )
@@ -709,7 +743,6 @@ impl Connection {
         let mode = match args.mode {
             ForkPolicy::Parent => "parent",
             ForkPolicy::Child => "child",
-            ForkPolicy::Both => "both",
         };
         reply(
             self.client

@@ -70,11 +70,41 @@ fn alias(base: &str, args: &[String]) -> Option<String> {
         ("vector" | "list" | "deque" | "forward_list", [_, a]) if *a == allocator => {
             Some(format!("std::{base}<{first}>"))
         }
+        ("set", [_, compare, a])
+            if *compare == format!("std::less<{first}>") && *a == allocator =>
+        {
+            Some(format!("std::set<{first}>"))
+        }
+        ("unordered_set", [_, hash, equal, a])
+            if *hash == format!("std::hash<{first}>")
+                && *equal == format!("std::equal_to<{first}>")
+                && *a == allocator =>
+        {
+            Some(format!("std::unordered_set<{first}>"))
+        }
+        ("map", [_, value, compare, a])
+            if *compare == format!("std::less<{first}>") && map_allocator(first, value, a) =>
+        {
+            Some(format!("std::map<{first}, {value}>"))
+        }
+        ("unordered_map", [_, value, hash, equal, a])
+            if *hash == format!("std::hash<{first}>")
+                && *equal == format!("std::equal_to<{first}>")
+                && map_allocator(first, value, a) =>
+        {
+            Some(format!("std::unordered_map<{first}, {value}>"))
+        }
         ("unique_ptr", [_, d]) if *d == format!("std::default_delete<{first}>") => {
             Some(format!("std::{base}<{first}>"))
         }
         _ => None,
     }
+}
+
+fn map_allocator(key: &str, value: &str, allocator: &str) -> bool {
+    allocator == format!("std::allocator<std::pair<{key} const, {value}>>")
+        || (!key.contains('*')
+            && allocator == format!("std::allocator<std::pair<const {key}, {value}>>"))
 }
 
 fn display(name: &str) -> String {
@@ -117,6 +147,20 @@ pub(crate) fn standard_type_alias(name: &str) -> Option<String> {
             | "u32string_view"
             | "vector"
             | "array"
+            | "map"
+            | "set"
+            | "unordered_map"
+            | "unordered_set"
+            | "deque"
+            | "list"
+            | "forward_list"
+            | "pair"
+            | "tuple"
+            | "optional"
+            | "variant"
+            | "unique_ptr"
+            | "shared_ptr"
+            | "weak_ptr"
     )
     .then_some(name)
 }
@@ -128,6 +172,16 @@ pub(crate) fn is_short_vector(name: &str) -> bool {
 }
 
 fn rewrite(mut text: &str, depth: usize) -> String {
+    // GCC spells these built-in template arguments with the optional int suffix.
+    text = match text {
+        "long int" => "long",
+        "short int" => "short",
+        "long long int" => "long long",
+        "long unsigned int" | "unsigned long int" => "unsigned long",
+        "long long unsigned int" | "unsigned long long int" => "unsigned long long",
+        "short unsigned int" | "unsigned short int" => "unsigned short",
+        rest => rest,
+    };
     if depth >= 32 {
         return text.to_owned();
     }
