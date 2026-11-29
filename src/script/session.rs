@@ -613,6 +613,13 @@ impl State {
                 }
                 Ok(json!(signal))
             }
+            "ownsReleasedOutput" => Ok(json!(
+                self.target.is_none()
+                    && self.target_change_script.is_some()
+                    && args["id"].as_u64() == self.target_change_script
+                    && args["generation"].as_u64().and_then(|g| g.checked_add(1))
+                        == Some(self.generation)
+            )),
             "callbackDone" => {
                 if args["generation"].as_u64() == Some(self.generation)
                     && let Some(tid) = args["tid"].as_i64().and_then(|tid| i32::try_from(tid).ok())
@@ -960,7 +967,9 @@ impl State {
 }
 
 fn no_target() -> Box<dyn std::error::Error + Send + Sync> {
-    error("select a target with run, attach or core_open")
+    error(
+        "No active target. After kill or detach the session has released the process. Check status, or select a target with run, attach or core_open.",
+    )
 }
 
 fn signal_number(signal: &Value) -> Result<i32> {
@@ -1264,7 +1273,7 @@ fn run(
                         let generation = current_generation;
                         let id = next_script;
                         next_script += 1;
-                        let (diagnostics, compiled) = crate::snapshot_timing::measure("script_check", || compiler.session_compile(&src,&exports.declarations(),id,|name| {
+                        let (mut diagnostics, compiled) = crate::snapshot_timing::measure("script_check", || compiler.session_compile(&src,&exports.declarations(),id,|name| {
                             let state = state.borrow();
                             let target = state.target.as_ref().ok_or_else(no_target)?;
                             crate::snapshot_timing::measure("dwarf_query", || target.resolve_dwarf_type(name))
@@ -1273,6 +1282,11 @@ fn run(
                             state.borrow_mut().record_script_outcome(id, "check_failed");
                             response["script_id"] = json!(id);
                             response["status"] = json!("check_failed");
+                            for row in &mut diagnostics {
+                                if let Some(hint) = script_hint(&row.message) {
+                                    row.message.push_str(hint);
+                                }
+                            }
                             response["diagnostics"] = json!(diagnostics);
                             return Ok(response);
                         };
@@ -1712,6 +1726,35 @@ fn pump<'js>(
     Ok(())
 }
 
+fn script_hint(message: &str) -> Option<&'static str> {
+    if message.contains("MemoryMapping") && message.contains("base") {
+        Some(" Use mapping.start and mapping.end for this address range.")
+    } else if message.contains("Thread")
+        && ["step", "next", "resume"]
+            .iter()
+            .any(|name| message.contains(name))
+    {
+        Some(" Acquire a ControlledThread with const thread = await dbg.pauseThread(tid).")
+    } else if message.contains("Cannot find name 'BreakpointHit'") {
+        Some(
+            " Use import type { BreakpointHit } from 'aidbg', or let the callback infer its parameter.",
+        )
+    } else if message.contains("possibly 'null'")
+        || message.contains("possibly 'undefined'")
+        || message.contains("Type 'undefined' is not assignable")
+    {
+        Some(" Narrow the optional value before accessing its fields, e.g. if (symbol) { ... }.")
+    } else if message.contains("Cannot find name")
+        || message.contains("does not exist on type 'typeof import")
+    {
+        Some(
+            " To share a binding between scripts, export const name in its defining script and access $.name later.",
+        )
+    } else {
+        None
+    }
+}
+
 fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> String {
     use rquickjs::{Coerced, FromJs};
     match error {
@@ -1720,7 +1763,15 @@ fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> Str
                 .as_object()
                 .get::<_, String>("name")
                 .unwrap_or_else(|_| "Error".into());
-            let message = exception.message().unwrap_or_default();
+            let mut message = exception.message().unwrap_or_default();
+            if name == "TypeError"
+                && message.to_lowercase().contains("bigint")
+                && message.contains("JSON")
+            {
+                message.push_str(" Use dbg.stringify(value) to serialize debugger addresses, or console.log(value) to inspect them.");
+            } else if name == "TypeError" && message == "not a function" {
+                message.push_str(". Check the receiver in docs. Thread stepping requires await dbg.pauseThread(tid).");
+            }
             if name == "Error" {
                 message
             } else {

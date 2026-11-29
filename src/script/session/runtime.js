@@ -291,7 +291,7 @@
 
     function makeConsole(id, generation, textOutput) {
         const check = () => {
-            if (generation !== targetGeneration()) throw new Error("debugger target changed");
+            if (generation !== targetGeneration() && !rpc("ownsReleasedOutput",{id,generation})) throw new Error("debugger target changed");
         };
         return Object.freeze({
             log(...values) {
@@ -307,11 +307,12 @@
     }
 
     let selectedTid, selectedFrame = 0;
+    let examineNext, examineFormat = "x", examineUnit = "w";
     const sourcePaths = new Map();
     const storedSourcePaths = () => [...sourcePaths].map(([from,to]) => ({from,to}));
     function makeFormat(id, generation) {
         const write = (kind,text) => {
-            if (generation !== targetGeneration()) throw new Error("debugger target changed");
+            if (generation !== targetGeneration() && !rpc("ownsReleasedOutput",{id,generation})) throw new Error("debugger target changed");
             rpc("log", {id, value:{kind,text:boundedText(text)}});
         };
         const print = (...items) => {
@@ -377,11 +378,86 @@
         const location = (address, row = dbg.symbolAt(address)) => {
             return word(address) + symbolLabel(row);
         };
+        function addressOf(expr) {
+            expr = expr.trim().replace(/^[*&]/, "");
+            const offset = /^(.+?)\s*([+-])\s*(0x[\da-f]+|\d+)$/i.exec(expr);
+            if (offset) return addressOf(offset[1]) + (offset[2] === "-" ? -1n : 1n) * BigInt(offset[3]);
+            if (expr === "$pc") return currentFrame().pc;
+            if (expr === "$sp") return currentFrame().sp;
+            if (expr.startsWith("$")) {
+                const value = registers(rpc("registers",{tid:currentTid()}))[expr.slice(1)];
+                if (typeof value !== "bigint") throw new Error("Unknown integer register " + expr + ". Use info registers.");
+                return value;
+            }
+            const line = /^(.+):(\d+)$/.exec(expr);
+            if (line) {
+                const at = dbg.lineToAddr(line[1], Number(line[2]));
+                if (at == null) throw new Error("No source line at " + expr);
+                return at;
+            }
+            return resolveAddress(expr);
+        }
+        function numberText(n, format, bits) {
+            if (format === "d") return BigInt.asIntN(bits,n).toString();
+            if (format === "c") return JSON.stringify(String.fromCharCode(Number(n & 255n)));
+            if (format === "a") return location(n);
+            const bases = {x:[16,"0x"],u:[10,""],t:[2,"0b"],o:[8,"0o"]};
+            const [base,prefix] = bases[format];
+            return prefix + BigInt.asUintN(bits,n).toString(base);
+        }
+        function examine(spec, expr) {
+            const normalized = spec.replace(/^(-?\d*)([bhwg])([xduotacfis])$/, "$1$3$2");
+            const match = /^(-?\d*)([xduotacfis]?)([bhwg]?)$/.exec(normalized);
+            if (!match) throw new Error("Use x/[count][format][unit] ADDRESS, e.g. x/80i main or x/16xb $sp.");
+            const signedCount = Number(match[1] || 1), count = Math.abs(signedCount), format = match[2] || examineFormat, unit = match[3] || examineUnit;
+            if (!Number.isInteger(count) || count < 1 || count > 128) throw new RangeError("Examine count must be 1..128.");
+            let at = expr ? addressOf(expr) : examineNext ?? currentFrame().pc;
+            const size = {b:1,h:2,w:4,g:8}[unit];
+            if (signedCount < 0) {
+                if (["s","i"].includes(format)) throw new Error("Reverse examination requires a fixed-size data format.");
+                at -= BigInt(count * size);
+            }
+            if (format === "i") {
+                const rows = dbg.disassemble(at,count);
+                print(rows.map(r => word(r.address) + "  " + r.mnemonic + " " + r.opStr).join("\n"));
+                const last = rows.at(-1);
+                if (last) at = last.address + BigInt(last.bytes.length);
+            } else {
+                const lines = [];
+                for (let i = 0; i < count; i++) {
+                    const start = at;
+                    let value;
+                    if (format === "s") {
+                        const bytes = [];
+                        while (bytes.length < 512) {
+                            const byte = readBytes(at++,1)[0];
+                            if (!byte) break;
+                            bytes.push(byte);
+                        }
+                        value = JSON.stringify(fromUtf8(Uint8Array.from(bytes)));
+                        if (bytes.length === 512) throw new Error("String exceeds the 512-byte examination limit");
+                    } else {
+                        const bytes = readBytes(at,size);
+                        if (format === "f") {
+                            if (size !== 4 && size !== 8) throw new Error("Floating point requires w or g unit");
+                            value = size === 4 ? view(bytes).getFloat32(0,true) : view(bytes).getFloat64(0,true);
+                        } else {
+                            let n = 0n;
+                            for (let j = size-1; j >= 0; j--) n = n * 256n + BigInt(bytes[j]);
+                            value = numberText(n,format,size*8);
+                        }
+                        at += BigInt(size);
+                    }
+                    lines.push(word(start) + ": " + value);
+                }
+                print(lines.join("\n"));
+            }
+            examineNext = at; examineFormat = format; examineUnit = unit;
+        }
         const fmt = {
             print,
             printf(format,...args) { write("fmt",sprintf(format,...args)); },
             sprintf, hexdump, bytesFromHex,
-            pVar:print,
             pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
             status() { print(rpc("sessionStatus")); },
             snapshot:snapshotText,
@@ -428,7 +504,7 @@
                     ...(length > count ? ["… " + (length - count) + " more bytes"] : [])].join("\n"));
             },
             disassemble(at, options = {}) {
-                const count = typeof options === "number" ? options : options.count ?? 16;
+                const count = options.count ?? 16;
                 const instructions = dbg.disassemble(at, count);
                 const start = instructions[0]?.address;
                 const row = start === undefined ? null : dbg.symbolAt(start);
@@ -453,7 +529,7 @@
                 if (limit > 128) throw new RangeError("symbol limit exceeds 128");
                 const rows = [];
                 for await (const row of dbg.iterSymbols(pattern)) {
-                    if (functionsOnly && row.kind !== "text") continue;
+                    if (functionsOnly && row.kind !== "text" || options.dataOnly && row.kind !== "data") continue;
                     if (rows.length === limit) { rows.push("… more symbols"); break; }
                     rows.push(word(row.address) + "  " + (row.demangledName ?? row.name));
                 }
@@ -461,11 +537,42 @@
             },
             diff(before, after) { print(diffData(before,after).join("\n") || "No changes"); },
             async gdb(command) {
-                const tokens = command.trim().split(/\s+/);
-                const [verb, sub, ...rest] = tokens;
+                const commands = command.trim().split(/[;\n]+/).map(s => s.trim()).filter(Boolean);
+                if (commands.length > 1) {
+                    for (const part of commands) await fmt.gdb(part);
+                    return;
+                }
+                const [head, sub, ...rest] = (commands[0] || "").split(/\s+/);
+                if (head.split("/").length > 2) throw new Error("Unexpected format. Run gdb help.");
+                const [name, spec = ""] = head.split("/");
+                const aliases = {backtrace:"bt",where:"bt",f:"frame",i:"info",print:"p",disas:"disassemble",
+                    break:"b",br:"b",continue:"c",cont:"c",stepi:"si",nexti:"ni",l:"list",del:"delete",s:"step",n:"next",u:"until"};
+                const verb = aliases[name] ?? name;
+                if (head.includes("/") && !["x","p"].includes(verb)) throw new Error("Unexpected format on " + name);
+                const expression = [sub,...rest].filter(Boolean).join(" ");
+                if (verb === "help") return print("bt [full] [N], thread apply all bt, frame/up/down [N], info threads/registers/args/locals/sharedlibrary/proc mappings/files/functions/variables/address/symbol/line/breakpoints, x/[COUNT][xduotacfis][bhwg] ADDRESS, disassemble [/r|/b|/s|/m] START[,END|,+LENGTH], p[/FORMAT] NAME, ptype NAME, list [LOCATION], break/tbreak/hbreak [LOCATION] [thread TID], enable/disable/delete ID..., continue, interrupt, resume, step/next/si/ni [N], until LOCATION, finish, detach. Separate commands with ; or newline.");
+                if (verb === "x") return examine(spec,expression);
                 const noArgs = sub === undefined;
-                if (verb === "bt" && noArgs) return fmt.backtrace();
-                if (command.trim() === "thread apply all bt") return fmt.backtraceAll();
+                if (verb === "bt" && /^(full ?)?(-?\d+)?$/.test(expression)) {
+                    const count = Number(expression.match(/-?\d+$/)?.[0]);
+                    let rows = trace(currentTid());
+                    if (Number.isFinite(count)) rows = count < 0 ? rows.slice(count) : rows.slice(0,count);
+                    print(frames(rows).join("\n"));
+                    if (expression.startsWith("full")) for (const row of rows) print(variables(row.symbol ?? word(row.pc),localsOf(row)).join("\n"));
+                    return;
+                }
+                if (/^thread apply all (?:bt|backtrace|where)$/.test(commands[0])) return fmt.backtraceAll();
+                if (/^thread apply all (?:bt|backtrace|where) (?:full(?: -?\d+)?|-?\d+)$/.test(commands[0])) {
+                    const previousTid = selectedTid, previousFrame = selectedFrame;
+                    try {
+                        for (const tid of rpc("threads")) {
+                            selectedTid = tid; selectedFrame = 0;
+                            print("Thread " + tid);
+                            await fmt.gdb(commands[0].slice("thread apply all ".length));
+                        }
+                    } finally { selectedTid = previousTid; selectedFrame = previousFrame; }
+                    return;
+                }
                 if (verb === "thread" && /^\d+$/.test(sub) && !rest.length) {
                     const tid = Number(sub);
                     if (!rpc("threads").includes(tid)) throw new RangeError("thread is unavailable");
@@ -474,14 +581,32 @@
                     return fmt.frame();
                 }
                 if ((verb === "frame" && (noArgs || /^\d+$/.test(sub)) && !rest.length) ||
-                    (["up","down"].includes(verb) && noArgs)) {
+                    (["up","down"].includes(verb) && (noArgs || /^\d+$/.test(sub)) && !rest.length)) {
                     const index = verb === "frame" ? (noArgs ? selectedFrame : Number(sub)) :
-                        selectedFrame + (verb === "up" ? 1 : -1);
+                        selectedFrame + (verb === "up" ? 1 : -1) * Number(sub ?? 1);
                     if (!trace(currentTid())[index]) throw new RangeError("frame is unavailable");
                     selectedFrame = index;
                     return fmt.frame();
                 }
                 if (verb === "info") {
+                    if (sub === "files" && !rest.length) return fmt.modules();
+                    if (sub === "frame" && !rest.length) return fmt.frame();
+                    if (sub === "sharedlibrary") {
+                        const pattern = new RegExp(rest.join(" "));
+                        const paths = [...new Set(dbg.mappings().map(m => m.name).filter(p => p?.startsWith("/") && /\.so(?:\.|$)/.test(p) && pattern.test(p)))];
+                        return print(paths.join("\n") || "No matching shared libraries.");
+                    }
+                    if (sub === "proc" && rest.join(" ") === "mappings") return print(dbg.mappings().map(m => word(m.start) + "-" + word(m.end) + " " + m.prot + " " + (m.name ?? "")).join("\n"));
+                    if (sub === "line") return print(dbg.addrToLine(rest.length ? addressOf(rest.join(" ")) : currentFrame().lookupPc) ?? "Source unavailable");
+                    if (sub === "r" || sub === "registers" && rest.length) {
+                        if (!rest.length) return fmt.registers();
+                        const regs = registers(rpc("registers",{tid:currentTid()}));
+                        for (const key of rest) {
+                            if (!Object.hasOwn(regs,key)) throw new Error("Unknown register " + key);
+                            print(key,regs[key]);
+                        }
+                        return;
+                    }
                     if (!rest.length && ["locals","args","registers"].includes(sub)) return fmt[sub]();
                     if (!rest.length && sub === "breakpoints") return fmt.status();
                     if (!rest.length && sub === "threads") {
@@ -493,32 +618,95 @@
                             row ? location(row.match === "module" ? row.address : row.address + row.offset,row) : "No matching symbol");
                     }
                     if (sub === "address" && rest.length === 1) return fmt.address(rest[0]);
-                    if (sub === "functions" && rest.length <= 1) {
+                    if (["functions","variables"].includes(sub) && rest.length <= 1) {
                         const pattern = rest[0] === undefined ? /.*/ : new RegExp(rest[0]);
-                        return fmt.symbols({pattern,functionsOnly:true});
+                        return fmt.symbols({pattern,functionsOnly:sub === "functions",dataOnly:sub === "variables"});
                     }
                 }
-                if (["p","ptype"].includes(verb)) {
-                    if (noArgs || rest.length || !/^[a-zA-Z_$][\w$]*$/.test(sub)) {
-                        throw new Error(verb + " accepts a bare local or parameter name. Use info locals or info args to list names in the selected frame.");
+                if (["p","ptype","whatis"].includes(verb)) {
+                    if (verb === "p" && spec && !/^[xduotac]$/.test(spec)) throw new Error("Use p/x, p/d, p/u, p/o, p/t, p/a or p/c.");
+                    if (verb === "p" && /^[&$]|^(0x[\da-f]+|\d+)$/i.test(expression)) return print(numberText(addressOf(expression),spec || "x",64));
+                    const evaluate = () => {
+                        if (selectedFrame !== 0) throw new Error("Expression evaluation requires frame 0; use a bare local or parameter name for outer frames.");
+                        const value = dbg.thread(currentTid()).eval(expression);
+                        return print(spec ? numberText(BigInt(value.value),spec,64) : verb === "p" ? value.text : value.type);
+                    };
+                    if (expression && (rest.length || !/^[a-zA-Z_$][\w$]*$/.test(sub))) {
+                        if (verb === "ptype" && /^(struct|enum|union|class) /.test(expression)) return print(m.fromDwarf(expression).layout());
+                        return evaluate();
+                    }
+                    if (noArgs) {
+                        throw new Error(verb + " requires an expression or name. Use info locals or info args to list names in the selected frame.");
                     }
                     const row = currentFrame();
                     const locals = localsOf(row), parameters = parametersOf(row);
                     const item = Object.hasOwn(locals, sub) ? locals[sub] :
                         Object.hasOwn(parameters, sub) ? parameters[sub] : undefined;
-                    if (!item || (verb === "ptype" && !item.type)) {
+                    if (!item || (verb !== "p" && !item.type)) {
                         const graph = rpc("typeOfVar", {name:sub, tid:currentTid(), frame:selectedFrame, localOnly:true});
-                        if (graph != null) return print(verb === "ptype" ? dwarfType({graph}).layout() : "<value unavailable>");
+                        if (graph != null) return print(verb !== "p" ? dwarfType({graph}).layout() : "<value unavailable>");
                     }
-                    if (!item) throw new Error("No local or parameter named " + sub + " in the selected frame. Use info locals or info args.");
-                    return print(verb === "ptype" ? item.type ?? "<type unavailable>" : shownVariable(item));
+                    if (!item && verb !== "p") return print(m.fromDwarf(sub).layout());
+                    if (item && spec) return print(numberText(BigInt(item.value),spec,64));
+                    if (!item) return evaluate();
+                    return print(verb !== "p" ? item.type ?? "<type unavailable>" : shownVariable(item));
                 }
-                if (verb === "disassemble" && sub && !rest.length) return fmt.disassemble(sub);
-                if (verb === "b" && sub && !rest.length) return print("Breakpoint #" + dbg.softwareBreakpoint(sub).id);
-                if (["delete","disable","enable"].includes(verb) && /^\d+$/.test(sub) && !rest.length) {
-                    const point = points.get(Number(sub))?.point;
-                    if (!point) throw new RangeError("breakpoint is unavailable");
-                    return verb === "delete" ? point.remove() : point[verb]();
+                if (verb === "disassemble") {
+                    const match = /^(?:\/([rbms])(?:\s+|$))?([^,]*)(?:,\s*(.+))?$/.exec(expression);
+                    if (!match || match[2].trim().startsWith("/")) throw new Error("Use disassemble [/r|/b|/m|/s] START[, END or +LENGTH].");
+                    let start = match[2].trim() ? addressOf(match[2]) : currentFrame().pc;
+                    let end = match[3] ? (match[3].startsWith("+") ? start + BigInt(match[3].slice(1)) : addressOf(match[3])) : null;
+                    if (end === null) {
+                        const symbol = dbg.symbolAt(start);
+                        if (symbol?.kind === "text" && ["within","exact"].includes(symbol.match)) {
+                            const info = await dbg.getSymbol(symbol.name);
+                            if (info?.address === symbol.address && info.size) {
+                                start = info.address;
+                                end = start + BigInt(info.size);
+                            }
+                        }
+                    }
+                    if (end !== null && end <= start) throw new RangeError("END must exceed START");
+                    if (!match[1] && end === null) return fmt.disassemble(start);
+                    const rows = dbg.disassemble(start,end === null ? 16 : Math.min(128,Number(end-start)));
+                    const lines = [];
+                    for (const row of rows) {
+                        if (end !== null && row.address >= end) break;
+                        const source = ["s","m"].includes(match[1]) ? dbg.addrToLine(row.address) : null;
+                        if (source) lines.push(source.file + ":" + source.line);
+                        const bytes = ["r","b"].includes(match[1]) ? Array.from(row.bytes,b => b.toString(16).padStart(2,"0")).join(" ") + "  " : "";
+                        lines.push(word(row.address) + "  " + bytes + row.mnemonic + " " + row.opStr);
+                    }
+                    const last = rows.at(-1);
+                    if (end !== null && (!last || last.address + BigInt(last.bytes.length) < end)) lines.push("Requested range only partially decoded (up to 128 instructions).");
+                    return print(lines.join("\n"));
+                }
+                if (["b","tbreak","hbreak"].includes(verb)) {
+                    const scoped = /^(.*?)\s+thread\s+(\d+)$/.exec(expression);
+                    const where = scoped ? scoped[1] : expression;
+                    const at = where ? addressOf(where) : currentFrame().pc;
+                    const options = scoped ? {tid:Number(scoped[2])} : {};
+                    const callback = verb === "tbreak" ? hit => { hit.pause(); hit.breakpoint.remove(); } : null;
+                    const point = verb === "hbreak" ? dbg.hardwareBreakpoint(at,callback,options) : dbg.softwareBreakpoint(at,callback,options);
+                    return print("Breakpoint #" + point.id);
+                }
+                if (["delete","disable","enable"].includes(verb) && expression) {
+                    const ids = new Set();
+                    for (const item of expression.split(/\s+/)) {
+                        if (!/^\d+(?:-\d+)?$/.test(item)) throw new Error("Expected breakpoint IDs or ranges, e.g. disable 1 3-5.");
+                        const [first,last = first] = item.split("-").map(Number);
+                        if (!Number.isSafeInteger(last) || first < 1 || last < first || last-first > 4096) throw new Error("Invalid breakpoint range");
+                        for (let id = first; id <= last; id++) {
+                            if (!points.has(id)) throw new RangeError("Breakpoint #" + id + " is unavailable");
+                            ids.add(id);
+                        }
+                    }
+                    for (const id of ids) {
+                        const point = points.get(id).point;
+                        if (verb === "delete") point.remove();
+                        else point[verb]();
+                    }
+                    return;
                 }
                 if (verb === "c" && noArgs) {
                     const row = await dbg.continueForStop("all", {pausedOnly:true});
@@ -530,31 +718,49 @@
                     return;
                 }
                 if (noArgs && verb === "resume") return dbg.resumeAll();
-                if (["si","ni","finish"].includes(verb) && noArgs && selectedFrame === 0) {
+                if (verb === "until" && expression && selectedFrame === 0) {
+                    rpc("step",{tid:currentTid(),mode:"until",at:word(addressOf(expression))});
+                    return fmt.frame();
+                }
+                if (["step","next"].includes(verb) && selectedFrame === 0 && (noArgs || /^\d+$/.test(expression))) {
+                    const tid = currentTid(), count = Number(sub ?? 1);
+                    if (!Number.isInteger(count) || count < 1 || count > 128) throw new Error("Source step count must be 1..128.");
+                    const lineAtPc = () => dbg.addrToLine(currentFrame().pc);
+                    let line = lineAtPc();
+                    if (!line) throw new Error("No source at this PC; use stepi or nexti.");
+                    for (let step = 0; step < count; step++) {
+                        let advanced = false;
+                        for (let i = 0; i < 128; i++) {
+                            rpc("step",{tid,mode:verb === "step" ? "step" : "next"});
+                            const next = lineAtPc();
+                            if (next && (next.line !== line.line || next.file !== line.file)) {
+                                line = next; advanced = true; break;
+                            }
+                        }
+                        if (!advanced) throw new Error("Still paused after 128 instructions without a source-line change. Inspect $pc or use stepi.");
+                    }
+                    return fmt.frame();
+                }
+                if (["si","ni","finish"].includes(verb) && (noArgs || verb !== "finish" && /^\d+$/.test(sub) && !rest.length) && selectedFrame === 0) {
                     const tid = currentTid();
                     if (verb === "finish") {
                         const caller = trace(tid)[1];
                         if (!caller?.pc || !caller.sp) throw new Error("caller frame is unavailable");
                         rpc("step",{tid,mode:"untilFrame",at:word(caller.pc),sp:word(caller.sp)});
                     } else {
-                        rpc("step",{tid,mode:verb === "si" ? "step" : "next"});
+                        rpc("step",{tid,count:Number(sub ?? 1),mode:verb === "si" ? "step" : "next"});
                     }
                     return fmt.backtrace(tid);
                 }
-                if (verb === "x" && sub && !rest.length) {
-                    const address = resolveAddress(sub);
-                    return print(location(address) + ": " + word(BigInt(view(readBytes(address,4)).getUint32(0,true))));
-                }
-                if (verb === "x/16xb" && sub && !rest.length) return fmt.memory(sub,16);
-                if (verb === "list" && noArgs) {
-                    const row = dbg.list(currentFrame());
+                if (verb === "list") {
+                    const row = dbg.list(noArgs ? currentFrame() : addressOf(expression));
                     if (!row) return print("Source unavailable");
                     return print([row.file, ...row.lines.map(line => line.line + "  " + line.text)].join("\n"));
                 }
                 if (verb === "set" && sub === "substitute-path" && rest.length === 2) {
                     return dbg.substitutePath(rest[0],rest[1]);
                 }
-                throw new Error("Unsupported GDB command or arguments: " + command);
+                throw new Error("Unsupported GDB command or arguments: " + command + ". Run gdb help for supported forms or use script_run with the debugger declarations.");
             },
         };
         return Object.freeze(fmt);
@@ -3273,6 +3479,7 @@
             points.clear();
             selectedTid = undefined;
             selectedFrame = 0;
+            examineNext = undefined; examineFormat = "x"; examineUnit = "w";
             syscallCatches.clear();
             signals.clear();
             prettyPrinters = new WeakMap();

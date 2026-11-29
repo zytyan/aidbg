@@ -755,9 +755,6 @@ export interface Debugger {
     getSymbol(name: string): Promise<SymbolInfo | null>;
     /** 流式遍历符号（模糊搜索、全量扫描） */
     iterSymbols(pattern: RegExp): AsyncIterableIterator<SymbolInfo>;
-    // 使用 Unicorn 做模拟执行，复杂度高暂不实现，保留接口占位：
-    // unicornBreakpoint(at: bigint | string, cb: BreakpointCallback, tid?: number): Breakpoint;
-    // unicornWatchpoint(at: bigint | string, cb: BreakpointCallback, tid?: number): Breakpoint;
 
     linkObjAt(objfile: string, address: bigint): Promise<void>;
     disassemble(at: bigint | string, count?: number): Instruction[];
@@ -769,6 +766,7 @@ export interface Debugger {
      */
     coredump(toFile: string, kind: CoredumpKind): void;
 
+    /** Await this to acquire step/next control. Casting an ordinary Thread cannot acquire a stop. */
     pauseThread(tid: number): Promise<ControlledThread>;
     pauseAll(): Promise<ControlledThread[]>;
     /** 立即恢复指定线程。 */
@@ -819,6 +817,7 @@ export interface Debugger {
 
 export interface Debugger {
     /** 消费进程退出事件。正常退出或信号退出都作为结果返回。 */
+    /** Wait for a process exit while the target is attached. kill and detach release the target themselves. */
     waitExit(timeoutMs?: number): Promise<WaitResult<ExitEvent>>;
 }
 
@@ -963,7 +962,6 @@ export interface Format {
     sprintf(format: string, ...args: unknown[]): string;
     hexdump(data: Uint8Array, options?: HexdumpOptions): string;
     bytesFromHex(text: string): Uint8Array;
-    pVar(...values: unknown[]): void;
     pType(...typesOrValues: (Type.Base<unknown> | Value.Base | {layout(): string})[]): void;
     status(): void;
     snapshot(options?: number | SnapshotOptions): void;
@@ -976,12 +974,12 @@ export interface Format {
     address(at: bigint | string): void;
     memory(at: bigint | string, length: number): void;
     disassemble(at: bigint | string, options?: { count?: number }): void;
-    disassemble(at: bigint | string, count: number): void;
     modules(): void;
     /** A string pattern is interpreted as a JavaScript regular expression. */
     symbols(pattern: string): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean }): Promise<void>;
     diff(before: unknown, after: unknown): void;
+    /** Run help to list commands and operands. Example: await fmt.gdb("x/80i main"). */
     gdb(command: string): Promise<void>;
 }
 

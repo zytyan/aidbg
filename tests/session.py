@@ -252,6 +252,8 @@ def validate_text_output(client, fixture, owned):
     assert "script.ts:1:7: error TS2322:" in invalid and "^" in invalid, invalid
     runtime = script('throw new Error("runtime evidence");', error=True)
     assert "runtime evidence" in runtime and ".ts:1:" in runtime, runtime
+    assert "dbg.stringify" in script("console.log(JSON.stringify({a:1n}));", error=True)
+    assert "await dbg.pauseThread" in script("await dbg.thread(1).step();", error=True)
     assert "select a target" in script("await dbg.kill();", error=True)
     values = script("""
         const row = { wide: 18446744073709551615n, empty: [], no: false,
@@ -373,13 +375,14 @@ def validate_quick_start(client, fixture, owned):
         if "await dbg.continueForStop(" in snippet:
             assert logs(reply)[0][0]["kind"] == "breakpoint", reply
     for command in ("bt", "thread apply all bt", "info registers", "info locals", "info args",
-                    "info symbol main", "x/16xb main", "disassemble main"):
+                    "info symbol main", "x/16xb main", "disassemble main", "x/80i main",
+                    "disas /r main,+16", "i sharedlibrary", "frame 0; info line; bt 1", "x/2gx $sp"):
         reply = client.tool("gdb", command=command)
         assert reply["result"]["status"] == "completed", (command, reply)
     examples = {name: src for src, name in re.findall(
         r"`(await dbg\.(traceHits|detach|kill)\([^`]*?\))`", client.quick_start)}
     trace, detach, kill = (examples[name] for name in ("traceHits", "detach", "kill"))
-    client.script(kill + ";")
+    client.script(kill + '; console.log("released");')
     owned.remove(pid)
 
     pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
@@ -406,7 +409,7 @@ def validate_presentation(client, fixture, owned):
     assert interrupted["result"]["status"] == "completed" and interrupted["paused_threads"] == [pid], interrupted
     resumed = client.tool("gdb", command="resume")
     assert resumed["result"]["status"] == "completed" and not resumed["paused_threads"], resumed
-    client.script("await dbg.kill(15);")
+    client.script('await dbg.kill(15); fmt.print("released"); console.log("released");')
     owned.remove(pid)
 
     with subprocess.Popen([fixture, "attach"], stdout=subprocess.PIPE, text=True) as target:
@@ -470,6 +473,18 @@ def validate_presentation(client, fixture, owned):
     assert reply["paused_threads"] == [pid], reply
     disassembly = client.tool("gdb", command="disassemble fixture_sum")
     assert disassembly["result"]["status"] == "completed", disassembly
+    def formatted(command):
+        response = client.tool("gdb", command=command)
+        assert response["result"]["status"] == "completed", response
+        return [r["value"]["text"] for r in response["output"] if r["value"]["kind"] == "fmt"]
+
+    rows = formatted("x/3i fixture_sum")[0].splitlines()
+    assert len(rows) == 3 and all(re.match(r"0x[0-9a-f]+  \S", row) for row in rows), rows
+    first = formatted("x/2xh packet")[0]
+    continued = formatted("x")[0]
+    assert int(continued.split(":")[0],16) == int(first.split(":")[0],16) + 4
+    assert len(formatted("p/x &packet; disas /r fixture_sum,+1")) == 2
+    assert "node" in formatted("ptype Packet")[0]
     client.script("await dbg.kill(15);")
     owned.remove(pid)
 

@@ -288,7 +288,7 @@ def classify_call(call, command, content):
                 call.pop("feedback", None)
                 return
             cause = "global symbol or type passed as a frame variable"
-        elif detail == "target process no longer exists":
+        elif detail.startswith("target process no longer exists"):
             cause = "inspected a finished target"
         else:
             cause = detail
