@@ -280,6 +280,7 @@ pub(crate) fn stopped_dwarf(
     Ok((
         dwarf,
         crate::unwind::OfflineFrame {
+            method: "registers",
             pc,
             regs: registers,
             link: Some(link),

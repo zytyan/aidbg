@@ -875,6 +875,7 @@ impl OfflineImage {
 }
 
 pub(crate) struct OfflineFrame {
+    pub method: &'static str,
     pub regs: Registers,
     pub pc: u64,
     pub link: Option<u64>,
@@ -899,6 +900,7 @@ pub(crate) fn offline_frames<I: AsRef<OfflineImage>>(
     mappings: &[Module],
 ) -> Vec<OfflineFrame> {
     let mut frames = Vec::new();
+    let mut method = "registers";
     let mut seen = BTreeSet::new();
     for index in 0..MAX_DEPTH {
         let (Ok(pc), Ok(sp)) = (regs.get(PC), regs.get(SP)) else {
@@ -915,6 +917,7 @@ pub(crate) fn offline_frames<I: AsRef<OfflineImage>>(
             bias: 0,
         };
         let mut frame = OfflineFrame {
+            method,
             regs,
             pc,
             link: None,
@@ -951,13 +954,14 @@ pub(crate) fn offline_frames<I: AsRef<OfflineImage>>(
             frame.cfa = fp.checked_add(16);
         }
         frames.push(frame);
-        let Some(Step::Next(next, method)) = step.or_else(|| frame_pointer(context, mappings).ok())
+        let Some(Step::Next(next, via)) = step.or_else(|| frame_pointer(context, mappings).ok())
         else {
             break;
         };
         if next.get(SP).is_ok_and(|next_sp| next_sp < sp) {
             break;
         }
+        method = via;
         regs = if method == "frame_pointer" {
             frame_pointer_registers(next)
         } else {

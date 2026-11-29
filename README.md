@@ -111,3 +111,5 @@ npm --prefix tests/types test
 ```
 
 集成测试使用本机 Unix 套接字及 ptrace。GCC 编译 DWARF 4 fixture，有 Clang 时同时编译 DWARF 5 版本。加上 `--lease` 会额外等待会话租约过期并检查目标已被释放。
+
+当前会话 API 的集成入口是 `tests/run.sh`。旧 CLI 和 MCP 协议的测试保存在 `tests/legacy/`，用于核对历史行为。

@@ -29,6 +29,14 @@ pub struct Window {
     pub(crate) warnings: Vec<crate::Diagnostic>,
 }
 
+pub(crate) fn is_call(mnemonic: &str) -> bool {
+    mnemonic.starts_with("call")
+        || matches!(
+            mnemonic,
+            "lcall" | "bl" | "blr" | "blraa" | "blrab" | "blraaz" | "blrabz"
+        )
+}
+
 pub(crate) fn decoder(architecture: &str) -> Result<(Capstone, u64)> {
     Ok(match architecture {
         "x86_64" => (
@@ -652,6 +660,29 @@ impl ArmReferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_calls_for_stepping() -> Result<()> {
+        let (decoder, _) = decoder("aarch64")?;
+        // blraaz x0; blrabz x1
+        let bytes = [0x1f, 0x08, 0x3f, 0xd6, 0x3f, 0x0c, 0x3f, 0xd6];
+        let decoded = decoder.disasm_all(&bytes, 0)?;
+        assert_eq!(decoded.len(), 2);
+        assert!(
+            decoded
+                .iter()
+                .all(|insn| is_call(insn.mnemonic().unwrap_or_default()))
+        );
+        for name in [
+            "call", "callq", "lcall", "bl", "blr", "blraa", "blrab", "blraaz", "blrabz",
+        ] {
+            assert!(is_call(name), "{name}");
+        }
+        for name in ["jmp", "b", "br", "ret", "syscall"] {
+            assert!(!is_call(name), "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn finds_aarch64_data_references_across_decode_gaps_and_pages() -> Result<()> {

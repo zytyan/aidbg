@@ -135,6 +135,20 @@ def validate_types_and_input(client):
         m.setPrettyPrinter(number, null);
         console.log(number.value(8n));
     """)) == [["u64:8"], ["8"]]
+    # A type error must prevent even earlier statements from running.
+    rejected = client.script('console.log("unexpected"); dbg.unknown();', invalid=True)
+    assert logs(rejected) == [], rejected
+    client.script('console.log(1n + 1);', invalid=True)
+    wide = client.script("""
+        const max = 18446744073709551615n;
+        console.log(m.u64().value(max).$read() === max,
+                    m.i64().value(-9223372036854775808n).$read() === -9223372036854775808n);
+        for (const attempt of [() => m.u64().value(-1n), () => m.u64().value(max + 1n),
+                               () => m.i64().value(9223372036854775808n)]) {
+            try { attempt(); } catch (err) { console.log(err instanceof RangeError); }
+        }
+    """)
+    assert logs(wide) == [[True, True], [True], [True], [True]], wide
     client.script('$.triple("wrong")', invalid=True)
     client.script("function f() { let $ = 1; return $; }", invalid=True)
     client.script("const Packet = m.struct({len: m.u32(), data: m.array(m.u8(), ctx => ctx.lne)});", invalid=True)
@@ -868,21 +882,31 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     reply = client.tool("send_input", handler=reply["waiting_inputs"][0]["handler"], data="keep paused")
     assert reply["paused_threads"] == [pid], reply
     dump = str(directory / ("target-" + Path(fixture).name + ".zst"))
+    frame_probe = """
+        const frames = dbg.thread(dbg.pid).backtrace(2);
+        for (const f of frames) console.log(f.pc, f.lookupPc, f.sp, f.unwindMethod);
+    """
+    live_frames = logs(client.script(frame_probe))
+    assert len(live_frames) == 2 and live_frames[0][3] == "registers", live_frames
     # Instruction xref needs captured code bytes across all pages of main.
     client.script(f'dbg.coredump({json.dumps(dump)}, "full");')
     assert Path(dump).is_file()
     reply = client.tool("core_open", path=dump, executable=fixture)
     assert not reply["paused_threads"] and reply["result"]["dwarf_available"], reply
     assert client.tool("snapshot")["result"]["threads"][0]["tid"] == pid
+    core_frames = logs(client.script(frame_probe))
+    assert [f[:3] for f in core_frames] == [f[:3] for f in live_frames], (core_frames, live_frames)
+    assert core_frames[0][3] == "registers" and core_frames[1][3], core_frames
     validate_xref(client)
     reply = client.script("""
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
+        console.log(m.u64().at((await dbg.getSymbol("fixture_wide"))!.address).$read());
         console.log(packet.length.$read(), packet.flag.$read(),
                     packet.node.$deref().next.$deref().value.$read());
         console.log(dbg.disassemble("fixture_sum", 3).every(instruction => instruction.bytes.length > 0));
         try { await dbg.pauseThread(dbg.pid); } catch(error) { console.log((error as Error).name); }
     """)
-    assert logs(reply) == [[8, 6, 29], [True], ["NotSupport"]], reply
+    assert logs(reply) == [["18446744073709551615"], [8, 6, 29], [True], ["NotSupport"]], reply
     os.kill(pid, signal.SIGKILL)
     owned.remove(pid)
 
@@ -993,6 +1017,27 @@ def validate_event_queue(client, fixture, owned):
         tail = await_state(client, lambda row: not row["waiting_events"] and not row["running_scripts"])
         result["output"] += tail["output"]
     assert logs(result) == [[29]], result
+    owned.remove(pid)
+
+
+def validate_next_call(client, fixture, owned):
+    launched = client.tool("run", pause=True, path=fixture, arg=["child"])
+    pid = launched["result"]["pid"]
+    owned.add(pid)
+    result = client.tool("script_run", wait_ms=5000, src="""
+        dbg.softwareBreakpoint("child_fixture", null);
+        const stop = await dbg.continueForStop("all");
+        if (stop.kind !== "breakpoint") throw new Error(stop.kind);
+        const thread = await dbg.pauseThread(dbg.pid);
+        await thread.nextCall();
+        const pc = thread.backtrace(1)[0].pc;
+        const [call] = dbg.disassemble(pc, 1);
+        if (!["bl", "call"].includes(call.mnemonic)) throw new Error(call.mnemonic);
+        await thread.next();
+        console.log(thread.backtrace(1)[0].pc === pc + BigInt(call.bytes.length));
+    """)
+    assert logs(result) == [[True]], result
+    client.script("await dbg.kill();")
     owned.remove(pid)
 
 
@@ -1417,6 +1462,7 @@ def main():
                     validate_stripped_cfi(client, os.path.abspath(args.stripped), os.path.abspath(args.debug_image), owned)
                     validate_variable_query_budget(client, os.path.abspath(args.stripped), directory, owned)
                 validate_event_queue(client, fixtures[0], owned)
+                validate_next_call(client, fixtures[0], owned)
                 validate_next_hit(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
                 if args.cases:
