@@ -1,7 +1,7 @@
 (() => {
     "use strict";
 
-    let host, arch, targetGeneration;
+    let host, arch, targetGeneration, backgroundSymbols;
     let nextPoint = 0;
     let callbackTid;
     let callbackContext;
@@ -761,6 +761,12 @@
             symbolMatch:addressSymbol(raw.symbolMatch), demangledName:optional(raw.demangledName),
             symbol:optional(raw.symbol), file:optional(raw.file), line:optional(raw.line)});
     }
+    async function resolveInBackground(id) {
+        const generation = targetGeneration();
+        const result = await backgroundSymbols(id);
+        if (generation !== targetGeneration()) throw new Error("debugger target changed");
+        return snapshot(parse(result));
+    }
     function captureSnapshot(options) {
         const request = typeof options === "object" ? options : {tid:options};
         const raw = rpc("snapshot", request);
@@ -1056,8 +1062,18 @@
         thread:tid => makeThread(tid),
         threads:() => Object.freeze(rpc("threads").map(tid => makeThread(tid))),
         mappings:() => Object.freeze(rpc("mappings").map(mapping)),
-        snapshot:captureSnapshot,
-        async snapshotSymbols(snapshotId) { return snapshot(rpc("snapshotSymbols", {snapshotId})); },
+        snapshotSync:captureSnapshot,
+        async snapshot(options) {
+            const request = typeof options === "object" ? options : {tid:options};
+            const generation = targetGeneration();
+            // Give the caller its Promise before entering the bounded stop operation.
+            await Promise.resolve();
+            if (generation !== targetGeneration()) throw new Error("debugger target changed");
+            const raw = rpc("snapshot", request);
+            if (raw.symbolStatus !== "deferred") return snapshot(raw);
+            return resolveInBackground(raw.snapshotId);
+        },
+        snapshotSymbols:resolveInBackground,
         async backtraceAll() {
             const {threads, incomplete} = await dbg.snapshot({syncSymbols:true});
             return Object.freeze({threads, incomplete});
@@ -3204,7 +3220,8 @@
             lookupNativeValue = lookup;
             compactValueKeys = keys;
         },
-        initialize(operation, architecture, generation) {
+        initialize(operation, architecture, generation, resolveSymbols) {
+            backgroundSymbols = resolveSymbols;
             host = operation; arch = architecture; targetGeneration = generation;
             const scope = new Proxy(exports,{
                 get(target,key) { return target[key]?.[key]; },

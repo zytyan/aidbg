@@ -6,9 +6,9 @@ expectType<Type.EndianInteger<number>>(m.u32());
 expectType<Type.EndianInteger<number>>(m.u32().be().le());
 expectType<bigint>(m.i64().value(-1n).$read());
 expectError(m.u64().value(1));
-expectType<DebugSnapshot>(dbg.snapshot({ syncSymbols: true }));
+expectType<Promise<DebugSnapshot>>(dbg.snapshot({ syncSymbols: true }));
 {
-    const sample = dbg.snapshot();
+    const sample = dbg.snapshotSync();
     expectType<"deferred" | "synchronized" | "resolved">(sample.symbolStatus);
     expectType<number | undefined>(sample.symbolsTimestamp);
     expectType<Promise<DebugSnapshot>>(dbg.snapshotSymbols(sample.snapshotId));

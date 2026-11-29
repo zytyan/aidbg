@@ -903,13 +903,23 @@ def validate_deferred_snapshot(client, fixture, owned):
     assert logs(restore) == [[str(original + 1)]], restore
 
     script = client.tool("script_run", wait_ms=10000, src='''
-        const capture = dbg.snapshot();
+        "I intentionally allow unawaited Promises";
+        let timerRan = false;
+        setTimeout(() => {timerRan = true;},0);
+        const tasks = [dbg.snapshot(), dbg.snapshot()];
+        let complete = false;
+        tasks[0].then(() => { complete = true; });
+        await Promise.resolve();
+        if (complete) throw Error("symbol worker did not yield");
+        const [capture,other] = await Promise.all(tasks);
+        if (!timerRan) throw Error("JS timer starved during symbol lookup");
+        if (other.snapshotId === capture.snapshotId) throw Error("overlapping captures shared an ID");
         if (!capture.snapshotId) throw Error("snapshotId missing");
-        const after = await dbg.snapshotSymbols(capture.snapshotId);
+        const after = await dbg.snapshotSymbols(other.snapshotId);
         const module = after.threads[0].frames[0].module;
-        console.log(capture.symbolStatus, after.symbolStatus, capture.timestamp === after.timestamp,
+        console.log(capture.symbolStatus, after.symbolStatus, other.timestamp === after.timestamp,
                     capture.threads[0].frames[0].pc === after.threads[0].frames[0].pc,
-                    dbg.snapshot({syncSymbols:true}).symbolStatus === "synchronized",
+                    dbg.snapshotSync({syncSymbols:true}).symbolStatus === "synchronized",
                     typeof module?.base === "bigint" && typeof module?.size === "number" &&
                     Boolean(module?.name && module.path));
     ''')
@@ -1069,6 +1079,11 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     rich_symbols = {f["symbol"] for f in rich_core["threads"][0]["frames"] if f.get("symbol")}
     derived_symbols = {f["symbol"] for f in resolved_core["threads"][0]["frames"] if f.get("symbol")}
     assert rich_symbols & derived_symbols, (rich_core["threads"], resolved_core["threads"])
+    assert logs(client.script("""
+        const a = await dbg.snapshot();
+        const b = dbg.snapshotSync();
+        console.log(a.symbolStatus, b.symbolStatus, a.threads[0].frames[0].pc === b.threads[0].frames[0].pc);
+    """)) == [["resolved","resolved",True]]
     core_frames = logs(client.script(frame_probe))
     assert [f[:3] for f in core_frames] == [f[:3] for f in live_frames], (core_frames, live_frames)
     assert core_frames[0][3] == "registers" and core_frames[1][3], core_frames

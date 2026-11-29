@@ -15,7 +15,7 @@ Snapshot sampling can temporarily stop threads and may report partial results.
 
 For a quick sample, call `snapshot` and keep its `snapshotId`. Call
 `snapshot_symbols` with that ID in `snapshot_id` for symbols, source locations
-and available variables. In scripts `const sample = dbg.snapshot()` synchronously returns the resolved frames after restoring temporary stops. The saved registers and stack
+and available variables. In scripts `await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. Use `dbg.snapshotSync()` to block the script until the same result is ready. Both accept the same options. The saved registers and stack
 belong to the original capture. Live module mappings are read when resolving,
 so a library loaded or unloaded in between can change the result. Capture with
 `sync_symbols: true` (script option `syncSymbols: true`) when both must come

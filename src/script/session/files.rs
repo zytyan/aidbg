@@ -175,7 +175,7 @@ pub(super) fn poll(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         let result = match job.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return true,
-            Err(TryRecvError::Disconnected) => Err(io::Error::other("filesystem worker exited")),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("background worker exited")),
         };
         ready.push((result, job.resolve.clone(), job.reject.clone()));
         false
@@ -190,6 +190,48 @@ pub(super) fn poll(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn submit_snapshot<'js>(
+    ctx: &Ctx<'js>,
+    task: Box<dyn FnOnce() -> crate::Result<serde_json::Value> + Send>,
+) -> rquickjs::Result<Promise<'js>> {
+    submit(ctx, "aidbg-symbols", move || {
+        task()
+            .map(|v| Output::Text(v.to_string()))
+            .map_err(|e| io::Error::other(e.to_string()))
+    })
+}
+
+fn submit<'js>(
+    ctx: &Ctx<'js>,
+    name: &'static str,
+    work: impl FnOnce() -> io::Result<Output> + Send + 'static,
+) -> rquickjs::Result<Promise<'js>> {
+    let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
+    let wake = jobs.wake.clone();
+    let mut jobs = jobs.pending.borrow_mut();
+    if jobs.len() >= 16 {
+        return Err(Exception::throw_range(
+            &ctx,
+            "too many pending background operations",
+        ));
+    }
+    let (promise, resolve, reject) = Promise::new(&ctx)?;
+    let (send, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = send.send(work());
+            wake.notify();
+        })
+        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+    jobs.push(Pending {
+        receiver,
+        resolve,
+        reject,
+    });
+    Ok(promise)
 }
 
 impl ModuleDef for Files {
@@ -216,30 +258,7 @@ impl ModuleDef for Files {
             Function::new(
                 ctx.clone(),
                 |ctx: Ctx<'js>, op: String, path: String, Opt(option): Opt<i32>| {
-                    let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
-                    let wake = jobs.wake.clone();
-                    let mut jobs = jobs.pending.borrow_mut();
-                    if jobs.len() >= 16 {
-                        return Err(Exception::throw_range(
-                            &ctx,
-                            "too many pending filesystem operations",
-                        ));
-                    }
-                    let (promise, resolve, reject) = Promise::new(&ctx)?;
-                    let (send, receiver) = mpsc::sync_channel(1);
-                    std::thread::Builder::new()
-                        .name("aidbg-fs".into())
-                        .spawn(move || {
-                            let _ = send.send(operate(&op, &path, option));
-                            wake.notify();
-                        })
-                        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
-                    jobs.push(Pending {
-                        receiver,
-                        resolve,
-                        reject,
-                    });
-                    Ok(promise)
+                    submit(&ctx, "aidbg-fs", move || operate(&op, &path, option))
                 },
             )?,
         )?;

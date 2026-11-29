@@ -24,6 +24,7 @@ use nix::{
     unistd::Pid,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
@@ -44,7 +45,7 @@ const MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 pub(super) enum Target {
     Live(Live),
-    Core(Box<Core>),
+    Core(Arc<Core>),
 }
 
 #[derive(Clone, Copy)]
@@ -196,7 +197,7 @@ struct RawSnapshot {
 pub(super) struct Live {
     pub pid: i32,
     start: u64,
-    raw_snapshot: Option<RawSnapshot>,
+    raw_snapshot: Option<Arc<RawSnapshot>>,
     pub root: PathBuf,
     pub(super) trace: Trace,
     launched: bool,
@@ -283,6 +284,263 @@ impl WatchHit {
             after,
             access,
         }
+    }
+}
+
+struct LiveSymbols<'a> {
+    root: &'a Path,
+    dwarf: &'a [super::dwarf::AttachedDwarf],
+    start: u64,
+}
+
+impl LiveSymbols<'_> {
+    fn resolve(&self, raw: &RawSnapshot) -> Result<Value> {
+        let mut result = raw.report.clone();
+        result["symbolStatus"] = json!("resolved");
+        result["symbolsTimestamp"] = json!(procfs::epoch_ms());
+        let mut issues = result
+            .get_mut("incomplete")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        // Losing the process or its images does not invalidate the original bytes.
+        let images = (|| {
+            if procfs::start_ticks(self.root).ok() != Some(self.start) {
+                return Err(error("target process no longer exists"));
+            }
+            result["mappings"] = self.mappings()?;
+            self.frame_images()
+        })();
+        match images {
+            Err(e) => issues.push(json!({"stage":"mappings","error":e.to_string()})),
+            Ok(mut images) => {
+                let deadline = Instant::now() + Duration::from_millis(1800);
+                let count = raw.threads.len();
+                for (index, thread) in raw.threads.iter().enumerate() {
+                    let row = &mut result["threads"][index];
+                    let now = Instant::now();
+                    let share = deadline.saturating_duration_since(now) / (count - index) as u32;
+                    if share.is_zero() {
+                        issues.push(json!({"tid":row["tid"],"stage":"frames","error":"resolution deadline reached"}));
+                        continue;
+                    }
+                    let until = now + share;
+                    let (resolved, issue) = match self.unwind_frames(
+                        thread,
+                        thread.regs,
+                        raw.limit,
+                        until,
+                        &mut images,
+                    ) {
+                        Ok(result) => result,
+                        Err(e) => {
+                            issues.push(
+                                json!({"tid":row["tid"],"stage":"frames","error":e.to_string()}),
+                            );
+                            continue;
+                        }
+                    };
+                    if let Some(reason) = issue {
+                        issues.push(json!({"tid":row["tid"],"stage":"frames","error":reason}));
+                    }
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                    let mut frames = Vec::with_capacity(resolved.len());
+                    for (mut frame, context) in resolved {
+                        if Instant::now() < until
+                            && let (Some(module), Some(link), Some(cfa)) =
+                                (context.module, context.link, context.cfa)
+                            && let Ok(pc) = context.registers.get(regs::PC)
+                            && let Some(bias) = pc.checked_sub(link)
+                            && let Ok(Value::Object(fields)) = self.unwound_frame_values(
+                                thread,
+                                context.registers,
+                                &mut images,
+                                module,
+                                link,
+                                bias,
+                                cfa,
+                                until,
+                            )
+                        {
+                            for (key, value) in fields {
+                                if !value.is_null() {
+                                    frame[key] = value;
+                                }
+                            }
+                        }
+                        frames.push(frame);
+                    }
+                    if frames.iter().any(|frame| frame["symbol"].is_null()) {
+                        issues.push(json!({"tid":row["tid"],"stage":"symbols","error":"some captured frames could not be named"}));
+                    }
+                    row["locals"] = json!(flatten_frame_values(&frames[0]));
+                    row["frames"] = Value::Array(frames);
+                }
+            }
+        }
+        if !issues.is_empty() {
+            result["incomplete"] = Value::Array(issues);
+        }
+        Ok(result)
+    }
+
+    fn mappings(&self) -> Result<Value> {
+        Ok(json!(modules::map_entries(self.root)?.into_iter().map(|(backing, map)|
+            json!({"start":hex(map.start), "end":hex(map.end), "offset":hex(map.offset),
+                "prot":map.perms, "name":String::from_utf8_lossy(&backing.path)})).collect::<Vec<_>>()))
+    }
+
+    fn frame_images(&self) -> Result<FrameImages> {
+        Ok(FrameImages {
+            images: Images::new(),
+            modules: modules::read(self.root)?,
+            executable: fs::metadata(self.root.join("exe")).ok(),
+            variables: BTreeMap::new(),
+            reuse_variable_context: false,
+        })
+    }
+
+    fn unwind_frames(
+        &self,
+        memory: &dyn crate::unwind::UnwindMemory,
+        regs: regs::Registers,
+        limit: usize,
+        deadline: Instant,
+        loaded: &mut FrameImages,
+    ) -> Result<(Vec<(Value, VariableFrame)>, Option<String>)> {
+        let mut frame_registers = Vec::new();
+        let unwind = crate::snapshot_timing::phase("unwind");
+        let mut stack = loaded.images.walk_registers(
+            memory,
+            regs,
+            &loaded.modules,
+            self.root,
+            loaded.executable.as_ref(),
+            deadline,
+            |_, registers| frame_registers.push(registers),
+        );
+        drop(unwind);
+        let issue =
+            (!stack.complete && stack.frames.len() < limit).then(|| stack.stop_reason.clone());
+        stack.frames.truncate(limit);
+        loaded.images.symbolize_until(
+            &mut stack,
+            deadline,
+            self.root,
+            &loaded.modules,
+            loaded.executable.as_ref(),
+        );
+        let rows = stack
+            .frames
+            .into_iter()
+            .zip(frame_registers)
+            .map(|(frame, registers)| {
+                let inline_frames = if Instant::now() < deadline {
+                    self.dwarf
+                        .iter()
+                        .rev()
+                        .find_map(|attached| {
+                            let link = attached.link_address(frame.lookup_address)?;
+                            let frames = attached.image.inline_frames(link, deadline).ok()?;
+                            (!frames.is_empty()).then_some(frames)
+                        })
+                        .unwrap_or(frame.inline_frames.clone())
+                } else {
+                    frame.inline_frames.clone()
+                };
+                let variable_frame = VariableFrame {
+                    registers,
+                    module: frame.module_id,
+                    link: frame.link_pc,
+                    cfa: frame.cfa,
+                };
+                let lookup_address = frame.lookup_address;
+                let method = frame.method;
+                let frame = serde_json::to_value(frame)?;
+                let source = (Instant::now() < deadline)
+                    .then(|| self.attached_source(lookup_address).ok().flatten())
+                    .flatten();
+                let row = super::super::frame::SessionFrame::from_site(
+                    &frame,
+                    super::super::frame::FrameSymbols {
+                        symbol_match: &frame["symbol_match"],
+                        demangled_name: &frame["demangled_name"],
+                        missing_debug_sections: &frame["missing_debug_sections"],
+                    },
+                    registers,
+                    lookup_address,
+                    method,
+                    source,
+                    inline_frames,
+                );
+                let mut row = serde_json::to_value(row)?;
+                if let Some(id) = variable_frame.module
+                    && let Some(module) =
+                        loaded
+                            .images
+                            .frame_module(id, &loaded.modules[id], lookup_address)
+                {
+                    if row["symbolMatch"].is_object() {
+                        row["symbolMatch"]["module"] = json!({"path":module["path"]});
+                    }
+                    row["module"] = module;
+                }
+                Ok((row, variable_frame))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((rows, issue))
+    }
+
+    fn unwound_frame_values(
+        &self,
+        memory: &dyn crate::unwind::UnwindMemory,
+        registers: regs::Registers,
+        images: &mut FrameImages,
+        module: usize,
+        link: u64,
+        bias: u64,
+        cfa: u64,
+        deadline: Instant,
+    ) -> Result<Value> {
+        use std::collections::btree_map::Entry;
+        let context = crate::snapshot_timing::phase("variable_context");
+        let image = match images.variables.entry(module) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(symbols::inspect::live_variable_image(
+                self.root,
+                &images.modules[module],
+                images.executable.as_ref(),
+            )?),
+        };
+        let Some(mut image) = image.clone() else {
+            return Ok(Value::Null);
+        };
+        image.bias = bias;
+        let pc = registers.get(regs::PC)?;
+        let frame = crate::unwind::OfflineFrame {
+            method: "registers",
+            regs: registers,
+            pc,
+            link: Some(link),
+            lookup_pc: pc,
+            cfa: Some(cfa),
+        };
+        crate::snapshot_timing::count("variable_context_reused");
+        drop(context);
+        image.frame_values(memory, &frame, 64, deadline)
+    }
+
+    fn attached_source(&self, address: u64) -> Result<Option<symbols::Line>> {
+        for attached in self.dwarf.iter().rev() {
+            if let Some(link) = attached.link_address(address)
+                && let Some(source) = attached.image.line(link)?
+            {
+                return Ok(Some(source));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -898,7 +1156,9 @@ impl Live {
                 };
                 let mut variable_images = None;
                 if !captured.is_empty() {
-                    match crate::snapshot_timing::measure("mappings", || live.frame_images()) {
+                    match crate::snapshot_timing::measure("mappings", || {
+                        live.symbol_source().frame_images()
+                    }) {
                         Ok(mut images) => {
                             images.reuse_variable_context = stop.is_ok() && tid.is_none();
                             let count = captured.len();
@@ -912,7 +1172,7 @@ impl Live {
                                     continue;
                                 }
                                 let frame_deadline = now + share;
-                                match live.unwind_frames(
+                                match live.symbol_source().unwind_frames(
                                     &live.trace,
                                     registers.stack,
                                     limit,
@@ -1023,110 +1283,34 @@ impl Live {
         });
         let snapshot = result.and_then(|snapshot| cleanup.map(|()| snapshot))?;
         if let (Some(id), Some(threads)) = (raw_id, captured_raw) {
-            self.raw_snapshot = Some(RawSnapshot {
+            self.raw_snapshot = Some(Arc::new(RawSnapshot {
                 id: id.to_owned(),
                 report: snapshot.clone(),
                 threads,
                 limit,
-            });
+            }));
         }
         Ok(snapshot)
     }
 
-    pub(super) fn resolve_snapshot(&self, id: &str) -> Result<Value> {
-        let raw = self
-            .raw_snapshot
-            .as_ref()
-            .filter(|capture| capture.id == id)
-            .ok_or_else(|| error("snapshot ID is unavailable or superseded"))?;
-        let mut result = raw.report.clone();
-        result["symbolStatus"] = json!("resolved");
-        result["symbolsTimestamp"] = json!(procfs::epoch_ms());
-        let mut issues = result
-            .get_mut("incomplete")
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-            .unwrap_or_default();
-        // Losing the process or its images does not invalidate the original bytes.
-        let images = self.verify().and_then(|_| {
-            result["mappings"] = self.mappings()?;
-            self.frame_images()
-        });
-        match images {
-            Err(e) => issues.push(json!({"stage":"mappings","error":e.to_string()})),
-            Ok(mut images) => {
-                let deadline = Instant::now() + Duration::from_millis(1800);
-                let count = raw.threads.len();
-                for (index, thread) in raw.threads.iter().enumerate() {
-                    let row = &mut result["threads"][index];
-                    let now = Instant::now();
-                    let share = deadline.saturating_duration_since(now) / (count - index) as u32;
-                    if share.is_zero() {
-                        issues.push(json!({"tid":row["tid"],"stage":"frames","error":"resolution deadline reached"}));
-                        continue;
-                    }
-                    let until = now + share;
-                    let (resolved, issue) = match self.unwind_frames(
-                        thread,
-                        thread.regs,
-                        raw.limit,
-                        until,
-                        &mut images,
-                    ) {
-                        Ok(result) => result,
-                        Err(e) => {
-                            issues.push(
-                                json!({"tid":row["tid"],"stage":"frames","error":e.to_string()}),
-                            );
-                            continue;
-                        }
-                    };
-                    if let Some(reason) = issue {
-                        issues.push(json!({"tid":row["tid"],"stage":"frames","error":reason}));
-                    }
-                    if resolved.is_empty() {
-                        continue;
-                    }
-                    let mut frames = Vec::with_capacity(resolved.len());
-                    for (mut frame, context) in resolved {
-                        if Instant::now() < until
-                            && let (Some(module), Some(link), Some(cfa)) =
-                                (context.module, context.link, context.cfa)
-                            && let Ok(pc) = context.registers.get(regs::PC)
-                            && let Some(bias) = pc.checked_sub(link)
-                            && let Ok(Value::Object(fields)) = self.unwound_frame_values(
-                                thread,
-                                context.registers,
-                                &mut images,
-                                module,
-                                link,
-                                bias,
-                                cfa,
-                                until,
-                            )
-                        {
-                            for (key, value) in fields {
-                                if !value.is_null() {
-                                    frame[key] = value;
-                                }
-                            }
-                        }
-                        frames.push(frame);
-                    }
-                    if frames.iter().any(|frame| frame["symbol"].is_null()) {
-                        issues.push(json!({"tid":row["tid"],"stage":"symbols","error":"some captured frames could not be named"}));
-                    }
-                    row["locals"] = json!(flatten_frame_values(&frames[0]));
-                    row["frames"] = Value::Array(frames);
-                }
-            }
+    fn symbol_source(&self) -> LiveSymbols<'_> {
+        LiveSymbols {
+            root: &self.root,
+            dwarf: &self.dwarf,
+            start: self.start,
         }
-        if !issues.is_empty() {
-            result["incomplete"] = Value::Array(issues);
-        }
-        Ok(result)
     }
 
+    fn raw_capture(&self, id: &str) -> Result<Arc<RawSnapshot>> {
+        self.raw_snapshot
+            .as_ref()
+            .filter(|raw| raw.id == id)
+            .cloned()
+            .ok_or_else(|| error("snapshot ID is unavailable or superseded"))
+    }
+    pub(super) fn resolve_snapshot(&self, id: &str) -> Result<Value> {
+        self.symbol_source().resolve(self.raw_capture(id)?.as_ref())
+    }
     fn process_context(&self) -> Value {
         let mut context = serde_json::Map::new();
         if let Ok(status) = fs::read_to_string(self.root.join("status")) {
@@ -1165,9 +1349,7 @@ impl Live {
 
     fn mappings(&self) -> Result<Value> {
         self.verify()?;
-        Ok(json!(modules::map_entries(&self.root)?.into_iter().map(|(backing, map)|
-            json!({"start":hex(map.start), "end":hex(map.end), "offset":hex(map.offset),
-                "prot":map.perms, "name":String::from_utf8_lossy(&backing.path)})).collect::<Vec<_>>()))
+        self.symbol_source().mappings()
     }
 
     pub(super) fn stop_summary(&self, tid: i32, event: &Value) -> Option<String> {
@@ -1264,20 +1446,11 @@ impl Live {
         self.frames_until(tid, limit, Instant::now() + DEADLINE)
     }
 
-    fn frame_images(&self) -> Result<FrameImages> {
-        Ok(FrameImages {
-            images: Images::new(),
-            modules: modules::read(&self.root)?,
-            executable: fs::metadata(self.root.join("exe")).ok(),
-            variables: BTreeMap::new(),
-            reuse_variable_context: false,
-        })
-    }
-
     fn frames_until(&self, tid: i32, limit: usize, deadline: Instant) -> Result<Vec<Value>> {
         let regs = regs::read(tid)?.stack;
-        let mut images = self.frame_images()?;
+        let mut images = self.symbol_source().frame_images()?;
         Ok(self
+            .symbol_source()
             .unwind_frames(&self.trace, regs, limit, deadline, &mut images)?
             .0
             .into_iter()
@@ -1286,97 +1459,6 @@ impl Live {
                 row
             })
             .collect())
-    }
-
-    fn unwind_frames(
-        &self,
-        memory: &dyn crate::unwind::UnwindMemory,
-        regs: regs::Registers,
-        limit: usize,
-        deadline: Instant,
-        loaded: &mut FrameImages,
-    ) -> Result<(Vec<(Value, VariableFrame)>, Option<String>)> {
-        let mut frame_registers = Vec::new();
-        let unwind = crate::snapshot_timing::phase("unwind");
-        let mut stack = loaded.images.walk_registers(
-            memory,
-            regs,
-            &loaded.modules,
-            &self.root,
-            loaded.executable.as_ref(),
-            deadline,
-            |_, registers| frame_registers.push(registers),
-        );
-        drop(unwind);
-        let issue =
-            (!stack.complete && stack.frames.len() < limit).then(|| stack.stop_reason.clone());
-        stack.frames.truncate(limit);
-        loaded.images.symbolize_until(
-            &mut stack,
-            deadline,
-            &self.root,
-            &loaded.modules,
-            loaded.executable.as_ref(),
-        );
-        let rows = stack
-            .frames
-            .into_iter()
-            .zip(frame_registers)
-            .map(|(frame, registers)| {
-                let inline_frames = if Instant::now() < deadline {
-                    self.dwarf
-                        .iter()
-                        .rev()
-                        .find_map(|attached| {
-                            let link = attached.link_address(frame.lookup_address)?;
-                            let frames = attached.image.inline_frames(link, deadline).ok()?;
-                            (!frames.is_empty()).then_some(frames)
-                        })
-                        .unwrap_or(frame.inline_frames.clone())
-                } else {
-                    frame.inline_frames.clone()
-                };
-                let variable_frame = VariableFrame {
-                    registers,
-                    module: frame.module_id,
-                    link: frame.link_pc,
-                    cfa: frame.cfa,
-                };
-                let lookup_address = frame.lookup_address;
-                let method = frame.method;
-                let frame = serde_json::to_value(frame)?;
-                let source = (Instant::now() < deadline)
-                    .then(|| self.attached_source(lookup_address).ok().flatten())
-                    .flatten();
-                let row = super::super::frame::SessionFrame::from_site(
-                    &frame,
-                    super::super::frame::FrameSymbols {
-                        symbol_match: &frame["symbol_match"],
-                        demangled_name: &frame["demangled_name"],
-                        missing_debug_sections: &frame["missing_debug_sections"],
-                    },
-                    registers,
-                    lookup_address,
-                    method,
-                    source,
-                    inline_frames,
-                );
-                let mut row = serde_json::to_value(row)?;
-                if let Some(id) = variable_frame.module
-                    && let Some(module) =
-                        loaded
-                            .images
-                            .frame_module(id, &loaded.modules[id], lookup_address)
-                {
-                    if row["symbolMatch"].is_object() {
-                        row["symbolMatch"]["module"] = json!({"path":module["path"]});
-                    }
-                    row["module"] = module;
-                }
-                Ok((row, variable_frame))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok((rows, issue))
     }
 
     fn add_frame_values(
@@ -1394,7 +1476,7 @@ impl Live {
             && let Ok(pc) = frame.registers.get(regs::PC)
             && let Some(bias) = pc.checked_sub(link)
         {
-            self.unwound_frame_values(
+            self.symbol_source().unwound_frame_values(
                 &self.trace,
                 frame.registers,
                 images,
@@ -1415,45 +1497,6 @@ impl Live {
                 }
             }
         }
-    }
-
-    fn unwound_frame_values(
-        &self,
-        memory: &dyn crate::unwind::UnwindMemory,
-        registers: regs::Registers,
-        images: &mut FrameImages,
-        module: usize,
-        link: u64,
-        bias: u64,
-        cfa: u64,
-        deadline: Instant,
-    ) -> Result<Value> {
-        use std::collections::btree_map::Entry;
-        let context = crate::snapshot_timing::phase("variable_context");
-        let image = match images.variables.entry(module) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(symbols::inspect::live_variable_image(
-                &self.root,
-                &images.modules[module],
-                images.executable.as_ref(),
-            )?),
-        };
-        let Some(mut image) = image.clone() else {
-            return Ok(Value::Null);
-        };
-        image.bias = bias;
-        let pc = registers.get(regs::PC)?;
-        let frame = crate::unwind::OfflineFrame {
-            method: "registers",
-            regs: registers,
-            pc,
-            link: Some(link),
-            lookup_pc: pc,
-            cfa: Some(cfa),
-        };
-        crate::snapshot_timing::count("variable_context_reused");
-        drop(context);
-        image.frame_values(memory, &frame, 64, deadline)
     }
 
     fn frame_values(&self, registers: regs::Registers, deadline: Instant) -> Result<Value> {
@@ -1486,17 +1529,6 @@ impl Live {
         dwarf.frame_values(&self.trace, &frame, 64, deadline)
     }
 
-    fn attached_source(&self, address: u64) -> Result<Option<symbols::Line>> {
-        for attached in self.dwarf.iter().rev() {
-            if let Some(link) = attached.link_address(address)
-                && let Some(source) = attached.image.line(link)?
-            {
-                return Ok(Some(source));
-            }
-        }
-        Ok(None)
-    }
-
     fn variable_lookup_pc(&self, tid: i32, index: usize, deadline: Instant) -> Result<Option<u64>> {
         let mut registers = regs::read(tid)?.stack;
         if let Some(Stop::Software { address, .. }) =
@@ -1507,7 +1539,7 @@ impl Live {
         if index == 0 {
             return Ok(Some(registers.get(regs::PC)?));
         }
-        let mut images = self.frame_images()?;
+        let mut images = self.symbol_source().frame_images()?;
         let mut selected = None;
         images.images.walk_registers(
             &self.trace,
@@ -2467,7 +2499,7 @@ impl Target {
             },
             true,
         )?;
-        Ok((Self::Core(Box::new(target)), serde_json::to_value(info)?))
+        Ok((Self::Core(Arc::new(target)), serde_json::to_value(info)?))
     }
 
     pub fn live(&mut self) -> Result<&mut Live> {
@@ -2511,7 +2543,7 @@ impl Target {
             Self::Core(core) => {
                 let snapshot = Self::core_snapshot(core, tid, limit, thread_limit, sync_symbols)?;
                 if !sync_symbols {
-                    core.last_snapshot = Some(core::SnapshotSelection {
+                    *core.last_snapshot.lock().unwrap() = Some(core::SnapshotSelection {
                         id: id.clone(),
                         timestamp: snapshot["timestamp"].clone(),
                         tid,
@@ -2534,27 +2566,58 @@ impl Target {
     pub fn snapshot_symbols(&self, id: &str) -> Result<Value> {
         match self {
             Self::Live(live) => live.resolve_snapshot(id),
-            Self::Core(core) => {
-                let capture = core
-                    .last_snapshot
-                    .as_ref()
-                    .filter(|capture| capture.id == id)
-                    .ok_or_else(|| error("snapshot ID expired or unknown"))?;
-                let mut snapshot = Self::core_snapshot(
-                    core,
-                    capture.tid,
-                    capture.frame_limit,
-                    capture.thread_limit,
-                    true,
-                )?;
-                snapshot["snapshotId"] = json!(id);
-                snapshot["timestamp"] = capture.timestamp.clone();
-                snapshot["symbolStatus"] = json!("resolved");
-                Ok(snapshot)
-            }
+            Self::Core(core) => Self::resolve_core(core, &Self::core_capture(core, id)?),
         }
     }
 
+    fn core_capture(core: &Core, id: &str) -> Result<core::SnapshotSelection> {
+        core.last_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|capture| capture.id == id)
+            .cloned()
+            .ok_or_else(|| error("snapshot ID expired or unknown"))
+    }
+
+    fn resolve_core(core: &Core, capture: &core::SnapshotSelection) -> Result<Value> {
+        let mut snapshot = Self::core_snapshot(
+            core,
+            capture.tid,
+            capture.frame_limit,
+            capture.thread_limit,
+            true,
+        )?;
+        snapshot["snapshotId"] = json!(capture.id);
+        snapshot["timestamp"] = capture.timestamp.clone();
+        snapshot["symbolStatus"] = json!("resolved");
+        Ok(snapshot)
+    }
+
+    pub(super) fn resolve_in_background(
+        &self,
+        id: &str,
+    ) -> Result<Box<dyn FnOnce() -> Result<Value> + Send>> {
+        match self {
+            Self::Live(live) => {
+                let raw = live.raw_capture(id)?;
+                let (root, dwarf, start) = (live.root.clone(), live.dwarf.clone(), live.start);
+                Ok(Box::new(move || {
+                    LiveSymbols {
+                        root: &root,
+                        dwarf: &dwarf,
+                        start,
+                    }
+                    .resolve(&raw)
+                }))
+            }
+            Self::Core(core) => {
+                let capture = Self::core_capture(core, id)?;
+                let core = Arc::clone(core);
+                Ok(Box::new(move || Self::resolve_core(&core, &capture)))
+            }
+        }
+    }
     fn core_snapshot(
         core: &Core,
         tid: Option<i32>,
@@ -2692,7 +2755,7 @@ impl Target {
         let resolved = match self {
             Self::Live(live) => {
                 live.verify()?;
-                if let Some(source) = live.attached_source(address)? {
+                if let Some(source) = live.symbol_source().attached_source(address)? {
                     return Ok(json!({"file":source.file,"line":source.line}));
                 }
                 serde_json::to_value(symbols::resolve(live.pid, address, &[])?)?
@@ -3552,14 +3615,7 @@ impl Target {
                     .filter(|file| !file.is_empty())
                     .ok_or_else(|| error("expected DWARF file path"))?;
                 let path = fs::canonicalize(file)?;
-                let files = match self {
-                    Self::Live(live) => &live.dwarf,
-                    Self::Core(core) => &core.attached_dwarf,
-                };
-                if files.len() >= 8 && !files.iter().any(|dwarf| dwarf.image.path == path) {
-                    return Err(error("too many attached DWARF files"));
-                }
-                let (files, dwarf) = match self {
+                let dwarf = match self {
                     Self::Live(live) => {
                         live.verify()?;
                         let dwarf = super::dwarf::AttachedDwarf::load(
@@ -3574,7 +3630,7 @@ impl Target {
                                 )
                             },
                         )?;
-                        (&mut live.dwarf, dwarf)
+                        dwarf
                     }
                     Self::Core(core) => {
                         let dwarf = super::dwarf::AttachedDwarf::load(
@@ -3582,9 +3638,20 @@ impl Target {
                             &args["position"],
                             |object, path| core.infer_dwarf_bias(object, path),
                         )?;
-                        (&mut core.attached_dwarf, dwarf)
+                        dwarf
                     }
                 };
+                let mut core_guard;
+                let files = match self {
+                    Self::Live(live) => &mut live.dwarf,
+                    Self::Core(core) => {
+                        core_guard = core.attached_dwarf.write().unwrap();
+                        &mut *core_guard
+                    }
+                };
+                if files.len() >= 8 && !files.iter().any(|d| d.image.path == path) {
+                    return Err(error("too many attached DWARF files"));
+                }
                 files.retain(|dwarf| dwarf.image.path != path);
                 files.push(dwarf);
                 Ok(Value::Null)

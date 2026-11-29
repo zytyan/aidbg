@@ -31,7 +31,7 @@ with socket set to the absolute socket path or endpoint set to http://HOST:PORT.
 Use the optional session token to reconnect to the same debugging session within 30 seconds.";
 
 #[derive(Parser)]
-#[command(about = "Expose the aidbg debugger over MCP stdio", after_help = START_SERVER)]
+#[command(version = aidbg::BUILD_VERSION, about = "Expose the aidbg debugger over MCP stdio", after_help = START_SERVER)]
 struct Args {
     #[command(subcommand)]
     command: Command,

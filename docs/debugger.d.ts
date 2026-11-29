@@ -318,6 +318,13 @@ export interface SourceListing {
     readonly lines: readonly { readonly line: number; readonly text: string }[];
 }
 
+export interface SnapshotOptions {
+    tid?: number;
+    context?: boolean;
+    stopTimeoutMs?: number;
+    syncSymbols?: boolean;
+}
+
 export interface DebugSnapshot {
     readonly snapshotId: string;
     readonly symbolStatus: "deferred" | "synchronized" | "resolved";
@@ -723,10 +730,13 @@ export interface Debugger {
      */
     prepareScratchPad(): Promise<void>;
     /**
-     * 默认保存寄存器和原始栈。Live 栈从 SP 起每线程最多 64 KiB，所有线程共享 8 MiB 预算。
-     * 默认在恢复临时暂停的线程后解析符号，脚本同步得到完整结果。syncSymbols 为 true 时在停点内解析。stopTimeoutMs 为 0 时仅采样已暂停线程。
+     * 返回 Promise。默认恢复临时暂停的线程后，在后台解析保存的栈；等待期间其他 JS 任务可执行。
+     * syncSymbols 为 true 时，在调试会话线程内保持采集停点并完成解析，然后兑现 Promise。
+     * Live 栈从 SP 起每线程最多 64 KiB，总预算 8 MiB；stopTimeoutMs 为 0 时仅采样已暂停线程。
      */
-    snapshot(options?: number | { tid?: number; context?: boolean; stopTimeoutMs?: number; syncSymbols?: boolean }): DebugSnapshot;
+    snapshot(options?: number | SnapshotOptions): Promise<DebugSnapshot>;
+    /** 同步返回，采集和符号解析期间均占用 JS 会话线程。默认先恢复临时停点再解析，syncSymbols 为 true 时在停点内解析。 */
+    snapshotSync(options?: number | SnapshotOptions): DebugSnapshot;
     /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
@@ -956,7 +966,7 @@ export interface Format {
     pVar(...values: unknown[]): void;
     pType(...typesOrValues: (Type.Base<unknown> | Value.Base | {layout(): string})[]): void;
     status(): void;
-    snapshot(options?: number | { tid?: number; context?: boolean; stopTimeoutMs?: number; syncSymbols?: boolean }): void;
+    snapshot(options?: number | SnapshotOptions): void;
     backtrace(tid?: number): void;
     backtraceAll(): void;
     locals(): void;

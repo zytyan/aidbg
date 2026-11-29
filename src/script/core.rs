@@ -73,6 +73,7 @@ struct Thread {
     frame_metadata: OnceLock<Vec<Value>>,
 }
 
+#[derive(Clone)]
 pub(super) struct SnapshotSelection {
     pub id: String,
     pub timestamp: Value,
@@ -82,7 +83,7 @@ pub(super) struct SnapshotSelection {
 }
 
 pub(super) struct Target {
-    pub(super) last_snapshot: Option<SnapshotSelection>,
+    pub(super) last_snapshot: Mutex<Option<SnapshotSelection>>,
     id: String,
     pid: Option<i32>,
     file: File,
@@ -90,7 +91,7 @@ pub(super) struct Target {
     threads: BTreeMap<i32, Thread>,
     image: Option<OfflineImage>,
     dwarf: Option<DwarfImage>,
-    pub(super) attached_dwarf: Vec<AttachedDwarf>,
+    pub(super) attached_dwarf: std::sync::RwLock<Vec<AttachedDwarf>>,
     architecture: &'static str,
     executable: Option<ExecutableMetadata>,
     debug_image: Option<crate::symbols::DebugFile>,
@@ -229,7 +230,7 @@ impl Target {
             return Err(error("invalid or oversized ELF core program header table"));
         }
         let mut target = Self {
-            last_snapshot: None,
+            last_snapshot: Mutex::default(),
             id: id.clone(),
             pid: None,
             file,
@@ -237,7 +238,7 @@ impl Target {
             threads: BTreeMap::new(),
             image: None,
             dwarf: None,
-            attached_dwarf: Vec::new(),
+            attached_dwarf: Default::default(),
             architecture,
             executable: None,
             debug_image: None,
@@ -777,6 +778,8 @@ impl Target {
             .and_then(|entry| self.mapped_file(entry).map(|(module, _)| module));
         let mut images = self
             .attached_dwarf
+            .read()
+            .unwrap()
             .iter()
             .rev()
             .map(|dwarf| dwarf.image.clone())
@@ -848,11 +851,13 @@ impl Target {
         unique_bias(&matches.into_iter().collect::<Vec<_>>())
     }
 
-    fn attached_frame(&self, address: u64) -> Option<(&AttachedDwarf, u64)> {
+    fn attached_frame(&self, address: u64) -> Option<(AttachedDwarf, u64)> {
         self.attached_dwarf
+            .read()
+            .unwrap()
             .iter()
             .rev()
-            .find_map(|dwarf| Some((dwarf, dwarf.link_address(address)?)))
+            .find_map(|dwarf| Some((dwarf.clone(), dwarf.link_address(address)?)))
     }
 
     pub(super) fn raw_snapshot_frames(&self, tid: i32, limit: usize) -> Result<Value> {
