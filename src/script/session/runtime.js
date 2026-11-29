@@ -30,7 +30,7 @@
     };
     const symbolLabel = row => {
         if (!row || row.match === "nearest") return "";
-        const name = row.match === "module" ? row.module.path.split("/").pop() : row.name;
+        const name = row.match === "module" ? row.module.path.split("/").pop() : row.demangledName ?? row.name;
         return " <" + name + (row.offset ? "+" + word(row.offset) : "") + ">";
     };
     const bits = value => word(BigInt.asUintN(64, BigInt(value)));
@@ -336,7 +336,7 @@
             const args = Object.entries(parametersOf(row)).map(([name, item]) => name + "=" + shownVariable(item)).join(", ");
             const inline = (row.inlineFrames ?? []).slice(0,8).map(item =>
                 "    [inline] " + item.symbol + (item.callFile ? " at " + item.callFile.split("/").pop() + ":" + item.callLine : ""));
-            return [...inline, "#" + i + " " + (row.symbol ?? word(row.pc)) + "(" + args + ")" + source];
+            return [...inline, "#" + i + " " + (row.demangledName ?? row.symbol ?? word(row.pc)) + "(" + args + ")" + source];
         }).concat(rows.length > 24 ? ["… more frames (capture limit)"] : []);
         const shownVariable = item => item.value == null ? ({
             optimized_out:"<optimized out>", read_failed:"<unreadable>", missing_page:"<unreadable>",
@@ -424,7 +424,8 @@
                 print([location(address), hexdump(readBytes(address,count), {showAscii:true}),
                     ...(length > count ? ["… " + (length - count) + " more bytes"] : [])].join("\n"));
             },
-            disassemble(at, {count = 16} = {}) {
+            disassemble(at, options = {}) {
+                const count = typeof options === "number" ? options : options.count ?? 16;
                 const instructions = dbg.disassemble(at, count);
                 const start = instructions[0]?.address;
                 const row = start === undefined ? null : dbg.symbolAt(start);
@@ -443,6 +444,7 @@
                 print([...paths].map(([path,address]) => word(address) + "  " + path).join("\n"));
             },
             async symbols({pattern = /.*/, limit = 32, functionsOnly = false} = {}) {
+                if (typeof pattern === "string") pattern = new RegExp(pattern);
                 integer(limit, "invalid symbol limit");
                 if (limit > 128) throw new RangeError("symbol limit exceeds 128");
                 const rows = [];
@@ -483,7 +485,7 @@
                     }
                     if (sub === "symbol" && rest.length === 1) {
                         const row = dbg.symbolAt(resolveAddress(rest[0]));
-                        return print(row?.match === "nearest" ? "Nearest preceding symbol: " + row.name + "+" + word(row.offset) :
+                        return print(row?.match === "nearest" ? "Nearest preceding symbol: " + (row.demangledName ?? row.name) + "+" + word(row.offset) :
                             row ? location(row.match === "module" ? row.address : row.address + row.offset,row) : "No matching symbol");
                     }
                     if (sub === "address" && rest.length === 1) return fmt.address(rest[0]);
@@ -492,11 +494,20 @@
                         return fmt.symbols({pattern,functionsOnly:true});
                     }
                 }
-                if (["p","ptype"].includes(verb) && /^[a-zA-Z_$][\w$]*$/.test(sub) && !rest.length) {
+                if (["p","ptype"].includes(verb)) {
+                    if (noArgs || rest.length || !/^[a-zA-Z_$][\w$]*$/.test(sub)) {
+                        throw new Error(verb + " accepts a bare local or parameter name. Use info locals or info args to list names in the selected frame.");
+                    }
                     const row = currentFrame();
-                    const item = localsOf(row)[sub] ?? parametersOf(row)[sub];
-                    if (!item) throw new Error("Unsupported expression or variable is unavailable: " + sub);
-                    return print(verb === "ptype" ? item.type ?? "<not available>" : shownVariable(item));
+                    const locals = localsOf(row), parameters = parametersOf(row);
+                    const item = Object.hasOwn(locals, sub) ? locals[sub] :
+                        Object.hasOwn(parameters, sub) ? parameters[sub] : undefined;
+                    if (!item || (verb === "ptype" && !item.type)) {
+                        const graph = rpc("typeOfVar", {name:sub, tid:currentTid(), frame:selectedFrame, localOnly:true});
+                        if (graph != null) return print(verb === "ptype" ? dwarfType({graph}).layout() : "<value unavailable>");
+                    }
+                    if (!item) throw new Error("No local or parameter named " + sub + " in the selected frame. Use info locals or info args.");
+                    return print(verb === "ptype" ? item.type ?? "<type unavailable>" : shownVariable(item));
                 }
                 if (verb === "disassemble" && sub && !rest.length) return fmt.disassemble(sub);
                 if (verb === "b" && sub && !rest.length) return print("Breakpoint #" + dbg.softwareBreakpoint(sub).id);
@@ -509,6 +520,12 @@
                     const row = await dbg.continueForStop("all", {pausedOnly:true});
                     return print(stopSummary(row));
                 }
+                if (noArgs && verb === "detach") return dbg.detach();
+                if (noArgs && verb === "interrupt") {
+                    await dbg.pauseAll();
+                    return;
+                }
+                if (noArgs && verb === "resume") return dbg.resumeAll();
                 if (["si","ni","finish"].includes(verb) && noArgs && selectedFrame === 0) {
                     const tid = currentTid();
                     if (verb === "finish") {
@@ -737,6 +754,7 @@
             inlineFrames:raw.inlineFrames == null ? undefined : Object.freeze(raw.inlineFrames.map(Object.freeze)),
             unwindMethod:optional(raw.unwindMethod),
             missingDebugSections:raw.missingDebugSections == null ? undefined : Object.freeze(raw.missingDebugSections),
+            symbolMatch:addressSymbol(raw.symbolMatch), demangledName:optional(raw.demangledName),
             symbol:optional(raw.symbol), file:optional(raw.file), line:optional(raw.line)});
     }
     function snapshot(raw) {
@@ -950,6 +968,10 @@
 
     const symbol = row => Object.freeze({...row, address:BigInt(row.address), module:optional(row.module),
         demangledName:optional(row.demangledName)});
+    const addressSymbol = row => row == null ? undefined : Object.freeze({
+        ...row, address:BigInt(row.address), demangledName:optional(row.demangledName),
+        offset:row.offset == null ? undefined : BigInt(row.offset)
+    });
     const processIo = Object.freeze({
         stdin:Object.freeze({
             write:data => rpc("stdio",{operation:"write",data}),
@@ -1066,7 +1088,7 @@
         },
         symbolAt(address) {
             const row = rpc("symbolAt", {address:word(address)});
-            return row == null ? null : Object.freeze({...row,address:BigInt(row.address),offset:row.offset == null ? undefined : BigInt(row.offset)});
+            return addressSymbol(row) ?? null;
         },
         substitutePath(from,to) {
             if (typeof from !== "string" || typeof to !== "string" || !from || !to) {
@@ -1423,14 +1445,17 @@
             if (seen.has(type) || depth > 24) return "<recursive type>" + label;
             if (info.kind === "ptr") {
                 const element = typeInfo(info.element);
-                const pointee = info.terminated === undefined ? element : typeInfo(resolve(info.element));
+                const pointee = element.kind === "self" ? element : typeInfo(resolve(info.element));
                 const extent = info.terminated !== undefined
                     ? " " + (pointee.char ? "NUL-terminated UTF-8" : pointee.kind === "ptr" ? "NULL-terminated" : "zero-terminated") + ", max " + info.terminated
                     :
                     typeof info.length === "function" ? " context length" :
                     info.length === undefined ? "" : " length " + info.length;
                 seen.add(type);
-                const text = align + (element.kind === "self" ? "self" : describe(info.element,"",depth+1)) + " *" + label + extent;
+                const target = pointee.kind === "self" ? "self" :
+                    pointee.fields ? pointee.kind + " " + (pointee.name ?? "<anonymous>") :
+                    describe(info.element,"",depth+1);
+                const text = align + target + " *" + (name ?? "") + extent;
                 seen.delete(type);
                 return text;
             }
@@ -1914,12 +1939,15 @@
             throw new TypeError("expected Value format options");
         }
         const defaults = {indent:2, maxDepth:4, maxElements:32, maxFields:32, maxStringLength:256, maxNodes:200, deref:2};
-        return Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
-            const n = integer(options?.[key] === undefined ? fallback : options[key], "invalid " + key);
+        const enums = options?.enums === undefined ? "name" : options.enums;
+        if (enums !== "name" && enums !== "raw") throw new TypeError("invalid enums format option");
+        return {...Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
+            const option = options?.[key];
+            const n = integer(option === undefined || (key === "deref" && option === true) ? fallback : option, "invalid " + key);
             const max = ["maxElements", "maxFields", "maxStringLength", "maxNodes"].includes(key) ? 4096 : 32;
             if (n > max) throw new RangeError(key + " exceeds the format limit");
             return [key,n];
-        }));
+        })), enums};
     }
 
     class UnreadableValue extends Error {
@@ -1939,9 +1967,10 @@
         return result;
     }
 
-    function formatScalar(value, info) {
-        const name = info.enumerators && Object.entries(info.enumerators).find(([, n]) => BigInt(n) === BigInt(value))?.[0];
-        return name ?? (info.kind === "ptr" || info.kind === "fn" ? word(value) : String(value));
+    function formatScalar(value, info, options) {
+        const name = options.enums !== "raw" && info.enumerators &&
+            Object.entries(info.enumerators).find(([, n]) => BigInt(n) === BigInt(value))?.[0];
+        return name || (info.kind === "ptr" || info.kind === "fn" ? word(value) : String(value));
     }
 
     function formatValue(store, requestedOptions) {
@@ -1997,7 +2026,7 @@
             }
             if (kind === "scalar" || kind === "bitfield" || kind === "fn") {
                 const scalar = kind === "scalar" ? readScalar(item) : kind === "bitfield" ? readBitfield(item) : valueAddress(item);
-                return formatScalar(info.boolean ? Boolean(scalar) : scalar,info);
+                return formatScalar(info.boolean ? Boolean(scalar) : scalar,info,options);
             }
             const base = kind === "ptr" ? readScalar(item) : address;
             const element = info.element === undefined ? undefined : resolve(info.element,item[valueKeys.self]);
@@ -2043,6 +2072,18 @@
             }
             if (depth >= options.maxDepth) return (annotate ? annotate() + " " : "") + "<max depth>";
             if (kind === "array" && length === undefined) throw new TypeError("array length is unknown");
+            if (kind === "array" && scalar?.char && scalar.size === 1 &&
+                !scalar.formatter && !prettyPrinters.has(element)) {
+                if (length === 0) return '""';
+                const count = Math.min(length, options.maxStringLength);
+                if (count === 0) return '"" … (truncated)';
+                const data = presentationRead("readPrefix", base, count);
+                const end = data.indexOf(0);
+                const text = JSON.stringify(fromUtf8(end < 0 ? data : data.slice(0, end)));
+                if (end >= 0) return text;
+                if (data.length < count) return text + " <unreadable @ " + word(addr(base,data.length)) + ">";
+                return count < length ? text + " … (truncated)" : text;
+            }
             if (onPath(type,self,base,length)) {
                 return "<cycle>";
             }
@@ -2053,6 +2094,9 @@
             };
             try {
                 if (info.fields) {
+                    const preview = standardPreviews.get(type)?.(base, options, (element, start, count) =>
+                        descend(() => m.array(element, count).at(start)));
+                    if (preview !== undefined) return preview;
                     const names = Object.keys(info.fields);
                     const lines = [];
                     let firstError, successes = 0;
@@ -2083,7 +2127,7 @@
                 if (count < max) exhausted = true;
                 if (length !== undefined && scalar?.kind === "scalar" && !scalar.formatter && !prettyPrinters.has(element)) {
                     try {
-                        for (const n of scalarRange(scalar,base,count)) output.push(formatScalar(scalar.boolean ? Boolean(n) : n,scalar));
+                        for (const n of scalarRange(scalar,base,count)) output.push(formatScalar(scalar.boolean ? Boolean(n) : n,scalar,options));
                         remaining -= count;
                     } catch (error) {
                         if (!(error instanceof UnreadableValue)) throw error;
@@ -2483,14 +2527,112 @@
     }
 
     const dwarfTypes = new Map();
+    const standardPreviews = new WeakMap();
     const dwarfTypeFinalizer = new FinalizationRegistry(([key,ref]) => {
         if (dwarfTypes.get(key) === ref) dwarfTypes.delete(key);
     });
+
+    function standardPreview(name, nodes, root, typeAt) {
+        const layout = nodes[root];
+        if (!name || layout.kind !== "aggregate") return;
+        function field(id, keys, offset = 0, depth = 0) {
+            if (depth > 8) return;
+            const info = nodes[id];
+            for (const member of info.fields ?? []) {
+                const at = offset + member.offset;
+                if (member.name == null && !member.bit) {
+                    const result = field(member.ty, keys, at, depth + 1);
+                    if (result) return result;
+                }
+                if (member.name !== keys[0]) continue;
+                if (keys.length === 1) {
+                    const type = typeAt(member.ty);
+                    const extent = member.bit ? Math.ceil((member.bit[0] + member.bit[1]) / 8) : type.$size;
+                    if (extent !== undefined && at + extent <= layout.size) {
+                        return {at,type,info:nodes[member.ty],bit:member.bit};
+                    }
+                } else {
+                    const result = field(member.ty, keys.slice(1), at, depth + 1);
+                    if (result) return result;
+                }
+            }
+            for (const [at, base] of info.bases ?? []) {
+                const result = field(base, keys, offset + at, depth + 1);
+                if (result) return result;
+            }
+        }
+        const find = (...paths) => paths.map(path => field(root, path)).find(Boolean);
+        const read = (slot, base) => slot.type.at(valueOffset(base,slot.at)).$read();
+        const charPointer = slot => slot?.info.kind === "pointer" && nodes[slot.info.element].character;
+        const sizeSlot = slot => !slot?.bit && slot?.info.kind === "scalar" && slot.info.scalar === "u64";
+        const readText = (start, length, maxLength) => {
+            if (start === 0n && length !== 0n) return;
+            const limit = BigInt(maxLength);
+            const count = Number(length < limit ? length : limit);
+            const bytes = count ? presentationRead("read", start, count) : [];
+            return JSON.stringify(fromUtf8(bytes)) + (BigInt(count) < length ? " … (truncated)" : "");
+        };
+        if (name.startsWith("std::array<")) {
+            const data = find(["_M_elems"], ["__elems_"]);
+            if (data?.info.kind !== "array" || data.at !== 0 || data.type.$size !== layout.size) return;
+            return (base, options, sequence) => {
+                if (data.info.dimensions.length !== 1) return;
+                return sequence(typeAt(data.info.element), base, data.info.dimensions[0]);
+            };
+        }
+        if (name === "std::string" || name === "std::string_view") {
+            const data = find(["_M_dataplus", "_M_p"], ["_M_str"], ["__data_"]);
+            const size = find(["_M_string_length"], ["_M_len"], ["__size_"]);
+            if (charPointer(data) && sizeSlot(size)) {
+                return (base, options) => readText(read(data,base), read(size,base), options.maxStringLength);
+            }
+            if (name !== "std::string") return;
+            const short = ["__r_", "__value_", "__s"];
+            const long = ["__r_", "__value_", "__l"];
+            const shortSize = field(root, [...short, "__size_"]);
+            const shortData = field(root, [...short, "__data_"]);
+            const shortFlag = field(root, [...short, "__is_long_"]);
+            const longData = field(root, [...long, "__data_"]);
+            const longSize = field(root, [...long, "__size_"]);
+            const longFlag = field(root, [...long, "__is_long_"]);
+            if (!shortFlag || shortFlag.at !== longFlag?.at || shortFlag.bit?.[1] !== 1 ||
+                shortFlag.bit[0] !== longFlag.bit?.[0] || shortSize?.at !== shortFlag.at ||
+                shortSize.bit?.[1] !== 7 || shortSize.bit[0] + shortSize.bit[1] > 8 ||
+                shortData?.info.kind !== "array" || !nodes[shortData.info.element].character ||
+                !charPointer(longData) || !sizeSlot(longSize)) return;
+            return (base, options) => {
+                const byte = presentationRead("read", valueOffset(base,shortFlag.at), 1)[0];
+                if ((byte >> shortFlag.bit[0]) & 1) {
+                    return readText(read(longData,base), read(longSize,base), options.maxStringLength);
+                }
+                const length = (byte >> shortSize.bit[0]) & 0x7f;
+                if (length >= shortData.type.$size) return;
+                return readText(valueOffset(base,shortData.at), BigInt(length), options.maxStringLength);
+            };
+        }
+        if (name.startsWith("std::vector<") && !/^std::vector<bool(?:,|>)/.test(name)) {
+            const start = find(["_M_impl", "_M_start"], ["__begin_"]);
+            const finish = find(["_M_impl", "_M_finish"], ["__end_"]);
+            const end = find(["_M_impl", "_M_end_of_storage"], ["__cap_"], ["__end_cap_", "__value_"], ["__end_cap_"]);
+            if (start?.info.kind !== "pointer" || finish?.info.kind !== "pointer" || end?.info.kind !== "pointer" ||
+                start.info.element !== finish.info.element || start.info.element !== end.info.element) return;
+            const element = typeAt(start.info.element);
+            if (!element.$size) return;
+            const width = BigInt(element.$size);
+            return (base, options, sequence) => {
+                const first = read(start, base), last = read(finish, base), capacity = read(end, base);
+                if (first > last || last > capacity || (first === 0n && capacity !== 0n) ||
+                    (last - first) % width || (capacity - first) % width ||
+                    last - first > BigInt(Number.MAX_SAFE_INTEGER)) return;
+                return sequence(element, first, Number((last - first) / width));
+            };
+        }
+    }
+
     function dwarfType(row) {
-        const {nodes,root,identity,module} = row.graph;
+        const {nodes,root,identity,module,standardName} = row.graph;
         const key = identity == null ? undefined : stringify([module,identity]);
         const cached = dwarfTypes.get(key)?.deref();
-        if (cached !== undefined) return cached;
         const cache = new Map();
         function node(id) {
             if (cache.has(id)) return cache.get(id);
@@ -2498,10 +2640,20 @@
             let type;
             switch (info.kind) {
             case "void": type = voidType; break;
-            case "scalar":
+            case "scalar": {
                 type = scalar(info.scalar);
                 if (info.boolean || info.character) type = descriptor({...typeInfo(type), boolean:info.boolean, char:info.character});
+                if (info.enumerators) {
+                    const storage = typeInfo(type);
+                    const normalize = info.scalar.startsWith("i") ? BigInt.asIntN : BigInt.asUintN;
+                    const enumerators = Object.fromEntries(info.enumerators.map(([name, value]) => {
+                        const integer = normalize(storage.size * 8, BigInt(value));
+                        return [name, storage.size === 8 ? integer : Number(integer)];
+                    }));
+                    type = descriptor({...storage, enumerators:Object.freeze(enumerators)});
+                }
                 break;
+            }
             case "pointer": type = m.pointer(m.lazy(() => node(info.element))); break;
             case "array":
                 type = node(info.element);
@@ -2517,7 +2669,7 @@
                 for (const {name,offset,ty,bit} of info.fields) {
                     const member = node(ty);
                     const underlying = typeInfo(member);
-                    const type = bit ? descriptor({kind:"bitfield",scalar:underlying.scalar,bit}) : member;
+                    const type = bit ? descriptor({kind:"bitfield",scalar:underlying.scalar,enumerators:underlying.enumerators,bit}) : member;
                     addMember(fields,members,name,type,offset,name,duplicatePrefix);
                     if (name == null && underlying.fields) {
                         promoteMembers(fields,members,overlaps,underlying,offset,duplicatePrefix);
@@ -2536,7 +2688,12 @@
             cache.set(id,type);
             return type;
         }
-        const type = node(root);
+        const type = cached ?? node(root);
+        if (standardName && !standardPreviews.has(type)) {
+            const preview = standardPreview(standardName,nodes,root,node);
+            if (preview) standardPreviews.set(type,preview);
+        }
+        if (cached !== undefined) return cached;
         if (key !== undefined) {
             const ref = new WeakRef(type);
             dwarfTypes.set(key,ref);

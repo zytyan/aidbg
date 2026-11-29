@@ -230,12 +230,15 @@ pub(crate) fn variable_type_at_pc(
     root: &Path,
     pc: u64,
     name: &str,
+    local_only: bool,
     deadline: Instant,
 ) -> Result<Option<type_graph::Graph>> {
     match mapped_dwarf(root, pc)? {
-        Some(frame) => frame
-            .dwarf
-            .variable_type_graph(name, Some(frame.link), deadline),
+        Some(frame) => {
+            frame
+                .dwarf
+                .scoped_variable_type_graph(name, Some(frame.link), local_only, deadline)
+        }
         None => Ok(None),
     }
 }

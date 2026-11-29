@@ -595,11 +595,6 @@ pub fn signed_hex(value: i128) -> String {
     }
 }
 
-pub fn symbol(obj: &object::File<'_>, pc: u64) -> Option<crate::cpp_names::Names> {
-    let (name, _) = text_symbol(obj, pc)?;
-    Some(crate::cpp_names::names(name))
-}
-
 pub(crate) fn data_symbol<'data>(
     obj: &object::File<'data>,
     address: u64,

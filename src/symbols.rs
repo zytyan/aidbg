@@ -1237,6 +1237,7 @@ impl ResolvedAddress {
             u64::from_str_radix(self.runtime_address.trim_start_matches("0x"), 16).ok()?;
         Some(serde_json::json!({
             "name": symbol.name, "address": hex(address.checked_sub(offset)?),
+            "demangledName": symbol.names.demangled_name,
             "offset": hex(offset), "module": self.module, "kind": symbol.kind,
             "section": self.section,
             "match": if self.symbol.is_none() { "nearest" } else if offset == 0 { "exact" } else { "within" },
@@ -1272,54 +1273,66 @@ fn address_section<'data, 'file>(
     })
 }
 
+fn address_symbol<'a>(
+    image: &'a object::File<'a>,
+    debug: Option<&'a object::File<'a>>,
+    link: u64,
+    text_only: bool,
+    section_start: Option<u64>,
+) -> Option<(
+    object::Symbol<'a, 'a>,
+    &'a str,
+    &'static str,
+    bool,
+    bool,
+    u64,
+)> {
+    symbol_entries(image, debug)
+        .filter_map(|(symbol, table, external)| {
+            let name = symbol.name().ok()?;
+            let kind = symbol.kind();
+            if name.is_empty()
+                || !has_elf_address(&symbol)
+                || (text_only && kind != SymbolKind::Text)
+            {
+                return None;
+            }
+            let offset = link.checked_sub(symbol.address())?;
+            let nearest = offset >= symbol.size().max(1);
+            if nearest
+                && !(matches!(kind, SymbolKind::Text | SymbolKind::Data | SymbolKind::Tls)
+                    && section_start.is_some_and(|start| symbol.address() >= start))
+            {
+                return None;
+            }
+            Some((symbol, name, table, external, nearest, offset))
+        })
+        .min_by_key(|&(_, _, _, _, nearest, offset)| (nearest, offset))
+}
+
 pub(crate) fn image_symbol_match(
     image: &object::File<'_>,
     debug: Option<&object::File<'_>>,
     link: u64,
     address: u64,
     module: Option<&serde_json::Value>,
+    text_only: bool,
 ) -> Option<serde_json::Value> {
     let section = address_section(image, link);
-    let mut best = None;
-    for (symbol, _, _) in symbol_entries(image, debug) {
-        if !has_elf_address(&symbol) {
-            continue;
-        }
-        let Ok(name) = symbol.name() else { continue };
-        if name.is_empty() {
-            continue;
-        }
-        let Some(offset) = link.checked_sub(symbol.address()) else {
-            continue;
-        };
-        let kind = symbol.kind();
-        if section
-            .as_ref()
-            .is_some_and(|section| section.kind() == object::SectionKind::Text)
-            && kind != SymbolKind::Text
-        {
-            continue;
-        }
-        let within = offset < symbol.size().max(1);
-        if !within
-            && !(matches!(kind, SymbolKind::Text | SymbolKind::Data | SymbolKind::Tls)
-                && section
-                    .as_ref()
-                    .is_some_and(|section| symbol.address() >= section.address()))
-        {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_none_or(|(score, _, _)| (!within, offset) < *score)
-        {
-            best = Some(((!within, offset), name, kind));
-        }
-    }
-    let ((nearest, offset), name, kind) = best?;
+    let (symbol, name, _, _, nearest, offset) = address_symbol(
+        image,
+        debug,
+        link,
+        text_only
+            || section
+                .as_ref()
+                .is_some_and(|section| section.kind() == object::SectionKind::Text),
+        section.as_ref().map(ObjectSection::address),
+    )?;
     Some(serde_json::json!({
         "name":name,"address":hex(address.checked_sub(offset)?),"offset":hex(offset),
-        "module":module,"kind":format!("{kind:?}").to_lowercase(),
+        "demangledName":crate::cpp_names::names(name).demangled_name,
+        "module":module,"kind":format!("{:?}", symbol.kind()).to_lowercase(),
         "section":section.and_then(|section| section.name().ok()),
         "match":if nearest { "nearest" } else if offset == 0 { "exact" } else { "within" }
     }))
@@ -1430,55 +1443,36 @@ fn resolve_address(
             .map(stripped_issue),
     );
     let section = lookup_only.then(|| address_section(&image, link)).flatten();
+    let is_exec = map.executable();
     result.section = section
         .as_ref()
         .and_then(|section| section.name().ok())
         .map(str::to_owned);
-    let mut nearest = None;
-    let is_exec = map.executable();
-    let mut best = None;
-    for (sym, table, external) in symbol_entries(&image, debug_image.as_ref()) {
-        let Ok(name) = sym.name() else { continue };
-        if name.is_empty() || !has_elf_address(&sym) || (is_exec && sym.kind() != SymbolKind::Text)
-        {
-            continue;
-        }
-        let Some(delta) = link.checked_sub(sym.address()) else {
-            continue;
-        };
-        let (size, kind, start) = (sym.size(), sym.kind(), sym.address());
-        let record = || {
-            symbol_record(
-                sym,
-                name,
-                Source {
-                    table,
-                    debug_file: external
-                        .then(|| debug.as_ref().expect("parsed debug image").display_path()),
-                },
-            )
-        };
-        if delta >= size.max(1) {
-            if lookup_only
-                && matches!(kind, SymbolKind::Text | SymbolKind::Data | SymbolKind::Tls)
-                && section
-                    .as_ref()
-                    .is_some_and(|section| start >= section.address())
-                && nearest.is_none_or(|nearest| delta < nearest)
-            {
-                nearest = Some(delta);
-                result.preceding_symbol = Some(record());
-            }
-            continue;
-        }
-        if best.is_none_or(|best| delta < best) {
-            best = Some(delta);
-            result.display = Some(if delta == 0 {
+    if let Some((symbol, name, table, external, nearest, offset)) = address_symbol(
+        &image,
+        debug_image.as_ref(),
+        link,
+        is_exec,
+        section.as_ref().map(ObjectSection::address),
+    ) {
+        let row = symbol_record(
+            symbol,
+            name,
+            Source {
+                table,
+                debug_file: external
+                    .then(|| debug.as_ref().expect("parsed debug image").display_path()),
+            },
+        );
+        if nearest {
+            result.preceding_symbol = Some(row);
+        } else {
+            result.display = Some(if offset == 0 {
                 name.into()
             } else {
-                format!("{name}+{}", hex(delta))
+                format!("{name}+{}", hex(offset))
             });
-            result.symbol = Some(record());
+            result.symbol = Some(row);
         }
     }
     if lookup_only {

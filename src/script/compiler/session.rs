@@ -464,12 +464,6 @@ impl Compiler {
             })
             .map(string_text);
             let Some(name) = name else {
-                errors.push(record(
-                    file,
-                    arg,
-                    "DWARF_CONSTANT",
-                    "fromDwarf requires a known string literal",
-                ));
                 continue;
             };
             if !graphs.contains_key(name) {
@@ -479,10 +473,7 @@ impl Compiler {
                         aliases.push_str(&defs);
                         graphs.insert(name, (ty, defs));
                     }
-                    Err(err) => {
-                        errors.push(record(file, arg, "DWARF_TYPE", err.to_string()));
-                        continue;
-                    }
+                    Err(_) => continue,
                 }
             }
             let ty = &graphs[name].0;

@@ -81,6 +81,52 @@ fn display(name: &str) -> String {
     rewrite(name, 0)
 }
 
+pub(crate) fn standard_type_alias(name: &str) -> Option<String> {
+    if !name.starts_with("std::") {
+        return None;
+    }
+    let name = display(name);
+    let tail = name.strip_prefix("std::")?;
+    if let Some(start) = tail.find('<') {
+        let arguments = &tail[start..];
+        if template(arguments).is_none_or(|(_, end)| end != arguments.len()) {
+            return None;
+        }
+    }
+    if let Some(args) = tail.strip_prefix("array")
+        && let Some((args, _)) = template(args)
+        && let [element, extent] = args.as_slice()
+    {
+        let digits = extent.trim_end_matches(['u', 'U', 'l', 'L']);
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some(format!("std::array<{element}, {digits}>"));
+        }
+    }
+    let base = tail.split_once('<').map_or(tail, |(base, _)| base);
+    matches!(
+        base,
+        "string"
+            | "wstring"
+            | "u8string"
+            | "u16string"
+            | "u32string"
+            | "string_view"
+            | "wstring_view"
+            | "u8string_view"
+            | "u16string_view"
+            | "u32string_view"
+            | "vector"
+            | "array"
+    )
+    .then_some(name)
+}
+
+pub(crate) fn is_short_vector(name: &str) -> bool {
+    name.strip_prefix("std::vector")
+        .and_then(template)
+        .is_some_and(|(arguments, _)| arguments.len() == 1)
+}
+
 fn rewrite(mut text: &str, depth: usize) -> String {
     if depth >= 32 {
         return text.to_owned();

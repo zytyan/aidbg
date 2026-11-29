@@ -1074,11 +1074,12 @@ impl Live {
                     link: frame.link_pc,
                     cfa: frame.cfa,
                 };
+                let lookup_address = frame.lookup_address;
                 let frame = serde_json::to_value(frame)?;
                 let fp = registers.get(regs::FP).ok().map(hex);
                 let source = (Instant::now() < deadline)
                     .then(|| {
-                        self.attached_source(registers.get(regs::PC).ok()?)
+                        self.attached_source(lookup_address)
                             .ok()
                             .flatten()
                     })
@@ -1089,6 +1090,7 @@ impl Live {
                 );
                 Ok((json!({"pc":frame["pc"],"lookupPc":frame["lookup_pc"],
                     "sp":frame["sp"],"fp":fp,"symbol":frame["function"],
+                    "demangledName":frame["demangled_name"],"symbolMatch":frame["symbol_match"],
                     "file":file,"line":line,"unwindMethod":frame["method"],
                     "missingDebugSections":frame["missing_debug_sections"], "inlineFrames":inline_frames}), variable_frame))
             })
@@ -2629,6 +2631,7 @@ impl Target {
                     tid()?
                 };
                 let index = args["frame"].as_u64().unwrap_or_default() as usize;
+                let local_only = args["localOnly"] == true;
                 let deadline = Instant::now() + DEADLINE;
                 let graph = match self {
                     Self::Live(live) => live.with_stopped(tid, |live| {
@@ -2637,18 +2640,23 @@ impl Target {
                         };
                         for attached in live.dwarf.iter().rev() {
                             if let Some(link) = attached.link_address(pc)
-                                && let Some(graph) = attached.image.variable_type_graph(
+                                && let Some(graph) = attached.image.scoped_variable_type_graph(
                                     name,
                                     Some(link),
+                                    local_only,
                                     deadline,
                                 )?
                             {
                                 return Ok(Some(graph));
                             }
                         }
-                        symbols::inspect::variable_type_at_pc(&live.root, pc, name, deadline)
+                        symbols::inspect::variable_type_at_pc(
+                            &live.root, pc, name, local_only, deadline,
+                        )
                     }),
-                    Self::Core(core) => core.session_variable_type(tid, index, name, deadline),
+                    Self::Core(core) => {
+                        core.session_variable_type(tid, index, name, local_only, deadline)
+                    }
                 };
                 match graph {
                     Ok(graph) => Ok(json!({"graph":graph})),
@@ -3085,7 +3093,7 @@ impl Target {
                 let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                 let rows = self.type_graphs(
                     args["pattern"].as_str().unwrap_or("*"),
-                    args["exact"] == true,
+                    symbols::inspect::type_graph::TypeNameMatch::from_exact(args["exact"] == true),
                     args["typesOnly"] != true,
                     offset,
                     33,
@@ -3103,7 +3111,13 @@ impl Target {
         if matches!(self, Self::Core(_)) {
             return Err(error("NotSupport: inferior calls require a live target"));
         }
-        let mut graphs = self.type_graphs(name, true, true, 0, 2)?;
+        let mut graphs = self.type_graphs(
+            name,
+            symbols::inspect::type_graph::TypeNameMatch::Exact,
+            true,
+            0,
+            2,
+        )?;
         if graphs.len() != 1 {
             return Err(error(
                 "inferior call requires a unique DWARF function declaration",
@@ -3160,7 +3174,7 @@ impl Target {
     pub fn type_graphs(
         &self,
         pattern: &str,
-        exact: bool,
+        name_match: symbols::inspect::type_graph::TypeNameMatch,
         include_functions: bool,
         offset: usize,
         limit: usize,
@@ -3170,9 +3184,14 @@ impl Target {
         }
         let deadline = Instant::now() + DEADLINE;
         match self {
-            Self::Core(core) => {
-                core.session_types(pattern, exact, include_functions, offset, limit, deadline)
-            }
+            Self::Core(core) => core.session_types(
+                pattern,
+                name_match,
+                include_functions,
+                offset,
+                limit,
+                deadline,
+            ),
             Self::Live(live) => {
                 live.verify()?;
                 let mut rows = Vec::new();
@@ -3180,7 +3199,7 @@ impl Target {
                 for attached in live.dwarf.iter().rev() {
                     let (items, scanned) = attached.image.type_graphs(
                         pattern,
-                        exact,
+                        name_match,
                         include_functions,
                         skip,
                         limit - rows.len(),
@@ -3195,7 +3214,7 @@ impl Target {
                 rows.extend(symbols::inspect::type_graph::live_type_graphs(
                     &live.root,
                     pattern,
-                    exact,
+                    name_match,
                     include_functions,
                     skip,
                     limit - rows.len(),
@@ -3210,7 +3229,20 @@ impl Target {
         &self,
         name: &str,
     ) -> Result<symbols::inspect::type_graph::Graph> {
-        let mut matches = self.type_graphs(name, true, true, 0, 5)?;
+        use symbols::inspect::type_graph::TypeNameMatch;
+        let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 5)?;
+        if matches.is_empty()
+            && let Some(alias) = crate::cpp_names::standard_type_alias(name)
+        {
+            matches = self.type_graphs(&alias, TypeNameMatch::StandardLibrary, false, 0, 5)?;
+            let mut seen = std::collections::BTreeSet::new();
+            matches.retain(|(_, graph)| {
+                graph
+                    .identity
+                    .as_ref()
+                    .is_none_or(|identity| seen.insert(identity.clone()))
+            });
+        }
         if matches.len() == 1 {
             return Ok(matches.pop().unwrap().1);
         }
@@ -3225,7 +3257,8 @@ impl Target {
                 .take(12)
                 .collect();
             if !stem.is_empty() {
-                matches = self.type_graphs(&format!("*{stem}*"), false, false, 0, 5)?;
+                matches =
+                    self.type_graphs(&format!("*{stem}*"), TypeNameMatch::Glob, false, 0, 5)?;
             }
         }
         let candidates = matches
@@ -3244,8 +3277,13 @@ impl Target {
         } else {
             "ambiguous DWARF type"
         };
+        let hint = if missing {
+            " Use m.findTypes(\"*Name*\") to search for matching type names."
+        } else {
+            ""
+        };
         Err(error(format!(
-            "{reason}: {name:?}. Candidates: [{candidates}]"
+            "{reason}: {name:?}. Candidates: [{candidates}].{hint}"
         )))
     }
 }

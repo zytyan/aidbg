@@ -570,7 +570,9 @@ impl Connection {
         )
     }
 
-    #[tool(description = "Execute a supported GDB command against the current aidbg session.")]
+    #[tool(
+        description = "Inspect with bt, frame, info locals, info args, p, or ptype. Use c to continue and wait for a stop, resume to continue immediately, interrupt to pause, or detach to release the target. See docs for more commands."
+    )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if args.command.is_empty() || args.command.len() > 4096 {
             return mcp_text::document_error(
