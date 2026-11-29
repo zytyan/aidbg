@@ -280,3 +280,11 @@ D04 每轮采集一次冷快照、四次热快照和重启目标后的首次快�
 [树莓派上的独立 HTML 报告](dsh-60db841.html)记录了 aidbg 提交 `60db841d19100422292e879b7c88082f55d31f54` 的测试。官方 dsh 负责选择工具及结束对话。三个思考档各用一个全新进程、调试会话和 libuv DWARF 题包副本。此项为手动评测。
 
 `tests/dsh/trial.py` 从标准输入读取 API key，检查被测二进制的提交号，启动 aidbg-server 和官方 `dsh headless`。`tests/dsh/meter.mjs` 根据 Messages SSE 的 usage 计量并执行每档预算。脚本将最终答复、版本和计量记录分别写入 `answer.txt`、`meta.json` 和 `usage.jsonl`。三个目录分别命名为 `none`、`low`、`high` 后，可用 `tests/dsh/report.py` 生成报告。详细用量以各档实际回包为准。
+
+## GDB 命令与脚本诊断改动后复测
+
+被测提交为 `98433c4395848a58a3f77f3c902fabe19bc92cce`，提交时间为北京时间 2026-11-29 22:42:23。本机 x86-64 和树莓派 AArch64 均通过 MCP 会话验收。本轮在树莓派对 none、low 各运行一次，使用与基线相同的 libuv 题包和每档输入 40M、输出 100K 的预算。[复测 HTML 报告](dsh-98433c4.html)给出各档计量、错误摘录、最终回答及同档对照。
+
+重建该报告时，向 `tests/dsh/report.py` 传入本轮原始记录目录、HTML 路径、`--commit-time 2026-11-29T22:42:23+08:00 --modes none low --baseline artifacts/dsh-60db841`。
+
+两档工具调用合计从 147 次降到 122 次，错误从 25 次增到 27 次。两次运行中都未再见到旧版「kill 成功后打印却报 target changed」的回包。none 另有三次安装 pendingBreakpoint 时返回 ENOENT，回包不足以确定是哪项资源消失，统计归入其他诊断。low 的两次连续类型错误来自两个反汇编入口的 count 形状不同。none 找到了未关闭的 async 句柄，却误读了 B 的 timer.data；low 正确解释了这个分支。

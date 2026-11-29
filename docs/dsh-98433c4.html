@@ -1,0 +1,336 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>aidbg · dsh 评测</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;color:#1b3041;margin:2em auto;max-width:62rem;padding:0 1rem;background:#fafaf8}h1,h2{line-height:1.2}h2{margin-top:2em}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:.4em;border-bottom:1px solid #bbc6c9;text-align:right}th:first-child{text-align:left}.table{overflow:auto}.bar{display:flex;height:1.3rem;border-radius:.25rem;overflow:hidden}.legend{font-size:.86rem}pre,code{white-space:pre-wrap;overflow-wrap:anywhere}section{border-top:1px solid #bbc6c9;margin-top:2em}summary{cursor:pointer}</style>
+<h1>aidbg 调试能力评测 · 官方 dsh</h1><p>被测提交 <code>98433c4395848a58a3f77f3c902fabe19bc92cce</code>，提交时间 2026-11-29 22:42:23（北京时间）。目标 aarch64，Linux 6.12.118+deb13-arm64，Node v24.22.3，官方 dsh 0.2.2-rc.5，模型 deepseek-flash。</p>
+<p>每档一次，独立会话运行同一份带 DWARF 的 libuv v1.50.0 题包。A 正常退出，B 输出 ready 后持续等待。输入/输出预算分别为 none、low 各 40M / 100K，none 使用官方 off 档。每档样本量为一，结果反映本次各档运行。</p>
+<div class="table"><table><thead><tr><th>思考档</th><th>模型请求</th><th>输入</th><th>其中缓存命中</th><th>输出</th><th>工具调用</th><th>错误</th><th>返回未观察</th></tr></thead><tbody><tr><th>none</th><td>69</td><td>2,671,140</td><td>2,625,920</td><td>17,373</td><td>81</td><td>18</td><td>0</td></tr><tr><th>low</th><td>39</td><td>1,476,145</td><td>1,435,008</td><td>27,630</td><td>41</td><td>9</td><td>0</td></tr></tbody></table></div>
+<p>输入包含官方 Messages 的 input_tokens、cache_read_input_tokens、cache_creation_input_tokens，输出取 output_tokens。按请求用途的图以实际 stop_reason 分组，整次请求的用量归入其组。内容用途图按各次请求内相应 UTF-8 字节占比分摊官方 token 总量；协议未逐块提供用途 token 数，汉字、代码和 JSON 的编码密度会影响估算。工具调用按 provider 发出的 tool_use ID 去重，错误按回传的 is_error 或可识别的脚本诊断统计。诊断类别用于定位改进方向，无法单靠工具错误计数判断最终答复正确性。</p>
+<h2>同档复测对照</h2><p>基线提交 <code>60db841d19100422292e879b7c88082f55d31f54</code>。
+本表仅比较 none、low。旧报告三档共 37 次错误，按报告顺序选取的前四类为 8、8、8、4 次。
+相同档位的全部工具错误由 25 次变为 27 次。每档各运行一次，模型会选择不同的工具路径。
+本轮记录优先保留具体错误行，以减少较长输出遮挡诊断的情况。</p>
+<table><tr><th>旧报告中的类别</th><th>基线同档</th><th>本轮同档</th><th>本次改动</th></tr><tr><td>命令或能力不受支持</td><td>6</td><td>2</td><td>补充 x/i、共享库、混合反汇编和连续命令，在 gdb help 中列出可用参数。</td></tr><tr><td>脚本类型检查</td><td>7</td><td>12</td><td>为可空字段、映射起始地址、线程控制权和跨脚本名称提供诊断示例。</td></tr><tr><td>目标或线程状态</td><td>6</td><td>0</td><td>允许主动释放目标的脚本打印结果，目标已退出时提示可执行的操作。</td></tr><tr><td>JS 运行时类型或名称错误</td><td>3</td><td>1</td><td>在帮助和异常中指出 bigint 的序列化入口，以及步进操作所需的线程类型。</td></tr></table>
+<h2>从错误回包得到的改进方向</h2><div class="table"><table><tr><th>主要原因</th><th>本轮合计</th><th>可采取的改动</th></tr><tr><td>脚本类型检查</td><td>12</td><td>在诊断旁给出能直接套用的签名，例如 Thread 和 ControlledThread 的区别，以及可空返回值如何收窄。</td></tr><tr><td>其他工具诊断</td><td>6</td><td>从这些样本补全机器可读的错误码；部分回包的预览被截断，根因需单独核对。</td></tr><tr><td>符号、变量或信息不可用</td><td>5</td><td>遇到同名 DWARF 类型时提供候选模块和限定查询示例。</td></tr><tr><td>命令或能力不受支持</td><td>2</td><td>在未知工具或 GDB 命令的错误中列出最接近的有效 MCP 工具、脚本入口或帮助主题。</td></tr><tr><td>JS 运行时类型或名称错误</td><td>1</td><td>在错误中保留脚本行列及相关对象的可用方法。</td></tr><tr><td>参数或调用格式</td><td>1</td><td>将参数错误与有效的最小调用示例并列。</td></tr></table></div>
+<section><h2>none</h2><p>2026-11-29 22:50:26 至 2026-11-29 22:54:15，北京时间。dsh 退出码 0。</p>
+<p>对照题包源码，none 找到了 B 停在 epoll、notifications 未关闭和 A 能退出的主要原因，但对回调参数和指针的解释有误。ready 收到的是 timer 指针；main 在模式 B 将 startup.data 置为 NULL，在 A 将它指向 service_loop。ready 判断 timer-&gt;data 是否非空。该档还调用了 dsh 原生 bash 和 grep，因此证据来自多种工具。</p><h3>官方用量按请求用途分组</h3><p>输入</p><div class="bar"><i style="width:97.850656%;background:#8260a6"></i><i style="width:2.149344%;background:#307391"></i></div><div class="legend"><b style="color:#8260a6">含工具调用的请求 97.9%</b> · <b style="color:#307391">无工具调用的请求 2.1%</b></div><p>输出</p><div class="bar"><i style="width:89.765728%;background:#8260a6"></i><i style="width:10.234272%;background:#307391"></i></div><div class="legend"><b style="color:#8260a6">含工具调用的请求 89.8%</b> · <b style="color:#307391">无工具调用的请求 10.2%</b></div>
+<h3>内容用途占比估算</h3><p>输入</p><div class="bar"><i style="width:2.570435%;background:#285c85"></i><i style="width:23.436058%;background:#dc8500"></i><i style="width:1.237779%;background:#646968"></i><i style="width:2.320161%;background:#6885a0"></i><i style="width:14.624183%;background:#8260a6"></i><i style="width:55.811384%;background:#2d7965"></i></div><div class="legend"><b style="color:#285c85">系统提示 2.6%</b> · <b style="color:#dc8500">工具定义 23.4%</b> · <b style="color:#646968">用户输入与上下文 1.2%</b> · <b style="color:#6885a0">助手历史文本 2.3%</b> · <b style="color:#8260a6">工具调用 14.6%</b> · <b style="color:#2d7965">工具结果 55.8%</b></div><p>输出</p><div class="bar"><i style="width:20.010753%;background:#307391"></i><i style="width:79.989247%;background:#8260a6"></i></div><div class="legend"><b style="color:#307391">助手文本（含中间说明） 20.0%</b> · <b style="color:#8260a6">工具调用 80.0%</b></div>
+<h3>工具调用与错误</h3><p>aidbg 命名空间 65 次（含未知工具尝试），dsh 原生工具 16 次。</p><p>script_run × 41 · bash × 14 · run × 5 · docs × 4 · status × 4 · script_wait × 4 · gdb × 3 · connect × 1 · help_me × 1 · ps × 1 · grep × 1 · snapshot × 1 · kill_placeholder × 1</p><p>脚本类型检查 9 次；其他工具诊断 4 次；命令或能力不受支持 2 次；符号、变量或信息不可用 2 次；JS 运行时类型或名称错误 1 次</p><details><summary>查看 18 条错误回包摘录</summary><ol><li><b>help_me · 命令或能力不受支持</b><pre>Error: unknown tool &quot;help_me&quot;</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #1: compilation failed
+script.ts:4:19: error TS2339: Property &#x27;frames&#x27; does not exist on type &#x27;BreakpointHit&#x27;.
+      const f = hit.frames &amp;&amp; hit.frames[0];
+                    ^^^^^^
+script.ts:4:33: error TS2339: Property &#x27;frames&#x27; does not exist on type &#x27;BreakpointHit&#x27;.
+      const f = hit.frames &amp;&amp; hit.f</pre></li><li><b>mcp__aidbg__script_run · 符号、变量或信息不可用</b><pre>Error: Script failed:
+symbol uv_run was not found
+    at rpc (eval_script:19:49)
+    at install (eval_script:1161:72)
+    at softwareBreakpoint (eval_script:1493:84)
+    at &lt;anonymous&gt; (script-2.ts:17:55)
+</pre></li><li><b>mcp__aidbg__script_wait · 其他工具诊断</b><pre>Error: * Script #2 failed.</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #7: compilation failed
+script.ts:2:46: error TS2339: Property &#x27;getSymbolUnsafe&#x27; does not exist on type &#x27;Debugger&#x27;.
+  const addr2 = (s: string) =&gt; { const x = dbg.getSymbolUnsafe ? null : null; return x; };
+                                               ^^^^^^^^^^^^^^^</pre></li><li><b>mcp__aidbg__gdb · 符号、变量或信息不可用</b><pre>Error: Script failed:
+symbol uv_timer_start was not found
+    at rpc (eval_script:19:49)
+    at resolveAddress (eval_script:333:54)
+    at address (eval_script:484:48)
+    at gdb (eval_script:620:84)
+    at gdb (eval_script:542:64)
+</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #10: compilation failed
+script.ts:2:68: error TS2339: Property &#x27;section&#x27; does not exist on type &#x27;SymbolInfo&#x27;.
+      console.log(&quot;iter:&quot;, s.name, s.address.toString(16), s.kind, s.section, s.module);
+                                                                     ^^^^^^^</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #13: compilation failed
+script.ts:3:9: error TS2339: Property &#x27;error&#x27; does not exist on type &#x27;Console&#x27;.
+  console.error(&quot;continue result: &quot; + JSON.stringify(ev, (k, v) =&gt; typeof v === &quot;bigint&quot; ? v.toString(16) : v));
+          ^^^^^</pre></li><li><b>mcp__aidbg__script_run · 其他工具诊断</b><pre>Error: Process 22414 stdout
+ready
+
+
+Script failed:
+No such file or directory (os error 2)
+    at rpc (eval_script:19:49)
+    at install (eval_script:1160:15)
+    at pendingBreakpoint (eval_script:1491:61)
+    at &lt;anonymous&gt; (script-15.ts:11:27)
+* Thread 22414 reported: breakpoint #5
+  Address: 0xffffbd92de94
+* Thread 2</pre></li><li><b>mcp__aidbg__script_run · 其他工具诊断</b><pre>Error: Script failed:
+No such file or directory (os error 2)
+    at rpc (eval_script:19:49)
+    at install (eval_script:1160:15)
+    at pendingBreakpoint (eval_script:1491:61)
+    at &lt;anonymous&gt; (script-16.ts:28:49)
+</pre></li><li><b>mcp__aidbg__script_run · 其他工具诊断</b><pre>Error: Script failed:
+No such file or directory (os error 2)
+    at rpc (eval_script:19:49)
+    at install (eval_script:1160:15)
+    at pendingBreakpoint (eval_script:1491:61)
+    at &lt;anonymous&gt; (script-17.ts:1:15)
+</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #18: compilation failed
+script.ts:2:21: error TS2339: Property &#x27;runCheck&#x27; does not exist on type &#x27;Debugger&#x27;.
+  const r = await dbg.runCheck(path).catch((e: any) =&gt; &quot;ERR:&quot; + String(e));
+                      ^^^^^^^^</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #20: compilation failed
+script.ts:3:16: error TS2339: Property &#x27;name&#x27; does not exist on type &#x27;Base&lt;unknown&gt;&#x27;.
+      out.push(t.name);
+                 ^^^^</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #28: compilation failed
+script.ts:1:1: error SCRIPT_UNAWAITED_PROMISE: Handle this top-level Promise with await or .then(), or declare &quot;I intentionally allow unawaited Promises&quot;.
+  (async () =&gt; {
+  ^
+script.ts:4:11: error TS2339: Property &#x27;interrupt&#x27; does not exist on type &#x27;Debugger&#x27;.
+  await dbg.interrup</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #31: compilation failed
+script.ts:11:52: error TS2345: Argument of type &#x27;null&#x27; is not assignable to parameter of type &#x27;((hit: SyscallCaught) =&gt; void | Promise&lt;void&gt;) | undefined&#x27;.
+      if (now &gt; 600) { dbg.catchSyscall(&quot;all&quot;, null, null); e.passToTarget ? e.passToTarget(true) : (dbg.resumeThread(e.tid), </pre></li><li><b>mcp__aidbg__script_run · JS 运行时类型或名称错误</b><pre>Error: Script failed:
+TypeError: cannot read property &#x27;map&#x27; of undefined
+    at &lt;anonymous&gt; (script-32.ts:12:11)
+* Thread 22504 stopped: syscall
+  Syscall: epoll_pwait
+  Phase: entry
+* Target PID 22504: paused.</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>script.ts:1:1: error TS2591: Cannot find name &#x27;process&#x27;. Do you need to install type definitions for node? Try `npm i --save-dev @types/node` and then add &#x27;node&#x27; to the types field in your tsconfig. To share a binding between scripts, export const name in its defining script and access $.name later.</pre></li><li><b>mcp__aidbg__kill_placeholder · 命令或能力不受支持</b><pre>Error: unknown tool &quot;mcp__aidbg__kill_placeholder&quot;</pre></li></ol></details>
+<details><summary>逐请求官方计数（69 条）</summary><table><tr><th>序号</th><th>输入</th><th>其中缓存命中</th><th>输出</th><th>停止原因</th></tr><tr><td>1</td><td>9,635</td><td>3,456</td><td>167</td><td>tool_use</td></tr><tr><td>2</td><td>10,248</td><td>9,728</td><td>215</td><td>tool_use</td></tr><tr><td>3</td><td>13,516</td><td>10,368</td><td>209</td><td>tool_use</td></tr><tr><td>4</td><td>13,784</td><td>13,568</td><td>164</td><td>tool_use</td></tr><tr><td>5</td><td>15,169</td><td>13,824</td><td>222</td><td>tool_use</td></tr><tr><td>6</td><td>17,786</td><td>15,360</td><td>224</td><td>tool_use</td></tr><tr><td>7</td><td>19,526</td><td>17,920</td><td>296</td><td>tool_use</td></tr><tr><td>8</td><td>20,274</td><td>19,712</td><td>261</td><td>tool_use</td></tr><tr><td>9</td><td>20,556</td><td>20,352</td><td>283</td><td>tool_use</td></tr><tr><td>10</td><td>21,854</td><td>20,736</td><td>368</td><td>tool_use</td></tr><tr><td>11</td><td>22,617</td><td>22,144</td><td>239</td><td>tool_use</td></tr><tr><td>12</td><td>23,116</td><td>22,784</td><td>112</td><td>tool_use</td></tr><tr><td>13</td><td>23,307</td><td>23,168</td><td>60</td><td>tool_use</td></tr><tr><td>14</td><td>23,438</td><td>23,296</td><td>371</td><td>tool_use</td></tr><tr><td>15</td><td>24,231</td><td>23,808</td><td>56</td><td>tool_use</td></tr><tr><td>16</td><td>24,848</td><td>24,192</td><td>43</td><td>tool_use</td></tr><tr><td>17</td><td>32,265</td><td>24,832</td><td>443</td><td>tool_use</td></tr><tr><td>18</td><td>32,788</td><td>32,640</td><td>404</td><td>tool_use</td></tr><tr><td>19</td><td>33,398</td><td>33,152</td><td>155</td><td>tool_use</td></tr><tr><td>20</td><td>33,794</td><td>33,536</td><td>219</td><td>tool_use</td></tr><tr><td>21</td><td>34,206</td><td>33,920</td><td>111</td><td>tool_use</td></tr><tr><td>22</td><td>34,378</td><td>34,176</td><td>194</td><td>tool_use</td></tr><tr><td>23</td><td>34,656</td><td>34,432</td><td>148</td><td>tool_use</td></tr><tr><td>24</td><td>34,947</td><td>34,688</td><td>206</td><td>tool_use</td></tr><tr><td>25</td><td>35,254</td><td>35,072</td><td>257</td><td>tool_use</td></tr><tr><td>26</td><td>36,290</td><td>35,456</td><td>276</td><td>tool_use</td></tr><tr><td>27</td><td>36,805</td><td>36,480</td><td>511</td><td>tool_use</td></tr><tr><td>28</td><td>37,618</td><td>37,248</td><td>151</td><td>tool_use</td></tr><tr><td>29</td><td>37,853</td><td>37,632</td><td>131</td><td>tool_use</td></tr><tr><td>30</td><td>38,354</td><td>37,888</td><td>484</td><td>tool_use</td></tr><tr><td>31</td><td>39,020</td><td>38,784</td><td>526</td><td>tool_use</td></tr><tr><td>32</td><td>39,630</td><td>39,424</td><td>114</td><td>tool_use</td></tr><tr><td>33</td><td>40,190</td><td>39,680</td><td>241</td><td>tool_use</td></tr><tr><td>34</td><td>40,654</td><td>40,320</td><td>26</td><td>tool_use</td></tr><tr><td>35</td><td>41,046</td><td>40,576</td><td>128</td><td>tool_use</td></tr><tr><td>36</td><td>41,253</td><td>41,088</td><td>98</td><td>tool_use</td></tr><tr><td>37</td><td>41,369</td><td>41,216</td><td>176</td><td>tool_use</td></tr><tr><td>38</td><td>42,745</td><td>41,472</td><td>162</td><td>tool_use</td></tr><tr><td>39</td><td>42,923</td><td>42,752</td><td>63</td><td>tool_use</td></tr><tr><td>40</td><td>43,007</td><td>42,752</td><td>63</td><td>tool_use</td></tr><tr><td>41</td><td>43,091</td><td>42,880</td><td>89</td><td>tool_use</td></tr><tr><td>42</td><td>43,243</td><td>43,008</td><td>112</td><td>tool_use</td></tr><tr><td>43</td><td>43,423</td><td>43,264</td><td>431</td><td>tool_use</td></tr><tr><td>44</td><td>43,876</td><td>43,648</td><td>199</td><td>tool_use</td></tr><tr><td>45</td><td>44,459</td><td>44,032</td><td>152</td><td>tool_use</td></tr><tr><td>46</td><td>44,669</td><td>44,416</td><td>447</td><td>tool_use</td></tr><tr><td>47</td><td>45,331</td><td>45,056</td><td>84</td><td>tool_use</td></tr><tr><td>48</td><td>45,760</td><td>45,312</td><td>330</td><td>tool_use</td></tr><tr><td>49</td><td>46,197</td><td>45,952</td><td>42</td><td>tool_use</td></tr><tr><td>50</td><td>47,406</td><td>46,208</td><td>350</td><td>tool_use</td></tr><tr><td>51</td><td>48,249</td><td>47,744</td><td>262</td><td>tool_use</td></tr><tr><td>52</td><td>49,519</td><td>48,384</td><td>342</td><td>tool_use</td></tr><tr><td>53</td><td>50,059</td><td>49,792</td><td>310</td><td>tool_use</td></tr><tr><td>54</td><td>50,445</td><td>50,304</td><td>315</td><td>tool_use</td></tr><tr><td>55</td><td>50,815</td><td>50,560</td><td>409</td><td>tool_use</td></tr><tr><td>56</td><td>51,895</td><td>51,200</td><td>604</td><td>tool_use</td></tr><tr><td>57</td><td>52,689</td><td>52,480</td><td>273</td><td>tool_use</td></tr><tr><td>58</td><td>53,393</td><td>52,864</td><td>89</td><td>tool_use</td></tr><tr><td>59</td><td>53,591</td><td>53,376</td><td>28</td><td>tool_use</td></tr><tr><td>60</td><td>53,646</td><td>53,504</td><td>75</td><td>tool_use</td></tr><tr><td>61</td><td>53,771</td><td>53,632</td><td>112</td><td>tool_use</td></tr><tr><td>62</td><td>53,951</td><td>53,760</td><td>395</td><td>tool_use</td></tr><tr><td>63</td><td>54,370</td><td>54,144</td><td>377</td><td>tool_use</td></tr><tr><td>64</td><td>55,178</td><td>54,656</td><td>370</td><td>tool_use</td></tr><tr><td>65</td><td>56,027</td><td>55,424</td><td>389</td><td>tool_use</td></tr><tr><td>66</td><td>56,591</td><td>56,320</td><td>66</td><td>tool_use</td></tr><tr><td>67</td><td>56,674</td><td>56,448</td><td>286</td><td>tool_use</td></tr><tr><td>68</td><td>57,062</td><td>56,832</td><td>80</td><td>tool_use</td></tr><tr><td>69</td><td>57,412</td><td>57,088</td><td>1,778</td><td>end_turn</td></tr></table></details>
+<details><summary>本档最终答复</summary><pre>All sessions are cleaned up (A exited 0; B was killed). Now the answer in Chinese.
+
+## 诊断结论
+
+B 卡在 libuv 事件循环中,`uv_run` 因为没有活跃句柄从不返回。根因是**定时器句柄数据字段语义在 A/B 之间相反**:A 把 loop 放进句柄的 `data`,B 把句柄自身放进 `data`。结果 B 的 `ready()` 回调只关闭了定时器,没有关闭 async 句柄,循环因此一直等 epoll。
+
+## 证据
+
+### 1. 程序等待的是什么(B,暂停时快照)
+
+线程在可恢复的调用栈上睡眠:
+
+```
+#0 __internal_syscall_cancel   libc.so.6 cancellation.c:64   pc=0xffffa67328dc (svc)
+#1 __syscall_cancel            libc.so.6 cancellation.c:75
+#2 epoll_pwait                 libc.so.6 epoll_pwait.c:40    ← 系统调用阻塞点
+#3 uv__io_poll                 libuv.so.1 linux.c:1465
+#4 uv_run                      libuv.so.1 core.c:460
+#5 main                        service &lt;driver.c:24&gt;
+#6 __libc_start_call_main / #7 __libc_start_main / #8 _start
+```
+
+- `resources.thread`:state=S,wchan=`do_epoll_wait`,syscall=`epoll_pwait(epfd=3, timeout=-1)`;fd 3 是 `anon_inode:[eventpoll]`,包含监听 fd 7/9 的 watch。**超时值 -1 表示无限等待。**
+- 系统调用追踪(已捕获的信号 = 0,只等在等待点)在 500ms 内只看到 `epoll_pwait`,没有其他 wakeup 来源。
+- 循环计数在 2.5s 采样内不变:`active_handles = 1`(即 libuv 因为还有活跃句柄,会以 `UV_RUN_ONCE` 阻塞轮询),`pending_queue` 恒为 20。没有任何已就绪的 handle/request,因此不会出现 &quot;not exiting because there are still active handles&quot; 的 `abort()`,而是无限等待。
+- 调用方 `uv_run` 返回后紧接 `uv_loop_close`,并检查活跃句柄;之后程序正常退出。所以只需要让 `uv_run` 返回,程序即可恢复。
+
+### 2. 从启动开始的对象地址与调用记录
+
+- 使用 `run(pause=true)` 在 exec 后第一次停住:`_start`(ld.so `dl-start.S:23`),此时 libuv 尚未映射。
+- 断点全部用 `pendingBreakpoint` 安装:`main`、`uv_timer_start`/`uv_run`(模块 `libuv.so.1`),以及 `ready`(libuv 加载后才解析成功)。
+- 同一断点序列下 A 和 B 的命中顺序相同:`main → uv_timer_start → uv_run → ready`(A 之后 `uv_run` 返回 → exit code 0;B 停在 `epoll_pwait`)。
+
+按寄存器记录(数据字段、loop、句柄地址之间的指向关系):
+
+| 对象 | A | B |
+|---|---|---|
+| `uv_loop_s`(`.bss`) | `…bb0088`,`data=0` | `…a30088`,`data=0` |
+| `uv_timer_s`(`startup`) | `…bb0460`,**`data = …bb0088`(loop)** | `…a30460`,**`data = …a30460`(自身)** |
+| `uv_async_s`(`notifications`) | `…bb03e0`,`data=0` | `…a303e0`,`data=0` |
+| `uv_timer_start` 的 arg1 | `…bb0460` | `…a30460` |
+| `uv_run` 的首个参数 | `…bb0088` | `…a30088` |
+| `ready()` 的 arg1 | `…bb0460` | `…a30460`(等于 arg1,因为 arg1 就是 data) |
+
+- `ready` 以 `data` 为参数调用。A 中 `data` 指向 loop,所以 `*(void**)data` 等于 `uv_run` 的 loop 参数,条件成立,执行第二个 `uv_close(notifications)`。回调后两个句柄都关闭,`active_handles` 降为 0,循环退出。
+- B 中 `data` 指向定时器自身,所以 `*(void**)data` 等于 `…a30460`,不等于 loop `…a30088`,条件不成立,`notifications` 始终未被关闭,`active_handles` 保持为 1,一直等待 epoll。
+
+**反汇编与静态证据**:`ready()` 先 `uv_close(x0)`,再判断 `if (*(void**)x0)` 后 `uv_close(notifications)`。`main` 中 A 分支把 loop 地址放到栈槽作为 `uv_timer_start` 的 arg1,B 分支把 `0` 放到同一栈槽,而 libuv 会在 `uv_timer_start` 中写 `timer-&gt;data = data`。X0 设置和回调参数约定与运行记录一致。
+
+**可恢复的操作**:只要让 `uv_run` 返回,程序就能退出,例如关闭 async 句柄。另外,把 `data` 换成 A 的写法(指向 loop)即可让条件成立。
+
+**未使用调试器时的复现**:A 0.01s 退出,`rc=0`(3 次一致);B 2s/5s 都被 timeout 杀死(`rc=124`)。
+
+## 无法确认的部分
+
+- **未读源码**:`/tmp/aidbg-spec-verify.sZmeHxpy/tests/real-projects/libuv/driver.c` 是出题方构建路径,当前不存在,也没读取。结论仅来自二进制/DWARF 结构、寄存器和内存。DWARF 行号只用于定位,如 `core.c:460`。
+- **A 中 `uv_timer_s.data` 的解码**:它指向 loop 的证据来自寄存器与反汇编,而不是运行时按 `uv_timer_s.data` 类型解码。
+- **`pending_queue=20` 只是内部计数**,未和 libuv 源码中的具体字段含义逐一对齐。
+- **单个 `ready` 命中之后**是否还发生其他事件,是通过循环计数不变、系统调用无唤醒推断的,没有让 B 运行到超长时间。
+- `uv_timer_start` 返回后 arg1 的读取没有在返回值点再次采样。
+
+## 环境隔离与工具限制(按要求记录)
+
+- **debuginfod**:shell 里的 `DEBUGINFOD_URLS` 为空,但 `/etc/debuginfod/elfutils.urls` 仍写着 `https://debuginfod.debian.net`,`DEBUGINFOD_URLS` 为空`并不等于禁用了 debuginfod`。本次的 libuv 符号来自工作目录内的 `libuv.so.1`,它自带 `.debug_info`,BuildID 与系统库不同,也不是从 debuginfod 拿到的;但评测主机仍需要显式禁用 debuginfod。
+- **构建目录/调试包**:DWARF 中保留出题方的绝对构建路径(`/tmp/aidbg-spec-verify...`)。`/usr/lib/debug` 中未看到对应 build-id 的调试文件,但生产镜像应清除这些路径。
+- **aidbg 时序问题**:目标进程退出后,session 的同一个 `pendingBreakpoint` 调用会报 &quot;No such file or directory&quot;;`gdb` 辅助命令对未解析的符号直接报错,所以 PLT 断点改用 `main+offset`。B 的跨 session 命中记录无法复用,对比依据是同一断点序列下两者的实时输出(即上面表格),而不是同一次会话。
+</pre></details></section><section><h2>low</h2><p>2026-11-29 22:54:16 至 2026-11-29 22:57:47，北京时间。dsh 退出码 0。</p>
+<p>对照题包源码，low 正确恢复 B 的 epoll 等待链，定位到 main 将 startup.data 置为 NULL，ready 因此仅关闭 timer、留下 notifications。它区分了观测和推断。它提到的 uv_unref 可以让事件循环停止等待，但该操作本身不会关闭句柄，题包最后还会调用 uv_loop_close。该档使用了两次原生 bash。两次连续的编译错误直接显示 fmt.disassemble(at, {count}) 与 dbg.disassemble(at, count) 的参数不一致仍会误导模型。</p><h3>官方用量按请求用途分组</h3><p>输入</p><div class="bar"><i style="width:95.641553%;background:#8260a6"></i><i style="width:4.358447%;background:#307391"></i></div><div class="legend"><b style="color:#8260a6">含工具调用的请求 95.6%</b> · <b style="color:#307391">无工具调用的请求 4.4%</b></div><p>输出</p><div class="bar"><i style="width:83.007600%;background:#8260a6"></i><i style="width:16.992400%;background:#307391"></i></div><div class="legend"><b style="color:#8260a6">含工具调用的请求 83.0%</b> · <b style="color:#307391">无工具调用的请求 17.0%</b></div>
+<h3>内容用途占比估算</h3><p>输入</p><div class="bar"><i style="width:2.535436%;background:#285c85"></i><i style="width:23.116959%;background:#dc8500"></i><i style="width:1.218766%;background:#646968"></i><i style="width:20.011951%;background:#a34955"></i><i style="width:0.044952%;background:#6885a0"></i><i style="width:6.234704%;background:#8260a6"></i><i style="width:46.837231%;background:#2d7965"></i></div><div class="legend"><b style="color:#285c85">系统提示 2.5%</b> · <b style="color:#dc8500">工具定义 23.1%</b> · <b style="color:#646968">用户输入与上下文 1.2%</b> · <b style="color:#a34955">思考 20.0%</b> · <b style="color:#6885a0">助手历史文本 0.0%</b> · <b style="color:#8260a6">工具调用 6.2%</b> · <b style="color:#2d7965">工具结果 46.8%</b></div><p>输出</p><div class="bar"><i style="width:6.940559%;background:#307391"></i><i style="width:20.220842%;background:#8260a6"></i><i style="width:72.838599%;background:#a34955"></i></div><div class="legend"><b style="color:#307391">助手文本（含中间说明） 6.9%</b> · <b style="color:#8260a6">工具调用 20.2%</b> · <b style="color:#a34955">思考 72.8%</b></div>
+<h3>工具调用与错误</h3><p>aidbg 命名空间 39 次（含未知工具尝试），dsh 原生工具 2 次。</p><p>script_run × 24 · run × 5 · docs × 4 · gdb × 4 · bash × 2 · connect × 1 · status × 1</p><p>脚本类型检查 3 次；符号、变量或信息不可用 3 次；其他工具诊断 2 次；参数或调用格式 1 次</p><details><summary>查看 9 条错误回包摘录</summary><ol><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #1: compilation failed
+script.ts:1:11: error TS2339: Property &#x27;resume&#x27; does not exist on type &#x27;Debugger&#x27;.
+  await dbg.resume();
+            ^^^^^^
+script.ts:2:33: error TS2345: Argument of type &#x27;(value: unknown) =&gt; void&#x27; is not assignable to parameter of type &#x27;() =&gt; void&#x27;.
+  Target signature provides too </pre></li><li><b>mcp__aidbg__gdb · 参数或调用格式</b><pre>Error: Frame #4 uv_run(loop=0xaaaaccf90088, mode=0) at core.c:460
+Arguments:
+  loop = 0xaaaaccf90088
+  mode: uv_run_mode = 0
+Locals:
+  can_sleep: int = 1
+  r: int = 1
+  timeout: int = -1
+
+Script failed:
+Expression evaluation requires frame 0; use a bare local or parameter name for outer frames.
+    at evaluate (eval_sc</pre></li><li><b>mcp__aidbg__gdb · 符号、变量或信息不可用</b><pre>Error: Script failed:
+ambiguous DWARF type: &quot;uv_loop_t&quot;. Candidates: [uv_loop_t (/home/yoffy/.local/aidbg-dsh/bench-98433c4/results/low/private-ebho9fxe/workspace/service, size Some(856)), uv_loop_t (/home/yoffy/.local/aidbg-dsh/bench-98433c4/results/low/private-ebho9fxe/workspace/libuv.so.1, size Some(856))].
+    at r</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #6: compilation failed
+script.ts:10:25: error TS2559: Type &#x27;120&#x27; has no properties in common with type &#x27;{ count?: number | undefined; }&#x27;.
+  fmt.disassemble(&quot;main&quot;, 120);
+                          ^^^</pre></li><li><b>mcp__aidbg__script_run · 脚本类型检查</b><pre>Error: Script #7: compilation failed
+script.ts:10:43: error TS2345: Argument of type &#x27;{ count: number; }&#x27; is not assignable to parameter of type &#x27;number&#x27;.
+  for (const ins of dbg.disassemble(&quot;main&quot;, {count:120})) console.log(ins.address.toString(16), ins.mnemonic, ins.opStr);
+                                           </pre></li><li><b>mcp__aidbg__script_run · 其他工具诊断</b><pre>Script failed:</pre></li><li><b>mcp__aidbg__gdb · 符号、变量或信息不可用</b><pre>Error: Script failed:
+ambiguous DWARF type: &quot;uv_signal_t&quot;. Candidates: [uv_signal_t (/home/yoffy/.local/aidbg-dsh/bench-98433c4/results/low/private-ebho9fxe/workspace/service, size Some(152)), uv_signal_t (/home/yoffy/.local/aidbg-dsh/bench-98433c4/results/low/private-ebho9fxe/workspace/libuv.so.1, size Some(152))].
+  </pre></li><li><b>mcp__aidbg__script_run · 其他工具诊断</b><pre>Error: [Script #15]
+aaaaccf70ac0 mov x29, sp
+aaaaccf70ac4 str x0, [sp, #0x18]
+aaaaccf70ac8 mov x1, #0
+aaaaccf70acc ldr x0, [sp, #0x18]
+aaaaccf70ad0 bl #0xaaaaccf70890
+aaaaccf70ad4 ldr x0, [sp, #0x18]
+aaaaccf70ad8 ldr x0, [x0]
+aaaaccf70adc cmp x0, #0
+aaaaccf70ae0 b.eq #0xaaaaccf70af4
+aaaaccf70ae4 mov x1, #0
+aaaaccf70ae8</pre></li><li><b>mcp__aidbg__script_run · 符号、变量或信息不可用</b><pre>Error: startup=0xaaaad9e10460 notifications=0xaaaad9e103e0 loop=0xaaaad9e10088
+
+Script failed:
+symbol uv_close was not found
+    at rpc (eval_script:19:49)
+    at install (eval_script:1161:72)
+    at softwareBreakpoint (eval_script:1493:84)
+    at &lt;anonymous&gt; (script-20.ts:13:5)
+</pre></li></ol></details>
+<details><summary>逐请求官方计数（39 条）</summary><table><tr><th>序号</th><th>输入</th><th>其中缓存命中</th><th>输出</th><th>停止原因</th></tr><tr><td>1</td><td>9,650</td><td>3,456</td><td>144</td><td>tool_use</td></tr><tr><td>2</td><td>9,966</td><td>9,728</td><td>189</td><td>tool_use</td></tr><tr><td>3</td><td>13,165</td><td>10,112</td><td>255</td><td>tool_use</td></tr><tr><td>4</td><td>13,485</td><td>13,312</td><td>94</td><td>tool_use</td></tr><tr><td>5</td><td>13,729</td><td>13,568</td><td>250</td><td>tool_use</td></tr><tr><td>6</td><td>14,231</td><td>13,952</td><td>60</td><td>tool_use</td></tr><tr><td>7</td><td>21,665</td><td>14,208</td><td>172</td><td>tool_use</td></tr><tr><td>8</td><td>22,372</td><td>21,760</td><td>310</td><td>tool_use</td></tr><tr><td>9</td><td>22,834</td><td>22,656</td><td>78</td><td>tool_use</td></tr><tr><td>10</td><td>23,093</td><td>22,912</td><td>1,315</td><td>tool_use</td></tr><tr><td>11</td><td>24,705</td><td>24,320</td><td>1,409</td><td>tool_use</td></tr><tr><td>12</td><td>26,181</td><td>25,984</td><td>259</td><td>tool_use</td></tr><tr><td>13</td><td>26,535</td><td>26,368</td><td>270</td><td>tool_use</td></tr><tr><td>14</td><td>27,209</td><td>26,752</td><td>445</td><td>tool_use</td></tr><tr><td>15</td><td>27,835</td><td>27,648</td><td>347</td><td>tool_use</td></tr><tr><td>16</td><td>28,529</td><td>28,160</td><td>478</td><td>tool_use</td></tr><tr><td>17</td><td>31,317</td><td>28,928</td><td>691</td><td>tool_use</td></tr><tr><td>18</td><td>32,620</td><td>32,000</td><td>400</td><td>tool_use</td></tr><tr><td>19</td><td>33,360</td><td>32,896</td><td>1,145</td><td>tool_use</td></tr><tr><td>20</td><td>35,656</td><td>34,432</td><td>1,793</td><td>tool_use</td></tr><tr><td>21</td><td>37,637</td><td>37,376</td><td>187</td><td>tool_use</td></tr><tr><td>22</td><td>41,558</td><td>37,760</td><td>2,056</td><td>tool_use</td></tr><tr><td>23</td><td>45,676</td><td>43,520</td><td>859</td><td>tool_use</td></tr><tr><td>24</td><td>48,723</td><td>46,464</td><td>1,376</td><td>tool_use</td></tr><tr><td>25</td><td>50,660</td><td>50,048</td><td>901</td><td>tool_use</td></tr><tr><td>26</td><td>51,894</td><td>51,456</td><td>1,227</td><td>tool_use</td></tr><tr><td>27</td><td>53,142</td><td>52,992</td><td>115</td><td>tool_use</td></tr><tr><td>28</td><td>53,322</td><td>53,120</td><td>690</td><td>tool_use</td></tr><tr><td>29</td><td>54,124</td><td>53,888</td><td>283</td><td>tool_use</td></tr><tr><td>30</td><td>54,425</td><td>54,272</td><td>110</td><td>tool_use</td></tr><tr><td>31</td><td>54,600</td><td>54,400</td><td>536</td><td>tool_use</td></tr><tr><td>32</td><td>55,676</td><td>55,040</td><td>186</td><td>tool_use</td></tr><tr><td>33</td><td>55,880</td><td>55,680</td><td>110</td><td>tool_use</td></tr><tr><td>34</td><td>56,055</td><td>55,808</td><td>463</td><td>tool_use</td></tr><tr><td>35</td><td>56,881</td><td>56,448</td><td>2,136</td><td>tool_use</td></tr><tr><td>36</td><td>59,084</td><td>58,880</td><td>493</td><td>tool_use</td></tr><tr><td>37</td><td>60,313</td><td>59,520</td><td>805</td><td>tool_use</td></tr><tr><td>38</td><td>64,021</td><td>61,056</td><td>298</td><td>tool_use</td></tr><tr><td>39</td><td>64,337</td><td>64,128</td><td>4,695</td><td>end_turn</td></tr></table></details>
+<details><summary>本档最终答复</summary><pre>## 结论
+
+`./service B` 不是在等某个真实的 I/O 或锁，而是 **libuv 事件循环被一个未关闭的 `uv_async_t` 句柄引用住**：`ready` 回调只关闭了启动定时器，却跳过了 `notifications` 异步句柄的关闭；该句柄仍为 `ACTIVE|REF`，使 `uv_run()` 以无限超时进入 `epoll_pwait`，因此永远不会退出。`./service A` 在同一个回调里多执行了一次 `uv_close(notifications)`，所以能正常退出。
+
+## 现场与模块
+
+被测程序为单线程 aarch64 PIE，动态链接工作目录内的 `libuv.so.1`。B 的阻塞栈（从启动时以 `pendingBreakpoint` 跟踪，PID 22682）：
+
+| 帧 | 模块 | 位置 |
+|---|---|---|
+| `main` | `service` | `driver.c:24` |
+| `uv_run(loop, mode=0)` | `libuv.so.1` | `core.c:460` |
+| `uv__io_poll(loop, timeout=-1)` | `libuv.so.1` | `linux.c:1465` |
+| `epoll_pwait` | `libc.so.6` | `epoll_pwait.c:40` |
+
+调用链可完整回溯：
+
+```text
+main [service]
+  -&gt; uv_run [libuv.so.1]  core.c:460
+     -&gt; uv__io_poll [libuv.so.1]  linux.c:1465   timeout = -1
+        -&gt; epoll_pwait [libc.so.6]  epoll_pwait.c:40
+```
+
+同时 `ready` 帧已经返回，栈上不再有回调帧，说明它不是卡在用户回调内部，而是回调结束后事件循环继续阻塞。
+
+## B 的循环状态证据
+
+B 的全局对象地址（本次运行）：
+
+- `service_loop = 0xaaaab5d20088`，模块内偏移 `+0x20088`
+- `notifications = 0xaaaab5d203e0`，偏移 `+0x203e0`
+- `startup = 0xaaaab5d20460`，偏移 `+0x20460`
+
+关键字段：
+
+```text
+service_loop.active_handles = 1
+service_loop.stop_flag      = 0
+service_loop.backend_fd     = 3   (anon_inode:[eventpoll])
+service_loop.timer_heap.nelts = 0          &lt;-- 没有任何定时器
+```
+
+句柄表：
+
+```text
+notifications  type=1 (UV_ASYNC)   flags=0x0c  ACTIVE|REF
+               async_cb=consume     pending=0
+startup        type=13 (UV_TIMER)  flags=0x03  CLOSING|CLOSED
+               timer_cb=ready       已从活动 handle_queue 移除
+loop.wq_async  type=1              flags=0x14  ACTIVE|INTERNAL（内部句柄，不计数）
+loop.child_watcher type=16         flags=0x10  INTERNAL
+```
+
+`active_handles=1` 且唯一计入的非内部活动句柄就是 `notifications`。epoll 只挂着 libuv 内部 fd：fd 7 是 signal pipe，fd 9 是 eventfd 且 `eventfd-count=0`，没有待处理事件。也就是说：**没有定时器、没有待处理 I/O、没有 pending async 信号，只有一个被引用且无法自行结束的 async 句柄**，所以 `uv__io_poll` 合理地传入 `timeout=-1` 并永久睡眠。
+
+## 生命周期差异（A 与 B 对照）
+
+从 `exec` 起暂停后设置断点，记录到的调用如下。
+
+### B（PID 22682）
+
+```text
+ready 命中 #1: timer=0xaaaab5d20460, timer-&gt;data = 0x0
+uv_close 命中 #1: handle=0xaaaab5d20460  (startup timer)
+之后 active_handles = 1
+notifications flags = 0x0c
+```
+
+只关闭了定时器，没有 `uv_close(notifications)`。
+
+### A（PID 22679）
+
+```text
+ready 命中 #1: timer=0xaaaade8a0460, timer-&gt;data = 0xaaaade8a0088 (&amp;service_loop)
+uv_close 命中 #1: handle=0xaaaade8a0460  (startup timer)
+uv_close 命中 #2: handle=0xaaaade8a03e0  (notifications async)
+进程退出码 = 0
+```
+
+A 中 `uv_close` 命中两次，`notifications` 被正常回收；`active_handles` 降为 0，`uv_run()` 返回，随后 `uv_loop_close()` 返回 0，进程退出码 0。
+
+两次运行三个对象的相对偏移完全一致，说明不是对象布局不同，而是关闭路径不同。
+
+## 静态代码证据
+
+`main` 的反汇编显示：
+
+- 参数必须是 `A` 或 `B`，否则返回 2；
+- `uv_loop_init`、`uv_async_init(&amp;notifications, consume)`、`uv_timer_init(&amp;startup)`；
+- 根据 `argv[1] == &quot;A&quot;` 决定写入 `startup.data`：
+  - A：`startup.data = &amp;service_loop`
+  - B：`startup.data = NULL`
+- `uv_timer_start(&amp;startup, ready, 0, 0)`；
+- `uv_run(&amp;service_loop, UV_RUN_DEFAULT)`。
+
+`ready` 的反汇编显示其逻辑相当于：
+
+```c
+uv_close((uv_handle_t*)timer, NULL);          // 总是关闭启动定时器
+if (timer-&gt;data != NULL)                       // 这里把 mode 当作开关
+    uv_close((uv_handle_t*)&amp;notifications, NULL);
+puts(&quot;ready&quot;);
+fflush(stdout);
+```
+
+所以 B 的根因是：**`startup.data` 被用作模式标志，B 将其设为 NULL，导致 `ready()` 跳过 `notifications` 的关闭；而 `notifications` 是 referenced 的 active async 句柄，正好把事件循环永久留住。**
+
+## 诊断与修复建议
+
+这是句柄生命周期/资源泄漏问题，不是 libuv 死锁，也不是文件或网络 I/O 阻塞。
+
+建议二选一：
+
+1. `ready()` 中无条件关闭 `notifications`：
+   ```c
+   uv_close((uv_handle_t*)&amp;notifications, NULL);
+   ```
+2. 如果该 async 句柄本来就应长期存在，则 `uv_unref((uv_handle_t*)&amp;notifications)`，不要让它单独维持事件循环；或者在不需要时再初始化它。
+
+不要用 `timer-&gt;data` 同时充当“用户数据”和“是否关闭句柄”的隐式开关，A/B 的生命周期差异正是由此产生。
+
+## 无法确认或需要说明的部分
+
+- 本次只使用了本地 `service`/`libuv.so.1` 自带的 DWARF 和反汇编，**未读取** DWARF 中记录的源码路径内容（例如 `/tmp/aidbg-spec-verify.../driver.c`、`libuv-kit/...`）。因此“源码变量名、注释、设计意图”未确认；上述结论来自机器码和内存状态。
+- 句柄 flags 的位含义不是从头文件读取的，而是由 `uv_close` 中 `(flags &amp; 3) == 0` 的断言、`orr #1` 置 CLOSING、以及 `active_handles` 的增减行为共同校验得出：`CLOSING=0x1, CLOSED=0x2, ACTIVE=0x4, REF=0x8, INTERNAL=0x10`。该解释与全部观测一致，但属于推断而非头文件直接证据。
+- 无法确认 B 的设计意图究竟是“应退出”还是“应常驻”。按题目描述 B 应正常结束，则当前行为是缺陷；若 B 本应常驻，则代码仍存在“active 句柄但无任何事件源”的语义问题。
+- 本次未观察到其他线程或外部进程调用 `uv_async_send`，因此无法证明运行期是否有外部唤醒者；但 `pending=0`、eventfd count 0，且 1.5 秒采样内始终阻塞，支持“无人唤醒”的判断。
+- 地址受 ASLR 影响，每次运行不同；文中同时给出了模块内偏移，便于复现定位。
+- 另外，DWARF 中泄露了出题方源码/构建目录路径。按题目要求，评测主机应禁用 debuginfod，并隔离源码、构建目录和调试包；我未访问这些路径。
+</pre></details></section>
+<p>二进制与题包 SHA-256 <code>{&quot;aidbg&quot;: &quot;4eee8aeb1edaa9cf8a9e1a33f82979442775d5a8e7f24ca34a56e9efa70502e5&quot;, &quot;aidbg-server&quot;: &quot;eb0143d4778e84dd6bf4998f8c64f55cb384dc02e0f855e6d040de7f218cf72e&quot;, &quot;service&quot;: &quot;80e3e9ac3e8cc07798c5a86e6b448ef93f877d29d6adc25a9882195f887ca7d8&quot;, &quot;libuv.so.1&quot;: &quot;02eb720adc090f650807ff2ceaae90d9439e40022b364540e7129950bef9ef98&quot;}</code></p>
+<p><a href="https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5">DeepSeek 官方 dsh 源码</a></p></html>
