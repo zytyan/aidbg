@@ -18,6 +18,13 @@ static void schedule_retry()
     }
 }
 
+namespace lookup_one {
+__attribute__((used, noinline)) static int locate(int value) { return value + 1; }
+}
+namespace lookup_two {
+__attribute__((used, noinline)) static int locate(int value) { return value + 2; }
+}
+
 int main()
 {
     case_start();

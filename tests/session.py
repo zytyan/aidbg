@@ -59,7 +59,7 @@ class Client:
         self.process.stdin.write(json.dumps(message).encode() + b"\n")
         self.process.stdin.flush()
 
-    def rpc(self, method, **params):
+    def rpc(self, method, *, protocol_error=False, **params):
         self.counter += 1
         self.write(dict(jsonrpc="2.0", id=self.counter, method=method, params=params))
         readable, _, _ = select.select([self.process.stdout], [], [], 20)
@@ -68,8 +68,8 @@ class Client:
         line = self.process.stdout.readline()
         assert line, (method, self.process.poll())
         reply = json.loads(line)
-        assert reply.get("id") == self.counter and "error" not in reply, reply
-        return reply["result"]
+        assert reply.get("id") == self.counter and ("error" in reply) == protocol_error, reply
+        return reply["error" if protocol_error else "result"]
 
     def tool(self, name, /, *, error=False, **arguments):
         result = self.rpc("tools/call", name=name, arguments={**arguments, "output_format": "structured"})["structuredContent"]
@@ -1540,7 +1540,96 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     print(f"verified storage rule replay: module relocated={original != stripped}, two instances", flush=True)
 
 
-def validate_process_lifecycle(client, fixture, library, owned):
+def validate_known_issues(client, fixture, owned):
+    unknown = client.rpc("tools/call", protocol_error=True, name="debug_backtrace", arguments={})
+    assert "tools/list" in unknown["message"] and "script_run" in unknown["message"], unknown
+    hints = client.script("""
+        dbg.softwareBreakpoint("fixture_stop", hit => console.log(hit.frames));
+        dbg.resume();
+        console.error("message");
+        console.log(process.pid);
+    """, invalid=True)
+    messages = " ".join(row["message"] for row in hints["result"]["diagnostics"])
+    for hint in ("hit.thread.backtrace()", "dbg.resumeAll()", "console.log(value)", "dbg.pid"):
+        assert hint in messages, messages
+
+    launched = client.tool("run", pause=True, path=fixture, arg=["child"])
+    pid = launched["result"]["pid"]
+    owned.add(pid)
+    reply = client.tool("script_run", wait_ms=5000, src="""
+        const at = (await dbg.getSymbol("fixture_sum"))!.address;
+        const instructions = dbg.disassemble(at, 3);
+        console.log(instructions.map(row => "0x" + row.address.toString(16)));
+        fmt.disassemble(at, 3);
+
+        const loader = await dbg.getSymbol("_dl_debug_state");
+        const loaderBytes = () => loader && String(dbg.memory.readBytes(loader.address, 4));
+        const original = loaderBytes();
+        try {
+            dbg.pendingBreakpoint("fixture_existing_trap", null);
+            throw new Error("unexpected registration success");
+        } catch (error) {
+            if (!String(error).includes("already contains the trap instruction")) throw error;
+        }
+        console.log(loaderBytes() === original);
+        const point = dbg.pendingBreakpoint("fixture_stop", null);
+        const hit = await dbg.continueForStop(dbg.pid, {timeoutMs:3000});
+        console.log(hit.kind === "breakpoint" && hit.breakpointId === point.id);
+        dbg.resumeAll();
+        const exit = await dbg.waitExit(3000);
+        console.log(exit.kind === "exit" && exit.reason === "code" && exit.code);
+        dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});
+    """)
+    assert reply["result"]["status"] == "failed", reply
+    addresses, rollback, bound, exited = logs(reply)
+    formatted = next(row["value"]["text"] for row in reply["output"] if row["value"]["kind"] == "fmt")
+    assert len(addresses[0]) == 3 and addresses[0] == re.findall(r"(?m)^(0x[\da-f]+)  ", formatted), reply
+    assert [rollback, bound, exited] == [[True], [True], [23]], reply
+    issue = next(row["value"] for row in reply["output"] if row["value"]["kind"] == "script_error")
+    assert all(part in issue["message"] for part in (
+        f"PID {pid}", "fixture_linked", "session-test.so", "stop target threads", "target exited",
+    )), issue
+    assert (issue["line"], issue["column"], issue["sourceLine"].strip()) == (
+        23, 13, 'dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});'
+    ), issue
+    assert "fixture_linked" not in client.tool("status")["result"], reply
+    owned.remove(pid)
+
+    failing_line = '\tthrow new Error("runtime evidence");'
+    source = "await sleep(20);\r\n" + failing_line
+    accepted = client.tool("script_run", wait_ms=0, src=source)
+    script_id = accepted["result"]["script_id"]
+    failed = client.rpc("tools/call", name="script_wait", arguments={"script_id": script_id, "wait_ms": 5000})
+    output = failed["content"][0]["text"]
+    assert failed["isError"] and "runtime evidence" in output, failed
+    column = failing_line.index("Error") + 1
+    marker = "  \t" + " " * (column - 2) + "^"
+    assert f"script-{script_id}.ts:2:{column}\n  {failing_line}\n{marker}" in output, output
+
+    launched = client.tool("run", pause=True, path=fixture, arg=["frame-fields"])
+    pid = launched["result"]["pid"]
+    owned.add(pid)
+    reply = client.tool("script_run", wait_ms=5000, src="""
+        const point = dbg.softwareBreakpoint("fixture_stop", null);
+        const stop = await dbg.continueForStop(dbg.pid, {timeoutMs:3000});
+        if (stop.kind !== "breakpoint" || stop.breakpointId !== point.id) throw new Error(stop.kind);
+        const thread = dbg.thread(stop.tid);
+        console.log(thread.eval("local.length", {frame:1}).value, thread.eval("local.length", {frame:2}).value);
+        await fmt.gdb("frame 1; p local.length; up; p/x local.length; down; p local.length");
+        dbg.resumeAll();
+        const exit = await dbg.waitExit(3000);
+        console.log(exit.kind === "exit" && exit.reason === "code" && exit.code);
+    """)
+    assert reply["result"]["status"] == "completed", reply
+    assert logs(reply) == [[17, 42], [23]], reply
+    output = [row["value"]["text"] for row in reply["output"] if row["value"]["kind"] == "fmt"]
+    assert output[1::2] == ["17", "0x2a", "17"], reply
+    owned.remove(pid)
+    print("verified API hints, disassembly, pending breakpoint rollback, source diagnostics, and outer-frame fields",
+          flush=True)
+
+
+def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_values=True):
     def launch(*args):
         result = client.tool("run", pause=True, path=fixture, arg=list(args))
         pid = result["result"]["pid"]
@@ -1553,6 +1642,7 @@ def validate_process_lifecycle(client, fixture, library, owned):
             tail = await_state(client, lambda row: not row["running_scripts"])
             reply["output"] += tail["output"]
         assert logs(reply) == expected, reply
+        return reply
 
     parent = launch("kid")
     check("""
@@ -1576,7 +1666,7 @@ def validate_process_lifecycle(client, fixture, library, owned):
     owned.remove(parent)
 
     child = launch("dlopen", library)
-    check("""
+    reply = check(f"const verifyFrameValues = {json.dumps(verify_frame_values)};\n" + """
         const point = dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});
         console.log(point.address === null);
         for (let i = 1; i <= 2; ++i) {
@@ -1584,6 +1674,27 @@ def validate_process_lifecycle(client, fixture, library, owned):
             if (hit.kind !== "breakpoint") throw new Error(hit.kind);
             console.log(hit.breakpointId === point.id && hit.address === point.address, hit.hitCount);
             if (i === 1) {
+                try {
+                    await dbg.getSymbol("duplicate_global");
+                    throw Error("expected ambiguous symbol");
+                } catch (error) {
+                    if (!String(error).includes("all: true")) throw error;
+                }
+                const qualified = await dbg.getSymbol("session-test.so!duplicate_global");
+                if (!qualified || dbg.memory.readInt32(qualified.address) !== 1) throw Error("wrong qualified symbol");
+                const types = m.findTypes("LookupFixtureType", {exact:true});
+                let ambiguousType = false;
+                try { m.fromDwarf("LookupFixtureType"); }
+                catch (error) { ambiguousType = String(error).includes("module!Namespace::Type"); }
+                if (types.length !== 2 || m.fromDwarf("session-test.so!LookupFixtureType").$size !== 4) {
+                    throw Error("wrong qualified DWARF type: " + JSON.stringify(types));
+                }
+                if (!ambiguousType || m.findTypes("LookupFixtureType", {exact:true, module:"session-test.so"}).length !== 1) {
+                    throw Error("missing module disambiguation for DWARF types");
+                }
+                await fmt.symbols({pattern:"duplicate_global", all:true});
+            }
+            if (i === 1 && verifyFrameValues) {
                 if (m.typeOfVar("input")?.$size !== 4 || m.typeOfVar("global_context")?.$size !== 16) {
                     throw Error("incorrect lookup in the shared-library frame");
                 }
@@ -1604,6 +1715,9 @@ def validate_process_lifecycle(client, fixture, library, owned):
         const exit = await dbg.waitExit(3000);
         console.log(exit.kind === "exit" && exit.reason === "code" && exit.code, point.address === null);
     """, [[True], [True, 1], [True, 2], [24, True]])
+    candidates = [line for row in reply["output"] if row["value"]["kind"] == "fmt"
+                  for line in row["value"]["text"].splitlines() if "  duplicate_global  " in line]
+    assert len(candidates) == 2 and {line.split("  ", 2)[2] for line in candidates} == {fixture, library}, reply
     owned.remove(child)
 
 
@@ -1679,7 +1793,12 @@ def validate_debug_cases(client, fixtures, owned):
         const full = await dbg.getSymbol("schedule_retry()");
         console.log(short?.demangledName, short?.address === mangled?.address,
                     full?.address === mangled?.address);
-    """, [["schedule_retry()", True, True]])
+        const one = await dbg.getSymbol("D09!lookup_one::locate(int)");
+        const two = await dbg.getSymbol("lookup_two::locate(int)");
+        let ambiguous = false;
+        try { await dbg.getSymbol("locate"); } catch (error) { ambiguous = String(error).includes("ambiguous"); }
+        console.log(one?.demangledName, two?.demangledName, one?.address !== two?.address, ambiguous);
+    """, [["schedule_retry()", True, True], ["lookup_one::locate(int)", "lookup_two::locate(int)", True, True]])
     client.script("await dbg.kill();")
     owned.remove(pid)
 
@@ -1891,6 +2010,8 @@ def main():
     parser.add_argument("fixtures", nargs="+")
     parser.add_argument("--object")
     parser.add_argument("--lease", action="store_true")
+    parser.add_argument("--known-issues", action="store_true",
+                        help="Run only the disassembly, script diagnostics, and pending breakpoint regressions")
     parser.add_argument("--cases", type=Path)
     parser.add_argument("--library")
     parser.add_argument("--stripped")
@@ -1901,6 +2022,8 @@ def main():
     client_exe, server_exe = map(os.path.abspath, (args.client, args.server))
     fixtures = list(map(os.path.abspath, args.fixtures))
     object_file = os.path.abspath(args.object) if args.object else None
+    if args.known_issues and not args.library:
+        parser.error("--known-issues requires --library")
     with tempfile.TemporaryDirectory(prefix="aidbg-session-") as tmp:
         directory = Path(tmp)
         socket = str(directory / "server.sock")
@@ -1915,6 +2038,12 @@ def main():
                 assert Path(socket).exists(), "debugger server did not start"
                 token = "integration-session-" + os.urandom(16).hex()
                 client = Client(client_exe, socket, token)
+                if args.known_issues:
+                    validate_known_issues(client, fixtures[0], owned)
+                    validate_process_lifecycle(client, fixtures[0], os.path.abspath(args.library), owned,
+                                               verify_frame_values=False)
+                    print("MCP known-issues regressions passed")
+                    return
                 validate_simultaneous_stops(client_exe, socket, fixtures[0], server.pid, directory, owned)
                 validate_text_output(client, fixtures[0], owned)
                 validate_types_and_input(client)
@@ -1934,6 +2063,7 @@ def main():
                 validate_next_call(client, fixtures[0], owned)
                 validate_next_hit(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
+                validate_known_issues(client, fixtures[0], owned)
                 if args.cases:
                     validate_debug_cases(client, args.cases.resolve(), owned)
                 if args.library:

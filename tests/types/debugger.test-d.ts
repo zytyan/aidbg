@@ -1,6 +1,13 @@
 import { expectError, expectType } from "tsd";
-import { __assign, dbg, m } from "../../docs/debugger";
-import type { ControlledThread, DebugSnapshot, Thread, Type, Value } from "../../docs/debugger";
+import { __assign, dbg, fmt, m } from "../../docs/debugger";
+import type { ControlledThread, DebugSnapshot, Instruction, Thread, Type, Value } from "../../docs/debugger";
+
+expectType<Instruction[]>(dbg.disassemble("main", 3));
+expectType<void>(fmt.disassemble("main", 3));
+expectError(dbg.disassemble("main", { count: 3 }));
+expectError(fmt.disassemble("main", { count: 3 }));
+expectType<Promise<void>>(fmt.symbols({pattern: "open", all: true}));
+expectError(fmt.symbols({pattern: /open/, all: true}));
 
 expectType<Type.EndianInteger<number>>(m.u32());
 expectType<Type.EndianInteger<number>>(m.u32().be().le());

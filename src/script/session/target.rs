@@ -1533,7 +1533,12 @@ impl Live {
         dwarf.frame_values(&self.trace, &frame, 64, deadline)
     }
 
-    fn variable_lookup_pc(&self, tid: i32, index: usize, deadline: Instant) -> Result<Option<u64>> {
+    fn frame_registers(
+        &self,
+        tid: i32,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<Option<regs::Registers>> {
         let mut registers = regs::read(tid)?.stack;
         if let Some(Stop::Software { address, .. }) =
             self.trace.threads.get(&tid).and_then(|thread| thread.stop)
@@ -1541,7 +1546,7 @@ impl Live {
             registers.set(regs::PC, Some(address));
         }
         if index == 0 {
-            return Ok(Some(registers.get(regs::PC)?));
+            return Ok(Some(registers));
         }
         let mut images = self.symbol_source().frame_images()?;
         let mut selected = None;
@@ -1554,15 +1559,18 @@ impl Live {
             deadline,
             |frame, registers| {
                 if frame == index {
-                    selected = registers.get(regs::PC).ok();
+                    selected = Some(registers);
                 }
             },
         );
         Ok(selected)
     }
 
-    fn evaluate(&self, tid: i32, expression: String) -> Result<Value> {
-        let registers = regs::read(tid)?.stack;
+    fn evaluate(&self, tid: i32, expression: String, frame: usize) -> Result<Value> {
+        let deadline = Instant::now() + DEADLINE;
+        let registers = self
+            .frame_registers(tid, frame, deadline)?
+            .ok_or_else(|| error(format!("frame {frame} is unavailable for thread {tid}")))?;
         let report = symbols::inspect::inspect_stopped(
             self.pid,
             tid,
@@ -1570,7 +1578,7 @@ impl Live {
             &self.root,
             &self.trace,
             registers,
-            Instant::now() + DEADLINE,
+            deadline,
             None,
         );
         Ok(serde_json::to_value(report)?)
@@ -1779,37 +1787,140 @@ impl Live {
 
     fn refresh_pending_points(&mut self) -> Result<()> {
         for id in self.pending_points.keys().copied().collect::<Vec<_>>() {
-            let pending = &self.pending_points[&id];
-            if !pending.enabled {
-                continue;
+            self.refresh_pending_point(id)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_pending_point(&mut self, id: u32) -> Result<()> {
+        let pending = &self.pending_points[&id];
+        if !pending.enabled {
+            return Ok(());
+        }
+        if let Some(site) = &pending.site {
+            if site.still_mapped(&self.root)? {
+                return Ok(());
             }
-            if let Some(site) = &pending.site {
-                if site.still_mapped(&self.root)? {
-                    continue;
-                }
-                self.update_point(id, None)?;
-                self.pending_points.get_mut(&id).unwrap().site = None;
-            }
-            let pending = &self.pending_points[&id];
-            let resolved = symbols::unique_breakpoint_location(
-                self.pid,
-                &self.root,
-                pending.module.as_deref(),
-                &pending.name,
-                None,
-                0,
-                true,
-                &[],
-            );
-            if let Ok((address, Some(site))) = resolved
-                && !self.points.values().any(|point| {
-                    point.active && point.kind == Kind::Software && point.address == address
-                })
-                && self.loader_hook != Some(address)
+            self.update_point(id, None)?;
+            self.pending_points.get_mut(&id).unwrap().site = None;
+        }
+        let pending = &self.pending_points[&id];
+        let resolved = symbols::unique_breakpoint_location(
+            self.pid,
+            &self.root,
+            pending.module.as_deref(),
+            &pending.name,
+            None,
+            0,
+            true,
+            &[],
+        );
+        let (address, Some(site)) = (match resolved {
+            Ok(location) => location,
+            Err(issue)
+                if issue
+                    .downcast_ref::<crate::Diagnostic>()
+                    .is_some_and(|d| matches!(d.code, "SYMBOL_NOT_FOUND" | "AMBIGUOUS_SYMBOL")) =>
             {
-                self.add_point(id, "software_breakpoint", address, &Value::Null)?;
-                self.pending_points.get_mut(&id).unwrap().site = Some(site);
+                return Ok(());
             }
+            Err(issue) => return Err(error(format!("resolve symbol in loaded mappings: {issue}"))),
+        }) else {
+            return Ok(());
+        };
+        if self.loader_hook != Some(address)
+            && !self.points.values().any(|point| {
+                point.active && point.kind == Kind::Software && point.address == address
+            })
+        {
+            self.add_point(id, "software_breakpoint", address, &Value::Null)
+                .map_err(|issue| error(format!("patch symbol at {}: {issue}", hex(address))))?;
+            self.pending_points.get_mut(&id).unwrap().site = Some(site);
+        }
+        Ok(())
+    }
+
+    fn register_pending_point(
+        &mut self,
+        id: u32,
+        name: &str,
+        module: Option<String>,
+    ) -> Result<()> {
+        let had_loader_hook = self.loader_hook.is_some();
+        let symbol = module.as_ref().map_or_else(
+            || format!("{name:?}"),
+            |module| format!("{module:?}!{name:?}"),
+        );
+        let mut operation = "stop target threads";
+        let mut rollback = Ok(());
+        let result = self.with_frozen(|live| {
+            live.pending_points.insert(
+                id,
+                PendingPoint {
+                    name: name.to_owned(),
+                    module,
+                    site: None,
+                    enabled: true,
+                },
+            );
+            operation = "install loader hook";
+            let result = live.install_loader_hook().and_then(|()| {
+                operation = "bind pending breakpoint";
+                live.refresh_pending_point(id)?;
+                operation = "verify target after binding";
+                live.trace.poll()?;
+                live.verify()
+            });
+            if result.is_err() {
+                rollback = live.rollback_pending_point(id, had_loader_hook);
+            } else {
+                operation = "restore target threads";
+            }
+            result
+        });
+        if let Err(issue) = result {
+            let state = if self.verify().is_err() {
+                self.pending_points.remove(&id);
+                self.points.remove(&id);
+                if self.trace.threads.is_empty() || self.trace.exit.is_some() {
+                    "target exited"
+                } else {
+                    "target process no longer exists"
+                }
+            } else {
+                if self.pending_points.contains_key(&id) && rollback.is_ok() {
+                    rollback =
+                        self.with_frozen(|live| live.rollback_pending_point(id, had_loader_hook));
+                }
+                self.execution_state()
+            };
+            let mut message = format!(
+                "pendingBreakpoint PID {} symbol {symbol}: {operation} failed ({state}): {issue}",
+                self.pid
+            );
+            if let Err(cleanup) = rollback {
+                message.push_str(&format!("; rollback failed: {cleanup}"));
+            }
+            return Err(error(message));
+        }
+        Ok(())
+    }
+
+    fn rollback_pending_point(&mut self, id: u32, had_loader_hook: bool) -> Result<()> {
+        if self.points.contains_key(&id) {
+            self.update_point(id, None)?;
+        }
+        self.pending_points.remove(&id);
+        if !had_loader_hook && let Some(address) = self.loader_hook {
+            self.trace.rewind_software_stops()?;
+            self.trace.unpatch(address)?;
+            for thread in self.trace.threads.values_mut() {
+                if matches!(thread.stop, Some(Stop::Software { address: stopped_at, .. }) if stopped_at == address)
+                {
+                    thread.stop = Some(Stop::Interrupt);
+                }
+            }
+            self.loader_hook = None;
         }
         Ok(())
     }
@@ -1836,9 +1947,11 @@ impl Live {
         let Some(address) = address else {
             return Ok(());
         };
-        self.with_frozen(|live| live.trace.patch(address))?;
-        self.loader_hook = Some(address);
-        Ok(())
+        self.with_frozen(|live| {
+            live.trace.patch(address)?;
+            live.loader_hook = Some(address);
+            Ok(())
+        })
     }
 
     fn loader_rendezvous(&self) -> Option<(u64, u32)> {
@@ -2706,15 +2819,33 @@ impl Target {
     }
 
     fn symbols(&self, pattern: &str, mode: SymbolMatch, limit: u32) -> Result<Value> {
+        Ok(json!(self.symbol_rows(pattern, mode, None, limit)?))
+    }
+
+    fn symbol_rows(
+        &self,
+        pattern: &str,
+        mode: SymbolMatch,
+        module: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Value>> {
         let report = match self {
             Self::Live(live) => {
                 live.verify()?;
-                serde_json::to_value(symbols::search(live.pid, pattern, mode, None, limit, &[])?)?
+                serde_json::to_value(symbols::search(
+                    live.pid,
+                    pattern,
+                    mode,
+                    module,
+                    limit,
+                    &[],
+                )?)?
             }
             Self::Core(core) => core.symbols(&SearchSymbolsRequest {
                 pattern: pattern.into(),
                 match_mode: mode as i32,
                 limit: Some(limit),
+                module: module.map(str::to_owned),
                 ..Default::default()
             })?,
         };
@@ -2731,25 +2862,67 @@ impl Target {
                     .filter(|symbol| {
                         let name = symbol["name"].as_str().unwrap_or_default();
                         matcher.matches(name)
+                            && module.is_none_or(|filter| {
+                                symbol["module"].as_str().is_some_and(|path| {
+                                    symbols::matches_module_path(Path::new(path), filter)
+                                })
+                            })
                     })
                     .cloned(),
             );
         }
         rows.truncate(limit as usize);
-        Ok(json!(rows))
+        Ok(rows)
+    }
+
+    fn lookup_symbols(&self, qualified: &str, all: bool, limit: u32) -> Result<Vec<Value>> {
+        let (module, name) = qualified_name(qualified);
+        let mut rows = Vec::new();
+        let mut seen = BTreeSet::new();
+        for mode in [
+            SymbolMatch::Exact,
+            SymbolMatch::CppSignature,
+            SymbolMatch::CppName,
+        ] {
+            let found = self.symbol_rows(name, mode, module, limit)?;
+            if !all && !found.is_empty() {
+                return Ok(found);
+            }
+            for row in found {
+                let key = (
+                    row["address"].as_str().unwrap_or_default().to_owned(),
+                    row["module"].as_str().unwrap_or_default().to_owned(),
+                    row["name"].as_str().unwrap_or_default().to_owned(),
+                );
+                if seen.insert(key) {
+                    rows.push(row);
+                    if rows.len() == limit as usize {
+                        return Ok(rows);
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn unique_symbol(&self, name: &str) -> Result<Option<Value>> {
+        let mut rows = self.lookup_symbols(name, false, 2)?;
+        if rows.len() > 1 {
+            return Err(error(format!(
+                "symbol {name:?} is ambiguous. List candidates with await fmt.symbols({{pattern: {name:?}, all: true}}). Use Namespace::function(args), module!symbol, or the candidate address."
+            )));
+        }
+        Ok(rows.pop())
     }
 
     fn address(&self, arg: &Value) -> Result<u64> {
         match arg.as_str() {
             Some(text) if text.starts_with("0x") => parse_address(arg),
             Some(text) => {
-                let matches = self.symbols(text, SymbolMatch::Exact, 2)?;
-                let matches = matches.as_array().unwrap();
-                match matches.as_slice() {
-                    [symbol] => parse_address(&symbol["address"]),
-                    [] => Err(error(format!("symbol {text} was not found"))),
-                    _ => Err(error(format!("symbol {text} is ambiguous"))),
-                }
+                let symbol = self.unique_symbol(text)?.ok_or_else(|| {
+                    error(format!("symbol {text:?} was not found in loaded modules. Use fmt.modules(), then try a full C++ signature or module!symbol. For a library that has yet to load, use dbg.pendingBreakpoint(name, callback, {{module}})."))
+                })?;
+                parse_address(&symbol["address"])
             }
             None => Err(error("expected an address or symbol name")),
         }
@@ -3172,16 +3345,22 @@ impl Target {
                     .as_str()
                     .ok_or_else(|| error("expected expression"))?;
                 let tid = tid()?;
+                let frame = usize::try_from(args["frame"].as_u64().unwrap_or_default())?;
                 if let Some((name, arguments)) = inferior_expression(text) {
+                    if frame != 0 {
+                        return Err(error(
+                            "Inferior function calls require frame 0. Select frame 0 to call a function.",
+                        ));
+                    }
                     return self.evaluate_call(tid, name, &arguments);
                 }
                 let report = match self {
                     Self::Live(live) => {
-                        live.with_stopped(tid, |live| live.evaluate(tid, text.into()))?
+                        live.with_stopped(tid, |live| live.evaluate(tid, text.into(), frame))?
                     }
                     Self::Core(core) => core.inspect(
                         text,
-                        &format!("session-core:{tid}:0"),
+                        &format!("session-core:{tid}:{frame}"),
                         Instant::now() + DEADLINE,
                         None,
                     ),
@@ -3203,9 +3382,10 @@ impl Target {
                 let deadline = Instant::now() + DEADLINE;
                 let graph = match self {
                     Self::Live(live) => live.with_stopped(tid, |live| {
-                        let Some(pc) = live.variable_lookup_pc(tid, index, deadline)? else {
+                        let Some(registers) = live.frame_registers(tid, index, deadline)? else {
                             return Ok(None);
                         };
+                        let pc = registers.get(regs::PC)?;
                         for attached in live.dwarf.iter().rev() {
                             if let Some(link) = attached.link_address(pc)
                                 && let Some(graph) = attached.image.scoped_variable_type_graph(
@@ -3417,23 +3597,14 @@ impl Target {
                 let pattern = args["pattern"]
                     .as_str()
                     .ok_or_else(|| error("expected symbol pattern"))?;
-                let exact = self.symbols(pattern, SymbolMatch::Exact, 1)?;
-                if exact.as_array().is_some_and(|rows| !rows.is_empty()) {
-                    return Ok(exact);
-                }
-                for mode in [SymbolMatch::CppSignature, SymbolMatch::CppName] {
-                    let found = self.symbols(pattern, mode, 2)?;
-                    match found.as_array().map_or(0, Vec::len) {
-                        0 => {}
-                        1 => return Ok(found),
-                        _ => {
-                            return Err(error(format!(
-                                "symbol {pattern} is ambiguous; use a full C++ signature or a mangled name"
-                            )));
-                        }
-                    }
-                }
-                Ok(exact)
+                Ok(json!(self.unique_symbol(pattern)?))
+            }
+            "sameNameSymbols" => {
+                let name = args["name"]
+                    .as_str()
+                    .ok_or_else(|| error("expected a symbol name"))?;
+                let limit = u32::try_from(number(&args, "limit")?)?;
+                Ok(json!(self.lookup_symbols(name, true, limit)?))
             }
             "disassemble" => self.disassemble(
                 self.address(&args["at"])?,
@@ -3512,22 +3683,7 @@ impl Target {
                     .filter(|name| !name.is_empty() && name.len() <= 1024)
                     .ok_or_else(|| error("expected a symbol name of up to 1024 bytes"))?;
                 let module = serde_json::from_value(args["module"].clone())?;
-                live.pending_points.insert(
-                    id,
-                    PendingPoint {
-                        name: name.to_owned(),
-                        module,
-                        site: None,
-                        enabled: true,
-                    },
-                );
-                if let Err(issue) = live
-                    .install_loader_hook()
-                    .and_then(|()| live.refresh_pending_points())
-                {
-                    live.pending_points.remove(&id);
-                    return Err(issue);
-                }
+                live.register_pending_point(id, name, module)?;
                 Ok(Value::Null)
             }
             "pendingPointAddress" => {
@@ -3675,6 +3831,7 @@ impl Target {
                     args["typesOnly"] != true,
                     offset,
                     33,
+                    args["module"].as_str(),
                 )?;
                 Ok(
                     json!({"items":rows.iter().take(32).map(|(name,graph)|json!({"name":name,"module":graph.module,"size":graph.size(),"graph":graph})).collect::<Vec<_>>(),
@@ -3695,6 +3852,7 @@ impl Target {
             true,
             0,
             2,
+            None,
         )?;
         if graphs.len() != 1 {
             return Err(error(
@@ -3723,7 +3881,7 @@ impl Target {
                 json!(float)
             } else {
                 live.with_stopped(tid, |live| {
-                    evaluation(live.evaluate(tid, (*expression).into())?)
+                    evaluation(live.evaluate(tid, (*expression).into(), 0)?)
                 })?["value"]
                     .clone()
             };
@@ -3756,6 +3914,7 @@ impl Target {
         include_functions: bool,
         offset: usize,
         limit: usize,
+        module: Option<&str>,
     ) -> Result<Vec<(String, symbols::inspect::type_graph::Graph)>> {
         if limit == 0 || offset > 200_000 || pattern.len() > 1024 {
             return Err(error("invalid DWARF query bounds"));
@@ -3769,12 +3928,18 @@ impl Target {
                 offset,
                 limit,
                 deadline,
+                module,
             ),
             Self::Live(live) => {
                 live.verify()?;
                 let mut rows = Vec::new();
                 let mut skip = offset;
                 for attached in live.dwarf.iter().rev() {
+                    if module.is_some_and(|filter| {
+                        !symbols::matches_module_path(&attached.image.path, filter)
+                    }) {
+                        continue;
+                    }
                     let (items, scanned) = attached.image.type_graphs(
                         pattern,
                         name_match,
@@ -3797,6 +3962,7 @@ impl Target {
                     skip,
                     limit - rows.len(),
                     deadline,
+                    module,
                 )?);
                 Ok(rows)
             }
@@ -3805,14 +3971,16 @@ impl Target {
 
     pub(super) fn resolve_dwarf_type(
         &self,
-        name: &str,
+        qualified: &str,
     ) -> Result<symbols::inspect::type_graph::Graph> {
         use symbols::inspect::type_graph::TypeNameMatch;
-        let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 5)?;
+        let (module, name) = qualified_name(qualified);
+        let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 5, module)?;
         if matches.is_empty()
             && let Some(alias) = crate::cpp_names::standard_type_alias(name)
         {
-            matches = self.type_graphs(&alias, TypeNameMatch::StandardLibrary, false, 0, 5)?;
+            matches =
+                self.type_graphs(&alias, TypeNameMatch::StandardLibrary, false, 0, 5, module)?;
             let mut seen = std::collections::BTreeSet::new();
             matches.retain(|(_, graph)| {
                 graph
@@ -3835,8 +4003,14 @@ impl Target {
                 .take(12)
                 .collect();
             if !stem.is_empty() {
-                matches =
-                    self.type_graphs(&format!("*{stem}*"), TypeNameMatch::Glob, false, 0, 5)?;
+                matches = self.type_graphs(
+                    &format!("*{stem}*"),
+                    TypeNameMatch::Glob,
+                    false,
+                    0,
+                    5,
+                    module,
+                )?;
             }
         }
         let candidates = matches
@@ -3855,13 +4029,8 @@ impl Target {
         } else {
             "ambiguous DWARF type"
         };
-        let hint = if missing {
-            " Use m.findTypes(\"*Name*\") to search for matching type names."
-        } else {
-            ""
-        };
         Err(error(format!(
-            "{reason}: {name:?}. Candidates: [{candidates}].{hint}"
+            "{reason}: {qualified:?}. Candidates: [{candidates}]. Use m.findTypes({name:?}) to list candidate names and modules, then use m.fromDwarf(\"module!Namespace::Type\") with the exact candidate name and module path."
         )))
     }
 }
@@ -3940,6 +4109,18 @@ fn list_source(location: Value, radius: u64, source_paths: &[Value]) -> Result<V
         .map(|(number, text)| json!({"line":number,"text":text}))
         .collect();
     Ok(json!({"file":resolved,"originalFile":path,"line":line,"lines":lines}))
+}
+
+fn qualified_name(name: &str) -> (Option<&str>, &str) {
+    // A C++ operator! or operator!= can be part of an unqualified query.
+    match name.split_once('!') {
+        Some((module, symbol))
+            if !module.is_empty() && !symbol.is_empty() && !module.ends_with("operator") =>
+        {
+            (Some(module), symbol)
+        }
+        _ => (None, name),
+    }
 }
 
 fn evaluation(report: Value) -> Result<Value> {

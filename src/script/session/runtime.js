@@ -503,8 +503,7 @@
                 print([location(address), hexdump(readBytes(address,count), {showAscii:true}),
                     ...(length > count ? ["… " + (length - count) + " more bytes"] : [])].join("\n"));
             },
-            disassemble(at, options = {}) {
-                const count = options.count ?? 16;
+            disassemble(at, count) {
                 const instructions = dbg.disassemble(at, count);
                 const start = instructions[0]?.address;
                 const row = start === undefined ? null : dbg.symbolAt(start);
@@ -523,13 +522,30 @@
                 print([...paths].map(([path,address]) => word(address) + "  " + path).join("\n"));
             },
             async symbols(options = {}) {
-                let {pattern = /.*/, limit = 32, functionsOnly = false} = typeof options === "string" ? {pattern:options} : options;
+                let {pattern = /.*/, limit, functionsOnly = false, dataOnly = false, all = false} =
+                    typeof options === "string" ? {pattern:options} : options;
+                if (all) {
+                    if (typeof pattern !== "string" || !pattern) throw new TypeError("all requires a symbol name as pattern");
+                    limit = integer(limit ?? 4095, "invalid symbol limit");
+                    if (limit > 4095) throw new RangeError("symbol limit exceeds 4095");
+                    const matches = rpc("sameNameSymbols", {name:pattern, limit:4096});
+                    const rows = matches.filter(row => (!functionsOnly || row.kind === "text") && (!dataOnly || row.kind === "data"));
+                    for (let offset = 0; offset < Math.min(limit, rows.length); offset += 16) {
+                        print(rows.slice(offset, Math.min(offset + 16, limit)).map(row =>
+                            word(BigInt(row.address)) + "  " + (row.demangledName ?? row.name) +
+                            (row.module ? "  " + row.module : "")).join("\n"));
+                    }
+                    if (rows.length > limit || matches.length === 4096) print("… more symbols");
+                    else if (!rows.length) print("No loaded symbols match " + JSON.stringify(pattern));
+                    return;
+                }
+                limit ??= 32;
                 if (typeof pattern === "string") pattern = new RegExp(pattern);
                 integer(limit, "invalid symbol limit");
                 if (limit > 128) throw new RangeError("symbol limit exceeds 128");
                 const rows = [];
                 for await (const row of dbg.iterSymbols(pattern)) {
-                    if (functionsOnly && row.kind !== "text" || options.dataOnly && row.kind !== "data") continue;
+                    if (functionsOnly && row.kind !== "text" || dataOnly && row.kind !== "data") continue;
                     if (rows.length === limit) { rows.push("… more symbols"); break; }
                     rows.push(word(row.address) + "  " + (row.demangledName ?? row.name));
                 }
@@ -550,7 +566,7 @@
                 const verb = aliases[name] ?? name;
                 if (head.includes("/") && !["x","p"].includes(verb)) throw new Error("Unexpected format on " + name);
                 const expression = [sub,...rest].filter(Boolean).join(" ");
-                if (verb === "help") return print("bt [full] [N], thread apply all bt, frame/up/down [N], info threads/registers/args/locals/sharedlibrary/proc mappings/files/functions/variables/address/symbol/line/breakpoints, x/[COUNT][xduotacfis][bhwg] ADDRESS, disassemble [/r|/b|/s|/m] START[,END|,+LENGTH], p[/FORMAT] NAME, ptype NAME, list [LOCATION], break/tbreak/hbreak [LOCATION] [thread TID], enable/disable/delete ID..., continue, interrupt, resume, step/next/si/ni [N], until LOCATION, finish, detach. Separate commands with ; or newline.");
+                if (verb === "help") return print("bt [full] [N], thread apply all bt, frame/up/down [N], info threads/registers/args/locals/sharedlibrary/proc mappings/files/functions/variables/address/symbol/line/breakpoints, x/[COUNT][xduotacfis][bhwg] ADDRESS, disassemble [/r|/b|/s|/m] START[,END|,+LENGTH], p[/FORMAT] EXPRESSION (e.g. p local.field), ptype NAME, list [LOCATION], break/tbreak/hbreak [LOCATION] [thread TID], enable/disable/delete ID..., continue, interrupt, resume, step/next/si/ni [N], until LOCATION, finish, detach. Separate commands with ; or newline.");
                 if (verb === "x") return examine(spec,expression);
                 const noArgs = sub === undefined;
                 if (verb === "bt" && /^(full ?)?(-?\d+)?$/.test(expression)) {
@@ -627,8 +643,7 @@
                     if (verb === "p" && spec && !/^[xduotac]$/.test(spec)) throw new Error("Use p/x, p/d, p/u, p/o, p/t, p/a or p/c.");
                     if (verb === "p" && /^[&$]|^(0x[\da-f]+|\d+)$/i.test(expression)) return print(numberText(addressOf(expression),spec || "x",64));
                     const evaluate = () => {
-                        if (selectedFrame !== 0) throw new Error("Expression evaluation requires frame 0; use a bare local or parameter name for outer frames.");
-                        const value = dbg.thread(currentTid()).eval(expression);
+                        const value = dbg.thread(currentTid()).eval(expression, {frame:selectedFrame});
                         return print(spec ? numberText(BigInt(value.value),spec,64) : verb === "p" ? value.text : value.type);
                     };
                     if (expression && (rest.length || !/^[a-zA-Z_$][\w$]*$/.test(sub))) {
@@ -658,12 +673,9 @@
                     let end = match[3] ? (match[3].startsWith("+") ? start + BigInt(match[3].slice(1)) : addressOf(match[3])) : null;
                     if (end === null) {
                         const symbol = dbg.symbolAt(start);
-                        if (symbol?.kind === "text" && ["within","exact"].includes(symbol.match)) {
-                            const info = await dbg.getSymbol(symbol.name);
-                            if (info?.address === symbol.address && info.size) {
-                                start = info.address;
-                                end = start + BigInt(info.size);
-                            }
+                        if (symbol?.kind === "text" && ["within","exact"].includes(symbol.match) && symbol.size) {
+                            start = symbol.address;
+                            end = start + BigInt(symbol.size);
                         }
                     }
                     if (end !== null && end <= start) throw new RangeError("END must exceed START");
@@ -1104,8 +1116,8 @@
             set registers(values) { access("writeRegisters", {values:Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))}); },
             get fullRegisters() { check(); return proxy(true); },
             set fullRegisters(values) { this.registers = values; },
-            eval(expr) {
-                const result = access("eval", {expr});
+            eval(expr, {frame = 0} = {}) {
+                const result = access("eval", {expr, frame:integer(frame, "invalid frame index")});
                 const bigint = typeof result.value === "string" && (["i64","u64","ptr"].includes(result.type)
                     || /^0x[0-9a-f]+$/i.test(result.value));
                 return {...result,type:optional(result.type),value:bigint ? BigInt(result.value) : result.value};
@@ -1456,9 +1468,9 @@
                 radius:integer(radius,"invalid source context"), sourcePaths:[...sourcePaths, ...storedSourcePaths()]});
         },
         async getSymbol(name) {
-            const rows = rpc("symbols", {pattern:name});
-            if (!rows.length) return null;
-            const found = symbol(rows[0]);
+            const row = rpc("symbols", {pattern:name});
+            if (row === null) return null;
+            const found = symbol(row);
             const rule = annotationAt(found.address);
             return rule ? Object.freeze({...found,annotation:rule.location}) : found;
         },
@@ -1496,7 +1508,7 @@
         softwareWatchpoint(at, callback, options) { return install("software_watchpoint",at,callback,options); },
         assemble(at, src) { return bytesFromHex(rpc("assemble", {at:checkedAddress(at), src}).bytes); },
         disassemble(at, count) {
-            return rpc("disassemble", {at:checkedAddress(at), count}).map(row => ({...row,address:BigInt(row.address), bytes:typeof row.bytes === "string" ? bytesFromHex(row.bytes) : Uint8Array.from(row.bytes), references:(row.references ?? []).map(ref => ({...ref,address:BigInt(ref.address),
+            return rpc("disassemble", {at:checkedAddress(at), count:count === undefined ? undefined : integer(count, "invalid instruction count")}).map(row => ({...row,address:BigInt(row.address), bytes:typeof row.bytes === "string" ? bytesFromHex(row.bytes) : Uint8Array.from(row.bytes), references:(row.references ?? []).map(ref => ({...ref,address:BigInt(ref.address),
                 resolvedAddress:ref.resolvedAddress == null ? undefined : BigInt(ref.resolvedAddress),
                 slot:ref.slot == null ? undefined : BigInt(ref.slot)}))}));
         },
@@ -2175,10 +2187,8 @@
             if (typeof query !== "string" || !query) throw new TypeError("expected a DWARF type query");
             const pattern = exact || /[*?\[]/.test(query) ? query : "*" + query + "*";
             const rows = [];
-            for (const {name,module,size} of dwarfRows(pattern, exact, true)) {
-                if (modulePath === undefined || module === modulePath || module.endsWith("/" + modulePath)) {
-                    rows.push({name,module,size});
-                }
+            for (const {name,module,size} of dwarfRows(pattern, exact, true, modulePath)) {
+                rows.push({name,module,size});
             }
             return rows;
         },
@@ -2954,10 +2964,10 @@
         });
     }
 
-    function *dwarfRows(pattern, exact = false, typesOnly = false) {
+    function *dwarfRows(pattern, exact = false, typesOnly = false, module) {
         let offset = 0;
         do {
-            const page = rpc("types", {pattern,exact,typesOnly,offset});
+            const page = rpc("types", {pattern,exact,typesOnly,offset,module});
             for (const row of page.items) yield row;
             offset = page.next_offset;
         } while (offset != null);

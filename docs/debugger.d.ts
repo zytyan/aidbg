@@ -94,6 +94,7 @@ export interface SymbolMatch {
     readonly module?: { readonly path: string } | null;
     readonly kind?: string;
     readonly section?: string | null;
+    readonly size?: number;
     readonly match: "exact" | "within" | "nearest";
 }
 
@@ -465,7 +466,8 @@ export interface Thread {
      * 类似 gdb 的 print / inferior call，自动计算作用域；
      * 所有 C 函数 inferior call 均绑定到特定线程执行。
      */
-    eval(expr: string): EvalResult;
+    /** Evaluate a read-only expression in the selected frame index (default 0). Inferior calls require frame 0. */
+    eval(expr: string, options?: { frame?: number }): EvalResult;
 
     /** 通用寄存器 + SP + PC 的代理对象，跨 await 点可能发生变化 */
     registers: X86Registers | ARM64Registers;
@@ -751,12 +753,17 @@ export interface Debugger {
     mappings(): readonly MemoryMapping[];
     prepare(): Promise<void>;
 
-    /** 依次查找 ELF 原名、完整 C++ 签名、唯一 C++ 函数名。C++ 匹配有歧义时抛错。 */
+    /**
+     * Look up an ELF name or full C++ signature such as "app::open(int)".
+     * Qualify a module as "libapp.so!app::open(int)" or use its full path.
+     * Ambiguous matches throw. List candidates with fmt.symbols({pattern: name, all: true}).
+     */
     getSymbol(name: string): Promise<SymbolInfo | null>;
     /** 流式遍历符号（模糊搜索、全量扫描） */
     iterSymbols(pattern: RegExp): AsyncIterableIterator<SymbolInfo>;
 
     linkObjAt(objfile: string, address: bigint): Promise<void>;
+    /** Return instructions, e.g. dbg.disassemble("main", 3). Defaults to 16. */
     disassemble(at: bigint | string, count?: number): Instruction[];
     assemble(at: bigint | string, src: string): Uint8Array;
 
@@ -973,11 +980,17 @@ export interface Format {
     registers(): void;
     address(at: bigint | string): void;
     memory(at: bigint | string, length: number): void;
-    disassemble(at: bigint | string, options?: { count?: number }): void;
+    /** Print instructions, e.g. fmt.disassemble("main", 3). Defaults to 16. */
+    disassemble(at: bigint | string, count?: number): void;
     modules(): void;
     /** A string pattern is interpreted as a JavaScript regular expression. */
     symbols(pattern: string): Promise<void>;
-    symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean }): Promise<void>;
+    /**
+     * With all: true, pattern is a symbol name and every matching location is printed with its address and module.
+     * Use a full C++ signature or module!symbol to narrow the search. Output is capped at 4095 rows.
+     */
+    symbols(options: { pattern: string; all: boolean; limit?: number; functionsOnly?: boolean }): Promise<void>;
+    symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
     /** Run help to list commands and operands. Example: await fmt.gdb("x/80i main"). */
     gdb(command: string): Promise<void>;
@@ -1345,6 +1358,7 @@ export interface TypeSystem {
     self(): Type.Base<unknown>;
 
     /** 第二遍编译根据 DWARF 信息替换为精确类型 */
+    /** Use the exact qualified type name, or "module!Namespace::Type" to select one module. */
     fromDwarf(name: string): Type.Base<unknown>;
     /** 为同一类型描述符注册结构化日志和调试值的格式化函数。 */
     setPrettyPrinter<V>(type: Type.Base<V>, printer: ((value: V) => string | undefined) | null): void;

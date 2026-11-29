@@ -43,7 +43,7 @@ fmt.backtraceAll();
 const main = await dbg.getSymbol("main");
 if (main) {
     fmt.address(main.address);
-    fmt.disassemble(main.address);
+    fmt.disassemble(main.address, 16);
     console.log(dbg.symbolAt(main.address));
     console.log(m.u32().at(main.address).$read());
 }
@@ -53,8 +53,19 @@ Use the `gdb` tool with `help` to list supported commands. For instructions use
 `x/80i main` or `disassemble /m main`. Inspect memory with `x/16xb $sp`,
 libraries with `info sharedlibrary`, and combine commands with
 `frame 0; info locals; info args; info line`. Use `ptype NAME` for local
-variables or named DWARF types. The script equivalent for instructions is
+variables or named DWARF types. Use `frame 1; p header.length` to read a
+field from a caller. The script equivalent for instructions is
 `dbg.disassemble("main", 80)` in `script_run`.
+
+Use `tools/list` to discover tools. In breakpoint callbacks call
+`hit.thread.backtrace()`. Use `dbg.resumeAll()` to resume and
+`console.log(value)` to print. Use `dbg.pid` or `await dbg.waitExit()`
+for the target process.
+
+List same-name symbols with `await fmt.symbols({pattern: "open", all: true})`.
+Select one with `await dbg.getSymbol("libapp.so!app::open(int)")`.
+Find type candidates with `m.findTypes("Header")` and select one with
+`m.fromDwarf("libapp.so!app::Header")`.
 
 Script results can contain bigint addresses. Print them with `console.log(value)`
 or serialize them with `dbg.stringify(value)`. Mapping bounds are `start` and
