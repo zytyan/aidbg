@@ -116,12 +116,12 @@ def classify(text):
     return "其他工具诊断"
 
 
-def render(root, commit_time):
+def render(root, commit_time, modes):
     blocks = []
     table = []
     revisions = set()
     all_causes = Counter()
-    for mode in ("none", "low", "high"):
+    for mode in modes:
         trial = root / mode
         meta = json.loads((trial / "meta.json").read_text())
         revisions.add(meta["commit"])
@@ -164,7 +164,7 @@ def render(root, commit_time):
         errors = [
             (
                 names.get(id, "未知"),
-                max((r.get("preview", ""), r["diagnostic"]), key=len),
+                r["diagnostic"] if r["diagnostic"] and r["diagnostic"] not in r.get("preview","") else r.get("preview") or r["diagnostic"],
             )
             for id, r in results.items()
             if r["error"]
@@ -212,13 +212,13 @@ def render(root, commit_time):
         f"<tr><td>{kind}</td><td>{n}</td><td>{guidance[kind]}</td></tr>"
         for kind, n in all_causes.most_common()
     )
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>aidbg · dsh 三档评测</title>
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>aidbg · dsh 评测</title>
 <style>body{{font:16px/1.6 system-ui,sans-serif;color:#1b3041;margin:2em auto;max-width:62rem;padding:0 1rem;background:#fafaf8}}h1,h2{{line-height:1.2}}h2{{margin-top:2em}}table{{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}}td,th{{padding:.4em;border-bottom:1px solid #bbc6c9;text-align:right}}th:first-child{{text-align:left}}.table{{overflow:auto}}.bar{{display:flex;height:1.3rem;border-radius:.25rem;overflow:hidden}}.legend{{font-size:.86rem}}pre,code{{white-space:pre-wrap;overflow-wrap:anywhere}}section{{border-top:1px solid #bbc6c9;margin-top:2em}}summary{{cursor:pointer}}</style>
 <h1>aidbg 调试能力评测 · 官方 dsh</h1><p>被测提交 <code>{escape(sha)}</code>，提交时间 {local_time(commit_time)}（北京时间）。目标 {escape(meta["arch"])}，Linux {escape(meta["kernel"])}，Node {escape(meta["node"])}，官方 dsh {escape(meta["dsh"])}，模型 deepseek-flash。</p>
-<p>每档一次，独立会话运行同一份带 DWARF 的 libuv v1.50.0 题包。A 正常退出，B 输出 ready 后持续等待。输入/输出预算分别为 none、low 各 40M / 100K，high 为 80M / 500K。none 使用官方 off 档。每档样本量为一，结果反映这三次运行。</p>
+<p>每档一次，独立会话运行同一份带 DWARF 的 libuv v1.50.0 题包。A 正常退出，B 输出 ready 后持续等待。输入/输出预算分别为 none、low 各 40M / 100K，{"high 为 80M / 500K。" if "high" in modes else ""}none 使用官方 off 档。每档样本量为一，结果反映本次各档运行。</p>
 <div class="table"><table><thead><tr><th>思考档</th><th>模型请求</th><th>输入</th><th>其中缓存命中</th><th>输出</th><th>工具调用</th><th>错误</th><th>返回未观察</th></tr></thead><tbody>{"".join(table)}</tbody></table></div>
 <p>输入包含官方 Messages 的 input_tokens、cache_read_input_tokens、cache_creation_input_tokens，输出取 output_tokens。按请求用途的图以实际 stop_reason 分组，整次请求的用量归入其组。内容用途图按各次请求内相应 UTF-8 字节占比分摊官方 token 总量；协议未逐块提供用途 token 数，汉字、代码和 JSON 的编码密度会影响估算。工具调用按 provider 发出的 tool_use ID 去重，错误按回传的 is_error 或可识别的脚本诊断统计。诊断类别用于定位改进方向，无法单靠工具错误计数判断最终答复正确性。</p>
-<h2>从错误回包得到的改进方向</h2><div class="table"><table><tr><th>主要原因</th><th>三档合计</th><th>可采取的改动</th></tr>{improvements}</table></div>
+<h2>从错误回包得到的改进方向</h2><div class="table"><table><tr><th>主要原因</th><th>本轮合计</th><th>可采取的改动</th></tr>{improvements}</table></div>
 {"".join(blocks)}
 <p>二进制与题包 SHA-256 <code>{escape(json.dumps(meta["sha256"], ensure_ascii=False))}</code></p>
 <p><a href="https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v{escape(meta["dsh"])}">DeepSeek 官方 dsh 源码</a></p></html>"""
@@ -229,6 +229,7 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("html", type=Path)
     p.add_argument("--commit-time", required=True)
+    p.add_argument("--modes", nargs="+", choices=("none","low","high"), default=("none","low","high"))
     a = p.parse_args()
-    html = render(a.root, a.commit_time)
+    html = render(a.root, a.commit_time, a.modes)
     a.html.write_text("\n".join(line.rstrip() for line in html.splitlines()) + "\n")

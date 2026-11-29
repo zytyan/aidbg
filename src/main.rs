@@ -580,7 +580,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Inspect with bt, frame, info locals, info args, p, or ptype. Use c to continue and wait for a stop, resume to continue immediately, interrupt to pause, or detach to release the target. See docs for more commands."
+        description = "Run GDB commands. Use help for forms, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. c waits for a stop, resume returns immediately."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if args.command.is_empty() || args.command.len() > 4096 {

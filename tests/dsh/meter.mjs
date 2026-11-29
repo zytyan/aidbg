@@ -32,7 +32,9 @@ function inspectInput(request) {
             if (block.type !== 'tool_result' || resultsSeen.has(block.tool_use_id)) continue;
             resultsSeen.add(block.tool_use_id);
             const text = visibleText(block.content);
-            const diagnostic = text.split('\n').find(line => /^(?:Error:|Target error:|Script error:)|check_failed|check failed|TypeScript error|error TS\d+|Script failed|MCP_TOOL_ERROR/i.test(line.trim()));
+            const lines = text.split('\n');
+            const diagnostic = lines.find(line => /check_failed|check failed|TypeScript error|error TS\d+|Script failed|MCP_TOOL_ERROR/i.test(line))
+                ?? lines.find(line => /^(?:Error:|Target error:|Script error:)/i.test(line.trim()));
             const error = Boolean(block.is_error || diagnostic);
             log({type:'result',id:block.tool_use_id,error,preview:text.slice(0,320),
                 diagnostic:error ? (diagnostic ?? text).slice(0,450) : undefined});

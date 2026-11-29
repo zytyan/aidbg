@@ -49,11 +49,21 @@ if (main) {
 }
 ```
 
-GDB tool examples include `bt`, `thread apply all bt`, `info registers`,
-`info locals`, `info args`, `info symbol 0x12340000`, `x/16xb 0x12340000`,
-and `disassemble main`. Replace the sample address with a mapped target address.
-`p name` and `ptype name` accept bare names of locals or parameters in the
-selected frame. Use `info locals` or `info args` to list those names.
+Use the `gdb` tool with `help` to list supported commands. For instructions use
+`x/80i main` or `disassemble /m main`. Inspect memory with `x/16xb $sp`,
+libraries with `info sharedlibrary`, and combine commands with
+`frame 0; info locals; info args; info line`. Use `ptype NAME` for local
+variables or named DWARF types. The script equivalent for instructions is
+`dbg.disassemble("main", 80)` in `script_run`.
+
+Script results can contain bigint addresses. Print them with `console.log(value)`
+or serialize them with `dbg.stringify(value)`. Mapping bounds are `start` and
+`end`. Check nullable symbol lookups, then use the address inside the guard.
+Acquire stepping control with `const thread = await dbg.pauseThread(tid)`.
+Use `import type { BreakpointHit } from "aidbg"` for explicit annotations.
+Share declarations using `export const Loop = ...` and read `$.Loop` in later
+scripts on the same target. After `await dbg.kill()` or `await dbg.detach()`,
+the target is released. Use `status` before issuing another target operation.
 
 Use `c` to continue and wait for a stop, `resume` to continue immediately,
 `interrupt` to pause all threads, and `detach` to detach from the target.
@@ -207,5 +217,5 @@ Then run this script in the same session, before switching targets.
 
 ```ts
 const symbol = await dbg.getSymbol("global_context");
-if (symbol) fmt.pVar($.Header.at(symbol.address));
+if (symbol) fmt.print($.Header.at(symbol.address));
 ```

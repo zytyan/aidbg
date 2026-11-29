@@ -306,7 +306,9 @@ impl LiveSymbols<'_> {
         // Losing the process or its images does not invalidate the original bytes.
         let images = (|| {
             if procfs::start_ticks(self.root).ok() != Some(self.start) {
-                return Err(error("target process no longer exists"));
+                return Err(error(
+                    "target process no longer exists. Check status for the last exit, then run or attach to inspect a live target.",
+                ));
             }
             result["mappings"] = self.mappings()?;
             self.frame_images()
@@ -888,7 +890,9 @@ impl Live {
     pub fn verify(&self) -> Result<()> {
         if self.trace.threads.is_empty() || procfs::start_ticks(&self.root).ok() != Some(self.start)
         {
-            return Err(error("target process no longer exists"));
+            return Err(error(
+                "target process no longer exists. Check status for the last exit, then run or attach to inspect a live target.",
+            ));
         }
         Ok(())
     }
@@ -3976,7 +3980,9 @@ pub(super) fn parse_address(value: &Value) -> Result<u64> {
 impl Live {
     fn step(&mut self, tid: i32, args: &Value) -> Result<()> {
         if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
-            return Err(error("thread is not controlled by the debugger"));
+            return Err(error(
+                "thread is not controlled by the debugger. Use interrupt in GDB or await dbg.pauseThread(tid) in a script.",
+            ));
         }
         let deadline = Instant::now() + DEADLINE;
         let mode = args["mode"].as_str().unwrap_or("step");
