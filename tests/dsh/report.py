@@ -72,7 +72,7 @@ def classify(text):
                 "check failed",
                 "check_failed",
                 "does not exist on type",
-                " ts23",
+                "error ts",
             ],
             "脚本类型检查",
         ),
@@ -87,7 +87,7 @@ def classify(text):
             "命令或能力不受支持",
         ),
         (
-            ["typeerror: not a function", "referenceerror:", "bigint are forbidden"],
+            ["typeerror:", "referenceerror:", "bigint are forbidden"],
             "JS 运行时类型或名称错误",
         ),
         (["no local or parameter named"], "在当前帧按变量名查询了类型名"),
@@ -116,7 +116,36 @@ def classify(text):
     return "其他工具诊断"
 
 
-def render(root, commit_time, modes):
+def compare_baseline(root, modes, new_causes):
+    # Historical reports classified the longer of the two retained excerpts.
+    old_causes = Counter()
+    revisions = set()
+    for mode in modes:
+        trial = root / mode
+        revisions.add(json.loads((trial / "meta.json").read_text())["commit"])
+        for line in (trial / "usage.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            if row["type"] == "result" and row["error"]:
+                old_causes[classify(max(row["preview"], row["diagnostic"], key=len))] += 1
+    if len(revisions) != 1:
+        raise ValueError("baseline builds differ")
+    changes = [
+        ("命令或能力不受支持", "补充 x/i、共享库、混合反汇编和连续命令，在 gdb help 中列出可用参数。"),
+        ("脚本类型检查", "为可空字段、映射起始地址、线程控制权和跨脚本名称提供诊断示例。"),
+        ("目标或线程状态", "允许主动释放目标的脚本打印结果，目标已退出时提示可执行的操作。"),
+        ("JS 运行时类型或名称错误", "在帮助和异常中指出 bigint 的序列化入口，以及步进操作所需的线程类型。"),
+    ]
+    rows = "".join(f"<tr><td>{label}</td><td>{old_causes[label]}</td><td>{new_causes[label]}</td><td>{change}</td></tr>"
+                   for label, change in changes)
+    old_total, new_total = sum(old_causes.values()), sum(new_causes.values())
+    return f"""<h2>同档复测对照</h2><p>基线提交 <code>{escape(revisions.pop())}</code>。
+本表仅比较 {"、".join(modes)}。旧报告三档共 37 次错误，按报告顺序选取的前四类为 8、8、8、4 次。
+相同档位的全部工具错误由 {old_total} 次变为 {new_total} 次。每档各运行一次，模型会选择不同的工具路径。
+本轮记录优先保留具体错误行，以减少较长输出遮挡诊断的情况。</p>
+<table><tr><th>旧报告中的类别</th><th>基线同档</th><th>本轮同档</th><th>本次改动</th></tr>{rows}</table>"""
+
+
+def render(root, commit_time, modes, baseline=None):
     blocks = []
     table = []
     revisions = set()
@@ -218,6 +247,7 @@ def render(root, commit_time, modes):
 <p>每档一次，独立会话运行同一份带 DWARF 的 libuv v1.50.0 题包。A 正常退出，B 输出 ready 后持续等待。输入/输出预算分别为 none、low 各 40M / 100K，{"high 为 80M / 500K。" if "high" in modes else ""}none 使用官方 off 档。每档样本量为一，结果反映本次各档运行。</p>
 <div class="table"><table><thead><tr><th>思考档</th><th>模型请求</th><th>输入</th><th>其中缓存命中</th><th>输出</th><th>工具调用</th><th>错误</th><th>返回未观察</th></tr></thead><tbody>{"".join(table)}</tbody></table></div>
 <p>输入包含官方 Messages 的 input_tokens、cache_read_input_tokens、cache_creation_input_tokens，输出取 output_tokens。按请求用途的图以实际 stop_reason 分组，整次请求的用量归入其组。内容用途图按各次请求内相应 UTF-8 字节占比分摊官方 token 总量；协议未逐块提供用途 token 数，汉字、代码和 JSON 的编码密度会影响估算。工具调用按 provider 发出的 tool_use ID 去重，错误按回传的 is_error 或可识别的脚本诊断统计。诊断类别用于定位改进方向，无法单靠工具错误计数判断最终答复正确性。</p>
+{compare_baseline(baseline, modes, all_causes) if baseline else ""}
 <h2>从错误回包得到的改进方向</h2><div class="table"><table><tr><th>主要原因</th><th>本轮合计</th><th>可采取的改动</th></tr>{improvements}</table></div>
 {"".join(blocks)}
 <p>二进制与题包 SHA-256 <code>{escape(json.dumps(meta["sha256"], ensure_ascii=False))}</code></p>
@@ -230,6 +260,7 @@ if __name__ == "__main__":
     p.add_argument("html", type=Path)
     p.add_argument("--commit-time", required=True)
     p.add_argument("--modes", nargs="+", choices=("none","low","high"), default=("none","low","high"))
+    p.add_argument("--baseline", type=Path)
     a = p.parse_args()
-    html = render(a.root, a.commit_time, a.modes)
+    html = render(a.root, a.commit_time, a.modes, a.baseline)
     a.html.write_text("\n".join(line.rstrip() for line in html.splitlines()) + "\n")
