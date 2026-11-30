@@ -446,6 +446,10 @@ impl Target {
                         .as_ref()
                         .and_then(DebugImage::parsed)
                         .as_ref(),
+                    (
+                        &image.file().symbols,
+                        self.debug_image.as_ref().map(|debug| &debug.file.symbols),
+                    ),
                     i128::from(image.bias()),
                     main_module.unwrap_or(&backing),
                     request,
@@ -473,6 +477,10 @@ impl Target {
                     symbols::search_core(
                         &object,
                         image.debug.as_ref().and_then(DebugImage::parsed).as_ref(),
+                        (
+                            &image.unwind.file().symbols,
+                            image.debug.as_ref().map(|debug| &debug.file.symbols),
+                        ),
                         instance.bias,
                         module,
                         request,

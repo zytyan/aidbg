@@ -25,6 +25,7 @@ pub(crate) struct ElfFile {
     len: u64,
     ranges: Mutex<HashMap<(u64, u64), Arc<Vec<u8>>>>,
     budget: Arc<ElfBudget>,
+    pub(crate) symbols: crate::symbols::index::Identity,
 }
 
 pub(crate) type ElfObject<'a> = object::File<'a, &'a ElfFile>;
@@ -48,6 +49,7 @@ impl ElfFile {
             len: metadata.len(),
             ranges: Mutex::default(),
             budget,
+            symbols: Default::default(),
         })
     }
 

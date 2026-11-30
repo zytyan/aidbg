@@ -40,14 +40,14 @@ struct DebugKey {
     path: PathBuf,
 }
 
-struct Cache<K, V>(Vec<(K, V, usize)>);
+pub(super) struct Cache<K, V>(Vec<(K, V, usize)>);
 
 impl<K: PartialEq, V: Clone> Cache<K, V> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn get(&mut self, key: &K, valid: impl FnOnce(&V) -> bool) -> Option<V> {
+    pub(super) fn get(&mut self, key: &K, valid: impl FnOnce(&V) -> bool) -> Option<V> {
         let index = self.0.iter().position(|entry| &entry.0 == key)?;
         let entry = self.0.remove(index);
         if !valid(&entry.1) {
@@ -58,7 +58,7 @@ impl<K: PartialEq, V: Clone> Cache<K, V> {
         Some(value)
     }
 
-    fn insert(&mut self, key: K, value: V, bytes: usize) {
+    pub(super) fn insert(&mut self, key: K, value: V, bytes: usize) {
         if bytes > CACHE_BYTES {
             return;
         }
@@ -72,25 +72,31 @@ impl<K: PartialEq, V: Clone> Cache<K, V> {
 
 pub(super) struct Image {
     pub bytes: Arc<Vec<u8>>,
+    pub symbols: super::index::Identity,
     stamp: Stamp,
 }
 
 impl Image {
     pub fn open(root: &Path, module: &Module, exe: Option<&Metadata>) -> Result<Self> {
-        static CACHE: Mutex<Cache<Stamp, Arc<Vec<u8>>>> = Mutex::new(Cache::new());
+        type Contents = (Arc<Vec<u8>>, super::index::Identity);
+        static CACHE: Mutex<Cache<Stamp, Contents>> = Mutex::new(Cache::new());
         // Revalidate access through the target's backing file before serving a hit.
         let mut file = module.open(root, exe.is_some_and(|exe| module.matches(exe)))?;
         let stamp = Stamp::from(&file.metadata()?);
         if stamp.2 > IMAGE_LIMIT {
             return Err(error("module exceeds image byte budget"));
         }
-        if let Some(bytes) = CACHE
+        if let Some((bytes, symbols)) = CACHE
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .get(&stamp, |_| true)
         {
             crate::snapshot_timing::count("image_hit");
-            return Ok(Self { bytes, stamp });
+            return Ok(Self {
+                bytes,
+                symbols,
+                stamp,
+            });
         }
         crate::snapshot_timing::count("image_miss");
         let mut bytes = Vec::new();
@@ -99,12 +105,17 @@ impl Image {
             return Err(error("module changed during image read"));
         }
         let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
-        let bytes = cache.get(&stamp, |_| true).unwrap_or_else(|| {
-            let bytes = Arc::new(bytes);
-            cache.insert(stamp, bytes.clone(), bytes.len());
-            bytes
+        let (bytes, symbols) = cache.get(&stamp, |_| true).unwrap_or_else(|| {
+            let size = bytes.len();
+            let contents = (Arc::new(bytes), super::index::Identity::default());
+            cache.insert(stamp, contents.clone(), size);
+            contents
         });
-        Ok(Self { bytes, stamp })
+        Ok(Self {
+            bytes,
+            symbols,
+            stamp,
+        })
     }
 
     pub fn parse(&self) -> object::Result<object::File<'_>> {

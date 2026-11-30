@@ -20,6 +20,7 @@ use std::{
 };
 
 mod image;
+pub(crate) mod index;
 pub(crate) mod inspect;
 mod overrides;
 pub(crate) mod script_page;
@@ -79,6 +80,7 @@ pub(crate) fn may_be_build_id(filter: &str) -> bool {
 pub(crate) struct DebugFile {
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
+    symbols: index::Identity,
 }
 
 fn debug_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -221,7 +223,11 @@ pub(crate) fn debug_candidates<'data>(
 impl DebugFile {
     fn discover(root: &Path, module: &Module, obj: &object::File<'_>) -> Option<Self> {
         let (path, bytes) = external_debug(root, module, obj)?;
-        Some(Self { path, bytes })
+        Some(Self {
+            path,
+            bytes,
+            symbols: index::Identity::default(),
+        })
     }
 
     pub(crate) fn parse(&self) -> Option<object::File<'_>> {
@@ -270,8 +276,15 @@ struct Match {
     symbol: Symbol,
 }
 
-fn symbol_record<'a>(sym: impl ObjectSymbol<'a>, name: &str, source: Source) -> Symbol {
-    let (elf_type, binding, visibility) = match sym.flags() {
+fn symbol_record(
+    name: &str,
+    address: u64,
+    size: u64,
+    kind: SymbolKind,
+    flags: SymbolFlags<object::SectionIndex, object::SymbolIndex>,
+    source: Source,
+) -> Symbol {
+    let (elf_type, binding, visibility) = match flags {
         SymbolFlags::Elf { st_info, st_other } => {
             let binding = match st_info.0 >> 4 {
                 0 => "local",
@@ -293,9 +306,9 @@ fn symbol_record<'a>(sym: impl ObjectSymbol<'a>, name: &str, source: Source) -> 
     Symbol {
         names: crate::cpp_names::names(name),
         name: name.to_owned(),
-        elf_address: hex(sym.address()),
-        size: sym.size(),
-        kind: format!("{:?}", sym.kind()).to_ascii_lowercase(),
+        elf_address: hex(address),
+        size,
+        kind: format!("{kind:?}").to_ascii_lowercase(),
         binding,
         visibility,
         elf_type,
@@ -341,27 +354,40 @@ fn find_symbols<'data, R: object::ReadRef<'data>>(
         }
         let address = sym.address();
         let row = symbol_record(
-            sym,
             name,
+            address,
+            sym.size(),
+            sym.kind(),
+            sym.flags(),
             Source {
                 table,
                 debug_file: if external { debug_path.clone() } else { None },
             },
         );
-        let key = (address, row.name.clone(), row.elf_type);
-        if let Some(existing) = results.get_mut(&key) {
-            for source in row.sources {
-                if !existing.sources.contains(&source) {
-                    existing.sources.push(source);
-                }
-            }
-        } else if results.len() < limit {
-            results.insert(key, row);
-        } else {
-            truncated = true;
-        }
+        truncated |= insert_symbol(&mut results, address, row, limit);
     }
     (results, truncated)
+}
+
+fn insert_symbol(
+    results: &mut BTreeMap<(u64, String, u8), Symbol>,
+    address: u64,
+    row: Symbol,
+    limit: usize,
+) -> bool {
+    let key = (address, row.name.clone(), row.elf_type);
+    if let Some(existing) = results.get_mut(&key) {
+        for source in row.sources {
+            if !existing.sources.contains(&source) {
+                existing.sources.push(source);
+            }
+        }
+    } else if results.len() < limit {
+        results.insert(key, row);
+    } else {
+        return true;
+    }
+    false
 }
 
 pub(crate) enum Matcher<'a> {
@@ -390,6 +416,13 @@ impl<'a> Matcher<'a> {
         })
     }
 
+    fn indexed(&self) -> bool {
+        matches!(
+            self,
+            Self::Exact(_) | Self::CppSignature(_) | Self::CppName(_)
+        )
+    }
+
     pub(crate) fn matches(&self, name: &str) -> bool {
         match self {
             Self::Exact(pattern) => name == *pattern,
@@ -398,6 +431,22 @@ impl<'a> Matcher<'a> {
             Self::CppSignature(pattern) => crate::cpp_names::matches_lookup(name, pattern, true),
             Self::CppName(pattern) => crate::cpp_names::matches_lookup(name, pattern, false),
         }
+    }
+}
+
+fn search_image<'data, R: object::ReadRef<'data>>(
+    image: &object::File<'data, R>,
+    debug: Option<&ParsedDebug<'data, R>>,
+    index: Option<&index::Index>,
+    matcher: &Matcher<'_>,
+    limit: usize,
+) -> (BTreeMap<(u64, String, u8), Symbol>, bool) {
+    match index {
+        Some(index) => {
+            let path = debug.map(|(path, _)| path.to_string_lossy());
+            index.search(matcher, path.as_deref(), limit)
+        }
+        None => find_symbols(image, debug, |name| matcher.matches(name), limit),
     }
 }
 
@@ -412,6 +461,7 @@ pub(crate) fn validate_search(request: &crate::rpc::SearchSymbolsRequest) -> Res
 pub(crate) fn search_core<'data, R: object::ReadRef<'data>>(
     image: &object::File<'data, R>,
     debug: Option<&ParsedDebug<'data, R>>,
+    identities: (&index::Identity, Option<&index::Identity>),
     bias: i128,
     module: &Module,
     request: &crate::rpc::SearchSymbolsRequest,
@@ -432,8 +482,19 @@ pub(crate) fn search_core<'data, R: object::ReadRef<'data>>(
     {
         return Ok(result);
     }
+    let index = matcher
+        .indexed()
+        .then(|| {
+            index::get(
+                identities.0,
+                identities.1,
+                image,
+                debug.map(|(_, object)| object),
+            )
+        })
+        .flatten();
     let (symbols, truncated) =
-        find_symbols(image, debug, |name| matcher.matches(name), limit as usize);
+        search_image(image, debug, index.as_deref(), &matcher, limit as usize);
     let base = image
         .segments()
         .map(|segment| segment.address())
@@ -567,16 +628,29 @@ fn search_loaded<const N: usize>(
             continue;
         }
         let identity = module.identity(build_id);
-        let debug = files.debug(&process.root, module, &image);
-        let debug = debug.as_deref().and_then(DebugFile::parsed);
+        let debug_file = files.debug(&process.root, module, &image);
+        let debug = debug_file.as_deref().and_then(DebugFile::parsed);
+        let index = matchers
+            .iter()
+            .any(Matcher::indexed)
+            .then(|| {
+                index::get(
+                    &files.symbols,
+                    debug_file.as_ref().map(|file| &file.symbols),
+                    &image,
+                    debug.as_ref().map(|(_, object)| object),
+                )
+            })
+            .flatten();
         for (rank, (matcher, result)) in matchers.iter().zip(&mut results).enumerate() {
             if rank > 0 && result.matches.len() == limit as usize {
                 break;
             }
-            let (symbols, truncated) = find_symbols(
+            let (symbols, truncated) = search_image(
                 &image,
                 debug.as_ref(),
-                |name| matcher.matches(name),
+                index.as_deref(),
+                matcher,
                 limit as usize + 1,
             );
             result.truncated |= truncated;
@@ -1361,26 +1435,30 @@ fn address_symbol<'data: 'file, 'file, R: object::ReadRef<'data> + 'file>(
 pub(crate) fn image_symbol_match<'data, R: object::ReadRef<'data>>(
     image: &object::File<'data, R>,
     debug: Option<&object::File<'data, R>>,
+    index: Option<&index::Index>,
     link: u64,
     address: u64,
     module: Option<&serde_json::Value>,
     text_only: bool,
 ) -> Option<serde_json::Value> {
     let section = address_section(image, link);
-    let (symbol, name, _, _, nearest, offset) = address_symbol(
-        image,
-        debug,
-        link,
-        text_only
-            || section
-                .as_ref()
-                .is_some_and(|section| section.kind() == object::SectionKind::Text),
-        section.as_ref().map(ObjectSection::address),
-    )?;
+    let text_only = text_only
+        || section
+            .as_ref()
+            .is_some_and(|section| section.kind() == object::SectionKind::Text);
+    let section_start = section.as_ref().map(ObjectSection::address);
+    let (name, kind, size, nearest, offset) = match index {
+        Some(index) => index.address_details(link, text_only, section_start)?,
+        None => {
+            let (symbol, name, _, _, nearest, offset) =
+                address_symbol(image, debug, link, text_only, section_start)?;
+            (name, symbol.kind(), symbol.size(), nearest, offset)
+        }
+    };
     Some(serde_json::json!({
         "name":name,"address":hex(address.checked_sub(offset)?),"offset":hex(offset),
         "demangledName":crate::cpp_names::names(name).demangled_name,
-        "module":module,"kind":format!("{:?}", symbol.kind()).to_lowercase(),"size":symbol.size(),
+        "module":module,"kind":format!("{kind:?}").to_lowercase(),"size":size,
         "section":section.and_then(|section| section.name().ok()),
         "match":if nearest { "nearest" } else if offset == 0 { "exact" } else { "within" }
     }))
@@ -1496,29 +1574,48 @@ fn resolve_address(
         .as_ref()
         .and_then(|section| section.name().ok())
         .map(str::to_owned);
-    if let Some((symbol, name, table, external, nearest, offset)) = address_symbol(
-        &image,
-        debug_image.as_ref(),
-        link,
-        is_exec,
-        section.as_ref().map(ObjectSection::address),
-    ) {
-        let row = symbol_record(
-            symbol,
-            name,
-            Source {
-                table,
-                debug_file: external
-                    .then(|| debug.as_ref().expect("parsed debug image").display_path()),
+    let section_start = section.as_ref().map(ObjectSection::address);
+    let indexed = lookup_only
+        .then(|| {
+            index::get(
+                &files.symbols,
+                debug.as_ref().map(|file| &file.symbols),
+                &image,
+                debug_image.as_ref(),
+            )
+        })
+        .flatten();
+    let hit = match indexed {
+        Some(index) => {
+            let path = debug.as_ref().map(|file| file.path.to_string_lossy());
+            index.address(link, is_exec, section_start, path.as_deref())
+        }
+        None => address_symbol(&image, debug_image.as_ref(), link, is_exec, section_start).map(
+            |(sym, name, table, external, nearest, offset)| {
+                let row = symbol_record(
+                    name,
+                    sym.address(),
+                    sym.size(),
+                    sym.kind(),
+                    sym.flags(),
+                    Source {
+                        table,
+                        debug_file: external
+                            .then(|| debug.as_ref().expect("parsed debug image").display_path()),
+                    },
+                );
+                (row, nearest, offset)
             },
-        );
+        ),
+    };
+    if let Some((row, nearest, offset)) = hit {
         if nearest {
             result.preceding_symbol = Some(row);
         } else {
             result.display = Some(if offset == 0 {
-                name.into()
+                row.name.clone()
             } else {
-                format!("{name}+{}", hex(offset))
+                format!("{}+{}", row.name, hex(offset))
             });
             result.symbol = Some(row);
         }
