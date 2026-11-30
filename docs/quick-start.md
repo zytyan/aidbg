@@ -47,7 +47,7 @@ fmt.status();
 fmt.backtraceAll();
 const main = await dbg.getSymbol("main");
 if (main) {
-    fmt.address(main.address);
+    await fmt.address(main.address);
     fmt.disassemble(main.address, 16);
     console.log(dbg.symbolAt(main.address));
     console.log(m.u32().at(main.address).$read());
@@ -162,7 +162,7 @@ and exact symbol name with an optional byte offset. For example, a rule file
 can call `m.annotate({buildId, symbol:"global_context"}, Header)`, where the
 file defines the recorded build ID and the Header descriptor. Supply an
 instance base when disambiguating several loaded copies of a build.
-`m.storageAt(address)` reads the effective type. `fmt.address(address)` shows
+`m.storageAt(address)` reads the effective type. `await fmt.address(address)` shows
 the annotation and the available DWARF type.
 
 For a field refinement, inspect `m.dwarfIdentity(original)` when authoring the

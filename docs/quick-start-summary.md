@@ -33,7 +33,7 @@ Use `fmt` for readable output and `dbg` for values you want to compute with.
 ```ts
 const main = await dbg.getSymbol("main");
 if (main) {
-    fmt.address(main.address);
+    await fmt.address(main.address);
     fmt.disassemble(main.address, 8);
 }
 ```

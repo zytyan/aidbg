@@ -10,7 +10,10 @@ use std::{
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        OnceLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 const NATIVE: &str = "aidbg:files";
@@ -203,10 +206,64 @@ pub(super) fn submit_snapshot<'js>(
     })
 }
 
+type BackgroundTask = Box<dyn FnOnce() + Send>;
+
+pub(super) fn submit_lookup<'js>(
+    ctx: &Ctx<'js>,
+    task: impl FnOnce() -> crate::Result<serde_json::Value> + Send + 'static,
+) -> rquickjs::Result<Promise<'js>> {
+    static WORKER: OnceLock<io::Result<mpsc::SyncSender<BackgroundTask>>> = OnceLock::new();
+    let sender = WORKER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<BackgroundTask>(32);
+            std::thread::Builder::new()
+                .name("aidbg-lookup".into())
+                .spawn(move || {
+                    while let Ok(task) = receiver.recv() {
+                        task();
+                    }
+                })?;
+            Ok(sender)
+        })
+        .as_ref()
+        .map_err(|err| Exception::throw_message(ctx, &err.to_string()))?;
+    submit_with(
+        ctx,
+        move || {
+            task()
+                .map(|value| Output::Text(value.to_string()))
+                .map_err(|err| io::Error::other(err.to_string()))
+        },
+        |task| {
+            sender.try_send(task).map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::other("too many pending debugger lookups")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    io::Error::other("debugger lookup worker exited")
+                }
+            })
+        },
+    )
+}
+
 fn submit<'js>(
     ctx: &Ctx<'js>,
     name: &'static str,
     work: impl FnOnce() -> io::Result<Output> + Send + 'static,
+) -> rquickjs::Result<Promise<'js>> {
+    submit_with(ctx, work, |task| {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(task)
+            .map(|_| ())
+    })
+}
+
+fn submit_with<'js>(
+    ctx: &Ctx<'js>,
+    work: impl FnOnce() -> io::Result<Output> + Send + 'static,
+    dispatch: impl FnOnce(BackgroundTask) -> io::Result<()>,
 ) -> rquickjs::Result<Promise<'js>> {
     let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
     let wake = jobs.wake.clone();
@@ -219,13 +276,11 @@ fn submit<'js>(
     }
     let (promise, resolve, reject) = Promise::new(&ctx)?;
     let (send, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let _ = send.send(work());
-            wake.notify();
-        })
-        .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+    dispatch(Box::new(move || {
+        let _ = send.send(work());
+        wake.notify();
+    }))
+    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
     jobs.push(Pending {
         receiver,
         resolve,

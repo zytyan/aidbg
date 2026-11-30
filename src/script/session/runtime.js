@@ -5,7 +5,8 @@
     const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
     const apply = Reflect.apply;
     const typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
-    let host, arch, targetGeneration, backgroundSymbols;
+    let host, arch, targetGeneration, backgroundSymbols, backgroundLookup;
+    let lookupTail = Promise.resolve();
     let nextPoint = 0;
     let callbackTid;
     let callbackContext;
@@ -486,10 +487,10 @@
                         word(value) + (value > 0n && value < 65536n ? " (" + value + ")" : ""));
                 }).join("\n"));
             },
-            address(at) {
+            async address(at) {
                 const address = resolveAddress(at);
                 const map = dbg.mappings().find(row => row.start <= address && address < row.end);
-                const line = dbg.addrToLine(address);
+                const line = await dbg.addrToLine(address);
                 const row = dbg.symbolAt(address);
                 const typed = row?.kind === "data" && row.match !== "nearest"
                     ? rpc("dataAt",{address:word(address)}) : null;
@@ -620,7 +621,7 @@
                         return print(paths.join("\n") || "No matching shared libraries.");
                     }
                     if (sub === "proc" && rest.join(" ") === "mappings") return print(dbg.mappings().map(m => word(m.start) + "-" + word(m.end) + " " + m.prot + " " + (m.name ?? "")).join("\n"));
-                    if (sub === "line") return print(dbg.addrToLine(rest.length ? addressOf(rest.join(" ")) : currentFrame().lookupPc) ?? "Source unavailable");
+                    if (sub === "line") return print(await dbg.addrToLine(rest.length ? addressOf(rest.join(" ")) : currentFrame().lookupPc) ?? "Source unavailable");
                     if (sub === "r" || sub === "registers" && rest.length) {
                         if (!rest.length) return fmt.registers();
                         const regs = registers(rpc("registers",{tid:currentTid()}));
@@ -691,7 +692,7 @@
                     const lines = [];
                     for (const row of rows) {
                         if (end !== null && row.address >= end) break;
-                        const source = ["s","m"].includes(match[1]) ? dbg.addrToLine(row.address) : null;
+                        const source = ["s","m"].includes(match[1]) ? await dbg.addrToLine(row.address) : null;
                         if (source) lines.push(source.file + ":" + source.line);
                         const bytes = ["r","b"].includes(match[1]) ? Array.from(row.bytes,b => b.toString(16).padStart(2,"0")).join(" ") + "  " : "";
                         lines.push(word(row.address) + "  " + bytes + row.mnemonic + " " + row.opStr);
@@ -745,13 +746,13 @@
                     const tid = currentTid(), count = Number(sub ?? 1);
                     if (!Number.isInteger(count) || count < 1 || count > 128) throw new Error("Source step count must be 1..128.");
                     const lineAtPc = () => dbg.addrToLine(currentFrame().pc);
-                    let line = lineAtPc();
+                    let line = await lineAtPc();
                     if (!line) throw new Error("No source at this PC; use stepi or nexti.");
                     for (let step = 0; step < count; step++) {
                         let advanced = false;
                         for (let i = 0; i < 128; i++) {
                             rpc("step",{tid,mode:verb === "step" ? "step" : "next"});
-                            const next = lineAtPc();
+                            const next = await lineAtPc();
                             if (next && (next.line !== line.line || next.file !== line.file)) {
                                 line = next; advanced = true; break;
                             }
@@ -1000,6 +1001,27 @@
         const result = await backgroundSymbols(id);
         if (generation !== targetGeneration()) throw new Error("debugger target changed");
         return snapshot(parse(result));
+    }
+    async function queryInBackground(operation, input) {
+        const generation = rpc("lookupGeneration");
+        const verify = () => {
+            if (generation !== rpc("lookupGeneration")) throw new Error("debugger target changed");
+        };
+        // Keep at most one queued native lookup per session, including callers
+        // using Promise.all. Waiting callers remain ordinary QuickJS promises.
+        const pending = lookupTail.then(() => {
+            verify();
+            return backgroundLookup(operation, input);
+        });
+        lookupTail = pending.then(() => {}, () => {});
+        try {
+            const result = await pending;
+            verify();
+            return parse(result);
+        } catch (error) {
+            if (error instanceof Error) hostErrors.add(error);
+            throw error;
+        }
     }
     function captureSnapshot(options) {
         const request = typeof options === "object" ? options : {tid:options};
@@ -1488,14 +1510,15 @@
             }
             sourcePaths.set(from,to);
         },
-        addrToLine(address) { return rpc("addrToLine",{address:word(address)}); },
+        async addrToLine(address) { return queryInBackground("source", word(address)); },
         stringify(value) { return jsonText(value); },
         list(at, radius = 5, sourcePaths = []) {
             return rpc("listSource", {address:word(typeof at === "bigint" ? at : at.lookupPc),
                 radius:integer(radius,"invalid source context"), sourcePaths:[...sourcePaths, ...storedSourcePaths()]});
         },
         async getSymbol(name) {
-            const row = rpc("symbols", {pattern:name});
+            if (typeof name !== "string") throw new TypeError("expected a symbol name");
+            const row = await queryInBackground("symbol", name);
             if (row === null) return null;
             const found = symbol(row);
             const rule = annotationAt(found.address);
@@ -3472,9 +3495,10 @@
             nativeReadInto = readInto;
             heapInfo = heap;
         },
-        initialize(operation, architecture, generation, resolveSymbols, search) {
+        initialize(operation, architecture, generation, resolveSymbols, search, lookup) {
             coreSearch = search;
             backgroundSymbols = resolveSymbols;
+            backgroundLookup = lookup;
             host = operation; arch = architecture; targetGeneration = generation;
             const scope = new Proxy(exports,{
                 get(target,key) { return target[key]?.[key]; },

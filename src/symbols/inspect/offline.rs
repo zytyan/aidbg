@@ -52,7 +52,7 @@ impl DwarfImage {
             return Ok(None);
         }
         Ok(Some(Self {
-            data: cache::Data::load(obj, limit)?,
+            data: cache::Data::load(obj, limit, true)?,
             bias,
             path,
         }))

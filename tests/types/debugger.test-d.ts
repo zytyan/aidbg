@@ -4,6 +4,8 @@ import type { ControlledThread, DebugSnapshot, Instruction, Thread, Type, Value 
 
 expectType<Instruction[]>(dbg.disassemble("main", 3));
 expectType<void>(fmt.disassemble("main", 3));
+expectType<Promise<{ file: string; line: number } | null>>(dbg.addrToLine(1n));
+expectType<Promise<void>>(fmt.address("main"));
 expectError(dbg.disassemble("main", { count: 3 }));
 expectError(fmt.disassemble("main", { count: 3 }));
 expectType<Promise<void>>(fmt.symbols({pattern: "open", all: true}));

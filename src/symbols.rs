@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+mod image;
 pub(crate) mod inspect;
 mod overrides;
 pub(crate) mod script_page;
@@ -394,31 +395,8 @@ impl<'a> Matcher<'a> {
             Self::Exact(pattern) => name == *pattern,
             Self::Glob(pattern) => pattern.matches(name),
             Self::Regex(pattern) => pattern.is_match(name),
-            Self::CppSignature(pattern) => {
-                let names = crate::cpp_names::names(name);
-                names
-                    .demangled_name
-                    .as_deref()
-                    .is_some_and(|full| full == *pattern || names.display_name == *pattern)
-            }
-            Self::CppName(pattern) => cpp_demangle::Symbol::new(name.as_bytes())
-                .ok()
-                .and_then(|symbol| {
-                    symbol
-                        .demangle_with_options(
-                            &cpp_demangle::DemangleOptions::default()
-                                .no_params()
-                                .no_return_type(),
-                        )
-                        .ok()
-                })
-                .is_some_and(|qualified| {
-                    qualified == *pattern
-                        || (!pattern.contains("::")
-                            && qualified
-                                .strip_suffix(pattern)
-                                .is_some_and(|prefix| prefix.ends_with("::")))
-                }),
+            Self::CppSignature(pattern) => crate::cpp_names::matches_lookup(name, pattern, true),
+            Self::CppName(pattern) => crate::cpp_names::matches_lookup(name, pattern, false),
         }
     }
 }
@@ -511,26 +489,58 @@ pub fn search(
     limit: u32,
     overrides: &[OverrideRule],
 ) -> Result<Search> {
+    let matcher = Matcher::new(mode, pattern)?;
+    let [result] = search_loaded(pid, [matcher], filter, limit, overrides)?;
+    Ok(result)
+}
+
+pub(crate) const NAME_MATCH_MODES: [SymbolMatch; 3] = [
+    SymbolMatch::Exact,
+    SymbolMatch::CppSignature,
+    SymbolMatch::CppName,
+];
+
+pub(crate) fn search_name(
+    pid: i32,
+    name: &str,
+    filter: Option<&str>,
+    limit: u32,
+) -> Result<[Search; 3]> {
+    search_loaded(
+        pid,
+        [
+            Matcher::new(SymbolMatch::Exact, name)?,
+            Matcher::CppSignature(name),
+            Matcher::CppName(name),
+        ],
+        filter,
+        limit,
+        &[],
+    )
+}
+
+fn search_loaded<const N: usize>(
+    pid: i32,
+    matchers: [Matcher<'_>; N],
+    filter: Option<&str>,
+    limit: u32,
+    overrides: &[OverrideRule],
+) -> Result<[Search; N]> {
     if !(1..=MAX_RESULTS).contains(&limit) {
         return Err(error("symbol result limit must be in 1..=4096"));
     }
-    let matcher = Matcher::new(mode, pattern)?;
     let process = Process::open(pid)?;
     let start_ticks = crate::procfs::start_ticks(&process.root).ok();
-    let mut results = Search {
-        matches: Vec::new(),
-        truncated: false,
-        issues: Vec::new(),
-    };
+    let mut results = std::array::from_fn::<_, N, _>(|_| Search::default());
     for module in &process.modules {
         if filter.is_some_and(|f| !path_matches(module, f) && !may_be_build_id(f)) {
             continue;
         }
-        let bytes = match module.read_image(&process.root, process.exe.as_ref(), IMAGE_LIMIT) {
-            Ok(bytes) => bytes,
+        let files = match image::Image::open(&process.root, module, process.exe.as_ref()) {
+            Ok(files) => files,
             Err(e) => {
                 if filter.is_none_or(|f| path_matches(module, f)) {
-                    results.issues.push(SearchIssue {
+                    results[0].issues.push(SearchIssue {
                         module: module.identity(None),
                         error: e.to_string(),
                     });
@@ -538,7 +548,7 @@ pub fn search(
                 continue;
             }
         };
-        let Ok(image) = object::File::parse(&*bytes) else {
+        let Ok(image) = files.parse() else {
             continue;
         };
         if !modules::is_executable_module(&image) {
@@ -550,66 +560,82 @@ pub fn search(
         }
         let layout = Layout::new(&image, module)?;
         if layout.instances.is_empty() {
-            results.issues.push(SearchIssue {
+            results[0].issues.push(SearchIssue {
                 module: module.identity(build_id),
                 error: "could not match ELF load segments to executable mappings".into(),
             });
             continue;
         }
         let identity = module.identity(build_id);
-        let debug = DebugFile::discover(&process.root, module, &image);
-        let (symbols, truncated) = find_symbols(
-            &image,
-            debug.as_ref().and_then(DebugFile::parsed).as_ref(),
-            |name| matcher.matches(name),
-            limit as usize + 1,
-        );
-        results.truncated |= truncated;
-        for instance in &layout.instances {
-            for rule in overrides.iter().filter(|rule| {
-                matcher.matches(rule.name())
-                    && rule.matches(pid, start_ticks, &identity, instance.base)
-            }) {
-                let Some(link) = layout.elf_base.checked_add(rule.offset()) else {
-                    continue;
-                };
-                let Some(runtime) = layout.runtime(*instance, link, module, &process.anonymous)
-                else {
-                    continue;
-                };
-                if results.matches.len() == limit as usize {
-                    results.truncated = true;
-                    return Ok(results);
-                }
-                results.matches.push(Match {
-                    module: identity.clone(),
-                    instance: hex(instance.base),
-                    load_bias: signed_hex(instance.bias),
-                    runtime_address: hex(runtime),
-                    module_offset: hex(rule.offset()),
-                    symbol: rule.symbol(link, module.executable_at(runtime).is_some()),
-                    symbol_override: Some(rule.clone()),
-                });
+        let debug = files.debug(&process.root, module, &image);
+        let debug = debug.as_deref().and_then(DebugFile::parsed);
+        for (rank, (matcher, result)) in matchers.iter().zip(&mut results).enumerate() {
+            if rank > 0 && result.matches.len() == limit as usize {
+                break;
             }
-            for ((elf_address, _, _), symbol) in &symbols {
-                let Some(runtime) =
-                    layout.runtime(*instance, *elf_address, module, &process.anonymous)
-                else {
-                    continue;
-                };
-                if results.matches.len() == limit as usize {
-                    results.truncated = true;
-                    return Ok(results);
+            let (symbols, truncated) = find_symbols(
+                &image,
+                debug.as_ref(),
+                |name| matcher.matches(name),
+                limit as usize + 1,
+            );
+            result.truncated |= truncated;
+            'instances: for instance in &layout.instances {
+                for rule in overrides.iter().filter(|rule| {
+                    matcher.matches(rule.name())
+                        && rule.matches(pid, start_ticks, &identity, instance.base)
+                }) {
+                    let Some(link) = layout.elf_base.checked_add(rule.offset()) else {
+                        continue;
+                    };
+                    let Some(runtime) = layout.runtime(*instance, link, module, &process.anonymous)
+                    else {
+                        continue;
+                    };
+                    if result.matches.len() == limit as usize {
+                        result.truncated = true;
+                        if rank == 0 {
+                            return Ok(results);
+                        }
+                        break 'instances;
+                    }
+                    result.matches.push(Match {
+                        module: identity.clone(),
+                        instance: hex(instance.base),
+                        load_bias: signed_hex(instance.bias),
+                        runtime_address: hex(runtime),
+                        module_offset: hex(rule.offset()),
+                        symbol: rule.symbol(link, module.executable_at(runtime).is_some()),
+                        symbol_override: Some(rule.clone()),
+                    });
                 }
-                results.matches.push(Match {
-                    module: identity.clone(),
-                    instance: hex(instance.base),
-                    load_bias: signed_hex(instance.bias),
-                    runtime_address: hex(runtime),
-                    module_offset: hex(elf_address - layout.elf_base),
-                    symbol: symbol.clone(),
-                    symbol_override: None,
-                });
+                for ((elf_address, _, _), symbol) in &symbols {
+                    let Some(runtime) =
+                        layout.runtime(*instance, *elf_address, module, &process.anonymous)
+                    else {
+                        continue;
+                    };
+                    if result.matches.len() == limit as usize {
+                        result.truncated = true;
+                        if rank == 0 {
+                            return Ok(results);
+                        }
+                        break 'instances;
+                    }
+                    result.matches.push(Match {
+                        module: identity.clone(),
+                        instance: hex(instance.base),
+                        load_bias: signed_hex(instance.bias),
+                        runtime_address: hex(runtime),
+                        module_offset: hex(elf_address - layout.elf_base),
+                        symbol: symbol.clone(),
+                        symbol_override: None,
+                    });
+                }
+            }
+            // A lower-priority spelling can only win if this rank has no match.
+            if !result.matches.is_empty() {
+                break;
             }
         }
     }
@@ -1423,14 +1449,14 @@ fn resolve_address(
             result.file_offset = Some(hex(offset));
         }
     }
-    let bytes = match module.read_image(&process.root, process.exe.as_ref(), IMAGE_LIMIT) {
-        Ok(bytes) => bytes,
+    let files = match image::Image::open(&process.root, module, process.exe.as_ref()) {
+        Ok(files) => files,
         Err(e) => {
             result.issues.push(e.to_string());
             return Ok(result);
         }
     };
-    let image = match object::File::parse(&*bytes) {
+    let image = match files.parse() {
         Ok(image) if modules::is_executable_module(&image) => image,
         Ok(_) => return Ok(result),
         Err(e) => {
@@ -1457,8 +1483,8 @@ fn resolve_address(
     result.elf_address = Some(hex(link));
     result.module_offset = Some(hex(link - layout.elf_base));
     result.display = Some(format!("{name}+{}", hex(link - layout.elf_base)));
-    let debug = DebugFile::discover(&process.root, module, &image);
-    let debug_image = debug.as_ref().and_then(DebugFile::parse);
+    let debug = files.debug(&process.root, module, &image);
+    let debug_image = debug.as_deref().and_then(DebugFile::parse);
     result.issues.extend(
         missing_debug_sections(&image, debug_image.as_ref())
             .into_iter()
