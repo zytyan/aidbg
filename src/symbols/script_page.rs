@@ -25,15 +25,14 @@ impl Cursor {
     }
 }
 
-pub(crate) fn read(
-    object: &object::File<'_>,
-    debug: Option<&DebugFile>,
+pub(crate) fn read<'data, R: object::ReadRef<'data>>(
+    object: &object::File<'data, R>,
+    debug: Option<&ParsedDebug<'data, R>>,
     module: &Path,
     cursor: &mut Cursor,
     address: impl Fn(u64) -> Option<u64>,
 ) -> Option<Vec<Value>> {
-    let parsed = debug.and_then(DebugFile::parse);
-    let mut symbols = symbol_entries(object, parsed.as_ref()).skip(cursor.entry);
+    let mut symbols = symbol_entries(object, debug.map(|(_, object)| object)).skip(cursor.entry);
     let mut rows = Vec::new();
     for _ in 0..PAGE_ENTRIES {
         let Some((symbol, _, _)) = symbols.next() else {
@@ -84,7 +83,7 @@ pub(crate) fn live(pid: i32, mut cursor: Cursor) -> Result<(Vec<Value>, Option<C
         let debug = DebugFile::discover(&process.root, module, &image);
         if let Some(rows) = read(
             &image,
-            debug.as_ref(),
+            debug.as_ref().and_then(DebugFile::parsed).as_ref(),
             &module.path(),
             &mut cursor,
             |address| layout.runtime(instance, address, module, &process.anonymous),

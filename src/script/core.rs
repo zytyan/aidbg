@@ -8,6 +8,7 @@ use super::{
 use crate::{
     Diagnostic, Result,
     coredump::{Coverage, ExecutableMetadata, Missing},
+    elf_file::{ElfBudget, ElfFile, ElfObject},
     error, hex,
     modules::{Backing, Mapping, Module},
     regs::{self, Registers},
@@ -20,15 +21,14 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{Read, Seek, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
-    path::Path,
-    sync::{Mutex, OnceLock},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
-const MAX_CORE: u64 = 32 * 1024 * 1024 * 1024;
-const MAX_IMAGE: u64 = 128 * 1024 * 1024;
+const MAX_STAGED_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_NOTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -49,8 +49,7 @@ pub struct CoreInfo {
 struct CoreMetadata {
     #[serde(default)]
     modules: Vec<Value>,
-    #[serde(default)]
-    coverage: Coverage,
+    coverage: Option<Coverage>,
     executable: Option<ExecutableMetadata>,
 }
 
@@ -89,11 +88,12 @@ pub(super) struct Target {
     segments: Vec<Segment>,
     threads: BTreeMap<i32, Thread>,
     image: Option<OfflineImage>,
-    dwarf: Option<DwarfImage>,
+    dwarf: Option<OnceLock<std::result::Result<Option<DwarfImage>, String>>>,
     pub(super) attached_dwarf: std::sync::RwLock<Vec<AttachedDwarf>>,
     architecture: &'static str,
     executable: Option<ExecutableMetadata>,
-    debug_image: Option<crate::symbols::DebugFile>,
+    debug_image: Option<DebugImage>,
+    elf_budget: Arc<ElfBudget>,
     modules: Vec<Value>,
     file_modules: Vec<Module>,
     file_page: u64,
@@ -113,9 +113,34 @@ pub(super) fn decompress(source: impl Read) -> Result<File> {
     let mut decoder = zstd::stream::read::Decoder::new(source)?;
     decoder.window_log_max(27)?;
     let mut output = tempfile::tempfile()?;
-    if io::copy(&mut decoder.take(MAX_CORE + 1), &mut output)? > MAX_CORE {
-        return Err(error("uncompressed ELF core exceeds the size limit"));
+    let mut buffer = vec![0; 256 * 1024];
+    let mut offset = 0_u64;
+    let mut stored = 0;
+    loop {
+        let mut len = 0;
+        while len < buffer.len() {
+            let count = decoder.read(&mut buffer[len..])?;
+            if count == 0 {
+                break;
+            }
+            len += count;
+        }
+        if len == 0 {
+            break;
+        }
+        let bytes = &buffer[..len];
+        if bytes.iter().any(|&byte| byte != 0) {
+            stored += len as u64;
+            if stored > MAX_STAGED_BYTES {
+                return Err(error("decompressed core exceeds the staging byte limit"));
+            }
+            output.write_all(bytes)?;
+        } else {
+            output.seek_relative(len as i64)?;
+        }
+        offset += len as u64;
     }
+    output.set_len(offset)?;
     Ok(output)
 }
 
@@ -136,53 +161,65 @@ pub(super) fn open_path(path: &Path) -> Result<File> {
     }
 }
 
-fn image_bytes(path: &Path) -> Result<Vec<u8>> {
-    read_image_bytes(path, MAX_IMAGE)
+enum DebugIdentity<'a> {
+    BuildId(&'a [u8]),
+    SharedModule(Option<&'a [u8]>),
 }
 
-fn read_image_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(error("expected a regular executable or debug symbol file"));
-    }
-    if metadata.len() > limit {
-        return Err(error("ELF image exceeds the available byte budget"));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(error(
-            "executable or debug symbol file exceeds the size limit",
-        ));
-    }
-    Ok(bytes)
+struct DebugImage {
+    path: PathBuf,
+    file: ElfFile,
 }
 
-fn load_debug_image(
-    path: std::path::PathBuf,
-    build_id: &[u8],
-    architecture: object::Architecture,
-    crc: Option<u32>,
-) -> Result<crate::symbols::DebugFile> {
-    let bytes = image_bytes(&path)?;
-    let debug = object::File::parse(&*bytes)?;
-    if debug.build_id()? != Some(build_id)
-        || debug.architecture() != architecture
-        || !debug.is_little_endian()
-        || crc.is_some_and(|expected| crc32fast::hash(&bytes) != expected)
-    {
-        return Err(Diagnostic::new(
+impl DebugImage {
+    fn parse(&self) -> Option<ElfObject<'_>> {
+        self.file.parse().ok()
+    }
+
+    fn parsed(&self) -> Option<crate::symbols::ParsedDebug<'_, &ElfFile>> {
+        Some((&self.path, self.parse()?))
+    }
+
+    fn load(
+        path: PathBuf,
+        identity: DebugIdentity<'_>,
+        architecture: object::Architecture,
+        crc: Option<u32>,
+        budget: Arc<ElfBudget>,
+    ) -> Result<Self> {
+        let file = ElfFile::open(&path, budget)?;
+        let debug = file.parse()?;
+        let found = debug.build_id()?;
+        let matches = match identity {
+            DebugIdentity::BuildId(expected) => found == Some(expected),
+            DebugIdentity::SharedModule(expected) => {
+                crate::modules::is_executable_module(&debug)
+                    && (debug.symbol_table().is_some() || debug.has_debug_symbols())
+                    && match (expected, found) {
+                        (Some(expected), Some(found)) => expected == found,
+                        _ => crc.is_some(),
+                    }
+            }
+        };
+        if !matches || debug.architecture() != architecture || !debug.is_little_endian() {
+            return Err(Self::mismatch());
+        }
+        if let Some(expected) = crc
+            && file.crc()? != expected
+        {
+            return Err(Self::mismatch());
+        }
+        Ok(Self { path, file })
+    }
+
+    fn mismatch() -> Box<dyn std::error::Error + Send + Sync> {
+        Diagnostic::new(
             "SYMBOL_ID_MISMATCH",
             "The debug symbol file does not match the executable build ID or debuglink checksum",
             None,
         )
-        .into());
+        .into()
     }
-    Ok(crate::symbols::DebugFile { path, bytes })
 }
 
 impl Target {
@@ -219,12 +256,12 @@ impl Target {
             file.read_exact_at(&mut sh0, uint(&header, 40, 8))?;
             phnum = uint(&sh0, 44, 4);
         }
-        if file_len > MAX_CORE
-            || phsize != 56
+        if (phnum != 0 && phsize != 56)
             || phnum > 262_144
-            || phoff
-                .checked_add(phsize * phnum)
-                .is_none_or(|end| end > file_len)
+            || (phnum != 0
+                && phoff
+                    .checked_add(phsize * phnum)
+                    .is_none_or(|end| end > file_len))
         {
             return Err(error("invalid or oversized ELF core program header table"));
         }
@@ -241,6 +278,7 @@ impl Target {
             architecture,
             executable: None,
             debug_image: None,
+            elf_budget: Arc::default(),
             modules: Vec::new(),
             file_modules: Vec::new(),
             file_page: 4096,
@@ -251,19 +289,21 @@ impl Target {
         };
         let mut entry = None;
         let mut metadata = None;
-        let mut note_tid = None;
         let mut notes_remaining = MAX_NOTES;
+        let mut note_tid = None;
         let mut headers = vec![0; (phsize * phnum) as usize];
-        target.file.read_exact_at(&mut headers, phoff)?;
+        if !headers.is_empty() {
+            target.file.read_exact_at(&mut headers, phoff)?;
+        }
         for row in headers.chunks_exact(56) {
             let kind = elf::ProgramType(uint(row, 0, 4) as u32);
             let offset = uint(row, 8, 8);
             let size = uint(row, 32, 8);
-            if size != 0 && offset.checked_add(size).is_none_or(|end| end > file_len) {
-                return Err(error("truncated ELF core segment"));
-            }
             match kind {
                 elf::PT_LOAD => {
+                    if size != 0 && offset.checked_add(size).is_none_or(|end| end > file_len) {
+                        return Err(error("truncated ELF core load segment"));
+                    }
                     let start = uint(row, 16, 8);
                     let mapped = uint(row, 40, 8);
                     let end = start
@@ -283,13 +323,23 @@ impl Target {
                         });
                     }
                 }
-                elf::PT_NOTE => {
-                    notes_remaining = notes_remaining
-                        .checked_sub(size)
-                        .ok_or_else(|| error("ELF core notes exceed the size limit"))?;
-                    let mut notes = vec![0; size as usize];
-                    target.file.read_exact_at(&mut notes, offset)?;
-                    target.read_notes(&notes, &mut entry, &mut metadata, &mut note_tid)?;
+                elf::PT_NOTE if size != 0 => {
+                    let notes = if offset.checked_add(size).is_none_or(|end| end > file_len) {
+                        Err(error("truncated ELF core note segment"))
+                    } else {
+                        target.read_notes(
+                            offset,
+                            size,
+                            &mut notes_remaining,
+                            &mut entry,
+                            &mut metadata,
+                            &mut note_tid,
+                        )
+                    };
+                    if let Err(issue) = notes {
+                        note_tid = None;
+                        target.note_warning(issue);
+                    }
                 }
                 _ => {}
             }
@@ -301,9 +351,6 @@ impl Target {
             .any(|pair| pair[0].end > pair[1].start)
         {
             return Err(error("ELF core contains overlapping memory mappings"));
-        }
-        if target.threads.is_empty() {
-            return Err(error("ELF core has no NT_PRSTATUS thread registers"));
         }
         target.entry = entry;
         for module in &mut target.file_modules {
@@ -320,19 +367,17 @@ impl Target {
                 }
             }
         }
-        let recorded_coverage = metadata.is_some();
-        let mut metadata = metadata.unwrap_or_default();
-        if !recorded_coverage {
+        let metadata = metadata.unwrap_or_default();
+        let coverage = metadata.coverage.unwrap_or_else(|| {
+            let mut coverage = Coverage::default();
             for segment in &target.segments {
                 if segment.start + segment.size < segment.end {
-                    metadata.coverage.missing(
-                        segment.start + segment.size,
-                        segment.end,
-                        "not_stored",
-                    );
+                    coverage.missing(segment.start + segment.size, segment.end, "not_stored");
                 }
             }
-        }
+            coverage
+        });
+        let mut executable = metadata.executable;
         if !metadata.modules.is_empty() {
             for mut item in metadata.modules {
                 if let Some(original) = target
@@ -348,7 +393,7 @@ impl Target {
             }
         }
         if use_recorded_symbols
-            && metadata.executable.is_none()
+            && executable.is_none()
             && let Some((module, _)) = entry.and_then(|entry| target.mapped_file(entry))
             && let Some(path) = module
                 .path()
@@ -361,25 +406,43 @@ impl Target {
                 .find(|info| info["path"].as_str() == Some(path))
                 .and_then(|info| info["build_id"].as_str())
                 .map(str::to_owned);
-            metadata.executable = Some(ExecutableMetadata {
+            executable = Some(ExecutableMetadata {
                 path: path.into(),
                 build_id,
                 debug_symbols: None,
             });
         }
-        let mut warnings = metadata.coverage.warnings();
+        let mut warnings = coverage.warnings();
+        warnings.append(&mut target.warnings);
+        if target.threads.is_empty() {
+            warnings.push(Diagnostic::new(
+                "NO_THREAD_REGISTERS",
+                "No captured thread registers are available in this core",
+                None,
+            ));
+        }
         let mut symbol_match = "not_provided";
         if let Some(path) = symbols.executable {
-            target.load_symbols(
+            match target.load_symbols(
                 path,
                 symbols.debug_symbols,
                 entry,
                 object_arch,
                 None,
                 &mut warnings,
-            )?;
-            symbol_match = "matched";
-        } else if use_recorded_symbols && let Some(executable) = &metadata.executable {
+            ) {
+                Ok(()) => symbol_match = "matched",
+                Err(issue)
+                    if issue
+                        .downcast_ref::<Diagnostic>()
+                        .is_some_and(|d| d.code == "EXECUTABLE_UNVERIFIED") =>
+                {
+                    symbol_match = "unavailable";
+                    warnings.push(issue.downcast::<Diagnostic>().map(|d| *d).unwrap());
+                }
+                Err(issue) => return Err(issue),
+            }
+        } else if use_recorded_symbols && let Some(executable) = &executable {
             match target.load_symbols(
                 executable.path.clone(),
                 symbols.debug_symbols.clone(),
@@ -430,8 +493,8 @@ impl Target {
                 .to_string(),
             symbol_match,
             dwarf_available: target.dwarf.is_some(),
-            executable: target.executable.clone().or(metadata.executable),
-            missing_range_details: metadata.coverage.missing,
+            executable: target.executable.clone().or(executable),
+            missing_range_details: coverage.missing,
             warnings,
         };
         Ok((target, info))
@@ -446,19 +509,48 @@ impl Target {
         recorded: Option<&ExecutableMetadata>,
         warnings: &mut Vec<Diagnostic>,
     ) -> Result<()> {
-        let bytes = image_bytes(&path)?;
-        let obj = object::File::parse(&*bytes)?;
+        let file = ElfFile::open(&path, self.elf_budget.clone())?;
+        let obj = file.parse()?;
         if obj.architecture() != object_arch
             || !obj.is_little_endian()
             || !crate::modules::is_executable_module(&obj)
         {
             return Err(error("executable ELF is incompatible with the core"));
         }
-        let at_entry =
-            entry.ok_or_else(|| error("core has no AT_ENTRY for executable verification"))?;
-        let bias = at_entry
-            .checked_sub(obj.entry())
-            .ok_or_else(|| error("executable entry does not match the core"))?;
+        let bias = if let Some(at_entry) = entry {
+            at_entry
+                .checked_sub(obj.entry())
+                .ok_or_else(|| error("executable entry does not match the core"))?
+        } else if obj.kind() == object::ObjectKind::Executable {
+            0
+        } else {
+            let mapped_path = recorded.map_or(path.as_path(), |image| &image.path);
+            let bias = self
+                .file_modules
+                .iter()
+                .find(|module| module.path() == mapped_path)
+                .and_then(|module| {
+                    crate::modules::Layout::from_segments(
+                        crate::modules::load_segments(&obj).collect(),
+                        module,
+                        self.file_page,
+                    )
+                    .ok()
+                })
+                .and_then(|layout| {
+                    let [instance] = layout.instances.as_slice() else {
+                        return None;
+                    };
+                    u64::try_from(instance.bias).ok()
+                });
+            bias.ok_or_else(|| {
+                Diagnostic::new(
+                    "EXECUTABLE_UNVERIFIED",
+                    "Core has no AT_ENTRY or unique file mapping for the executable",
+                    None,
+                )
+            })?
+        };
         let note = obj
             .section_by_name(".note.gnu.build-id")
             .filter(|note| note.address() != 0)
@@ -479,10 +571,10 @@ impl Target {
         let note_address = bias
             .checked_add(note.address())
             .ok_or_else(|| error("build ID address overflow"))?;
-        let expected = note.data()?;
-        if expected.is_empty() || expected.len() > 4096 {
+        if !(1..=4096).contains(&note.size()) {
             return Err(error("invalid GNU build ID note length"));
         }
+        let expected = note.data()?;
         let mut observed = vec![0; expected.len()];
         match self.read_at(note_address, &mut observed) {
             Ok(()) if observed == expected => {}
@@ -499,144 +591,228 @@ impl Target {
             {
                 warnings.push(Diagnostic::new("BUILD_ID_FROM_CAPTURE", "Executable identity matched the capture metadata. The core does not contain the in-memory build ID note.", None));
             }
-            Err(_) => {
-                return Err(error(
-                    "core does not contain the executable GNU build ID note",
-                ));
+            Err(issue) if issue.is::<MissingMemory>() => {
+                return Err(Diagnostic::new(
+                    "EXECUTABLE_UNVERIFIED",
+                    "Core does not contain the executable GNU build ID note",
+                    None,
+                )
+                .into());
             }
+            Err(issue) => return Err(issue),
         }
 
-        let mut dwarf = DwarfImage::load(&obj, bias, path.clone())?;
+        let load_debug = |path, crc| {
+            DebugImage::load(
+                path,
+                DebugIdentity::BuildId(build_id),
+                object_arch,
+                crc,
+                self.elf_budget.clone(),
+            )
+        };
+        let has_dwarf = |obj: &ElfObject<'_>| obj.section_by_name(".debug_info").is_some();
         let debug = if let Some(path) = debug_symbols {
-            let debug = load_debug_image(path, build_id, object_arch, None)?;
-            dwarf = DwarfImage::load(
-                &object::File::parse(&*debug.bytes)?,
-                bias,
-                debug.path.clone(),
-            )?;
-            Some(debug)
-        } else if dwarf.is_none() {
-            let mut candidates = Vec::new();
-            if let Some(path) = crate::symbols::installed_debug_symbols(&build_id_hex) {
-                candidates.push((path, None));
-            }
-            if let Some((link, crc)) = obj.gnu_debuglink()? {
-                candidates.extend(
-                    crate::symbols::debuglink_paths(&path, link)
-                        .into_iter()
-                        .map(|path| (path, Some(crc))),
-                );
-            }
-            let debug = candidates
+            Some(load_debug(path, None)?)
+        } else if !has_dwarf(&obj) {
+            crate::symbols::debug_candidates(None, &path, &obj)
                 .into_iter()
-                .find_map(|(path, crc)| load_debug_image(path, build_id, object_arch, crc).ok());
-            if let Some(debug) = &debug {
-                dwarf = DwarfImage::load(
-                    &object::File::parse(&*debug.bytes)?,
-                    bias,
-                    debug.path.clone(),
-                )?;
-            }
-            debug
+                .find_map(|(path, crc)| load_debug(path, crc).ok())
         } else {
             None
         };
-        self.image = Some(OfflineImage::new(bytes, bias)?);
+        let dwarf_available = match &debug {
+            Some(debug) => debug.parse().as_ref().is_some_and(has_dwarf),
+            None => has_dwarf(&obj),
+        };
+        self.image = Some(OfflineImage::new(file, bias));
         self.executable = Some(ExecutableMetadata {
             path,
             build_id: Some(build_id_hex),
             debug_symbols: debug.as_ref().map(|file| file.path.clone()),
         });
-        self.dwarf = dwarf;
+        self.dwarf = dwarf_available.then(OnceLock::new);
         self.debug_image = debug;
         Ok(())
     }
 
+    fn main_dwarf(&self) -> Result<Option<&DwarfImage>> {
+        let Some(cache) = &self.dwarf else {
+            return Ok(None);
+        };
+        let cached = cache.get_or_init(|| {
+            let load = || {
+                let image = self.image.as_ref().unwrap();
+                let (object, path) = match &self.debug_image {
+                    Some(debug) => (debug.file.parse()?, &debug.path),
+                    None => (image.parse()?, &self.executable.as_ref().unwrap().path),
+                };
+                DwarfImage::load(
+                    &object,
+                    image.bias(),
+                    path.clone(),
+                    crate::symbols::DEBUG_LIMIT,
+                )
+            };
+            load().map_err(|issue| issue.to_string())
+        });
+        cached
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|issue| error(issue.clone()))
+    }
+
+    fn note_warning(&mut self, issue: impl std::fmt::Display) {
+        if self.warnings.len() < 16 {
+            self.warnings.push(Diagnostic::new(
+                "CORE_NOTE_UNAVAILABLE",
+                issue.to_string(),
+                None,
+            ));
+        }
+    }
+
     fn read_notes(
         &mut self,
-        mut notes: &[u8],
+        mut offset: u64,
+        size: u64,
+        remaining: &mut u64,
         entry: &mut Option<u64>,
         metadata: &mut Option<CoreMetadata>,
         note_tid: &mut Option<i32>,
     ) -> Result<()> {
-        while notes.len() >= 12 {
-            let name_len = uint(notes, 0, 4) as usize;
-            let desc_len = uint(notes, 4, 4) as usize;
-            let kind = elf::NoteType(uint(notes, 8, 4) as u32);
-            let offset = 12 + name_len.next_multiple_of(4);
-            let next = offset + desc_len.next_multiple_of(4);
-            if next > notes.len() {
-                return Err(error("truncated ELF core note"));
+        let end = offset + size;
+        while end - offset >= 12 {
+            *remaining = remaining
+                .checked_sub(12)
+                .ok_or_else(|| error("ELF core notes exceed the parsing budget"))?;
+            let mut header = [0; 12];
+            self.file.read_exact_at(&mut header, offset)?;
+            if header == [0; 12] {
+                break;
             }
-            let desc = &notes[offset..offset + desc_len];
-            let owner = notes.get(12..12 + name_len);
-            if owner == Some(b"AIDBG\0") && kind.0 == 1 && metadata.is_none() {
-                *metadata = Some(serde_json::from_slice(desc)?);
+            let name_len = uint(&header, 0, 4);
+            let desc_len = uint(&header, 4, 4);
+            let kind = elf::NoteType(uint(&header, 8, 4) as u32);
+            let name_offset = offset + 12;
+            let desc_offset = name_offset
+                .checked_add(name_len.next_multiple_of(4))
+                .ok_or_else(|| error("ELF core note offset overflows"))?;
+            offset = desc_offset
+                .checked_add(desc_len.next_multiple_of(4))
+                .filter(|&next| next <= end)
+                .ok_or_else(|| error("truncated ELF core note"))?;
+            if name_len != 5 && name_len != 6 {
+                continue;
             }
-            if owner == Some(b"CORE\0") {
+            let mut owner = [0; 6];
+            self.file
+                .read_exact_at(&mut owner[..name_len as usize], name_offset)?;
+            let aidbg = name_len == 6 && owner == *b"AIDBG\0" && kind.0 == 1 && metadata.is_none();
+            let pac = self.architecture == "aarch64"
+                && name_len == 6
+                && owner == *b"LINUX\0"
+                && kind.0 == regs::NT_ARM_PAC_MASK
+                && desc_len == 16;
+            let core = &owner[..name_len as usize] == b"CORE\0";
+            let read_len = if core {
                 match kind {
-                    elf::NT_FILE => self.read_file_note(desc)?,
-                    elf::NT_PRPSINFO if desc.len() >= 28 => {
-                        self.pid = Some(uint(desc, 24, 4) as i32);
-                    }
-                    elf::NT_FPREGSET if desc.len() <= 4096 => {
-                        if let Some(thread) = note_tid.and_then(|tid| self.threads.get_mut(&tid)) {
-                            thread.fp = Some(desc.to_vec());
-                        }
-                    }
+                    elf::NT_FILE | elf::NT_AUXV => desc_len,
+                    elf::NT_PRPSINFO => desc_len.min(28),
                     elf::NT_PRSTATUS => {
-                        let tid = uint(
-                            desc.get(..36)
-                                .ok_or_else(|| error("truncated NT_PRSTATUS note"))?,
-                            32,
-                            4,
-                        ) as i32;
-                        let regs = core_registers(desc)?;
-                        if tid <= 0
-                            || self.threads.len() >= 4096
-                            || self
-                                .threads
-                                .insert(
-                                    tid,
-                                    Thread {
-                                        stop_signal: uint(desc, 12, 2) as u16,
-                                        regs,
-                                        general: regs::general_from_bytes(&desc[112..])?,
-                                        fp: None,
-                                        frames: OnceLock::new(),
-                                        frame_metadata: OnceLock::new(),
-                                    },
-                                )
-                                .is_some()
-                        {
-                            return Err(error("invalid or oversized set of core thread IDs"));
-                        }
-                        *note_tid = Some(tid);
+                        *note_tid = None;
+                        desc_len.min(1024)
                     }
-                    elf::NT_AUXV => {
-                        for pair in desc.chunks_exact(16) {
-                            match uint(pair, 0, 8) {
-                                0 => break,
-                                9 => {
-                                    *entry = Some(uint(pair, 8, 8));
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
+                    elf::NT_FPREGSET if note_tid.is_some() && desc_len <= 4096 => desc_len,
+                    _ => continue,
+                }
+            } else if aidbg || pac {
+                desc_len
+            } else {
+                continue;
+            };
+            let Some(left) = remaining.checked_sub(read_len) else {
+                self.note_warning("ELF core note exceeds the remaining parsing budget");
+                continue;
+            };
+            *remaining = left;
+            let mut desc = vec![0; read_len as usize];
+            self.file.read_exact_at(&mut desc, desc_offset)?;
+            let result = if aidbg {
+                serde_json::from_slice(&desc)
+                    .map(|data| *metadata = Some(data))
+                    .map_err(Into::into)
+            } else if pac {
+                if let Some(thread) = note_tid.and_then(|tid| self.threads.get_mut(&tid)) {
+                    thread.regs.set_instruction_pac_mask(uint(&desc, 8, 8));
+                }
+                Ok(())
+            } else {
+                self.read_core_note(kind, desc, entry, note_tid)
+            };
+            if let Err(issue) = result {
+                self.note_warning(issue);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_core_note(
+        &mut self,
+        kind: elf::NoteType,
+        desc: Vec<u8>,
+        entry: &mut Option<u64>,
+        note_tid: &mut Option<i32>,
+    ) -> Result<()> {
+        match kind {
+            elf::NT_FILE => self.read_file_note(&desc)?,
+            elf::NT_PRPSINFO if desc.len() >= 28 => {
+                self.pid = i32::try_from(uint(&desc, 24, 4))
+                    .ok()
+                    .filter(|&pid| pid > 0);
+            }
+            elf::NT_FPREGSET => {
+                if let Some(thread) = note_tid.and_then(|tid| self.threads.get_mut(&tid)) {
+                    thread.fp = Some(desc);
                 }
             }
-            if self.architecture == "aarch64"
-                && owner == Some(b"LINUX\0")
-                && kind.0 == regs::NT_ARM_PAC_MASK
-                && desc.len() == 16
-                && let Some(thread) = note_tid.and_then(|tid| self.threads.get_mut(&tid))
-            {
-                thread.regs.set_instruction_pac_mask(uint(desc, 8, 8));
+            elf::NT_PRSTATUS => {
+                let tid = uint(
+                    desc.get(..36)
+                        .ok_or_else(|| error("truncated NT_PRSTATUS note"))?,
+                    32,
+                    4,
+                ) as i32;
+                if tid <= 0 || self.threads.len() >= 4096 || self.threads.contains_key(&tid) {
+                    return Err(error("invalid, duplicate or excessive core thread ID"));
+                }
+                let regs = core_registers(&desc)?;
+                self.threads.insert(
+                    tid,
+                    Thread {
+                        stop_signal: uint(&desc, 12, 2) as u16,
+                        regs,
+                        general: regs::general_from_bytes(&desc[112..])?,
+                        fp: None,
+                        frames: OnceLock::new(),
+                        frame_metadata: OnceLock::new(),
+                    },
+                );
+                *note_tid = Some(tid);
             }
-            notes = &notes[next..];
+            elf::NT_AUXV => {
+                for pair in desc.chunks_exact(16) {
+                    match uint(pair, 0, 8) {
+                        0 => break,
+                        9 => {
+                            *entry = Some(uint(pair, 8, 8));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -782,7 +958,7 @@ impl Target {
             .rev()
             .map(|dwarf| dwarf.image.clone())
             .collect::<Vec<_>>();
-        images.extend(self.dwarf.iter().cloned());
+        images.extend(self.main_dwarf()?.cloned());
         for module in &self.file_modules {
             if module_filter.is_some_and(|filter| !crate::symbols::path_matches(module, filter)) {
                 continue;
@@ -828,7 +1004,7 @@ impl Target {
         self.pid.or_else(|| self.default_tid()).unwrap_or_default()
     }
 
-    pub(super) fn infer_dwarf_bias(&self, debug: &object::File<'_>, path: &Path) -> Result<u64> {
+    pub(super) fn infer_dwarf_bias(&self, debug: &ElfObject<'_>, path: &Path) -> Result<u64> {
         let build_id = debug.build_id()?;
         let name = path
             .file_name()
@@ -845,7 +1021,7 @@ impl Target {
                 let Some(image) = self.image_at(mapping.start) else {
                     continue;
                 };
-                let Ok(object) = object::File::parse(image.bytes()) else {
+                let Ok(object) = image.parse() else {
                     continue;
                 };
                 if build_id.is_some() && object.build_id()? != build_id {
@@ -866,11 +1042,19 @@ impl Target {
             .find_map(|dwarf| Some((dwarf.clone(), dwarf.link_address(address)?)))
     }
 
+    fn missing_thread(&self) -> Box<dyn std::error::Error + Send + Sync> {
+        if self.threads.is_empty() {
+            error("NotSupport: core has no captured thread registers")
+        } else {
+            error("thread no longer exists")
+        }
+    }
+
     pub(super) fn raw_snapshot_frames(&self, tid: i32, limit: usize) -> Result<Value> {
         let thread = self
             .threads
             .get(&tid)
-            .ok_or_else(|| error("thread no longer exists"))?;
+            .ok_or_else(|| self.missing_thread())?;
         let mut pc = thread.regs.get(regs::PC)?;
         let mut sp = thread.regs.get(regs::SP)?;
         let mut fp = thread.regs.get(regs::FP).ok();
@@ -904,7 +1088,7 @@ impl Target {
         let thread = self
             .threads
             .get(&tid)
-            .ok_or_else(|| error("thread no longer exists"))?;
+            .ok_or_else(|| self.missing_thread())?;
         let mut registers = serde_json::to_value(&thread.general)?;
         if full {
             regs::add_vectors(
@@ -918,9 +1102,7 @@ impl Target {
     }
 
     pub(super) fn session_frames(&self, tid: i32, limit: usize) -> Result<Value> {
-        let frames = self
-            .frames_for(tid)
-            .ok_or_else(|| error("thread no longer exists"))?;
+        let frames = self.frames_for(tid).ok_or_else(|| self.missing_thread())?;
         let metadata = self.frame_metadata(tid)?;
         let deadline = Instant::now() + std::time::Duration::from_millis(750);
         Ok(json!(
@@ -1023,7 +1205,7 @@ impl Target {
             return Ok(None);
         }
         let mut found = None;
-        if let Some(main) = &self.dwarf {
+        if let Some(main) = self.main_dwarf()? {
             crate::symbols::inspect::collect_global_type(&mut found, main, name, deadline)?;
         }
         for module in &self.file_modules {
@@ -1064,7 +1246,7 @@ impl Target {
                     }
                     prot.push('p');
                     json!({"start":hex(segment.start), "end":hex(segment.end),
-                "offset":hex(named.map_or(0, |(_, map)| map.offset + (segment.start - map.start))),
+                "offset":hex(named.and_then(|(_, map)| map.file_offset(segment.start)).unwrap_or(0)),
                 "prot":prot, "name":named.map(|(module, _)| module.path()).unwrap_or_default()})
                 })
                 .collect::<Vec<_>>()
@@ -1092,10 +1274,8 @@ impl Target {
                     let symbol_match = (|| {
                         let image = image.as_ref()?;
                         let link = image.link(lookup)?;
-                        let primary = object::File::parse(image.bytes()).ok()?;
-                        let debug = image
-                            .debug(self)
-                            .and_then(|debug| object::File::parse(&*debug.bytes).ok());
+                        let primary = image.parse().ok()?;
+                        let debug = image.debug(self).and_then(|debug| debug.parse());
                         crate::symbols::image_symbol_match(
                             &primary,
                             debug.as_ref(),
@@ -1109,10 +1289,8 @@ impl Target {
                         .as_ref()
                         .filter(|row| row["match"] != "nearest");
                     let missing_debug_sections = image.as_ref().and_then(|image| {
-                        let primary = object::File::parse(image.bytes()).ok()?;
-                        let debug = image
-                            .debug(self)
-                            .and_then(|debug| object::File::parse(&*debug.bytes).ok());
+                        let primary = image.parse().ok()?;
+                        let debug = image.debug(self).and_then(|debug| debug.parse());
                         Some(crate::symbols::missing_debug_sections(
                             &primary,
                             debug.as_ref(),
@@ -1174,10 +1352,8 @@ impl Target {
                 "elf_address": null, "symbol": null, "source_line": null, "warnings": warnings,
             }));
         };
-        let obj = object::File::parse(image.bytes())?;
-        let debug = image
-            .debug(self)
-            .and_then(|debug| object::File::parse(&*debug.bytes).ok());
+        let obj = image.parse()?;
+        let debug = image.debug(self).and_then(|debug| debug.parse());
         let missing = crate::symbols::missing_debug_sections(&obj, debug.as_ref());
         warnings.extend(missing.into_iter().map(|section| {
             Diagnostic::new(
@@ -1218,7 +1394,7 @@ impl Target {
         let debug_symbol = || {
             image
                 .debug(self)
-                .and_then(|debug| object::File::parse(&*debug.bytes).ok())
+                .and_then(|debug| debug.parse())
                 .as_ref()
                 .and_then(|debug| crate::modules::text_symbol(debug, link))
         };
@@ -1246,10 +1422,7 @@ impl Target {
     ) -> Result<crate::disassembly::Window> {
         let address = request.address;
         let image = self.image_at(address);
-        let object = image
-            .as_ref()
-            .map(|image| object::File::parse(image.bytes()))
-            .transpose()?;
+        let object = image.as_ref().map(|image| image.parse()).transpose()?;
         let link = image.as_ref().and_then(|image| image.link(address));
         let entry =
             image
@@ -1301,10 +1474,10 @@ impl Target {
                 start, end, offset: segment.file_range().0, perms: "r-x".into(),
             };
             return crate::disassembly::decode_window(self.architecture, address, before, after, request.start, &mapping, entry, "executable", |anchor, buffer| {
-                let data = segment.data()?;
-                let offset = usize::try_from(anchor - mapping.start)?;
-                let count = (data.len() - offset).min(buffer.len());
-                buffer[..count].copy_from_slice(&data[offset..offset + count]);
+                let count = (end - anchor).min(buffer.len() as u64) as usize;
+                let file_offset = mapping.offset.checked_add(anchor - start)
+                    .ok_or_else(|| error("executable offset overflow"))?;
+                image.file().read_at(file_offset, &mut buffer[..count])?;
                 Ok(count)
             });
         }
@@ -1323,14 +1496,12 @@ impl Target {
         let mut offset = None;
         if let Some(image) = self.image_at(address)
             && let Some(link) = image.link(address)
-            && let Ok(primary) = object::File::parse(image.bytes())
+            && let Ok(primary) = image.parse()
         {
             if module.is_none() {
                 module = self.executable.as_ref().map(|exe| json!(exe));
             }
-            let debug = image
-                .debug(self)
-                .and_then(|debug| object::File::parse(&*debug.bytes).ok());
+            let debug = image.debug(self).and_then(|debug| debug.parse());
             if let Some(row) = crate::symbols::image_symbol_match(
                 &primary,
                 debug.as_ref(),
@@ -1356,15 +1527,15 @@ impl Target {
     fn address_symbol(&self, address: u64) -> Option<Value> {
         let image = self.image_at(address)?;
         let link = image.link(address)?;
-        let find = |obj: &object::File<'_>| {
+        let find = |obj: &ElfObject<'_>| {
             crate::modules::text_symbol(obj, link)
                 .or_else(|| crate::modules::data_symbol(obj, link))
                 .map(|(name, start)| (name.to_owned(), start))
         };
-        let primary = object::File::parse(image.bytes()).ok()?;
+        let primary = image.parse().ok()?;
         let (name, start) = image
             .debug(self)
-            .and_then(|debug| object::File::parse(&*debug.bytes).ok())
+            .and_then(|debug| debug.parse())
             .and_then(|debug| find(&debug))
             .or_else(|| find(&primary))?;
         let offset = link.checked_sub(start)?;
@@ -1415,7 +1586,7 @@ impl Target {
             .entry
             .and_then(|entry| self.mapped_file(entry).map(|(module, _)| module));
         if !matches!(self.image_at(frame.lookup_pc), Some(images::Image::Main(_)))
-            && let Some(image) = &self.dwarf
+            && let Ok(Some(image)) = self.main_dwarf()
         {
             images.push((image.clone(), None));
         }
@@ -1486,4 +1657,26 @@ fn core_registers(desc: &[u8]) -> Result<Registers> {
         registers.set(gimli::Register(dwarf as u16), Some(uint(bytes, 0, 8)));
     }
     Ok(registers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn decompress_preserves_zero_ranges_and_logical_length() -> Result<()> {
+        let mut bytes = vec![0; 4 * 1024 * 1024 + 17];
+        bytes[..4].copy_from_slice(b"head");
+        bytes[2 * 1024 * 1024..][..4].copy_from_slice(b"body");
+        let compressed = zstd::stream::encode_all(bytes.as_slice(), 1)?;
+        let file = decompress(compressed.as_slice())?;
+        let stat = file.metadata()?;
+        assert_eq!(stat.len(), bytes.len() as u64);
+        assert!(stat.blocks() * 512 < stat.len() / 2);
+        let mut output = vec![0; bytes.len()];
+        file.read_exact_at(&mut output, 0)?;
+        assert_eq!(output, bytes);
+        Ok(())
+    }
 }

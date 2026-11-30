@@ -187,9 +187,12 @@ fn cached_address<T: Clone>(
 }
 
 impl Data {
-    pub fn load(obj: &object::File<'_>) -> Result<Arc<Self>> {
+    pub fn load<'data, R: object::ReadRef<'data>>(
+        obj: &object::File<'data, R>,
+        limit: u64,
+    ) -> Result<Arc<Self>> {
         let section_bytes = std::cell::Cell::new(0);
-        let sections = load_sections(obj, |bytes| {
+        let sections = load_sections(obj, limit, |bytes| {
             section_bytes.set(section_bytes.get() + bytes.len());
             bytes.into_owned()
         })?;
@@ -459,7 +462,10 @@ pub(super) fn live_image(
     let separate = debug.as_ref().and_then(DebugFile::parse);
     let load = |object: &object::File<'_>| {
         if object.section_by_name(".debug_info").is_some() {
-            crate::snapshot_timing::measure("dwarf_sections", || Data::load(object)).map(Some)
+            crate::snapshot_timing::measure("dwarf_sections", || {
+                Data::load(object, 32 * 1024 * 1024)
+            })
+            .map(Some)
         } else {
             Ok(None)
         }

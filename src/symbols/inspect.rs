@@ -2051,8 +2051,9 @@ struct MatchValue {
     value: Result<Datum>,
 }
 
-fn load_sections<'a, T>(
-    obj: &object::File<'a>,
+fn load_sections<'a, T, R: object::ReadRef<'a>>(
+    obj: &object::File<'a, R>,
+    limit: u64,
     convert: impl Fn(std::borrow::Cow<'a, [u8]>) -> T,
 ) -> Result<DwarfSections<T>> {
     let mut total = 0;
@@ -2061,7 +2062,7 @@ fn load_sections<'a, T>(
             return Ok(convert(std::borrow::Cow::Borrowed(&[][..])));
         };
         let size = section.compressed_data()?.uncompressed_size;
-        if size > 32 * 1024 * 1024 - total {
+        if size > limit - total {
             return Err(failure(
                 "limit_reached",
                 "variable DWARF section budget exceeded",

@@ -26,7 +26,7 @@ pub use inspect::{Report as InspectReport, inspect};
 pub use overrides::{Overrides, Rule as OverrideRule};
 
 const IMAGE_LIMIT: u64 = 128 * 1024 * 1024;
-const DEBUG_LIMIT: u64 = 256 * 1024 * 1024;
+pub(crate) const DEBUG_LIMIT: u64 = 256 * 1024 * 1024;
 const MAX_RESULTS: u32 = 4096;
 
 struct Process {
@@ -136,40 +136,7 @@ pub(crate) fn find_external_debug(
     limit: u64,
 ) -> Option<(PathBuf, Vec<u8>)> {
     let build_id = obj.build_id().ok().flatten();
-    let debuglink = obj.gnu_debuglink().ok().flatten().filter(|(name, _)| {
-        let name = Path::new(OsStr::from_bytes(name));
-        name.file_name()
-            .is_some_and(|basename| name.as_os_str() == basename)
-    });
-    let target_debug = target_root.map(|root| root.join("usr/lib/debug"));
-    let host_debug = Path::new("/usr/lib/debug");
-    let mut candidates = Vec::new();
-    if let Some(id) = build_id.filter(|id| !id.is_empty()) {
-        let id = id_hex(id);
-        let relative = format!(".build-id/{}/{}.debug", &id[..2], &id[2..]);
-        if let Some(target_debug) = &target_debug {
-            candidates.push((target_debug.join(&relative), None));
-        }
-        candidates.push((host_debug.join(relative), None));
-    }
-    if let Some((name, crc)) = debuglink
-        && let Ok(relative) = module_path.strip_prefix("/")
-        && let Some(dir) = relative.parent()
-    {
-        let name = OsStr::from_bytes(name);
-        if let Some(root) = target_root {
-            candidates.push((root.join(dir).join(name), Some(crc)));
-            candidates.push((root.join(dir).join(".debug").join(name), Some(crc)));
-            candidates.push((root.join("usr/lib/debug").join(dir).join(name), Some(crc)));
-            candidates.push((host_debug.join(dir).join(name), Some(crc)));
-        } else {
-            candidates.extend(
-                debuglink_paths(module_path, name.as_bytes())
-                    .into_iter()
-                    .map(|path| (path, Some(crc))),
-            );
-        }
-    }
+    let candidates = debug_candidates(target_root, module_path, obj);
     for (path, crc) in candidates {
         let Ok(bytes) = debug_bytes(&path, limit) else {
             continue;
@@ -205,6 +172,51 @@ pub(crate) fn find_external_debug(
     None
 }
 
+pub(crate) type ParsedDebug<'data, R> = (&'data Path, object::File<'data, R>);
+
+pub(crate) fn debug_candidates<'data>(
+    target_root: Option<&Path>,
+    module_path: &Path,
+    obj: &object::File<'data, impl object::ReadRef<'data>>,
+) -> Vec<(PathBuf, Option<u32>)> {
+    let build_id = obj.build_id().ok().flatten();
+    let debuglink = obj.gnu_debuglink().ok().flatten().filter(|(name, _)| {
+        let name = Path::new(OsStr::from_bytes(name));
+        name.file_name()
+            .is_some_and(|basename| name.as_os_str() == basename)
+    });
+    let target_debug = target_root.map(|root| root.join("usr/lib/debug"));
+    let host_debug = Path::new("/usr/lib/debug");
+    let mut candidates = Vec::new();
+    if let Some(id) = build_id.filter(|id| !id.is_empty()) {
+        let id = id_hex(id);
+        let relative = format!(".build-id/{}/{}.debug", &id[..2], &id[2..]);
+        if let Some(target_debug) = &target_debug {
+            candidates.push((target_debug.join(&relative), None));
+        }
+        candidates.push((host_debug.join(relative), None));
+    }
+    if let Some((name, crc)) = debuglink
+        && let Ok(relative) = module_path.strip_prefix("/")
+        && let Some(dir) = relative.parent()
+    {
+        let name = OsStr::from_bytes(name);
+        if let Some(root) = target_root {
+            candidates.push((root.join(dir).join(name), Some(crc)));
+            candidates.push((root.join(dir).join(".debug").join(name), Some(crc)));
+            candidates.push((root.join("usr/lib/debug").join(dir).join(name), Some(crc)));
+            candidates.push((host_debug.join(dir).join(name), Some(crc)));
+        } else {
+            candidates.extend(
+                debuglink_paths(module_path, name.as_bytes())
+                    .into_iter()
+                    .map(|path| (path, Some(crc))),
+            );
+        }
+    }
+    candidates
+}
+
 impl DebugFile {
     fn discover(root: &Path, module: &Module, obj: &object::File<'_>) -> Option<Self> {
         let (path, bytes) = external_debug(root, module, obj)?;
@@ -213,6 +225,10 @@ impl DebugFile {
 
     pub(crate) fn parse(&self) -> Option<object::File<'_>> {
         object::File::parse(&*self.bytes).ok()
+    }
+
+    fn parsed(&self) -> Option<ParsedDebug<'_, &[u8]>> {
+        Some((&self.path, self.parse()?))
     }
 
     fn display_path(&self) -> String {
@@ -293,10 +309,10 @@ fn has_elf_address<'a>(symbol: &impl ObjectSymbol<'a>) -> bool {
                 if st_info.0 & 15 == object::elf::STT_GNU_IFUNC.0))
 }
 
-fn symbol_entries<'a>(
-    image: &'a object::File<'a>,
-    debug: Option<&'a object::File<'a>>,
-) -> impl Iterator<Item = (object::Symbol<'a, 'a>, &'static str, bool)> + 'a {
+fn symbol_entries<'data: 'file, 'file, R: object::ReadRef<'data> + 'file>(
+    image: &'file object::File<'data, R>,
+    debug: Option<&'file object::File<'data, R>>,
+) -> impl Iterator<Item = (object::Symbol<'data, 'file, R>, &'static str, bool)> + 'file {
     image
         .symbols()
         .map(|s| (s, ".symtab", false))
@@ -308,17 +324,16 @@ fn symbol_entries<'a>(
         )
 }
 
-fn find_symbols(
-    image: &object::File<'_>,
-    debug: Option<&DebugFile>,
+fn find_symbols<'data, R: object::ReadRef<'data>>(
+    image: &object::File<'data, R>,
+    debug: Option<&ParsedDebug<'data, R>>,
     matches: impl Fn(&str) -> bool,
     limit: usize,
 ) -> (BTreeMap<(u64, String, u8), Symbol>, bool) {
-    let parsed = debug.and_then(DebugFile::parse);
     let mut results: BTreeMap<_, Symbol> = BTreeMap::new();
-    let debug_path = debug.map(DebugFile::display_path);
+    let debug_path = debug.map(|(path, _)| path.to_string_lossy().into_owned());
     let mut truncated = false;
-    for (sym, table, external) in symbol_entries(image, parsed.as_ref()) {
+    for (sym, table, external) in symbol_entries(image, debug.map(|(_, object)| object)) {
         let Ok(name) = sym.name() else { continue };
         if name.is_empty() || !matches(name) || !has_elf_address(&sym) {
             continue;
@@ -416,9 +431,9 @@ pub(crate) fn validate_search(request: &crate::rpc::SearchSymbolsRequest) -> Res
     Ok(())
 }
 
-pub(crate) fn search_core(
-    image: &object::File<'_>,
-    debug: Option<&DebugFile>,
+pub(crate) fn search_core<'data, R: object::ReadRef<'data>>(
+    image: &object::File<'data, R>,
+    debug: Option<&ParsedDebug<'data, R>>,
     bias: i128,
     module: &Module,
     request: &crate::rpc::SearchSymbolsRequest,
@@ -545,7 +560,7 @@ pub fn search(
         let debug = DebugFile::discover(&process.root, module, &image);
         let (symbols, truncated) = find_symbols(
             &image,
-            debug.as_ref(),
+            debug.as_ref().and_then(DebugFile::parsed).as_ref(),
             |name| matcher.matches(name),
             limit as usize + 1,
         );
@@ -791,14 +806,14 @@ pub(crate) struct Line {
     source: Option<String>,
 }
 
-pub(crate) fn missing_debug_sections(
-    image: &object::File<'_>,
-    debug: Option<&object::File<'_>>,
+pub(crate) fn missing_debug_sections<'data, R: object::ReadRef<'data>>(
+    image: &object::File<'data, R>,
+    debug: Option<&object::File<'data, R>>,
 ) -> Vec<&'static str> {
     [".symtab", ".debug_info", ".debug_line"]
         .into_iter()
         .filter(|name| {
-            let present = |object: &object::File<'_>| {
+            let present = |object: &object::File<'data, R>| {
                 object
                     .section_by_name(name)
                     .is_some_and(|section| section.size() > 0)
@@ -817,7 +832,9 @@ pub(crate) fn stripped_issue(section: &str) -> String {
     format!("stripped {kind}: missing {section}")
 }
 
-fn line_sections<'a>(obj: &object::File<'a>) -> Result<DwarfSections<Cow<'a, [u8]>>> {
+fn line_sections<'a, R: object::ReadRef<'a>>(
+    obj: &object::File<'a, R>,
+) -> Result<DwarfSections<Cow<'a, [u8]>>> {
     let mut total = 0;
     DwarfSections::load(|id: gimli::SectionId| -> Result<_> {
         let Some(section) = obj.section_by_name(id.name()) else {
@@ -832,14 +849,17 @@ fn line_sections<'a>(obj: &object::File<'a>) -> Result<DwarfSections<Cow<'a, [u8
     })
 }
 
-pub(crate) fn dwarf_line(obj: &object::File<'_>, pc: u64) -> Result<Option<Line>> {
+pub(crate) fn dwarf_line<'data, R: object::ReadRef<'data>>(
+    obj: &object::File<'data, R>,
+    pc: u64,
+) -> Result<Option<Line>> {
     let sections = line_sections(obj)?;
     let dwarf = sections.borrow(|s| EndianSlice::new(s, LittleEndian));
     line_for_pc(&dwarf, pc)
 }
 
-pub(crate) fn dwarf_inline_frames(
-    obj: &object::File<'_>,
+pub(crate) fn dwarf_inline_frames<'data, R: object::ReadRef<'data>>(
+    obj: &object::File<'data, R>,
     pc: u64,
     deadline: std::time::Instant,
 ) -> Result<Vec<inspect::InlineFrame>> {
@@ -875,8 +895,8 @@ fn source_path(
     Ok(path)
 }
 
-pub(crate) fn source_addresses(
-    obj: &object::File<'_>,
+pub(crate) fn source_addresses<'data, R: object::ReadRef<'data>>(
+    obj: &object::File<'data, R>,
     wanted: &Path,
     line: u64,
 ) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
@@ -1262,10 +1282,10 @@ pub fn resolve(pid: i32, address: u64, overrides: &[OverrideRule]) -> Result<Res
     resolve_address(pid, address, overrides, false)
 }
 
-fn address_section<'data, 'file>(
-    image: &'file object::File<'data>,
+fn address_section<'data, 'file, R: object::ReadRef<'data>>(
+    image: &'file object::File<'data, R>,
     address: u64,
-) -> Option<object::Section<'data, 'file>> {
+) -> Option<object::Section<'data, 'file, R>> {
     image.sections().find(|section| {
         section.kind() != object::SectionKind::Metadata
             && section.address() != 0
@@ -1275,15 +1295,15 @@ fn address_section<'data, 'file>(
     })
 }
 
-fn address_symbol<'a>(
-    image: &'a object::File<'a>,
-    debug: Option<&'a object::File<'a>>,
+fn address_symbol<'data: 'file, 'file, R: object::ReadRef<'data> + 'file>(
+    image: &'file object::File<'data, R>,
+    debug: Option<&'file object::File<'data, R>>,
     link: u64,
     text_only: bool,
     section_start: Option<u64>,
 ) -> Option<(
-    object::Symbol<'a, 'a>,
-    &'a str,
+    object::Symbol<'data, 'file, R>,
+    &'data str,
     &'static str,
     bool,
     bool,
@@ -1312,9 +1332,9 @@ fn address_symbol<'a>(
         .min_by_key(|&(_, _, _, _, nearest, offset)| (nearest, offset))
 }
 
-pub(crate) fn image_symbol_match(
-    image: &object::File<'_>,
-    debug: Option<&object::File<'_>>,
+pub(crate) fn image_symbol_match<'data, R: object::ReadRef<'data>>(
+    image: &object::File<'data, R>,
+    debug: Option<&object::File<'data, R>>,
     link: u64,
     address: u64,
     module: Option<&serde_json::Value>,

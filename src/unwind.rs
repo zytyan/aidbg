@@ -23,11 +23,15 @@ type Data = EndianArcSlice<LittleEndian>;
 struct Image {
     bytes: Arc<Vec<u8>>,
     symbols: Option<Vec<u8>>,
+    cfi: Cfi,
+    layout: Layout,
+}
+
+struct Cfi {
     eh: EhFrame<Data>,
     eh_index: Option<ParsedEhFrameHdr<Data>>,
     debug: DebugFrame<Data>,
     bases: BaseAddresses,
-    layout: Layout,
 }
 
 impl Image {
@@ -36,7 +40,17 @@ impl Image {
         if !modules::is_executable_module(&obj) {
             return Err(error("unsupported module ELF"));
         }
-        let layout = Layout::new(&obj, module)?;
+        Ok(Self {
+            layout: Layout::new(&obj, module)?,
+            cfi: Cfi::new(&obj)?,
+            bytes,
+            symbols: None,
+        })
+    }
+}
+
+impl Cfi {
+    fn new<'data>(obj: &object::File<'data, impl object::ReadRef<'data>>) -> Result<Self> {
         let section = |name| -> Result<Data> {
             // Frame sections are typically small. Bound decompression before
             // asking object to allocate uncompressed bytes.
@@ -69,13 +83,10 @@ impl Image {
             .ok()
             .and_then(|header| EhFrameHdr::from(header).parse(&bases, 8).ok());
         Ok(Self {
-            bytes,
-            symbols: None,
             eh,
             eh_index,
             debug,
             bases,
-            layout,
         })
     }
 
@@ -234,7 +245,7 @@ pub(crate) fn canonical_frame_address(
         cfa: None,
         bias,
     };
-    image.cfa(link, context)
+    image.cfi.cfa(link, context)
 }
 
 #[derive(Clone, Copy)]
@@ -798,7 +809,7 @@ impl Images {
                     frame.module_instance = Some(hex(instance.base));
                     frame.module_offset = Some(hex(link - image.layout.elf_base));
                     c.bias = lookup.wrapping_sub(link);
-                    image.step(link, c, &mut frame.cfa)
+                    image.cfi.step(link, c, &mut frame.cfa)
                 })();
                 frames.push(frame);
                 let step = step.or_else(|cfi| {
@@ -837,29 +848,32 @@ impl Images {
 }
 
 pub(crate) struct OfflineImage {
-    image: Image,
+    file: crate::elf_file::ElfFile,
+    cfi: std::sync::OnceLock<Option<Cfi>>,
     bias: u64,
 }
 
 impl OfflineImage {
-    pub fn new(bytes: Vec<u8>, bias: u64) -> Result<Self> {
-        let module = Module {
-            backing: modules::Backing {
-                major: 0,
-                minor: 0,
-                inode: 0,
-                path: Vec::new(),
-            },
-            maps: Vec::new(),
-        };
-        Ok(Self {
-            image: Image::new(Arc::new(bytes), &module)?,
+    pub fn new(file: crate::elf_file::ElfFile, bias: u64) -> Self {
+        Self {
+            file,
             bias,
-        })
+            cfi: Default::default(),
+        }
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.image.bytes
+    pub(crate) fn file(&self) -> &crate::elf_file::ElfFile {
+        &self.file
+    }
+
+    pub(crate) fn parse(&self) -> object::Result<crate::elf_file::ElfObject<'_>> {
+        self.file.parse()
+    }
+
+    fn cfi(&self) -> Option<&Cfi> {
+        self.cfi
+            .get_or_init(|| Cfi::new(&self.parse().ok()?).ok())
+            .as_ref()
     }
 
     pub(crate) fn bias(&self) -> u64 {
@@ -868,7 +882,7 @@ impl OfflineImage {
 
     fn contains_code(&self, link: u64) -> bool {
         use object::ObjectSegment;
-        let Ok(file) = object::File::parse(self.image.bytes.as_slice()) else {
+        let Ok(file) = self.parse() else {
             return false;
         };
         file.segments().any(|segment| {
@@ -935,9 +949,11 @@ pub(crate) fn offline_frames<I: AsRef<OfflineImage>>(
             }
             context.bias = lookup.wrapping_sub(link);
             frame.link = Some(link);
-            let step = image.image.step(link, context, &mut frame.cfa).ok();
+            let step = image
+                .cfi()
+                .and_then(|cfi| cfi.step(link, context, &mut frame.cfa).ok());
             if frame.cfa.is_none() {
-                frame.cfa = image.image.cfa(link, context).ok();
+                frame.cfa = image.cfi().and_then(|cfi| cfi.cfa(link, context).ok());
             }
             step
         });

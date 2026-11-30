@@ -1,11 +1,14 @@
-use crate::{Result, error, modules, symbols::inspect::offline::DwarfImage};
+use crate::{
+    Result,
+    elf_file::{ElfFile, ElfObject},
+    error, modules,
+    symbols::inspect::offline::DwarfImage,
+};
 use object::{Object, ObjectSection, SectionFlags};
 use serde_json::Value;
 use std::{
-    fs::{self, OpenOptions},
-    io::Read,
+    fs,
     ops::Range,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -23,21 +26,10 @@ impl AttachedDwarf {
     pub fn load(
         path: PathBuf,
         position: &Value,
-        infer: impl FnOnce(&object::File<'_>, &Path) -> Result<u64>,
+        infer: impl FnOnce(&ElfObject<'_>, &Path) -> Result<u64>,
     ) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&path)?;
-        if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_IMAGE {
-            return Err(error("expected a regular DWARF ELF file of at most 64 MiB"));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_IMAGE + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_IMAGE {
-            return Err(error("DWARF ELF file exceeds 64 MiB"));
-        }
-        let object = object::File::parse(bytes.as_slice())?;
+        let file = ElfFile::open(&path, Default::default())?;
+        let object = file.parse()?;
         if object.format() != object::BinaryFormat::Elf
             || !object.is_64()
             || !object.is_little_endian()
@@ -88,8 +80,13 @@ impl AttachedDwarf {
         {
             return Err(error("overlapping runtime ELF section addresses"));
         }
-        let image = DwarfImage::load(&object, bias.unwrap_or(0), path)?
-            .ok_or_else(|| error("stripped dwarf: missing .debug_info"))?;
+        let image = DwarfImage::load(
+            &object,
+            bias.unwrap_or(0),
+            path,
+            crate::symbols::DEBUG_LIMIT,
+        )?
+        .ok_or_else(|| error("stripped dwarf: missing .debug_info"))?;
         Ok(Self {
             image,
             regions,
@@ -124,7 +121,7 @@ fn relocate(address: u64, offset: u64) -> Result<u64> {
 
 pub(super) fn infer_bias(
     root: &Path,
-    debug: &object::File<'_>,
+    debug: &ElfObject<'_>,
     path: &Path,
     deadline: Instant,
 ) -> Result<u64> {
