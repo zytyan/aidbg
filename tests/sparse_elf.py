@@ -195,7 +195,8 @@ def validate_core_scripts(client, directory, core):
     """)["result"]
     assert submitted["status"] == "wait_timeout", submitted
     script_id = submitted["script_id"]
-    assert client.tool("script_wait", script_id=script_id, wait_ms=20)["result"]["status"] == "wait_timeout"
+    for _ in range(40):
+        assert client.tool("script_wait", script_id=script_id, wait_ms=10)["result"]["status"] == "wait_timeout"
     completed = client.tool("script_wait", script_id=script_id, wait_ms=5000)
     assert completed["result"]["status"] == "completed", completed
     assert probe_values(completed) == [["finished synchronous core script"]], completed

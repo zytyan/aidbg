@@ -35,7 +35,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -46,6 +45,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const TEXT_OUTPUT_BATCH: usize = 16 * 1024;
 const MAX_GLOBALS: usize = 1024 * 1024;
 const MAX_PENDING: usize = 64;
+const MAX_QUEUED_COMMANDS: usize = 32;
 const INITIAL_DISPATCH: Duration = Duration::from_millis(100);
 
 fn process_output_size(value: &Value) -> usize {
@@ -88,6 +88,22 @@ struct Message {
     reply: oneshot::Sender<ToolReply>,
     submitted: Option<oneshot::Sender<Value>>,
     text_output: bool,
+}
+
+type CommandQueue = Arc<Mutex<Option<VecDeque<Message>>>>;
+
+struct CommandReceiver(CommandQueue);
+
+impl CommandReceiver {
+    fn pop(&self) -> Option<Message> {
+        self.0.lock().unwrap().as_mut()?.pop_front()
+    }
+}
+
+impl Drop for CommandReceiver {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
 }
 
 pub struct Request {
@@ -135,7 +151,7 @@ impl Request {
 
 pub struct Worker {
     wake: Arc<Wake>,
-    queue: mpsc::SyncSender<Message>,
+    queue: CommandQueue,
     cancelled: Arc<AtomicBool>,
     running: Arc<Mutex<BTreeSet<u64>>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -143,7 +159,8 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(state_dir: PathBuf, session_id: String) -> Result<Self> {
-        let (queue, commands) = mpsc::sync_channel(32);
+        let queue = Arc::new(Mutex::new(Some(VecDeque::new())));
+        let commands = CommandReceiver(queue.clone());
         let cancelled = Arc::new(AtomicBool::new(false));
         let wake = Wake::new()?;
         let worker_wake = wake.clone();
@@ -180,17 +197,23 @@ impl Worker {
             }
             _ => (None, None, None, 0),
         };
-        self.queue
-            .try_send(Message {
+        {
+            let mut queue = self.queue.lock().unwrap();
+            let commands = queue.as_mut().ok_or_else(|| error("debugger session has ended"))?;
+            // A completion wait can expire while the session is still in a
+            // synchronous JS turn. These abandoned requests must not use up
+            // all queue slots before the worker can dispatch again.
+            commands.retain(|message| !message.reply.is_closed());
+            if commands.len() == MAX_QUEUED_COMMANDS {
+                return Err(error("debugger session queue is full"));
+            }
+            commands.push_back(Message {
                 command,
                 reply,
                 submitted,
                 text_output,
-            })
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => error("debugger session queue is full"),
-                mpsc::TrySendError::Disconnected(_) => error("debugger session has ended"),
-            })?;
+            });
+        }
         self.wake.notify();
         Ok(Request {
             reply: receive,
@@ -1185,7 +1208,7 @@ impl Exports {
 fn run(
     state_dir: PathBuf,
     session_id: String,
-    commands: mpsc::Receiver<Message>,
+    commands: CommandReceiver,
     cancelled: Arc<AtomicBool>,
     wake: Arc<Wake>,
     running: Arc<Mutex<BTreeSet<u64>>>,
@@ -1325,15 +1348,11 @@ fn run(
                 state_ref.send_reply(wait.reply, Ok(wait.response), &pending, wait.text_output);
             }
             drop(state_ref);
-            let Message { command, reply, mut submitted, text_output } = match commands.try_recv() {
-                Ok(message) => message,
-                Err(mpsc::TryRecvError::Disconnected) => break,
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !cancelled.load(Ordering::Relaxed) {
-                        state.borrow().wait_for_activity(&mut poll, &script_waits)?;
-                    }
-                    continue;
+            let Some(Message { command, reply, mut submitted, text_output }) = commands.pop() else {
+                if !cancelled.load(Ordering::Relaxed) {
+                    state.borrow().wait_for_activity(&mut poll, &script_waits)?;
                 }
+                continue;
             };
             if cancelled.load(Ordering::Relaxed) || reply.is_closed() { continue; }
             if matches!(command, Command::Status) {
