@@ -94,8 +94,9 @@ class Client:
             assert result["error"] is None and result["target_error"] is None, result
         return result
 
-    def script(self, source, *, invalid=False):
-        result = self.tool("script_run", src=source)
+    def script(self, source, *, invalid=False, wait_ms=None):
+        options = {} if wait_ms is None else {"wait_ms": wait_ms}
+        result = self.tool("script_run", src=source, **options)
         if invalid:
             assert result["result"]["status"] == "check_failed", result
         else:
@@ -464,8 +465,7 @@ def validate_text_output(client, fixture, owned):
     pid = int(running.split("Started process ", 1)[1].split(":", 1)[0])
     owned.add(pid)
     waiting = script("""
-        const addr = (await dbg.getSymbol("fixture_stop"))!.address;
-        dbg.softwareBreakpoint(addr);
+        dbg.softwareBreakpoint("fixture_stop");
         const hit = await dbg.continueForStop(dbg.pid, {timeoutMs: 5000});
         console.log(hit.kind);
     """, wait_ms=0)
@@ -571,7 +571,7 @@ def validate_presentation(client, fixture, owned):
         before.self = before;
         after.self = after;
         fmt.diff(before,after);
-        fmt.address(packetSymbol.address + BigInt(Packet.offsetOf("node")));
+        await fmt.address(packetSymbol.address + BigInt(Packet.offsetOf("node")));
         const point = dbg.softwareBreakpoint("fixture_stop",null);
         await fmt.gdb("disable " + point.id);
         await fmt.gdb("enable " + point.id);
@@ -600,6 +600,7 @@ def validate_presentation(client, fixture, owned):
     continued = formatted("x")[0]
     assert int(continued.split(":")[0],16) == int(first.split(":")[0],16) + 4
     assert len(formatted("p/x &packet; disas /r fixture_sum,+1")) == 2
+    assert "session_fixture.c:" in formatted("disas /s fixture_sum,+1")[0]
     assert "node" in formatted("ptype Packet")[0]
     client.script("await dbg.kill(15);")
     owned.remove(pid)
@@ -870,21 +871,21 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         const hit = dbg.symbolAt(moduleStart);
         console.log(m.typeOfVar("spec03_packet") === undefined,
                     hit?.match, hit?.offset, hit?.name, dbg.symbolAt(address)?.match);
-    """)
+    """, wait_ms=5000)
     assert logs(no_dwarf) == [[True, "module", "0", None, "exact"]], no_dwarf
     attached = client.script(f"""
         const address = (await dbg.getSymbol("fixture_stop"))!.address;
         dbg.attachDwarf({json.dumps(debug_image)});
-        console.log(dbg.addrToLine(address)?.file.endsWith("session_fixture.c"),
+        console.log((await dbg.addrToLine(address))?.file.endsWith("session_fixture.c"),
             m.findTypes("Spec03Packet").some(row => row.module.endsWith("manual.debug")),
             m.typeOfVar("spec03_packet") !== undefined);
-    """)
+    """, wait_ms=5000)
     assert logs(attached) == [[True, True, True]], attached
     dwarf = client.script("""
         const Packet = m.fromDwarf("struct Spec03Packet");
         const packet = Packet.at((await dbg.getSymbol("spec03_packet"))!.address);
         console.log(Packet.$size, Packet.offsetOf("ipv4"), packet.ipv4.$read());
-    """)
+    """, wait_ms=5000)
     assert logs(dwarf) == [[48, 4, 0x12345678]], dwarf
     symbols = subprocess.check_output(["nm", "-D", binary], text=True).splitlines()
     link_symbol = next(int(line.split()[0], 16) for line in symbols if line.endswith(" fixture_stop"))
@@ -895,10 +896,10 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         const address = (await dbg.getSymbol("fixture_stop"))!.address;
         const bias = address - {link_symbol}n;
         dbg.attachDwarf({json.dumps(debug_image)}, bias);
-        const byBias = dbg.addrToLine(address)?.line;
+        const byBias = (await dbg.addrToLine(address))?.line;
         dbg.attachDwarf({json.dumps(debug_image)}, {{".text": bias + {link_text}n}});
-        console.log(byBias !== undefined && dbg.addrToLine(address)?.line === byBias);
-    """)
+        console.log(byBias !== undefined && (await dbg.addrToLine(address))?.line === byBias);
+    """, wait_ms=5000)
     assert logs(relocated) == [[True]], relocated
     client.script("await dbg.kill();")
     owned.remove(pid)
@@ -918,9 +919,21 @@ def validate_automatic_dwarf(client, binaries, debug_image, directory, owned):
             dbg.softwareBreakpoint("fixture_stop");
             const stop = await dbg.continueForStop();
             if (stop.kind !== "breakpoint") throw Error(stop.kind);
-            console.log(m.typeOfVar("spec03_packet") !== undefined);
+            const address = (await dbg.getSymbol("fixture_stop"))!.address;
+            const [resolved, repeated, missing] = await Promise.all(
+                [address, address, 0n].map(pc => dbg.addrToLine(pc)));
+            const module = dbg.mappings().find(row => row.start <= address && address < row.end)!.name!;
+            const qualified = await dbg.getSymbol(module + "!fixture_stop");
+            const located = dbg.symbolAt(address);
+            const checks = await Promise.all(Array.from({length:24}, () => dbg.getSymbol("fixture_stop")));
+            console.log(m.typeOfVar("spec03_packet") !== undefined,
+                resolved?.file === repeated?.file && resolved?.line === repeated?.line && missing === null,
+                resolved === null ? false : resolved.file.endsWith("session_fixture.c") && resolved.line > 0,
+                qualified?.address === address && located?.name === "fixture_stop" &&
+                    checks.every(row => row?.address === address),
+                await dbg.getSymbol("aidbg_symbol_that_does_not_exist") === null);
         """)
-        assert result["result"]["status"] == "completed" and logs(result) == [[expected]], result
+        assert result["result"]["status"] == "completed" and logs(result) == [[expected, True, expected, True, True]], result
         assert not any(row["value"]["kind"] == "diagnostic" for row in result["output"]), result
         client.script("await dbg.kill();")
         owned.remove(pid)
@@ -968,7 +981,7 @@ def validate_xref(client):
         const first = page.matches[0], second = next.matches[0];
         console.log(page.kind, first.kind, first.function, first.sourceLine?.line !== undefined,
                     first.instruction < second.instruction, next.nextAddress);
-    """)
+    """, wait_ms=5000)
     assert logs(reply) == [["pointer_value", True],
                            ["instruction_reference", "branch_target", "main", True, True, None]], reply
 
@@ -1119,7 +1132,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         console.log(dbg.memory.readUint32(address, "le"), dbg.memory.search(
             fmt.bytesFromHex("11 22 33 44"), address, address + 4096n)[0] === address);
         await thread.free(address, 4096);
-    """)
+    """, wait_ms=5000)
     assert logs(reply) == [[8, 22, 6, 0x12345678, 0x78], [str(pid)], [0x44332211, True]], reply
     reply = client.script("""
         dbg.softwareBreakpoint("fixture_stop", async hit => {
@@ -1147,7 +1160,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), thread.eval("fixture_sum(30, -1)").value);
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
         console.log(packet.node.$deref().next.$deref().value.$read());
-    """)
+    """, wait_ms=5000)
     assert logs(reply) == [[19, 29], [29]], reply
     if object_file:
         reply = client.script(f"""
@@ -1159,7 +1172,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
             const fn = m.function({{args:[m.i32()],returns:m.i32()}}).at(linked.address,t.tid);
             console.log((await fn(8)).$read());
             await t.free(addr,4096);
-        """)
+        """, wait_ms=5000)
         assert logs(reply) == [[17]], reply
     reply = client.script("""
         import type { Value } from "aidbg";
@@ -1213,9 +1226,12 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     capture = client.tool("script_run", wait_ms=10000, src="""
         const a = await dbg.snapshot();
         const b = dbg.snapshotSync();
-        console.log(a.symbolStatus, b.symbolStatus, a.threads[0].frames[0].pc === b.threads[0].frames[0].pc);
+        const {address} = (await dbg.getSymbol("fixture_stop"))!;
+        const line = await dbg.addrToLine(address);
+        console.log(a.symbolStatus, b.symbolStatus, a.threads[0].frames[0].pc === b.threads[0].frames[0].pc,
+                    line?.file.endsWith("session_fixture.c"));
     """)
-    assert logs(capture) == [["resolved","resolved",True]], capture
+    assert logs(capture) == [["resolved","resolved",True,True]], capture
     core_frames = logs(client.script(frame_probe))
     assert [f[:3] for f in core_frames] == [f[:3] for f in live_frames], (core_frames, live_frames)
     assert core_frames[0][3] == "registers" and core_frames[1][3], core_frames
@@ -1226,11 +1242,11 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         const loc = m.storageLocation(symbol.address);
         if (!m.storageAt(symbol.address)?.$format().includes("42")) throw Error("core global storage");
         console.log(loc.buildId, String(loc.offset));
-    """))[0]
+    """, wait_ms=5000))[0]
     rule_file.write_text(f'm.annotate({{buildId:{json.dumps(location[0])},offset:{int(location[1])}n}},m.u32());')
     load = client.tool("script_run",rule_file=str(rule_file),wait_ms=5000)
     assert load["result"]["status"] == "completed", load
-    assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());')) == [["42"]]
+    assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());', wait_ms=5000)) == [["42"]]
     validate_xref(client)
     reply = client.script("""
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
@@ -1239,7 +1255,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
                     packet.node.$deref().next.$deref().value.$read());
         console.log(dbg.disassemble("fixture_sum", 3).every(instruction => instruction.bytes.length > 0));
         try { await dbg.pauseThread(dbg.pid); } catch(error) { console.log((error as Error).name); }
-    """)
+    """, wait_ms=5000)
     assert logs(reply) == [["18446744073709551615"], [8, 6, 29], [True], ["NotSupport"]], reply
     os.kill(pid, signal.SIGKILL)
     owned.remove(pid)
@@ -1252,13 +1268,13 @@ def validate_event_queue(client, fixture, owned):
     assert result["result"]["scratchpad"] and not result["signals"], result
     reply = client.script("""
         const addr = (await dbg.getSymbol("fixture_stop"))!.address;
-        const line = dbg.addrToLine(addr)!;
+        const line = (await dbg.addrToLine(addr))!;
         const roundtrip = dbg.lineToAddr(line.file,line.line);
-        if (typeof roundtrip === "bigint") console.log(dbg.addrToLine(roundtrip)?.line === line.line);
+        if (typeof roundtrip === "bigint") console.log((await dbg.addrToLine(roundtrip))?.line === line.line);
         dbg.softwareBreakpoint(addr);
         dbg.resumeAll();
         console.log("resumed");
-    """)
+    """, wait_ms=5000)
     assert logs(reply)[-1] == ["resumed"] and not reply["waiting_events"], reply
     reply = await_state(client, lambda row: row["pending_events"] >= 2 and len(row["paused_threads"]) == 2)
     assert pid not in reply["paused_threads"], reply
@@ -1943,7 +1959,7 @@ def validate_debug_cases(client, fixtures, owned):
         dbg.softwareBreakpoint(at, null, {condition: hit => hit.hitCount === 3});
         const stop = await dbg.continueForStop("all", {timeoutMs:3000, pausedOnly:true});
         if (stop.kind !== "breakpoint") throw new Error(stop.kind);
-        const source = dbg.addrToLine(at);
+        const source = await dbg.addrToLine(at);
         if (!source) throw new Error("missing DWARF source");
         const directory = source.file.slice(0, source.file.lastIndexOf("/"));
         const mapped = dbg.list(at, 1, [{from:directory, to:directory + "/../cases"}]);
@@ -1952,6 +1968,8 @@ def validate_debug_cases(client, fixtures, owned):
     """)
     assert reply["result"]["status"] == "completed", reply
     assert logs(reply) == [[3, True, True]], reply
+    stepped = client.tool("gdb", command="next")
+    assert stepped["result"]["status"] == "completed" and stepped["paused_threads"] == [pid], stepped
     client.script("await dbg.kill();")
     owned.remove(pid)
 
@@ -1986,7 +2004,7 @@ def validate_debug_cases(client, fixtures, owned):
         if (stop.kind !== "breakpoint") throw new Error(stop.kind);
         const [callee, caller] = dbg.thread(stop.tid).backtrace(2);
         const listing = dbg.list(caller, 2);
-        const raw = dbg.addrToLine(caller.lookupPc);
+        const raw = await dbg.addrToLine(caller.lookupPc);
         if (!raw || raw.file !== caller.file || raw.line !== caller.line) {
             throw new Error("caller source differs from addrToLine at lookupPc");
         }

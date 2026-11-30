@@ -51,6 +51,11 @@ pub(super) enum Target {
     Core(Arc<Core>),
 }
 
+pub(super) enum Lookup {
+    SourceLine(u64),
+    Symbol(String),
+}
+
 #[derive(Clone, Copy)]
 struct Point {
     kind: Kind,
@@ -221,7 +226,7 @@ pub(super) struct Live {
     branches: Vec<Value>,
     suppress: BTreeSet<i32>,
     last_software_tid: i32,
-    linked: Vec<(std::ops::Range<u64>, Vec<Value>)>,
+    linked: Vec<(std::ops::Range<u64>, Arc<[Value]>)>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub(super) scratch: Option<super::inferior::Scratch>,
 }
@@ -2861,6 +2866,56 @@ impl Target {
             }
         }
     }
+
+    pub(super) fn lookup_in_background(
+        &self,
+        request: Lookup,
+    ) -> Result<Box<dyn FnOnce() -> Result<Value> + Send>> {
+        match self {
+            Self::Live(live) => {
+                live.verify()?;
+                let (pid, root, start) = (live.pid, live.root.clone(), live.start);
+                let lookup: Box<dyn FnOnce() -> Result<Value> + Send> = match request {
+                    Lookup::SourceLine(address) => {
+                        let dwarf = live.dwarf.clone();
+                        let root = root.clone();
+                        Box::new(move || live_source_location(pid, &root, &dwarf, start, address))
+                    }
+                    Lookup::Symbol(name) => {
+                        let linked = live
+                            .linked
+                            .iter()
+                            .map(|(_, rows)| Arc::clone(rows))
+                            .collect::<Vec<_>>();
+                        Box::new(move || Ok(json!(live_unique_symbol(pid, &linked, &name)?)))
+                    }
+                };
+                Ok(Box::new(move || {
+                    let verify = || {
+                        if procfs::start_ticks(&root).ok() == Some(start) {
+                            Ok(())
+                        } else {
+                            Err(error("target process no longer exists"))
+                        }
+                    };
+                    verify()?;
+                    let result = lookup();
+                    verify()?;
+                    result
+                }))
+            }
+            Self::Core(core) => {
+                let core = Arc::clone(core);
+                Ok(Box::new(move || {
+                    let target = Self::Core(core);
+                    match request {
+                        Lookup::SourceLine(address) => target.source_location(address),
+                        Lookup::Symbol(name) => Ok(json!(target.unique_symbol(&name)?)),
+                    }
+                }))
+            }
+        }
+    }
     fn core_snapshot(
         core: &Core,
         tid: Option<i32>,
@@ -2985,25 +3040,14 @@ impl Target {
                 ..Default::default()
             })?,
         };
-        let mut rows:Vec<_> = report["matches"].as_array().into_iter().flatten().map(|item| json!({
-            "name":item["name"],"demangledName":item["demangled_name"], "kind":item["kind"],
-            "address":item["runtime_address"],"size":item["size"],"module":item["module"]["path"]
-        })).collect();
+        let mut rows = script_symbol_rows(report);
         if let Self::Live(live) = self {
             let matcher = symbols::Matcher::new(mode, pattern)?;
             rows.extend(
                 live.linked
                     .iter()
-                    .flat_map(|(_, symbols)| symbols)
-                    .filter(|symbol| {
-                        let name = symbol["name"].as_str().unwrap_or_default();
-                        matcher.matches(name)
-                            && module.is_none_or(|filter| {
-                                symbol["module"].as_str().is_some_and(|path| {
-                                    symbols::matches_module_path(Path::new(path), filter)
-                                })
-                            })
-                    })
+                    .flat_map(|(_, symbols)| symbols.iter())
+                    .filter(|symbol| linked_symbol_matches(symbol, &matcher, module))
                     .cloned(),
             );
         }
@@ -3015,11 +3059,7 @@ impl Target {
         let (module, name) = qualified_name(qualified);
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
-        for mode in [
-            SymbolMatch::Exact,
-            SymbolMatch::CppSignature,
-            SymbolMatch::CppName,
-        ] {
+        for mode in symbols::NAME_MATCH_MODES {
             let found = self.symbol_rows(name, mode, module, limit)?;
             if !all && !found.is_empty() {
                 return Ok(found);
@@ -3042,13 +3082,7 @@ impl Target {
     }
 
     fn unique_symbol(&self, name: &str) -> Result<Option<Value>> {
-        let mut rows = self.lookup_symbols(name, false, 2)?;
-        if rows.len() > 1 {
-            return Err(error(format!(
-                "symbol {name:?} is ambiguous. List candidates with await fmt.symbols({{pattern: {name:?}, all: true}}). Use Namespace::function(args), module!symbol, or the candidate address."
-            )));
-        }
-        Ok(rows.pop())
+        unique_symbol_row(name, self.lookup_symbols(name, false, 2)?.into_iter())
     }
 
     fn address(&self, arg: &Value) -> Result<u64> {
@@ -3068,20 +3102,11 @@ impl Target {
         let resolved = match self {
             Self::Live(live) => {
                 live.verify()?;
-                if let Some(source) = live.symbol_source().attached_source(address)? {
-                    return Ok(json!({"file":source.file,"line":source.line}));
-                }
-                serde_json::to_value(symbols::resolve(live.pid, address, &[])?)?
+                return live_source_location(live.pid, &live.root, &live.dwarf, live.start, address);
             }
             Self::Core(core) => core.resolve(address)?,
         };
-        match (
-            resolved["source_line"]["file"].as_str(),
-            resolved["source_line"]["line"].as_u64(),
-        ) {
-            (Some(file), Some(line)) => Ok(json!({"file":file,"line":line})),
-            _ => Ok(Value::Null),
-        }
+        Ok(source_line_row(&resolved))
     }
 
     fn disassemble(&self, address: u64, count: usize) -> Result<Value> {
@@ -3683,7 +3708,6 @@ impl Target {
                 };
                 Ok(json!(address.map(hex)))
             }
-            "addrToLine" => self.source_location(parse_address(&args["address"])?),
             "listSource" => {
                 let radius = args["radius"].as_u64().unwrap_or(5);
                 if radius > 50 {
@@ -3717,7 +3741,7 @@ impl Target {
                     json!(
                         live.linked
                             .iter()
-                            .flat_map(|(_, symbols)| symbols)
+                            .flat_map(|(_, symbols)| symbols.iter())
                             .collect::<Vec<_>>()
                     )
                 }
@@ -3728,12 +3752,6 @@ impl Target {
                     .as_str()
                     .ok_or_else(|| error("expected symbol name"))?;
                 self.symbols(name, SymbolMatch::Exact, 2)
-            }
-            "symbols" => {
-                let pattern = args["pattern"]
-                    .as_str()
-                    .ok_or_else(|| error("expected symbol pattern"))?;
-                Ok(json!(self.unique_symbol(pattern)?))
             }
             "sameNameSymbols" => {
                 let name = args["name"]
@@ -3886,7 +3904,7 @@ impl Target {
                     live.trace.write_memory(base, &image)?;
                     live.linked
                         .retain(|(range, _)| range.end <= base || range.start >= end);
-                    live.linked.push((base..end, symbols));
+                    live.linked.push((base..end, symbols.into()));
                     Ok(())
                 })?;
                 Ok(Value::Null)
@@ -4194,6 +4212,96 @@ impl Target {
             "{reason}: {qualified:?}. Candidates: [{candidates}]. Use m.findTypes({name:?}) to list candidate names and modules, then use m.fromDwarf(\"module!Namespace::Type\") with the exact candidate name and module path."
         )))
     }
+}
+
+fn source_line_row(resolved: &Value) -> Value {
+    let line = &resolved["source_line"];
+    match (line["file"].as_str(), line["line"].as_u64()) {
+        (Some(file), Some(line)) => json!({"file":file,"line":line}),
+        _ => Value::Null,
+    }
+}
+
+fn live_source_location(
+    pid: i32,
+    root: &Path,
+    dwarf: &[super::dwarf::AttachedDwarf],
+    start: u64,
+    address: u64,
+) -> Result<Value> {
+    let images = LiveSymbols { root, dwarf, start };
+    // Explicitly attached images keep precedence and their existing diagnostics.
+    if let Some(line) = images.attached_source(address)? {
+        return Ok(json!({"file":line.file,"line":line.line}));
+    }
+    match symbols::inspect::live_source_line(root, address) {
+        Ok(Some(line)) if line.line.is_some() => Ok(json!({"file":line.file,"line":line.line})),
+        Ok(_) => Ok(Value::Null),
+        // The direct reader supports a larger section budget than the shared cache.
+        Err(_) => Ok(source_line_row(&serde_json::to_value(symbols::resolve(
+            pid, address, &[],
+        )?)?)),
+    }
+}
+
+fn script_symbol_rows(report: Value) -> Vec<Value> {
+    report["matches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| json!({
+            "name":item["name"],"demangledName":item["demangled_name"], "kind":item["kind"],
+            "address":item["runtime_address"],"size":item["size"],"module":item["module"]["path"]
+        }))
+        .collect()
+}
+
+fn linked_symbol_matches(symbol: &Value, matcher: &symbols::Matcher<'_>, module: Option<&str>) -> bool {
+    matcher.matches(symbol["name"].as_str().unwrap_or_default())
+        && module.is_none_or(|filter| {
+            symbol["module"]
+                .as_str()
+                .is_some_and(|path| symbols::matches_module_path(Path::new(path), filter))
+        })
+}
+
+fn unique_symbol_row(name: &str, mut rows: impl Iterator<Item = Value>) -> Result<Option<Value>> {
+    let first = rows.next();
+    if rows.next().is_some() {
+        return Err(error(format!(
+            "symbol {name:?} is ambiguous. List candidates with await fmt.symbols({{pattern: {name:?}, all: true}}). Use Namespace::function(args), module!symbol, or the candidate address."
+        )));
+    }
+    Ok(first)
+}
+
+fn live_unique_symbol(pid: i32, linked: &[Arc<[Value]>], qualified: &str) -> Result<Option<Value>> {
+    let (module, name) = qualified_name(qualified);
+    // For an unqualified lookup, check exact names across all modules before
+    // demangling symbols in unrelated images.
+    let mut prepared = module
+        .map(|module| symbols::search_name(pid, name, Some(module), 2))
+        .transpose()?
+        .map(IntoIterator::into_iter);
+    for mode in symbols::NAME_MATCH_MODES {
+        let report = match prepared.as_mut().and_then(Iterator::next) {
+            Some(report) => report,
+            None => symbols::search(pid, name, mode, module, 2, &[])?,
+        };
+        let matcher = symbols::Matcher::new(mode, name)?;
+        let rows = script_symbol_rows(serde_json::to_value(report)?);
+        let rows = rows.into_iter().chain(
+            linked
+                .iter()
+                .flat_map(|group| group.iter())
+                .filter(|symbol| linked_symbol_matches(symbol, &matcher, module))
+                .cloned(),
+        );
+        if let Some(row) = unique_symbol_row(qualified, rows)? {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(serde::Deserialize)]

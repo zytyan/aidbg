@@ -361,8 +361,17 @@ fn inline_chain(nodes: &[InlineRange], pc: u64, budget: &mut ScanBudget) -> Resu
 
 impl Sources {
     pub fn line(&self, dwarf: &Dwarf<Reader<'_>>, pc: u64) -> Result<Option<Line>> {
+        let candidates = self
+            .variable_units
+            .get()
+            .and_then(Option::as_ref)
+            .map(|directory| directory.matching(pc));
+        let mut candidates = candidates.as_deref().map(<[_]>::iter);
         let mut units = dwarf.units();
-        while let Some(header) = units.next()? {
+        while let Some(header) = match &mut candidates {
+            Some(ids) => ids.next().map(|&id| dwarf.unit_header(id)).transpose()?,
+            None => units.next()?,
+        } {
             let Some(id) = gimli::UnitOffset(0).to_debug_info_offset(&header) else {
                 return super::super::line_for_pc(dwarf, pc);
             };

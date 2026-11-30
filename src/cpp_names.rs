@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::{cell::RefCell, collections::HashMap};
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Names {
@@ -19,6 +20,83 @@ pub(crate) fn names(raw: &str) -> Names {
             .unwrap_or_else(|| raw.to_owned()),
         demangled_name,
     }
+}
+
+#[derive(Default)]
+struct LookupNames {
+    signature: Option<String>,
+    display: Option<String>,
+    qualified: Option<String>,
+}
+
+impl LookupNames {
+    fn parse(raw: &str) -> Self {
+        let Ok(symbol) = cpp_demangle::Symbol::new(raw.as_bytes()) else {
+            return Self::default();
+        };
+        let signature = symbol.demangle().ok();
+        let display = signature.as_deref().map(display);
+        let qualified = symbol
+            .demangle_with_options(
+                &cpp_demangle::DemangleOptions::default()
+                    .no_params()
+                    .no_return_type(),
+            )
+            .ok();
+        Self {
+            signature,
+            display,
+            qualified,
+        }
+    }
+
+    fn matches(&self, name: &str, signature: bool) -> bool {
+        if signature {
+            return self.signature.as_deref() == Some(name)
+                || self.display.as_deref() == Some(name);
+        }
+        self.qualified.as_deref().is_some_and(|qualified| {
+            qualified == name
+                || (!name.contains("::")
+                    && qualified
+                        .strip_suffix(name)
+                        .is_some_and(|prefix| prefix.ends_with("::")))
+        })
+    }
+}
+
+pub(crate) fn matches_lookup(raw: &str, name: &str, signature: bool) -> bool {
+    // The spelling depends only on the raw symbol, so it is safe to reuse
+    // across module loads. Cache failed demangling as well as successful names.
+    thread_local! {
+        static CACHE: RefCell<(usize, HashMap<String, LookupNames>)> = RefCell::default();
+    }
+    CACHE.with_borrow_mut(|(bytes, cache)| {
+        if let Some(parsed) = cache.get(raw) {
+            return parsed.matches(name, signature);
+        }
+        let parsed = LookupNames::parse(raw);
+        let matches = parsed.matches(name, signature);
+        let size = raw.len()
+            + [
+                parsed.signature.as_ref(),
+                parsed.display.as_ref(),
+                parsed.qualified.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|value| value.capacity())
+            .sum::<usize>();
+        if size <= 1024 {
+            if cache.len() >= 4096 || *bytes + size > 1024 * 1024 {
+                cache.clear();
+                *bytes = 0;
+            }
+            *bytes += size;
+            cache.insert(raw.to_owned(), parsed);
+        }
+        matches
+    })
 }
 
 fn template(text: &str) -> Option<(Vec<&str>, usize)> {

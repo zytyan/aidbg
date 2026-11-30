@@ -1,6 +1,5 @@
 use super::*;
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
@@ -190,6 +189,7 @@ impl Data {
     pub fn load<'data, R: object::ReadRef<'data>>(
         obj: &object::File<'data, R>,
         limit: u64,
+        prepare_index: bool,
     ) -> Result<Arc<Self>> {
         let section_bytes = std::cell::Cell::new(0);
         let sections = load_sections(obj, limit, |bytes| {
@@ -208,7 +208,9 @@ impl Data {
             visible: Mutex::new(BTreeMap::new()),
             section_bytes: section_bytes.get(),
         });
-        data.schedule();
+        if prepare_index {
+            data.schedule();
+        }
         Ok(data)
     }
 
@@ -381,34 +383,24 @@ impl Data {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Stamp(u64, u64, u64, i64, i64, i64, i64);
-
-impl From<&fs::Metadata> for Stamp {
-    fn from(info: &fs::Metadata) -> Self {
-        Self(
-            info.dev(),
-            info.ino(),
-            info.len(),
-            info.mtime(),
-            info.mtime_nsec(),
-            info.ctime(),
-            info.ctime_nsec(),
-        )
-    }
-}
-
 pub(super) struct LiveImage {
     pub bytes: Arc<Vec<u8>>,
     pub primary: Option<Arc<Data>>,
     pub separate: Option<Arc<Data>>,
-    loaded: Instant,
+}
+
+impl LiveImage {
+    fn prepare_index(&self) {
+        for data in self.separate.iter().chain(&self.primary) {
+            data.schedule();
+        }
+    }
 }
 
 struct Entry {
-    stamp: Stamp,
-    namespace: Option<(u64, u64)>,
-    path: PathBuf,
+    // A companion refresh can select different DWARF even if the executable
+    // has not changed. Hold its identity weakly so its bytes can be evicted.
+    debug: Option<Weak<DebugFile>>,
     image: Arc<LiveImage>,
     size: usize,
 }
@@ -418,52 +410,46 @@ pub(super) fn live_image(
     module: &Module,
     exe: Option<&fs::Metadata>,
 ) -> Result<Arc<LiveImage>> {
+    load_live_image(root, module, exe, true)
+}
+
+pub(super) fn load_live_image(
+    root: &Path,
+    module: &Module,
+    exe: Option<&fs::Metadata>,
+    prepare_index: bool,
+) -> Result<Arc<LiveImage>> {
     let _phase = crate::snapshot_timing::phase("dwarf_image");
     static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let mut file = module.open(root, exe.is_some_and(|exe| module.matches(exe)))?;
-    let stamp = Stamp::from(&file.metadata()?);
-    let namespace = fs::metadata(root.join("ns/mnt"))
-        .ok()
-        .map(|stat| (stat.dev(), stat.ino()));
-    let path = module.path();
-    let matched =
-        |entry: &Entry| entry.stamp == stamp && entry.namespace == namespace && entry.path == path;
+    let files = super::super::image::Image::open(root, module, exe)?;
+    let object = files.parse()?;
+    let debug = files.debug(root, module, &object);
+    let matches = |entry: &Entry| {
+        Arc::ptr_eq(&entry.image.bytes, &files.bytes)
+            && match (&entry.debug, &debug) {
+                (Some(previous), Some(current)) => previous.as_ptr() == Arc::as_ptr(current),
+                (None, None) => true,
+                _ => false,
+            }
+    };
     {
         let mut cache = CACHE.lock().unwrap_or_else(|lock| lock.into_inner());
-        if let Some(index) = cache.iter().position(matched) {
+        if let Some(index) = cache.iter().position(matches) {
             let entry = cache.remove(index);
-            // Refresh negative lookups so newly installed separate debug info is picked up.
-            if (entry.image.separate.is_some() || entry.image.primary.is_some())
-                || entry.image.loaded.elapsed() < Duration::from_secs(30)
-            {
-                let image = entry.image.clone();
-                for data in image.separate.iter().chain(&image.primary) {
-                    data.schedule();
-                }
-                cache.push(entry);
-                crate::snapshot_timing::count("image_hit");
-                return Ok(image);
+            let image = entry.image.clone();
+            cache.push(entry);
+            drop(cache);
+            if prepare_index {
+                image.prepare_index();
             }
+            return Ok(image);
         }
     }
-    crate::snapshot_timing::count("image_miss");
-    if stamp.2 > IMAGE_LIMIT {
-        return Err(error("module exceeds image byte budget"));
-    }
-    let mut bytes = Vec::new();
-    (&mut file).take(IMAGE_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > IMAGE_LIMIT || Stamp::from(&file.metadata()?) != stamp {
-        return Err(error("module changed during image read"));
-    }
-    let object = object::File::parse(&*bytes)?;
-    let debug = crate::snapshot_timing::measure("external_debug", || {
-        DebugFile::discover(root, module, &object)
-    });
-    let separate = debug.as_ref().and_then(DebugFile::parse);
+    let separate = debug.as_deref().and_then(DebugFile::parse);
     let load = |object: &object::File<'_>| {
         if object.section_by_name(".debug_info").is_some() {
             crate::snapshot_timing::measure("dwarf_sections", || {
-                Data::load(object, 32 * 1024 * 1024)
+                Data::load(object, 32 * 1024 * 1024, prepare_index)
             })
             .map(Some)
         } else {
@@ -472,21 +458,25 @@ pub(super) fn live_image(
     };
     let separate = separate.as_ref().map(load).transpose()?.flatten();
     let primary = load(&object)?;
-    let size = bytes.len()
+    let size = files.bytes.len()
         + separate
             .iter()
             .chain(&primary)
             .map(|data| data.section_bytes + INDEX_BYTES)
             .sum::<usize>();
     let image = Arc::new(LiveImage {
-        bytes: Arc::new(bytes),
+        bytes: files.bytes.clone(),
         primary,
         separate,
-        loaded: Instant::now(),
     });
     let mut cache = CACHE.lock().unwrap_or_else(|lock| lock.into_inner());
-    if let Some(entry) = cache.iter().find(|entry| matched(entry)) {
-        return Ok(entry.image.clone());
+    if let Some(entry) = cache.iter().find(|entry| matches(entry)) {
+        let image = entry.image.clone();
+        drop(cache);
+        if prepare_index {
+            image.prepare_index();
+        }
+        return Ok(image);
     }
     if size <= CACHE_BYTES {
         let mut used: usize = cache.iter().map(|entry| entry.size).sum();
@@ -494,9 +484,7 @@ pub(super) fn live_image(
             used -= cache.remove(0).size;
         }
         cache.push(Entry {
-            stamp,
-            namespace,
-            path,
+            debug: debug.as_ref().map(Arc::downgrade),
             image: image.clone(),
             size,
         });

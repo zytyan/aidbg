@@ -17,7 +17,7 @@ mod target;
 
 use self::{
     execution::Execution,
-    target::{Event, Live, Target},
+    target::{Event, Live, Lookup, Target},
 };
 use super::{MAX_SOURCE_BYTES, compiler::Compiler};
 use crate::{Result, error, procfs, regs, rpc::*, script_types};
@@ -256,6 +256,7 @@ struct State {
     released_output: VecDeque<(i32, process_io::ProcessIo, Option<crate::trace::LaunchExit>)>,
     follow_fork: bool,
     generation: u64,
+    lookup_generation: u64,
     target_change_script: Option<u64>,
     state_dir: PathBuf,
     cancelled: Arc<AtomicBool>,
@@ -432,6 +433,7 @@ impl State {
             live.trace.follow_fork = self.follow_fork;
         }
         self.generation += 1;
+        self.lookup_generation += 1;
         self.target_change_script = None;
         self.signals.clear();
         self.events.reset();
@@ -656,6 +658,7 @@ impl State {
 
     fn operation(&mut self, op: &str, args: Value) -> Result<Value> {
         match op {
+            "lookupGeneration" => Ok(json!(self.lookup_generation)),
             "sessionStatus" => Ok(json!(self.status())),
             "elfInfo" => Target::elf_info(self.target.as_ref(), &serde_json::from_value(args)?),
             "clock" => Ok(json!(self.started.elapsed().as_millis() as u64)),
@@ -1252,6 +1255,7 @@ fn run(
         released_output: VecDeque::new(),
         follow_fork: false,
         generation: 0,
+        lookup_generation: 0,
         target_change_script: None,
         state_dir,
         cancelled: cancelled.clone(),
@@ -1327,8 +1331,9 @@ fn run(
         let generation_state = state.clone();
         let generation = Function::new(ctx.clone(), move || generation_state.borrow().generation)?;
         let background = snapshot_worker(&ctx,state.clone())?;
+        let lookup = lookup_worker(&ctx, state.clone())?;
         let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
-        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search))?;
+        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search, lookup))?;
         memory::install(&ctx, &api, &state, &execution)?;
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
@@ -1602,6 +1607,36 @@ fn snapshot_worker<'js>(
     })
 }
 
+fn lookup_worker<'js>(
+    ctx: &Ctx<'js>,
+    state: Rc<RefCell<State>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(ctx.clone(), move |ctx: Ctx<'js>, operation: String, input: String| {
+        let request = match operation.as_str() {
+            "source" => target::parse_address(&Value::String(input)).map(Lookup::SourceLine),
+            "symbol" => Ok(Lookup::Symbol(input)),
+            _ => Err(error("unknown debugger lookup")),
+        };
+        let state = state.borrow();
+        let task = request
+            .and_then(|request| {
+                state
+                    .target
+                    .as_ref()
+                    .ok_or_else(no_target)?
+                    .lookup_in_background(request)
+            })
+            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+        let cancelled = state.cancelled.clone();
+        files::submit_lookup(&ctx, move || {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(error("debugger session ended"));
+            }
+            task()
+        })
+    })
+}
+
 fn sync_generation(
     state: &RefCell<State>,
     input: &Function<'_>,
@@ -1715,6 +1750,7 @@ fn tick(
                     old_threads,
                     tid,
                 } => {
+                    state.lookup_generation += 1;
                     state.events.follow_fork(old_threads);
                     state.dispatches.clear();
                     state.reported_signals.clear();
@@ -1727,6 +1763,7 @@ fn tick(
                     }
                 }
                 Event::Exec { tid, executable } => {
+                    state.lookup_generation += 1;
                     let sequence = state.events.push(
                         json!({"kind":"exec","reason":"exec","tid":tid,"executable":executable,"paused":true}),
                         true,

@@ -185,7 +185,7 @@ struct MappedDwarf {
     link: u64,
 }
 
-fn mapped_dwarf(root: &Path, pc: u64) -> Result<Option<MappedDwarf>> {
+fn mapped_dwarf(root: &Path, pc: u64, prepare_index: bool) -> Result<Option<MappedDwarf>> {
     let _context = crate::snapshot_timing::phase("variable_context");
     let exe = fs::metadata(root.join("exe")).ok();
     let Some(module) = modules::read(root)?
@@ -194,7 +194,7 @@ fn mapped_dwarf(root: &Path, pc: u64) -> Result<Option<MappedDwarf>> {
     else {
         return Ok(None);
     };
-    let cached = cache::live_image(root, &module, exe.as_ref())?;
+    let cached = cache::load_live_image(root, &module, exe.as_ref(), prepare_index)?;
     let Some(data) = cached.separate.as_ref().or(cached.primary.as_ref()) else {
         return Ok(None);
     };
@@ -219,6 +219,18 @@ fn mapped_dwarf(root: &Path, pc: u64) -> Result<Option<MappedDwarf>> {
     }))
 }
 
+pub(crate) fn live_source_line(root: &Path, pc: u64) -> Result<Option<super::Line>> {
+    let Some(mapped) = mapped_dwarf(root, pc, false)? else {
+        return Ok(None);
+    };
+    for data in mapped.cached.separate.iter().chain(&mapped.cached.primary) {
+        if let Some(line) = data.line(mapped.link)? {
+            return Ok(Some(line));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn variable_type_at_pc(
     root: &Path,
     pc: u64,
@@ -226,7 +238,7 @@ pub(crate) fn variable_type_at_pc(
     local_only: bool,
     deadline: Instant,
 ) -> Result<Option<type_graph::Graph>> {
-    let frame = mapped_dwarf(root, pc)?;
+    let frame = mapped_dwarf(root, pc, true)?;
     if let Some(frame) = &frame
         && let Some(local) =
             frame
@@ -324,7 +336,7 @@ pub(crate) fn stopped_dwarf(
         cached,
         module,
         link,
-    } = mapped_dwarf(root, pc)?.ok_or_else(|| {
+    } = mapped_dwarf(root, pc, true)?.ok_or_else(|| {
         crate::Diagnostic::new(
             "NO_DWARF",
             "No verified DWARF image for the current frame",

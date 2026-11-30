@@ -318,11 +318,12 @@ def validate(client, directory):
     issues = [warning["message"] for warning in info["warnings"]
               if warning["code"] == "CORE_NOTE_UNAVAILABLE"]
     assert len(issues) == 2 and any("NT_PRSTATUS" in issue for issue in issues), info
-    reply = client.script(f"""
+    reply = client.tool("script_run", wait_ms=5000, src=f"""
         const main = await dbg.getSymbol("sparse_main");
         const external = await dbg.getSymbol("sparse_external");
         console.log(dbg.pid, main?.address === {ENTRY}n, external?.address === {ENTRY}n);
     """)
+    assert reply["result"]["status"] == "completed", reply
     assert any(row["value"].get("values") == [17, True, True] for row in reply["output"]), reply
 
     empty = directory / "header-only.core"

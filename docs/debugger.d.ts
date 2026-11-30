@@ -814,7 +814,8 @@ export interface Debugger {
         vtable:bigint | null; typeInfo:bigint; typeSymbol:string; typeName?:string} | null;
     symbolAt(addr: bigint): AddressSymbol | null;
     substitutePath(from: string, to: string): void;
-    addrToLine(addr: bigint): { file: string; line: number } | null;
+    /** Resolve a source line in the background, including cold DWARF loading. */
+    addrToLine(addr: bigint): Promise<{ file: string; line: number } | null>;
     /** 从调试服务端读取地址或帧对应的源码。默认前后各 5 行，找不到源码时返回 null。 */
     list(at: bigint | StackFrame, radius?: number,
         sourcePaths?: readonly { readonly from: string; readonly to: string }[]): SourceListing | null;
@@ -1110,7 +1111,7 @@ export interface Format {
     args(): void;
     frame(): void;
     registers(): void;
-    address(at: bigint | string): void;
+    address(at: bigint | string): Promise<void>;
     memory(at: bigint | string, length: number): void;
     /** Print instructions, e.g. fmt.disassemble("main", 3). Defaults to 16. */
     disassemble(at: bigint | string, count?: number): void;
