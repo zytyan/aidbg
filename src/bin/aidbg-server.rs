@@ -102,7 +102,7 @@ impl Service {
                 .request(command(request.into_inner()), text_output)
                 .map_err(internal)?
         };
-        let mut reply = receiver.await.map_err(internal)?;
+        let mut reply = receiver.receive().await.map_err(internal)?;
         if !text_output {
             reply.script_output.retain(|row| {
                 let value: serde_json::Value =

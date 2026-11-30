@@ -62,7 +62,7 @@ def make_core(path, *, optional_notes=False):
         if optional_notes:
             write_at(file, note_offset, unknown)
             write_at(file, note_offset + len(unknown) + unknown_size, notes)
-        write_at(file, HIGH_OFFSET + 16, MARKER)
+        write_at(file, HIGH_OFFSET + 16, MARKER + b"\xb6")
         file.truncate(LOAD_OFFSET + STORED)
 
 
@@ -114,7 +114,118 @@ def generate(directory):
     return core, partial, executable, debug
 
 
+def make_btf(directory):
+    names = b"\0u32\0node\0next\0flags\0"
+    def header(name, kind, size_or_type, count=0, *, flag=False):
+        return struct.pack("<III", names.index(name + b"\0"),
+                           kind << 24 | count | int(flag) << 31, size_or_type)
+    types = (header(b"u32", 1, 4) + struct.pack("<I", 32)
+             + header(b"", 2, 3)
+             + header(b"node", 4, 16, 2, flag=True)
+             + struct.pack("<III", names.index(b"next"), 2, 0)
+             + struct.pack("<III", names.index(b"flags"), 1, 64 | 3 << 24))
+    raw = struct.pack("<HBBIIIII", 0xeb9f, 1, 0, 24, 0, len(types), len(types), len(names)) + types + names
+    raw_path = directory / "types.btf"
+    raw_path.write_bytes(raw)
+
+    elf_path = directory / "types.elf"
+    section_names = b"\0.BTF\0.shstrtab\0"
+    with elf_path.open("xb") as file:
+        file.write(elf_header(1, 0, sections=3, shoff=4096, shstrndx=2))
+        file.write(raw + section_names)
+        write_at(file, 4096, bytes(64))
+        for name, kind, offset, size in [(1, 1, 64, len(raw)), (6, 3, 64 + len(raw), len(section_names))]:
+            file.write(struct.pack("<IIQQQQIIQQ", name, kind, 0, 0, offset, size, 0, 0, 1, 0))
+    return raw_path, elf_path
+
+
+def probe_values(reply):
+    return [row["value"]["values"] for row in reply["output"] if row["value"]["kind"] == "console"]
+
+
+def validate_core_scripts(client, directory, core):
+    marker = HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET
+    raw, elf = make_btf(directory)
+    info = client.tool("core_open", path=str(core), btf=str(raw))["result"]
+    assert info["btf"]["type_count"] == 3, info
+    assert any("m.struct" in (row.get("hint") or "") for row in info["warnings"]), info
+    reply = client.script(f"""
+        const at = {marker}n;
+        const start = at - 65534n;
+        const bytes = dbg.memory.readBytes(at - 2n * 1024n * 1024n, 2 * 1024 * 1024 + 8);
+        const buffer = new Uint8Array(12);
+        const count = dbg.memory.readBytesInto(buffer.subarray(2, 10), at);
+        const matches = dbg.memory.search("SPARSE64", start, start + 4n * 1024n * 1024n);
+        const noMatch = dbg.memory.search("SPARSE65", at - 4n * 1024n * 1024n, at);
+        const excludesEnd = dbg.memory.search("SPARSE64", start, at + 7n);
+        console.log(bytes[bytes.length - 8], count, buffer[1], buffer[2], buffer[9], buffer[10],
+            matches.length === 1 && matches[0] === at, noMatch.length, excludesEnd.length);
+        const Node = m.fromBtf("struct node");
+        const node = dbg.memory.readAsType(at, Node);
+        const next = node.next.$deref();
+        console.log(Node.$size, node.flags.$read(), typeof next.flags.$read);
+        dbg.setScriptHeapLimit(64 * 1024 * 1024);
+    """)
+    assert probe_values(reply) == [[83, 8, 0, 83, 52, 0, True, 0, 0], [16, 6, "function"]], reply
+    client.script(f"""
+        export const DList = m.struct({{next: m.pointer(m.self()), prev: m.pointer(m.self())}});
+        export const someCustomVar = DList.at({marker}n);
+    """)
+    reuse = client.script(f"""
+        const node = dbg.memory.readAsType({marker}n, $.DList);
+        console.log(node.next.$read() === $.someCustomVar.next.$read());
+    """)
+    assert probe_values(reuse) == [[True]], reuse
+    attach = client.script(f"""
+        console.log(dbg.scriptHeap().limit_bytes);
+        console.log(dbg.attachBtf({json.dumps(str(elf))}).type_count);
+    """)
+    assert probe_values(attach) == [[64 * 1024 * 1024], [3]], attach
+    bad = directory / "malformed.btf"
+    bad.write_bytes(raw.read_bytes()[:-1])
+    failed_attach = client.script(f"""
+        try {{ dbg.attachBtf({json.dumps(str(bad))}); }} catch {{ console.log(m.fromBtf("node").$size); }}
+    """)
+    assert probe_values(failed_attach) == [[16]], failed_attach
+
+    submitted = client.tool("script_run", wait_ms=10, src="""
+        const until = Date.now() + 2200;
+        while (Date.now() < until) {}
+        console.log("finished synchronous core script");
+    """)["result"]
+    assert submitted["status"] == "wait_timeout", submitted
+    script_id = submitted["script_id"]
+    assert client.tool("script_wait", script_id=script_id, wait_ms=20)["result"]["status"] == "wait_timeout"
+    completed = client.tool("script_wait", script_id=script_id, wait_ms=5000)
+    assert completed["result"]["status"] == "completed", completed
+    assert probe_values(completed) == [["finished synchronous core script"]], completed
+
+    client.script("dbg.setScriptHeapLimit(8 * 1024 * 1024);")
+    failed = client.tool("script_run", src=f"console.log(dbg.memory.readBytes({marker}n - 16n * 1024n * 1024n, 16 * 1024 * 1024).length);")
+    detail = next(row["value"]["diagnostic"] for row in failed["output"] if row["value"]["kind"] == "script_error")
+    assert detail["code"] == "SCRIPT_OUT_OF_MEMORY" and detail["limit_bytes"] == 8 * 1024 * 1024, failed
+    assert "server_available_bytes" in detail and "additional_bytes" in detail, detail
+    client.script("dbg.setScriptHeapLimit(96 * 1024 * 1024);")
+
+
+
+def validate_watchdog(client):
+    for code, phase in [("", "top_level"), ("await Promise.resolve();", "continuation")]:
+        reply = client.tool("script_run", wait_ms=5000, src=code + """
+            const until = Date.now() + 3000;
+            while (Date.now() < until) {}
+        """)
+        assert reply["result"]["status"] == "failed", reply
+        detail = next(row["value"].get("diagnostic") for row in reply["output"]
+                      if row["value"]["kind"] == "script_error")
+        assert detail and detail["code"] == "SCRIPT_EXECUTION_LIMIT", reply
+        assert detail["limit_ms"] == 2000 and detail["elapsed_ms"] >= 2000, detail
+        assert detail["bytes_read"] == 0 and detail["phase"] == phase, detail
+
+
+
 def validate(client, directory):
+    validate_watchdog(client)
     core, partial, executable, debug = generate(directory)
     info = client.tool("core_open", path=str(core))["result"]
     assert info["threads"] == 0, info
@@ -134,6 +245,8 @@ def validate(client, directory):
     expected = [0, ",".join(map(str, MARKER)), True, True]
     reply = client.script(read_probe)
     assert any(row["value"].get("values") == expected for row in reply["output"]), reply
+
+    validate_core_scripts(client, directory, core)
 
     info = client.tool("core_open", path=str(partial), executable=str(executable),
                        debug_symbols=str(debug))["result"]

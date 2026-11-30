@@ -2616,7 +2616,11 @@ impl Target {
             },
             true,
         )?;
-        Ok((Self::Core(Arc::new(target)), serde_json::to_value(info)?))
+        let mut info = serde_json::to_value(info)?;
+        if let Some(path) = &args.btf {
+            info["btf"] = target.attach_btf(Path::new(path))?;
+        }
+        Ok((Self::Core(Arc::new(target)), info))
     }
 
     pub fn live(&mut self) -> Result<&mut Live> {
@@ -2779,21 +2783,31 @@ impl Target {
     }
 
     pub fn read(&self, address: u64, length: usize) -> Result<Vec<u8>> {
+        Self::check_read_range(address, length)?;
+        let mut bytes = vec![0; length];
+        self.read_into(address, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn check_read_range(address: u64, length: usize) -> Result<()> {
         if length > MAX_MEMORY || address.checked_add(length as u64).is_none() {
             return Err(error("memory access exceeds the maximum range"));
         }
-        let mut bytes = vec![0; length];
+        Ok(())
+    }
+
+    pub(super) fn read_into(&self, address: u64, bytes: &mut [u8]) -> Result<()> {
+        Self::check_read_range(address, bytes.len())?;
         if bytes.is_empty() {
-            return Ok(bytes);
+            return Ok(());
         }
         match self {
             Self::Live(live) => {
                 live.verify()?;
-                live.trace.read_memory(address, &mut bytes)?;
+                live.trace.read_memory(address, bytes)
             }
-            Self::Core(core) => core.read_at(address, &mut bytes)?,
+            Self::Core(core) => core.read_at(address, bytes),
         }
-        Ok(bytes)
     }
 
     pub fn read_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>> {
@@ -3769,6 +3783,24 @@ impl Target {
                 )?;
                 Ok(Value::Null)
             }
+            "attachBtf" => {
+                let file = args["file"].as_str().ok_or_else(|| error("expected a BTF path"))?;
+                match self {
+                    Self::Core(core) => core.attach_btf(Path::new(file)),
+                    Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
+                }
+            }
+            "btfTypeById" => {
+                let id = u32::try_from(number(&args, "id")?)?;
+                let source = args["source"].as_str().ok_or_else(|| error("expected a BTF source ID"))?;
+                match self {
+                    Self::Core(core) => Ok(json!(core.btf_type_by_id(id, source)?)),
+                    Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
+                }
+            }
+            "fromBtf" => Ok(json!(self.resolve_btf_type(
+                args["name"].as_str().ok_or_else(|| error("expected a BTF type name"))?,
+            )?)),
             "attachDwarf" => {
                 let file = args["file"]
                     .as_str()
@@ -3966,6 +3998,13 @@ impl Target {
                 )?);
                 Ok(rows)
             }
+        }
+    }
+
+    pub(super) fn resolve_btf_type(&self, name: &str) -> Result<symbols::inspect::type_graph::Graph> {
+        match self {
+            Self::Core(core) => core.btf_type(name),
+            Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
         }
     }
 

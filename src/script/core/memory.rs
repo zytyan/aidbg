@@ -11,21 +11,49 @@ impl Target {
         }
     }
 
-    pub fn search_memory(&self, request: &crate::rpc::SearchMemoryRequest) -> Result<Value> {
-        let regions = self
-            .segments
+    fn search_regions(&self, readable_only: bool) -> Vec<SearchRegion> {
+        self.segments
             .iter()
+            .filter(|segment| !readable_only || segment.flags & 4 != 0)
             .map(|segment| SearchRegion {
                 start: segment.start,
                 end: segment.end,
                 readable_end: segment.start + segment.size,
                 executable: segment.executable,
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub(crate) fn search_pattern(
+        &self,
+        pattern: &[u8],
+        start: u64,
+        end: u64,
+        read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        if pattern.is_empty() || pattern.len() > 65_536 || end < start {
+            return Err(error("invalid memory search range or pattern"));
+        }
+        let result = scan_pattern(
+            &self.search_regions(true),
+            pattern,
+            start..end,
+            u64::MAX,
+            1,
+            65_536,
+            read,
+        )?;
+        if result.next_address.is_some() {
+            return Err(error("memory search produced too many matches"));
+        }
+        Ok(result.matches)
+    }
+
+    pub fn search_memory(&self, request: &crate::rpc::SearchMemoryRequest) -> Result<Value> {
         let mut report = search(
             request,
             self.architecture,
-            &regions,
+            &self.search_regions(false),
             self.warnings.clone(),
             |address, data| {
                 self.read_at(address, data).map_err(|error| {
@@ -102,7 +130,7 @@ fn search(
     architecture: &str,
     regions: &[SearchRegion],
     mut warnings: Vec<Diagnostic>,
-    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    read: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Value> {
     if request.instruction_references {
         return instruction_references(request, architecture, regions, warnings, read);
@@ -152,50 +180,11 @@ fn search(
                 .saturating_sub(start.max(segment.readable_end))
         })
         .sum();
-    let mut scanned = 0;
-    let mut matches = Vec::new();
-    let mut next_address = None;
-    let mut previous_end = None;
-    let mut window = Vec::with_capacity(64 * 1024 + pattern.len());
-    'segments: for segment in regions {
-        let mut address = start.max(segment.start);
-        let stop = end.min(segment.readable_end);
-        if address >= stop {
-            continue;
-        }
-        if previous_end != Some(address) {
-            window.clear();
-        }
-        while address < stop {
-            if scanned == budget {
-                next_address = Some(address - window.len() as u64);
-                break 'segments;
-            }
-            let prefix = window.len();
-            let base = address - prefix as u64;
-            let count = (stop - address).min(budget - scanned).min(64 * 1024) as usize;
-            window.resize(prefix + count, 0);
-            read(address, &mut window[prefix..])?;
-            for (offset, bytes) in window.windows(pattern.len()).enumerate() {
-                let at = base + offset as u64;
-                if at.is_multiple_of(alignment) && bytes == pattern {
-                    if matches.len() == limit {
-                        next_address = Some(at);
-                        scanned += count as u64;
-                        break 'segments;
-                    }
-                    matches.push(hex(at));
-                }
-            }
-            scanned += count as u64;
-            address += count as u64;
-            let keep = window.len().min(pattern.len() - 1);
-            let from = window.len() - keep;
-            window.copy_within(from.., 0);
-            window.truncate(keep);
-        }
-        previous_end = Some(stop);
-    }
+    let ScanResult {
+        matches,
+        scanned,
+        next_address,
+    } = scan_pattern(regions, pattern, start..end, budget, alignment, limit, read)?;
     if missing_bytes > 0 {
         warnings.push(Diagnostic::new(
             "SEARCH_COVERAGE_GAPS",
@@ -216,6 +205,76 @@ fn search(
         "kind": if pointer_bytes.is_some() { "pointer_value" } else { "byte_pattern" },
         "warnings": warnings,
     }))
+}
+
+struct ScanResult {
+    matches: Vec<String>,
+    scanned: u64,
+    next_address: Option<u64>,
+}
+
+fn scan_pattern(
+    regions: &[SearchRegion],
+    pattern: &[u8],
+    range: std::ops::Range<u64>,
+    budget: u64,
+    alignment: u64,
+    limit: usize,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<ScanResult> {
+    let mut scanned = 0;
+    let finder = memchr::memmem::Finder::new(pattern);
+    let mut matches = Vec::new();
+    let mut next_address = None;
+    let mut previous_end = None;
+    let mut window = Vec::with_capacity(64 * 1024 + pattern.len());
+    'segments: for segment in regions {
+        let mut address = range.start.max(segment.start);
+        let stop = range.end.min(segment.readable_end);
+        if address >= stop {
+            continue;
+        }
+        if previous_end != Some(address) {
+            window.clear();
+        }
+        while address < stop {
+            if scanned == budget {
+                next_address = Some(address - window.len() as u64);
+                break 'segments;
+            }
+            let prefix = window.len();
+            let base = address - prefix as u64;
+            let count = (stop - address).min(budget - scanned).min(64 * 1024) as usize;
+            window.resize(prefix + count, 0);
+            read(address, &mut window[prefix..])?;
+            let mut offset = 0;
+            while let Some(found) = finder.find(&window[offset..]) {
+                offset += found;
+                let at = base + offset as u64;
+                if at.is_multiple_of(alignment) {
+                    if matches.len() == limit {
+                        next_address = Some(at);
+                        scanned += count as u64;
+                        break 'segments;
+                    }
+                    matches.push(hex(at));
+                }
+                offset += 1;
+            }
+            scanned += count as u64;
+            address += count as u64;
+            let keep = window.len().min(pattern.len() - 1);
+            let from = window.len() - keep;
+            window.copy_within(from.., 0);
+            window.truncate(keep);
+        }
+        previous_end = Some(stop);
+    }
+    Ok(ScanResult {
+        matches,
+        scanned,
+        next_address,
+    })
 }
 
 fn annotate_references(report: &mut Value, mut resolve: impl FnMut(u64) -> Option<Value>) {

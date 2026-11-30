@@ -89,7 +89,7 @@ struct ScriptArgs {
     src: Option<String>,
     /// Explicitly load a reviewable .ts rule file from the debugging server.
     rule_file: Option<String>,
-    /// Optional completion wait in milliseconds, up to 300000.
+    /// Wait after checking and submitting the script, from 0 to 300000 ms. A timeout leaves it running.
     wait_ms: Option<u32>,
     /// Optionally launch a new target before checking and executing the script.
     run: Option<RunArgs>,
@@ -105,6 +105,8 @@ struct CoreArgs {
     path: String,
     executable: Option<String>,
     debug_symbols: Option<String>,
+    /// Optional raw BTF or ELF .BTF from the kernel that produced the core. Absolute server path.
+    btf: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 struct InputArgs {
@@ -308,12 +310,6 @@ impl rmcp::ServerHandler for Mcp {
                 None,
             ));
         }
-        let source = request
-            .arguments
-            .as_ref()
-            .and_then(|args| args.get("src"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let path = request
             .arguments
             .as_ref()
@@ -356,7 +352,6 @@ impl rmcp::ServerHandler for Mcp {
             connection.presentation.lock().await.render(
                 result,
                 &name,
-                source.as_deref(),
                 path.as_deref(),
                 structured,
             )
@@ -364,7 +359,6 @@ impl rmcp::ServerHandler for Mcp {
             mcp_text::Presentation::default().render(
                 result,
                 &name,
-                source.as_deref(),
                 path.as_deref(),
                 structured,
             )
@@ -656,7 +650,7 @@ impl Connection {
         )
     }
 
-    #[tool(description = "Open an ELF core (plain or zstd) using paths on the server.")]
+    #[tool(description = "Open an ELF core (plain or zstd). Optionally load matching DWARF or BTF from server paths.")]
     async fn core_open(&self, Parameters(args): Parameters<CoreArgs>) -> CallToolResult {
         reply(
             self.client
@@ -665,6 +659,7 @@ impl Connection {
                     path: args.path,
                     executable: args.executable,
                     debug_symbols: args.debug_symbols,
+                    btf: args.btf,
                 }))
                 .await,
         )

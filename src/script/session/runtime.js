@@ -1,6 +1,10 @@
 (() => {
     "use strict";
 
+    let coreSearch, nativeReadBytes, nativeReadInto, heapInfo;
+    const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+    const apply = Reflect.apply;
+    const typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
     let host, arch, targetGeneration, backgroundSymbols;
     let nextPoint = 0;
     let callbackTid;
@@ -875,7 +879,14 @@
     }
 
     function readBytes(address, length) {
-        return Uint8Array.from(presentationRead("read", address, integer(length, "invalid read length")));
+        length = integer(length, "invalid read length");
+        if (activeFormat) return Uint8Array.from(presentationRead("read", address, length));
+        return nativeReadBytes(word(address), length);
+    }
+    function readBytesInto(output, address, length = output.length) {
+        if (!(output instanceof Uint8Array)) throw new TypeError("expected Uint8Array");
+        apply(arrayBufferLength, apply(typedArrayBuffer, output, []), []);
+        return nativeReadInto(output, word(address), integer(length, "invalid read length"));
     }
     function writeBytes(address, bytes) {
         if (!(bytes instanceof Uint8Array)) throw new TypeError("expected Uint8Array");
@@ -887,7 +898,7 @@
         return endian !== "be";
     };
     const memory = {
-        readBytes, writeBytes,
+        readBytes, readBytesInto, writeBytes,
         readCString(address, maxLen = 4096) {
             const length = integer(maxLen, "invalid string length");
             const bytes = rpc("readPrefix", {address:word(address), length});
@@ -918,6 +929,8 @@
             if (!(needle instanceof Uint8Array) || !needle.length || needle.length > 65536) throw new TypeError("invalid search pattern");
             word(startRange); word(endRange);
             if (endRange < startRange) throw new RangeError("invalid search range");
+            const native = coreSearch(needle, word(startRange), word(endRange));
+            if (native != null) return parse(native).map(value => BigInt(value));
             const matches = [], chunk = 65536n;
             const mappings = dbg.mappings().filter(m => m.prot.startsWith("r"));
             for (const map of mappings) {
@@ -1366,6 +1379,9 @@
         async ask(payload, timeoutMs) { return ask(payload,timeoutMs,callbackTid); },
         async detach() { rpc("detach", {scriptStack: new Error().stack}); },
         setForkPolicy(mode) { rpc("setForkPolicy", {mode}); },
+        scriptHeap() { return parse(heapInfo()); },
+        setScriptHeapLimit(bytes) { return parse(heapInfo(integer(bytes, "invalid script heap limit"))); },
+        attachBtf(file) { return rpc("attachBtf", {file}); },
         attachDwarf(file, position) {
             if (position !== undefined && typeof position !== "bigint" &&
                 (!position || typeof position !== "object" || Array.isArray(position))) {
@@ -2172,6 +2188,7 @@
                 frame:callbackTid === undefined ? selectedFrame : 0});
             return graph == null ? undefined : dwarfType({graph});
         },
+        fromBtf(name) { return dwarfType({graph:rpc("fromBtf", {name})}); },
         fromDwarf(name) {
             return dwarfType({graph:rpc("fromDwarf", {name})});
         },
@@ -3402,6 +3419,9 @@
                 type = m.function({args:info.args.map(node),returns:node(info.returns),variadic:info.variadic});
                 break;
             case "incomplete": type = descriptor({kind:"void",name:info.name,align:1}); break;
+            case "btf_reference":
+                type = dwarfType({graph:rpc("btfTypeById", {id:info.id, source:info.source})});
+                break;
             case "opaque":
                 type = descriptor({kind:"opaque",name:info.name,size:info.size,align:info.align});
                 break;
@@ -3436,7 +3456,13 @@
             lookupNativeValue = lookup;
             compactValueKeys = keys;
         },
-        initialize(operation, architecture, generation, resolveSymbols) {
+        installMemory(read, readInto, heap) {
+            nativeReadBytes = read;
+            nativeReadInto = readInto;
+            heapInfo = heap;
+        },
+        initialize(operation, architecture, generation, resolveSymbols, search) {
+            coreSearch = search;
             backgroundSymbols = resolveSymbols;
             host = operation; arch = architecture; targetGeneration = generation;
             const scope = new Proxy(exports,{

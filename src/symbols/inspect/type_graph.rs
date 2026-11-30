@@ -1,3 +1,5 @@
+pub(crate) mod btf;
+
 use super::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -32,6 +34,10 @@ enum Node {
     Void,
     Incomplete {
         name: Option<String>,
+    },
+    BtfReference {
+        id: u32,
+        source: String,
     },
     Scalar {
         scalar: String,
@@ -902,7 +908,8 @@ impl Graph {
                     key(*returns),
                     variadic
                 ),
-                Node::Incomplete { .. } => format!("{api}.Type.Base<{api}.Value.Base>"),
+                Node::Incomplete { .. } | Node::BtfReference { .. } =>
+                    format!("{api}.Type.Base<{api}.Value.Base>"),
                 Node::Opaque { .. } => {
                     format!("{api}.Type.Base<{api}.Value.Base & {api}.Address & {api}.Bytes>")
                 }

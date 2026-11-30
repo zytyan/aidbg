@@ -12,7 +12,7 @@ use crate::{
     error, hex,
     modules::{Backing, Mapping, Module},
     regs::{self, Registers},
-    symbols::inspect::offline::DwarfImage,
+    symbols::inspect::{offline::DwarfImage, type_graph::{Graph, btf::Btf}},
     unwind::{MissingMemory, OfflineFrame, OfflineImage, UnwindMemory, offline_frames},
 };
 use object::{Object, ObjectSection, ObjectSegment, elf};
@@ -89,6 +89,7 @@ pub(super) struct Target {
     threads: BTreeMap<i32, Thread>,
     image: Option<OfflineImage>,
     dwarf: Option<OnceLock<std::result::Result<Option<DwarfImage>, String>>>,
+    btf: std::sync::RwLock<Option<Btf>>,
     pub(super) attached_dwarf: std::sync::RwLock<Vec<AttachedDwarf>>,
     architecture: &'static str,
     executable: Option<ExecutableMetadata>,
@@ -274,6 +275,7 @@ impl Target {
             threads: BTreeMap::new(),
             image: None,
             dwarf: None,
+            btf: Default::default(),
             attached_dwarf: Default::default(),
             architecture,
             executable: None,
@@ -471,7 +473,7 @@ impl Target {
             warnings.push(Diagnostic::new(
                 "NO_DWARF",
                 "No verified DWARF image is available",
-                Some("Open the core with a matching executable and debug symbols."),
+                Some("Supply matching debug symbols, or define layouts with m.struct. See docs({section: 'core'})."),
             ));
         }
         target.warnings = warnings.clone();
@@ -866,6 +868,25 @@ impl Target {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn attach_btf(&self, path: &Path) -> Result<Value> {
+        let btf = Btf::open(path, self.architecture, self.elf_budget.clone())?;
+        let info = btf.info();
+        *self.btf.write().unwrap() = Some(btf);
+        Ok(info)
+    }
+
+    pub(super) fn btf_type(&self, name: &str) -> Result<Graph> {
+        self.btf.read().unwrap().as_ref()
+            .ok_or_else(|| error("no BTF file is loaded; use core_open with btf or call dbg.attachBtf"))?
+            .graph(name)
+    }
+
+    pub(super) fn btf_type_by_id(&self, id: u32, source: &str) -> Result<Graph> {
+        self.btf.read().unwrap().as_ref()
+            .ok_or_else(|| error("no BTF file is loaded"))?
+            .graph_by_id(id, source)
     }
 
     pub(super) fn read_at(&self, mut address: u64, mut output: &mut [u8]) -> Result<()> {
