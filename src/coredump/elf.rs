@@ -1,7 +1,7 @@
 use super::{Capture, CaptureLimit, Coverage, memory};
+use crate::Result;
 use crate::modules::{Backing, Mapping};
 use crate::procfs::{Status, task_path};
-use crate::{Result, error};
 use nix::{errno::Errno, libc};
 use object::elf::*;
 use serde_json::json;
@@ -155,12 +155,20 @@ pub(super) fn thread_notes(
     ) {
         limit.check()?;
         let mut general = [0; GENERAL_SIZE];
-        let size = register_bytes(tid, NT_PRSTATUS, &mut general)
-            .map_err(|e| error(format!("tid {tid}: NT_PRSTATUS: {e}")))?;
-        if size != GENERAL_SIZE {
-            return Err(error(format!(
-                "tid {tid}: unsupported register ABI ({size} bytes)"
-            )));
+        match register_bytes(tid, NT_PRSTATUS, &mut general) {
+            Ok(GENERAL_SIZE) => {}
+            Ok(size) => {
+                coverage.issues.push(format!(
+                    "tid {tid}: unsupported register ABI ({size} bytes)"
+                ));
+                continue;
+            }
+            Err(issue) => {
+                coverage
+                    .issues
+                    .push(format!("tid {tid}: NT_PRSTATUS: {issue}"));
+                continue;
+            }
         }
         stacks.push((
             tid,
@@ -168,21 +176,33 @@ pub(super) fn thread_notes(
         ));
         let mut status = [0; (112 + GENERAL_SIZE + 4).next_multiple_of(8)];
         let mut signal = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        if Some(tid) == signal_tid {
-            Errno::result(unsafe {
+        let has_signal = if Some(tid) == signal_tid {
+            match Errno::result(unsafe {
                 libc::ptrace(
                     libc::PTRACE_GETSIGINFO as _,
                     tid,
                     0_usize,
                     signal.as_mut_ptr(),
                 )
-            })?;
-            let info = unsafe { signal.assume_init_ref() };
-            put32(&mut status, 0, info.si_signo as u32);
-            put32(&mut status, 4, info.si_code as u32);
-            put32(&mut status, 8, info.si_errno as u32);
-            status[12..14].copy_from_slice(&(info.si_signo as u16).to_le_bytes());
-        }
+            }) {
+                Ok(_) => {
+                    let info = unsafe { signal.assume_init_ref() };
+                    put32(&mut status, 0, info.si_signo as u32);
+                    put32(&mut status, 4, info.si_code as u32);
+                    put32(&mut status, 8, info.si_errno as u32);
+                    status[12..14].copy_from_slice(&(info.si_signo as u16).to_le_bytes());
+                    true
+                }
+                Err(issue) => {
+                    coverage
+                        .issues
+                        .push(format!("tid {tid}: NT_SIGINFO: {issue}"));
+                    false
+                }
+            }
+        } else {
+            false
+        };
         let task = task_path(root, tid);
         let stat = proc_stat(&task);
         put32(&mut status, 32, tid as u32);
@@ -211,7 +231,7 @@ pub(super) fn thread_notes(
         status[112..112 + GENERAL_SIZE].copy_from_slice(&general);
         put32(&mut status, 112 + GENERAL_SIZE, u32::from(fp_len != 0));
         note(&mut notes, b"CORE", NT_PRSTATUS, &status)?;
-        if Some(tid) == signal_tid {
+        if has_signal {
             // Use the kernel's complete native ABI representation.
             let data = unsafe {
                 std::slice::from_raw_parts(

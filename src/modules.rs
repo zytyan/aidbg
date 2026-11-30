@@ -603,7 +603,7 @@ pub fn signed_hex(value: i128) -> String {
 }
 
 pub(crate) fn data_symbol<'data>(
-    obj: &object::File<'data>,
+    obj: &object::File<'data, impl object::ReadRef<'data>>,
     address: u64,
 ) -> Option<(&'data str, u64)> {
     let symbol = obj
@@ -619,7 +619,10 @@ pub(crate) fn data_symbol<'data>(
     Some((symbol.name().ok()?, symbol.address()))
 }
 
-pub(crate) fn text_symbol<'data>(obj: &object::File<'data>, pc: u64) -> Option<(&'data str, u64)> {
+pub(crate) fn text_symbol<'data>(
+    obj: &object::File<'data, impl object::ReadRef<'data>>,
+    pc: u64,
+) -> Option<(&'data str, u64)> {
     let s = obj
         .symbols()
         .chain(obj.dynamic_symbols())

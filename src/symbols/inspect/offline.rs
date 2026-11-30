@@ -42,12 +42,17 @@ enum VariableMode {
 }
 
 impl DwarfImage {
-    pub fn load(obj: &object::File<'_>, bias: u64, path: PathBuf) -> Result<Option<Self>> {
+    pub fn load<'data, R: object::ReadRef<'data>>(
+        obj: &object::File<'data, R>,
+        bias: u64,
+        path: PathBuf,
+        limit: u64,
+    ) -> Result<Option<Self>> {
         if obj.section_by_name(".debug_info").is_none() {
             return Ok(None);
         }
         Ok(Some(Self {
-            data: cache::Data::load(obj)?,
+            data: cache::Data::load(obj, limit)?,
             bias,
             path,
         }))

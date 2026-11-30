@@ -751,7 +751,16 @@ pub(super) fn capture(
     let block_bytes = buffer.len();
     let mut batch = Vec::with_capacity(64);
     let mut fallback = ReadFallback {
-        stopped: stacks.first().map(|&(tid, _)| Pid::from_raw(tid)),
+        stopped: stacks
+            .first()
+            .map(|&(tid, _)| tid)
+            .or_else(|| {
+                trace
+                    .threads
+                    .iter()
+                    .find_map(|(&tid, thread)| thread.stop.as_ref().map(|_| tid))
+            })
+            .map(Pid::from_raw),
         ..ReadFallback::default()
     };
     let pid = Pid::from_raw(pid);

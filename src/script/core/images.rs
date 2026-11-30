@@ -1,20 +1,18 @@
 use super::*;
 use crate::modules::{self, Instance, Layout};
-use crate::symbols::{self, DebugFile, Line, Search};
+use crate::symbols::{self, Line, Search};
 use std::{path::PathBuf, sync::Arc};
 
-const MAX_SHARED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SHARED_IMAGES: usize = 32;
 
 #[derive(Default)]
 pub(super) struct SharedImages {
-    bytes: u64,
     images: BTreeMap<PathBuf, Option<Arc<SharedImage>>>,
 }
 
 pub(super) struct SharedImage {
     unwind: OfflineImage,
-    debug: Option<DebugFile>,
+    debug: Option<DebugImage>,
     pub(super) layout: Layout,
     path: PathBuf,
     dwarf: OnceLock<std::result::Result<Option<DwarfImage>, String>>,
@@ -26,11 +24,15 @@ pub(super) enum Image<'a> {
 }
 
 impl Image<'_> {
-    pub fn bytes(&self) -> &[u8] {
+    pub fn file(&self) -> &ElfFile {
         match self {
-            Self::Main(image) => image.bytes(),
-            Self::Shared(image, _) => image.unwind.bytes(),
+            Self::Main(image) => image.file(),
+            Self::Shared(image, _) => image.unwind.file(),
         }
+    }
+
+    pub fn parse(&self) -> object::Result<ElfObject<'_>> {
+        self.file().parse()
     }
 
     pub fn bias(&self) -> i128 {
@@ -48,7 +50,7 @@ impl Image<'_> {
         u64::try_from(i128::from(link) + self.bias()).ok()
     }
 
-    pub fn debug<'a>(&'a self, target: &'a Target) -> Option<&'a DebugFile> {
+    pub fn debug<'a>(&'a self, target: &'a Target) -> Option<&'a DebugImage> {
         match self {
             Self::Main(_) => target.debug_image.as_ref(),
             Self::Shared(image, _) => image.debug.as_ref(),
@@ -57,19 +59,19 @@ impl Image<'_> {
 
     pub fn dwarf(&self, target: &Target) -> Result<Option<DwarfImage>> {
         let (image, instance) = match self {
-            Self::Main(_) => return Ok(target.dwarf.clone()),
+            Self::Main(_) => return Ok(target.main_dwarf()?.cloned()),
             Self::Shared(image, instance) => (image, instance),
         };
         let bias = u64::try_from(instance.bias)?;
         let cached = image.dwarf.get_or_init(|| {
             let load = || -> Result<Option<DwarfImage>> {
-                let object = object::File::parse(image.unwind.bytes())?;
-                let separate = image.debug.as_ref().and_then(DebugFile::parse);
+                let object = image.unwind.parse()?;
+                let separate = image.debug.as_ref().and_then(DebugImage::parse);
                 let dwarf = separate
                     .as_ref()
                     .filter(|obj| obj.section_by_name(".debug_info").is_some())
                     .unwrap_or(&object);
-                DwarfImage::load(dwarf, 0, image.path.clone())
+                DwarfImage::load(dwarf, 0, image.path.clone(), 32 * 1024 * 1024)
             };
             load().map_err(|error| error.to_string())
         });
@@ -86,12 +88,12 @@ impl Image<'_> {
             return Ok(Some(line));
         }
         if let Self::Shared(image, _) = self
-            && let Some(debug) = &image.debug
-            && let Some(line) = symbols::dwarf_line(&object::File::parse(&*debug.bytes)?, link)?
+            && let Some(debug) = image.debug.as_ref().and_then(DebugImage::parse)
+            && let Some(line) = symbols::dwarf_line(&debug, link)?
         {
             return Ok(Some(line));
         }
-        symbols::dwarf_line(&object::File::parse(self.bytes())?, link)
+        symbols::dwarf_line(&self.parse()?, link)
     }
 }
 
@@ -126,25 +128,14 @@ impl Target {
         if cache.images.len() == MAX_SHARED_IMAGES {
             return None;
         }
-        let limit = MAX_SHARED_BYTES - cache.bytes;
-        let image = self
-            .load_shared_image(module, &path, limit)
-            .ok()
-            .map(Arc::new);
-        if let Some(image) = &image {
-            cache.bytes += image.unwind.bytes().len() as u64;
-            cache.bytes += image
-                .debug
-                .as_ref()
-                .map_or(0, |debug| debug.bytes.len() as u64);
-        }
+        let image = self.load_shared_image(module, &path).ok().map(Arc::new);
         cache.images.insert(path, image.clone());
         image
     }
 
-    fn load_shared_image(&self, module: &Module, path: &Path, limit: u64) -> Result<SharedImage> {
-        let bytes = read_image_bytes(path, limit)?;
-        let object = object::File::parse(&*bytes)?;
+    fn load_shared_image(&self, module: &Module, path: &Path) -> Result<SharedImage> {
+        let file = ElfFile::open(path, self.elf_budget.clone())?;
+        let object = file.parse()?;
         let architecture = match self.architecture {
             "x86_64" => object::Architecture::X86_64,
             _ => object::Architecture::Aarch64,
@@ -164,10 +155,10 @@ impl Target {
             .section_by_name(".note.gnu.build-id")
             .filter(|note| note.address() != 0)
             .ok_or_else(|| error("module has no mapped GNU build ID"))?;
-        let expected = note.data()?;
-        if expected.is_empty() || expected.len() > 4096 {
+        if !(1..=4096).contains(&note.size()) {
             return Err(error("invalid module GNU build ID note length"));
         }
+        let expected = note.data()?;
         let mut observed = vec![0; expected.len()];
         layout.instances.retain(|instance| {
             instance.relocate(note.address()).is_some_and(|address| {
@@ -177,12 +168,25 @@ impl Target {
         if layout.instances.is_empty() {
             return Err(error("no module mapping has a matching captured build ID"));
         }
-        let debug = (!object.has_debug_symbols())
-            .then(|| symbols::find_external_debug(None, path, &object, limit - bytes.len() as u64))
-            .flatten()
-            .map(|(path, bytes)| DebugFile { path, bytes });
+        let debug = if !object.has_debug_symbols() {
+            let build_id = object.build_id()?;
+            symbols::debug_candidates(None, path, &object)
+                .into_iter()
+                .find_map(|(path, crc)| {
+                    DebugImage::load(
+                        path,
+                        DebugIdentity::SharedModule(build_id),
+                        architecture,
+                        crc,
+                        self.elf_budget.clone(),
+                    )
+                    .ok()
+                })
+        } else {
+            None
+        };
         Ok(SharedImage {
-            unwind: OfflineImage::new(bytes, 0)?,
+            unwind: OfflineImage::new(file, 0),
             debug,
             layout,
             path: path.to_owned(),
@@ -193,7 +197,7 @@ impl Target {
     pub(super) fn image_at(&self, address: u64) -> Option<Image<'_>> {
         if let Some(image) = &self.image
             && let Some(link) = address.checked_sub(image.bias())
-            && let Ok(object) = object::File::parse(image.bytes())
+            && let Ok(object) = image.parse()
             && object.segments().any(|segment| {
                 link.checked_sub(segment.address())
                     .is_some_and(|offset| offset < segment.size())
@@ -211,7 +215,7 @@ impl Target {
         let Some(image) = self.image_at(address) else {
             return Ok(None);
         };
-        let object = object::File::parse(image.bytes())?;
+        let object = image.parse()?;
         let Some(id) = object.build_id()? else {
             return Ok(None);
         };
@@ -241,7 +245,7 @@ impl Target {
         use std::collections::BTreeSet;
         let mut addresses = BTreeSet::new();
         let mut load = |image: Image<'_>| -> Result<()> {
-            let obj = object::File::parse(image.bytes())?;
+            let obj = image.parse()?;
             if !obj
                 .build_id()?
                 .is_some_and(|id| modules::id_hex(id).eq_ignore_ascii_case(build_id))
@@ -259,7 +263,7 @@ impl Target {
             }
             let mut locations = BTreeSet::new();
             if let Some(symbol) = symbol {
-                let debug = image.debug(self).and_then(DebugFile::parse);
+                let debug = image.debug(self).and_then(DebugImage::parse);
                 for item in obj
                     .symbols()
                     .chain(obj.dynamic_symbols())
@@ -323,8 +327,8 @@ impl Target {
         let mut statements = BTreeSet::new();
         let mut declarations = BTreeSet::new();
         let mut collect = |image: Image<'_>| -> Result<()> {
-            let primary = object::File::parse(image.bytes())?;
-            let debug = image.debug(self).and_then(DebugFile::parse);
+            let primary = image.parse()?;
+            let debug = image.debug(self).and_then(DebugImage::parse);
             let (rows, functions) =
                 symbols::source_addresses(debug.as_ref().unwrap_or(&primary), file, line)?;
             statements.extend(rows.into_iter().filter_map(|link| image.runtime(link)));
@@ -363,10 +367,13 @@ impl Target {
             if cursor.instance == 0
                 && let (Some(image), Some(executable)) = (&self.image, &self.executable)
             {
-                let object = object::File::parse(image.bytes())?;
+                let object = image.parse()?;
                 if let Some(rows) = symbols::script_page::read(
                     &object,
-                    self.debug_image.as_ref(),
+                    self.debug_image
+                        .as_ref()
+                        .and_then(DebugImage::parsed)
+                        .as_ref(),
                     &executable.path,
                     &mut cursor,
                     |address| image.bias().checked_add(address),
@@ -392,10 +399,10 @@ impl Target {
                 cursor.next_module();
                 continue;
             };
-            let object = object::File::parse(image.unwind.bytes())?;
+            let object = image.unwind.parse()?;
             if let Some(rows) = symbols::script_page::read(
                 &object,
-                image.debug.as_ref(),
+                image.debug.as_ref().and_then(DebugImage::parsed).as_ref(),
                 &image.path,
                 &mut cursor,
                 |address| u64::try_from(instance.bias + i128::from(address)).ok(),
@@ -431,11 +438,14 @@ impl Target {
                 },
                 maps: Vec::new(),
             };
-            let object = object::File::parse(image.bytes())?;
+            let object = image.parse()?;
             search.merge(
                 symbols::search_core(
                     &object,
-                    self.debug_image.as_ref(),
+                    self.debug_image
+                        .as_ref()
+                        .and_then(DebugImage::parsed)
+                        .as_ref(),
                     i128::from(image.bias()),
                     main_module.unwrap_or(&backing),
                     request,
@@ -457,12 +467,12 @@ impl Target {
                 unavailable += 1;
                 continue;
             };
-            let object = object::File::parse(image.unwind.bytes())?;
+            let object = image.unwind.parse()?;
             for instance in &image.layout.instances {
                 search.merge(
                     symbols::search_core(
                         &object,
-                        image.debug.as_ref(),
+                        image.debug.as_ref().and_then(DebugImage::parsed).as_ref(),
                         instance.bias,
                         module,
                         request,

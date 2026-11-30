@@ -14,6 +14,8 @@ import subprocess
 import tempfile
 import time
 
+from sparse_elf import validate as validate_sparse_elf
+
 TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "send_input", "interrupt_input",
          "snapshot", "snapshot_symbols", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "syscall_table"}
 
@@ -2007,7 +2009,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("client")
     parser.add_argument("server")
-    parser.add_argument("fixtures", nargs="+")
+    parser.add_argument("fixtures", nargs="*")
+    parser.add_argument("--sparse-elf-only", action="store_true",
+                        help="Run the sparse core and ELF regressions without launching a debuggee")
     parser.add_argument("--object")
     parser.add_argument("--lease", action="store_true")
     parser.add_argument("--known-issues", action="store_true",
@@ -2019,9 +2023,13 @@ def main():
     parser.add_argument("--cpp-types", action="append", default=[],
                         help="C++ standard-library fixture built from tests/session_stdlib.cc (repeatable)")
     args = parser.parse_args()
+    if not args.fixtures and not args.sparse_elf_only:
+        parser.error("at least one fixture is required")
     client_exe, server_exe = map(os.path.abspath, (args.client, args.server))
     fixtures = list(map(os.path.abspath, args.fixtures))
     object_file = os.path.abspath(args.object) if args.object else None
+    if args.known_issues and args.sparse_elf_only:
+        parser.error("--known-issues and --sparse-elf-only are mutually exclusive")
     if args.known_issues and not args.library:
         parser.error("--known-issues requires --library")
     with tempfile.TemporaryDirectory(prefix="aidbg-session-") as tmp:
@@ -2044,6 +2052,15 @@ def main():
                                                verify_frame_values=False)
                     print("MCP known-issues regressions passed")
                     return
+                if args.sparse_elf_only:
+                    validate_sparse_elf(client, directory)
+                    print("MCP sparse ELF regressions passed")
+                    return
+                sparse_client = Client(client_exe, socket, token + "-sparse")
+                try:
+                    validate_sparse_elf(sparse_client, directory)
+                finally:
+                    sparse_client.close()
                 validate_simultaneous_stops(client_exe, socket, fixtures[0], server.pid, directory, owned)
                 validate_text_output(client, fixtures[0], owned)
                 validate_types_and_input(client)
