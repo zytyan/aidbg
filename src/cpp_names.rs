@@ -23,14 +23,14 @@ pub(crate) fn names(raw: &str) -> Names {
 }
 
 #[derive(Default)]
-struct LookupNames {
-    signature: Option<String>,
-    display: Option<String>,
-    qualified: Option<String>,
+pub(crate) struct LookupNames {
+    pub(crate) signature: Option<String>,
+    pub(crate) display: Option<String>,
+    pub(crate) qualified: Option<String>,
 }
 
 impl LookupNames {
-    fn parse(raw: &str) -> Self {
+    pub(crate) fn parse(raw: &str) -> Self {
         let Ok(symbol) = cpp_demangle::Symbol::new(raw.as_bytes()) else {
             return Self::default();
         };

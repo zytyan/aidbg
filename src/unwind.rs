@@ -607,6 +607,7 @@ impl Images {
                     crate::symbols::image_symbol_match(
                         &object,
                         debug.as_ref(),
+                        None,
                         pc,
                         frame.lookup_address,
                         None,

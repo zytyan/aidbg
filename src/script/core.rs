@@ -1287,10 +1287,11 @@ impl Target {
                         let image = image.as_ref()?;
                         let link = image.link(lookup)?;
                         let primary = image.parse().ok()?;
-                        let debug = image.debug(self).and_then(|debug| debug.parse());
+                        let debug = image.debug(self).and_then(DebugImage::parse);
                         crate::symbols::image_symbol_match(
                             &primary,
                             debug.as_ref(),
+                            None,
                             link,
                             lookup,
                             None,
@@ -1513,10 +1514,18 @@ impl Target {
             if module.is_none() {
                 module = self.executable.as_ref().map(|exe| json!(exe));
             }
-            let debug = image.debug(self).and_then(|debug| debug.parse());
+            let debug_file = image.debug(self);
+            let debug = debug_file.and_then(DebugImage::parse);
+            let index = crate::symbols::index::get(
+                &image.file().symbols,
+                debug_file.map(|file| &file.file.symbols),
+                &primary,
+                debug.as_ref(),
+            );
             if let Some(row) = crate::symbols::image_symbol_match(
                 &primary,
                 debug.as_ref(),
+                index.as_deref(),
                 link,
                 address,
                 module.as_ref(),
