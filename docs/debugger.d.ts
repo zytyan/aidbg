@@ -947,6 +947,121 @@ export interface Process {
     readonly combinedOutErr: Readable;
 }
 
+// mcp help: elf | Inspect ELF headers, segments, sections and notes
+export type ElfQuerySource =
+    | { path?: undefined; module?: undefined; instance?: undefined }
+    | { path: string; module?: undefined; instance?: undefined }
+    | { module: string; path?: undefined; instance?: string | bigint };
+
+export interface ElfQueryPage {
+    readonly limit?: number;
+    readonly offset?: number;
+}
+export interface ElfDiagnostic {
+    readonly code: string;
+    readonly message: string;
+    readonly hint: string | null;
+}
+export interface ElfInfo {
+    readonly path?: string;
+    readonly instance?: { readonly base: string; readonly load_bias: string };
+    readonly diagnostics: readonly ElfDiagnostic[];
+}
+export interface ElfSummary extends ElfInfo {
+    readonly view: "summary";
+    readonly elf_type: string;
+    readonly source: "file" | "linux_live_kernel_core";
+    readonly architecture: string | null;
+    readonly machine: string;
+    readonly class: 32 | 64;
+    readonly endianness: "little" | "big";
+    readonly entry: string;
+    readonly flags: string;
+    readonly build_id: string | null;
+    readonly logical_size: string;
+    readonly program_table: "present" | "absent" | "invalid";
+    readonly program_headers: number | null;
+    readonly load_segments: number | null;
+    readonly note_segments: number | null;
+    readonly section_table: "present" | "absent" | "invalid";
+    readonly section_headers: number | null;
+    readonly sections: number | null;
+    readonly note_records: number;
+    readonly note_scan: "complete" | "partial";
+    readonly thread_registers: "available" | "unavailable" | "not_decoded" | "not_applicable";
+    readonly threads: number | null;
+    readonly symtab_section: boolean | null;
+    readonly dynsym_section: boolean | null;
+    readonly dwarf_section: boolean | null;
+    readonly btf_section: boolean | null;
+    readonly core_diagnostics?: readonly ElfDiagnostic[];
+}
+export interface ElfPage<V extends string, T> extends ElfInfo {
+    readonly view: V;
+    readonly items: readonly T[];
+    readonly offset: number;
+    readonly total: number;
+    readonly next_offset: number | null;
+}
+export interface ElfSegment {
+    readonly index: number;
+    readonly type: string;
+    readonly type_id: number;
+    readonly permissions: string;
+    readonly flags: string;
+    readonly virtual_address: string;
+    readonly runtime_address?: string | null;
+    readonly file_offset: string;
+    readonly file_size: string;
+    readonly memory_size: string;
+    readonly alignment: string;
+}
+export interface ElfSection {
+    readonly index: number;
+    readonly name: string | null;
+    readonly type: string;
+    readonly type_id: number;
+    readonly flags: string;
+    readonly virtual_address: string;
+    readonly runtime_address?: string | null;
+    readonly file_offset: string | null;
+    readonly file_state: "present" | "no_file_bytes" | "invalid_range";
+    readonly size: string;
+    readonly alignment: string;
+}
+export interface ElfNote {
+    readonly index: number;
+    readonly file_offset: string;
+    readonly owner: string;
+    readonly owner_truncated: boolean;
+    readonly type: string;
+    readonly type_id: number;
+    readonly description_size: string;
+    readonly decode_state: "decoded" | "not_decoded" | "unavailable";
+}
+export interface ElfNotePage extends ElfPage<"notes", ElfNote> {
+    readonly note_scan: "complete" | "partial";
+}
+export interface ElfAddressMatch {
+    readonly segment_index: number;
+    readonly segment: ElfSegment;
+    readonly file_offset: string | null;
+    readonly state: "file_backed" | "invalid_file_range" | "not_captured" | "zero_fill";
+}
+export interface ElfAddressPage extends ElfPage<"address", ElfAddressMatch> {
+    readonly virtual_address: string;
+    readonly runtime_address?: string | null;
+}
+
+export interface Debugger {
+    /** Inspect the current core or an explicit server path or live module without changing the target. */
+    elfInfo(options?: ElfQuerySource & { view?: "summary" }): ElfSummary;
+    elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "segments"; type?: string }): ElfPage<"segments", ElfSegment>;
+    elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "sections"; type?: string; name?: string }): ElfPage<"sections", ElfSection>;
+    elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "notes"; type?: string; name?: string }): ElfNotePage;
+    elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "address"; address: string | bigint; runtime?: boolean }): ElfAddressPage;
+}
+
 // mcp help: format | Console, formatting and value presentation
 // ============================================================================
 // 核心类型：GlobalScope ($) 与 Console

@@ -51,6 +51,7 @@ impl Service {
     fn lease<'a>(
         request: &Request<impl Sized>,
         sessions: &'a mut BTreeMap<String, Lease>,
+        create: Option<bool>,
     ) -> std::result::Result<&'a mut Lease, Status> {
         let token = request
             .metadata()
@@ -64,7 +65,21 @@ impl Service {
             })
             .ok_or_else(|| Status::invalid_argument("a valid aidbg-session token is required"))?;
         sessions.retain(|_, lease| lease.renewed.elapsed() < LEASE);
-        if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(token) {
+        let exists = sessions.contains_key(token);
+        match (create, exists) {
+            (Some(false), false) => {
+                return Err(Status::not_found(
+                    "The debugger session expired or the server restarted. Call connect with new_session=true to start a new session, then select the target again.",
+                ));
+            }
+            (Some(true), true) => {
+                return Err(Status::already_exists(
+                    "This session already exists. Call connect with its token and omit new_session to resume it.",
+                ));
+            }
+            _ => {}
+        }
+        if sessions.len() >= MAX_SESSIONS && !exists {
             return Err(Status::resource_exhausted("too many debugger sessions"));
         }
         let now = Instant::now();
@@ -84,6 +99,14 @@ impl Service {
         Ok(lease)
     }
 
+    fn command_lease<'a>(
+        request: &Request<impl Sized>,
+        sessions: &'a mut BTreeMap<String, Lease>,
+    ) -> std::result::Result<&'a mut Lease, Status> {
+        let strict = request.metadata().contains_key("aidbg-session-v1");
+        Self::lease(request, sessions, strict.then_some(false))
+    }
+
     async fn command<T>(&self, request: Request<T>, command: impl FnOnce(T) -> Command) -> Reply {
         let text_output = request
             .metadata()
@@ -91,7 +114,7 @@ impl Service {
             .is_some_and(|value| value == "text");
         let receiver = {
             let mut sessions = self.sessions.lock().map_err(internal)?;
-            let lease = Self::lease(&request, &mut sessions)?;
+            let lease = Self::command_lease(&request, &mut sessions)?;
             let worker = match &mut lease.worker {
                 Some(worker) => worker,
                 slot => slot.insert(
@@ -125,8 +148,11 @@ fn internal(err: impl std::fmt::Display) -> Status {
 impl Debugger for Service {
     async fn heartbeat(&self, request: Request<HeartbeatRequest>) -> Reply {
         let mut sessions = self.sessions.lock().map_err(internal)?;
-        Self::lease(&request, &mut sessions)?;
-        Ok(Response::new(ToolReply::default()))
+        Self::lease(&request, &mut sessions, request.get_ref().create_session)?;
+        Ok(Response::new(ToolReply {
+            server_version: Some(aidbg::BUILD_VERSION.into()),
+            ..Default::default()
+        }))
     }
     async fn run(&self, request: Request<RunProcessRequest>) -> Reply {
         self.command(request, Command::Run).await
@@ -146,6 +172,9 @@ impl Debugger for Service {
             Command::ScriptWait(args.script_id, args.wait_ms)
         })
         .await
+    }
+    async fn elf_info(&self, request: Request<ElfInfoRequest>) -> Reply {
+        self.command(request, Command::ElfInfo).await
     }
     async fn core_open(&self, request: Request<OpenCoreRequest>) -> Reply {
         self.command(request, Command::Core).await
@@ -192,7 +221,7 @@ impl Debugger for Service {
     async fn perf(&self, request: Request<SessionProfileRequest>) -> Reply {
         {
             let mut sessions = self.sessions.lock().map_err(internal)?;
-            Self::lease(&request, &mut sessions)?;
+            Self::command_lease(&request, &mut sessions)?;
         }
         let req = request.get_ref().to_owned();
         let result = if req.pid > 0 && req.stack != req.hotspot {
@@ -368,4 +397,56 @@ async fn serve() -> Result<()> {
     }
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_session_cannot_be_recreated_by_resume_or_command() {
+        let token = "fixture-session-token-123456";
+        let mut request = Request::new(HeartbeatRequest::default());
+        request
+            .metadata_mut()
+            .insert("aidbg-session", token.parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("aidbg-session-v1", "1".parse().unwrap());
+        let mut sessions = BTreeMap::new();
+
+        assert_eq!(
+            Service::lease(&request, &mut sessions, Some(false))
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::NotFound
+        );
+        Service::lease(&request, &mut sessions, Some(true)).unwrap();
+        assert_eq!(
+            Service::lease(&request, &mut sessions, Some(true))
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::AlreadyExists
+        );
+        Service::command_lease(&request, &mut sessions)
+            .unwrap()
+            .renewed = Instant::now() - LEASE;
+        assert_eq!(
+            Service::command_lease(&request, &mut sessions)
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            Service::lease(&request, &mut sessions, Some(false))
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::NotFound
+        );
+        assert!(sessions.is_empty());
+    }
 }

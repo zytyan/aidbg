@@ -24,7 +24,8 @@ type AbortSignal = import("aidbg").AbortSignal;
     )
 }
 
-pub const QUICK_START: &str = include_str!("../docs/quick-start.md");
+pub const QUICK_START: &str = include_str!("../docs/quick-start-summary.md");
+const GUIDE: &str = include_str!("../docs/quick-start.md");
 const CORE_WORKFLOW: &str = include_str!("../docs/core-workflow.md");
 include!(concat!(env!("OUT_DIR"), "/mcp_help.rs"));
 
@@ -33,6 +34,7 @@ pub fn section_index() -> String {
         .iter()
         .map(|(name, title, _)| format!("- `{name}` — {title}"))
         .collect::<Vec<_>>();
+    entries.push("- `guide` — Full Quick Start and worked examples".into());
     entries.push("- `core` — Inspect a core without symbols and load BTF".into());
     entries.push("- `all` — Complete TypeScript declarations and module APIs".into());
     format!(
@@ -42,6 +44,9 @@ pub fn section_index() -> String {
 }
 
 pub fn section(name: &str) -> Option<String> {
+    if name == "guide" {
+        return Some(GUIDE.into());
+    }
     if name == "core" {
         return Some(CORE_WORKFLOW.into());
     }

@@ -8,22 +8,25 @@ import os
 import re
 from pathlib import Path
 import select
+import shutil
 import signal
 import struct
 import subprocess
 import tempfile
 import time
 
-from sparse_elf import validate as validate_sparse_elf
+from sparse_elf import elf_header, validate as validate_sparse_elf
+from transport_mock import TransportMock, validate_transport_recovery
 
-TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "send_input", "interrupt_input",
-         "snapshot", "snapshot_symbols", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "syscall_table"}
+TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "elf_info", "send_input", "interrupt_input",
+         "snapshot", "snapshot_symbols", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "debug_args", "syscall_table"}
 
 
 class Client:
-    def __init__(self, executable, socket, token):
+    def __init__(self, executable, socket, token, *, resume=False, use_env=False):
+        environment = {**os.environ, "AIDBG_SERVER": socket} if use_env else None
         self.process = subprocess.Popen(
-            [executable, "mcp"],
+            [executable, "mcp"], env=environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.counter = 0
         self.rpc("initialize", protocolVersion="2024-11-05", capabilities={},
@@ -37,8 +40,9 @@ class Client:
         assert 'declare const AbortController: typeof import("aidbg").AbortController;' in docs["declarations"]
         assert node_types == docs["modules"]
         text = self.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
-        assert "Quick Start" in text and len(text) * 4 < len(docs["declarations"]), text
-        self.quick_start = text
+        assert "Quick Start" in text and len(text.encode()) <= 6 * 1024 and "guide" in text, text
+        self.quick_start = self.rpc("tools/call", name="docs",
+                                    arguments={"section": "guide"})["content"][0]["text"]
         full = self.rpc("tools/call", name="docs", arguments={"section": "all"})["content"][0]["text"]
         assert docs["declarations"].strip() in full and node_types.strip() in full
         for section, declaration in {
@@ -54,8 +58,14 @@ class Client:
         assert unknown["isError"] and "Unknown docs section" in unknown["content"][0]["text"], unknown
         disconnected = self.rpc("tools/call", name="ps", arguments={"output_format": "structured"})
         assert disconnected["isError"] and "connect" in disconnected["structuredContent"]["error"], disconnected
-        connected = self.rpc("tools/call", name="connect", arguments={"socket": socket, "session": token, "output_format": "structured"})
-        assert connected["structuredContent"] == {"status": "connected", "socket": socket, "session": token}, connected
+        connect_args = {"session": token, "new_session": not resume, "output_format": "structured"}
+        if not use_env:
+            connect_args["socket"] = socket
+        connected = self.rpc("tools/call", name="connect", arguments=connect_args)
+        data = connected["structuredContent"]
+        assert data["status"] == "connected" and data["socket"] == socket, connected
+        assert data["session"] == token and data["resumed"] == resume, connected
+        assert data["client_version"] == data["server_version"] and data["server_version"], connected
         failed = self.rpc("tools/call", name="connect", arguments={"socket": socket + ".missing"})
         assert failed["isError"], failed
 
@@ -77,6 +87,8 @@ class Client:
 
     def tool(self, name, /, *, error=False, **arguments):
         result = self.rpc("tools/call", name=name, arguments={**arguments, "output_format": "structured"})["structuredContent"]
+        if error and result.get("error_code"):
+            return result
         assert {"paused_threads", "waiting_inputs", "running_scripts", "output"} <= result.keys(), result
         if not error:
             assert result["error"] is None and result["target_error"] is None, result
@@ -114,6 +126,98 @@ def await_state(client, predicate):
             return reply
         time.sleep(.03)
     raise AssertionError(("condition timed out", output))
+
+
+def validate_tool_diagnostics(client, fixture, owned):
+    def call(name, **kwargs):
+        return client.rpc("tools/call", name=name,
+                          arguments={**kwargs, "output_format": "structured"})
+
+    bad = call("connect", socket="/not/used", endpoint="http://127.0.0.1:1")
+    assert bad["isError"] and bad["structuredContent"]["argument_keys"] == [
+        "endpoint", "output_format", "socket"], bad
+    for bad_args in ({"socket": 42}, {"unexpected,key": 42}):
+        result = call("connect", **bad_args)
+        assert result["isError"] and next(iter(bad_args)) in result["structuredContent"]["argument_keys"], result
+    stale = call("connect", session="unknown-session-token-0123456789")
+    assert stale["isError"] and stale["structuredContent"]["error_code"] == "SESSION_LOST", stale
+    resumed = call("connect")["structuredContent"]
+    assert resumed["resumed"] is True, resumed
+    explicit = call("connect", socket=resumed["socket"])["structuredContent"]
+    assert explicit["resumed"] is True and explicit["session"] == resumed["session"], explicit
+    status = client.tool("status")
+    assert status["server_version"] == resumed["server_version"] == resumed["client_version"], status
+    echoed = call("debug_args", pid=123, command="bt", extra={"enabled": True})
+    assert echoed["structuredContent"] == {
+        "argument_keys": ["command", "extra", "pid"],
+        "arguments": {"command": "bt", "extra": {"enabled": True}, "pid": 123},
+    }, echoed
+    echoed_text = client.rpc("tools/call", name="debug_args", arguments={"observed": None})
+    assert json.loads(echoed_text["content"][0]["text"])["arguments"] == {"observed": None}, echoed_text
+
+    for command in ("", " \t", " ;\n ; "):
+        result = call("gdb", command=command)
+        assert result["isError"] and "nonempty command" in result["structuredContent"]["error"], result
+    fmt = client.script("""try { await fmt.gdb(" ; "); } catch (error) { console.log(String(error)); }""")
+    assert any("nonempty command" in line[0] for line in logs(fmt)), fmt
+
+    missing_pid = 2_147_483_647
+    failed = client.tool("attach", pid=missing_pid, error=True)
+    assert f"pid {missing_pid}" in failed["error"] and f"/proc/{missing_pid}/status" in failed["error"], failed
+
+    name = "aidbg-fixture-long-process-name"
+    with subprocess.Popen([name, "ps-long-name"], executable=fixture, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            assert process.stdout.readline().strip() == "ready"
+            fields = ["pid", "name", "argv0"]
+            matches = client.tool("ps", pattern=name, fields=fields)["result"]["items"]
+            assert {"pid": process.pid, "name": name[:15], "argv0": name} in matches, matches
+            text = client.rpc("tools/call", name="ps", arguments={"pattern": name, "fields": ["pid", "name"]})
+            assert name in text["content"][0]["text"], text
+        finally:
+            process.terminate()
+
+    launched = client.tool("run", path=fixture, arg=["attach"], pause=True)["result"]
+    pid = launched["pid"]
+    owned.add(pid)
+    try:
+        for cmd, expected in (("x/gx &fixture_wide", "0xffffffffffffffff"),
+                              ("x/gd &fixture_wide", "-1")):
+            reply = client.tool("gdb", command=cmd)
+            values = [entry["value"] for entry in reply["output"] if entry["value"]["kind"] == "fmt"]
+            assert any(row["text"].endswith(": " + expected) for row in values), reply
+        unsigned = client.script('console.log(fmt.sprintf("%p %#x", -1n, -1n));')
+        assert logs(unsigned) == [["0xffffffffffffffff 0xffffffffffffffff"]], unsigned
+    finally:
+        client.script("await dbg.kill();")
+        owned.remove(pid)
+
+
+def validate_live_elf(client, fixture, owned):
+    launched = client.tool("run", path=fixture, arg=["attach"], pause=True)["result"]
+    pid = launched["pid"]
+    owned.add(pid)
+    try:
+        summary = client.tool("elf_info", module="main")["result"]
+        assert Path(summary["path"]).name == Path(fixture).name and summary["instance"]["base"], summary
+        if shutil.which("readelf"):
+            headers = subprocess.check_output(["readelf", "-W", "-l", "-S", "-n", fixture], text=True)
+            assert summary["load_segments"] == len(re.findall(r"^\s*LOAD\s+0x", headers, re.MULTILINE)), headers
+            assert summary["note_segments"] == len(re.findall(r"^\s*NOTE\s+0x", headers, re.MULTILINE)), headers
+            if summary["build_id"] is not None:
+                assert f"Build ID: {summary['build_id']}" in headers, headers
+        sections = client.tool("elf_info", module=fixture, view="sections", name=".text")["result"]
+        text = sections["items"][0]
+        assert text["runtime_address"] is not None, text
+        address = client.tool("elf_info", module=Path(fixture).name, instance=summary["instance"]["base"],
+                              view="address", runtime=True, address=text["runtime_address"])["result"]
+        assert address["virtual_address"] == text["virtual_address"], address
+        assert any(item["file_offset"] == text["file_offset"] for item in address["items"]), address
+        assert "ELF segments" in client.rpc("tools/call", name="elf_info",
+                                            arguments={"module": "main", "view": "segments"})["content"][0]["text"]
+    finally:
+        client.script("await dbg.kill();")
+        owned.remove(pid)
 
 
 def validate_types_and_input(client):
@@ -1450,8 +1554,10 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             assert reply["paused_threads"] == [target.pid], reply
             if lease:
                 previous_status = client.tool("status")["result"]
+                time.sleep(31)
+                assert client.tool("status")["result"] == previous_status
                 client.close()
-                client = Client(client_exe, socket, token)
+                client = Client(client_exe, socket, token, resume=True)
                 assert client.tool("status")["result"] == previous_status
                 reply = client.tool("snapshot")
                 assert reply["paused_threads"] == [target.pid], reply
@@ -1467,6 +1573,13 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
                     time.sleep(.25)
                 else:
                     raise AssertionError("session lease did not detach the target")
+                probe = Client(client_exe, socket, "post-expiry-probe-0123456789")
+                try:
+                    stale = probe.rpc("tools/call", name="connect", arguments={
+                        "socket": socket, "session": token, "output_format": "structured"})
+                    assert stale["isError"] and stale["structuredContent"]["error_code"] == "SESSION_LOST", stale
+                finally:
+                    probe.close()
             else:
                 client.script("await dbg.detach();")
         finally:
@@ -1543,6 +1656,16 @@ def validate_storage_rules(client, fixture, library, directory, owned):
         pid, _, _, _ = launch(second, second)
         reply = client.tool("script_run", src=multi_probe, wait_ms=10000)
         assert logs(reply) == expected, reply
+        ambiguous = client.tool("elf_info", module=str(second), error=True)
+        bases = re.findall(r"0x[0-9a-f]+", ambiguous["error"])
+        assert len(set(bases)) == 2 and "2 load instances" in ambiguous["error"], ambiguous
+        locations = []
+        for base in bases:
+            result = client.tool("elf_info", module=str(second), instance=base,
+                                 view="sections", name=".text")["result"]
+            assert result["instance"]["base"] == base, result
+            locations.append(result["items"][0]["runtime_address"])
+        assert None not in locations and len(set(locations)) == 2, locations
         dump = str(directory / "storage-instances.zst")
         client.tool("script_run", src=f'dbg.coredump({json.dumps(dump)},"full");', wait_ms=15000)
         finish(pid)
@@ -2066,6 +2189,10 @@ def main():
                     validate_sparse_elf(client, directory)
                     print("MCP sparse ELF regressions passed")
                     return
+                mock_core = directory / "transport.core"
+                mock_core.write_bytes(elf_header(4, 0))
+                with TransportMock(directory / "transport.sock", socket) as mock:
+                    validate_transport_recovery(Client, mock, socket, client_exe, mock_core)
                 sparse_client = Client(client_exe, socket, token + "-sparse")
                 try:
                     validate_sparse_elf(sparse_client, directory)
@@ -2073,6 +2200,8 @@ def main():
                     sparse_client.close()
                 validate_simultaneous_stops(client_exe, socket, fixtures[0], server.pid, directory, owned)
                 validate_text_output(client, fixtures[0], owned)
+                validate_tool_diagnostics(client, fixtures[0], owned)
+                validate_live_elf(client, fixtures[0], owned)
                 validate_types_and_input(client)
                 validate_quick_start(client, fixtures[0], owned)
                 validate_presentation(client, fixtures[0], owned)

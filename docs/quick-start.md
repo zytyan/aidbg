@@ -2,6 +2,9 @@
 
 aidbg debugs Linux processes and core dumps. Connect to aidbg-server with
 `connect({socket: "/absolute/path/to/aidbg.sock"})` or supply its HTTP endpoint.
+With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
+returned `session` token after a client restart. A stale token returns a
+session error. Use `connect({new_session: true})` to start a fresh session.
 Use `ps` to find a PID, `run` to launch a program, `attach` to inspect an
 existing process, or `core_open` for postmortem debugging. Both `run` and
 `attach` leave the live target running by default. Set `pause: true` to inspect

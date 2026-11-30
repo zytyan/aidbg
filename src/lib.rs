@@ -23,6 +23,8 @@ pub mod disassembly;
 #[cfg(target_os = "linux")]
 mod elf_file;
 #[cfg(target_os = "linux")]
+mod elf_inspect;
+#[cfg(target_os = "linux")]
 mod launch;
 #[cfg(target_os = "linux")]
 mod modules;

@@ -38,7 +38,9 @@
         const name = row.match === "module" ? row.module.path.split("/").pop() : row.demangledName ?? row.name;
         return " <" + name + (row.offset ? "+" + word(row.offset) : "") + ">";
     };
-    const bits = value => word(BigInt.asUintN(64, BigInt(value)));
+    // QuickJS can retain a signed limb in BigInt.asUintN at an exact limb width.
+    const unsignedBits = (width, value) => value & ((1n << BigInt(width)) - 1n);
+    const bits = value => word(unsignedBits(64, BigInt(value)));
     const checkedAddress = at => typeof at === "string" ? at : word(at);
     const addr = (address, offset) => BigInt(word(address + BigInt(offset)));
     const integer = (value, description) => {
@@ -148,7 +150,7 @@
                     prefix = number < 0 ? "-" : flags.includes("+") ? "+" : flags.includes(" ") ? " " : "";
                 } else {
                     let number = BigInt(value);
-                    if ("uxXop".includes(kind)) number = BigInt.asUintN(64, number);
+                    if ("uxXop".includes(kind)) number = unsignedBits(64, number);
                     const base = "xXp".includes(kind) ? 16 : kind === "o" ? 8 : 10;
                     if (number < 0) { prefix = "-"; number = -number; }
                     else if (flags.includes("+") && "di".includes(kind)) prefix = "+";
@@ -404,10 +406,10 @@
         function numberText(n, format, bits) {
             if (format === "d") return BigInt.asIntN(bits,n).toString();
             if (format === "c") return JSON.stringify(String.fromCharCode(Number(n & 255n)));
-            if (format === "a") return location(n);
+            if (format === "a") return location(unsignedBits(bits, n));
             const bases = {x:[16,"0x"],u:[10,""],t:[2,"0b"],o:[8,"0o"]};
             const [base,prefix] = bases[format];
-            return prefix + BigInt.asUintN(bits,n).toString(base);
+            return prefix + unsignedBits(bits, n).toString(base);
         }
         function examine(spec, expr) {
             const normalized = spec.replace(/^(-?\d*)([bhwg])([xduotacfis])$/, "$1$3$2");
@@ -558,11 +560,12 @@
             diff(before, after) { print(diffData(before,after).join("\n") || "No changes"); },
             async gdb(command) {
                 const commands = command.trim().split(/[;\n]+/).map(s => s.trim()).filter(Boolean);
+                if (commands.length === 0) throw new TypeError("GDB command must include a nonempty command");
                 if (commands.length > 1) {
                     for (const part of commands) await fmt.gdb(part);
                     return;
                 }
-                const [head, sub, ...rest] = (commands[0] || "").split(/\s+/);
+                const [head, sub, ...rest] = commands[0].split(/\s+/);
                 if (head.split("/").length > 2) throw new Error("Unexpected format. Run gdb help.");
                 const [name, spec = ""] = head.split("/");
                 const aliases = {backtrace:"bt",where:"bt",f:"frame",i:"info",print:"p",disas:"disassemble",
@@ -1248,6 +1251,14 @@
     const syscallCatches = new Map();
     let nextSyscallCatch = 0;
     const dbg = Object.freeze({
+        elfInfo(options = {}) {
+            const {address, instance, ...query} = options;
+            return rpc("elfInfo", {
+                ...query,
+                address: address === undefined ? undefined : checkedAddress(address),
+                instance: instance === undefined ? undefined : checkedAddress(instance),
+            });
+        },
         get arch() { return arch; },
         endian:"le",
         get pid() { return rpc("pid"); },
@@ -2291,7 +2302,7 @@
         const {scalar, bit:[shift,width]} = store[valueKeys.info];
         scalarBytes(scalar,value);
         const n = BigInt(value);
-        if (n !== (scalar.startsWith("i") ? BigInt.asIntN(width,n) : BigInt.asUintN(width,n))) {
+        if (n !== (scalar.startsWith("i") ? BigInt.asIntN(width,n) : unsignedBits(width, n))) {
             throw new RangeError("integer does not fit the bitfield");
         }
         const bytes = Math.ceil((shift + width) / 8);
@@ -3382,7 +3393,7 @@
                 if (info.boolean || info.character || info.wide_character) type = descriptor({...typeInfo(type), boolean:info.boolean, char:info.character, wideCharacter:info.wide_character});
                 if (info.enumerators) {
                     const storage = typeInfo(type);
-                    const normalize = info.scalar.startsWith("i") ? BigInt.asIntN : BigInt.asUintN;
+                    const normalize = info.scalar.startsWith("i") ? BigInt.asIntN : unsignedBits;
                     const enumerators = Object.fromEntries(info.enumerators.map(([name, value]) => {
                         const integer = normalize(storage.size * 8, BigInt(value));
                         return [name, storage.size === 8 ? integer : Number(integer)];
