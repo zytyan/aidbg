@@ -39,6 +39,7 @@ message OpenCoreRequest {
   string path = 1;
   optional string executable = 2;
   optional string debug_symbols = 3;
+  optional string btf = 4;
 }
 message SendInputRequest {
   string handler = 1;

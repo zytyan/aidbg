@@ -48,6 +48,8 @@ class Client:
         }.items():
             docs_section = self.rpc("tools/call", name="docs", arguments={"section": section})
             assert declaration in docs_section["content"][0]["text"], docs_section
+        workflow = self.rpc("tools/call", name="docs", arguments={"section": "core"})["content"][0]["text"]
+        assert "export const someCustomVar" in workflow and "dbg.attachBtf" in workflow, workflow
         unknown = self.rpc("tools/call", name="docs", arguments={"section": "invalid"})
         assert unknown["isError"] and "Unknown docs section" in unknown["content"][0]["text"], unknown
         disconnected = self.rpc("tools/call", name="ps", arguments={"output_format": "structured"})
@@ -236,7 +238,9 @@ def validate_types_and_input(client):
 def validate_text_output(client, fixture, owned):
     def tool(name, /, *, error=False, **arguments):
         result = client.rpc("tools/call", name=name, arguments=arguments)
-        assert "structuredContent" not in result, result
+        if "structuredContent" in result:
+            assert error and name == "script_run", result
+            assert result["structuredContent"]["status"] == "check_failed", result
         assert bool(result.get("isError")) == error, result
         assert len(result["content"]) == 1 and result["content"][0]["type"] == "text", result
         return result["content"][0]["text"]
@@ -250,8 +254,14 @@ def validate_text_output(client, fixture, owned):
         return int(match[1])
 
     assert script("await Promise.resolve();") == "OK"
-    invalid = script('const text: string = 123; console.log(text);', error=True)
-    assert "script.ts:1:7: error TS2322:" in invalid and "^" in invalid, invalid
+    source = 'const text: string = 123; console.log(text);'
+    invalid = client.rpc("tools/call", name="script_run", arguments={"src": source})
+    assert invalid["isError"], invalid
+    diagnostic = invalid["structuredContent"]["diagnostics"][0]
+    assert diagnostic["code"] == "2322" and diagnostic["source_line"] == source, invalid
+    assert diagnostic["range"]["column"] == 7 and diagnostic["range"]["end_column"] > 7, invalid
+    text = invalid["content"][0]["text"]
+    assert "script.ts:1:7: error TS2322:" in text and "[end 1:" in text and "^" not in text, invalid
     runtime = script('throw new Error("runtime evidence");', error=True)
     assert "runtime evidence" in runtime and ".ts:1:" in runtime, runtime
     assert "dbg.stringify" in script("console.log(JSON.stringify({a:1n}));", error=True)

@@ -1,10 +1,13 @@
 pub use crate::wait::start_server_notifications;
 pub(super) mod dwarf;
 mod events;
+mod execution;
 mod files;
+mod heap;
 mod inferior;
 mod instruction;
 mod link;
+mod memory;
 mod native_value;
 mod resources;
 use crate::process_io;
@@ -12,7 +15,10 @@ mod source_map;
 mod syscalls;
 mod target;
 
-use self::target::{Event, Live, Target};
+use self::{
+    execution::Execution,
+    target::{Event, Live, Target},
+};
 use super::{MAX_SOURCE_BYTES, compiler::Compiler};
 use crate::{Result, error, procfs, regs, rpc::*, script_types};
 use rquickjs::{
@@ -27,7 +33,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -40,7 +46,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const TEXT_OUTPUT_BATCH: usize = 16 * 1024;
 const MAX_GLOBALS: usize = 1024 * 1024;
 const MAX_PENDING: usize = 64;
-const SCRIPT_SLICE: Duration = Duration::from_secs(2);
+const INITIAL_DISPATCH: Duration = Duration::from_millis(100);
 
 fn process_output_size(value: &Value) -> usize {
     value["chunks"]
@@ -77,12 +83,61 @@ pub enum Command {
 
 use crate::wait::{Poller, Wake};
 
-type Message = (Command, oneshot::Sender<ToolReply>, bool);
+struct Message {
+    command: Command,
+    reply: oneshot::Sender<ToolReply>,
+    submitted: Option<oneshot::Sender<Value>>,
+    text_output: bool,
+}
+
+pub struct Request {
+    reply: oneshot::Receiver<ToolReply>,
+    submitted: Option<oneshot::Receiver<Value>>,
+    running_wait: Option<u64>,
+    wait: Duration,
+}
+
+impl Request {
+    pub async fn receive(mut self) -> Result<ToolReply> {
+        let mut status = "wait_timeout";
+        let mut response = if let Some(submitted) = &mut self.submitted {
+            match submitted.await {
+                Ok(response) => response,
+                Err(_) => return Ok(self.reply.await?),
+            }
+        } else if let Some(id) = self.running_wait {
+            json!({"script_id": id})
+        } else {
+            return Ok(self.reply.await?);
+        };
+        if self.wait.is_zero() && self.submitted.is_some() {
+            status = "accepted";
+        }
+        // A zero wait still collects the initial dispatch when the session
+        // can respond. The bound keeps an uninterrupted JS turn from blocking
+        // progress, including when it never reaches its first await.
+        let wait = if self.wait.is_zero() { INITIAL_DISPATCH } else { self.wait };
+        tokio::select! {
+            biased;
+            reply = &mut self.reply => Ok(reply?),
+            _ = tokio::time::sleep(wait) => {
+                let id = response["script_id"].as_u64().unwrap();
+                response["status"] = json!(status);
+                Ok(ToolReply {
+                    result_json: response.to_string().into_bytes(),
+                    running_scripts: vec![id],
+                    ..Default::default()
+                })
+            }
+        }
+    }
+}
 
 pub struct Worker {
     wake: Arc<Wake>,
     queue: mpsc::SyncSender<Message>,
     cancelled: Arc<AtomicBool>,
+    running: Arc<Mutex<BTreeSet<u64>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -93,10 +148,12 @@ impl Worker {
         let wake = Wake::new()?;
         let worker_wake = wake.clone();
         let flag = cancelled.clone();
+        let running = Arc::new(Mutex::new(BTreeSet::new()));
+        let active = running.clone();
         let thread = thread::Builder::new()
             .name("aidbg-session".into())
             .spawn(move || {
-                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake) {
+                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active) {
                     eprintln!("aidbg session: {err}");
                 }
             })?;
@@ -104,20 +161,43 @@ impl Worker {
             wake,
             queue,
             cancelled,
+            running,
             thread: Some(thread),
         })
     }
 
-    pub fn request(&self, cmd: Command, text_output: bool) -> Result<oneshot::Receiver<ToolReply>> {
-        let (send, receive) = oneshot::channel();
+    pub fn request(&self, command: Command, text_output: bool) -> Result<Request> {
+        let (reply, receive) = oneshot::channel();
+        let (submitted, submission, running_wait, wait_ms) = match &command {
+            Command::Script(request) if request.wait_ms <= 300_000 => {
+                let (send, receive) = oneshot::channel();
+                (Some(send), Some(receive), None, request.wait_ms)
+            }
+            Command::ScriptWait(id, wait_ms)
+                if *wait_ms <= 300_000 && self.running.lock().unwrap().contains(id) =>
+            {
+                (None, None, Some(*id), *wait_ms)
+            }
+            _ => (None, None, None, 0),
+        };
         self.queue
-            .try_send((cmd, send, text_output))
+            .try_send(Message {
+                command,
+                reply,
+                submitted,
+                text_output,
+            })
             .map_err(|err| match err {
                 mpsc::TrySendError::Full(_) => error("debugger session queue is full"),
                 mpsc::TrySendError::Disconnected(_) => error("debugger session has ended"),
             })?;
         self.wake.notify();
-        Ok(receive)
+        Ok(Request {
+            reply: receive,
+            submitted: submission,
+            running_wait,
+            wait: Duration::from_millis(u64::from(wait_ms)),
+        })
     }
 
     pub fn shutdown(mut self) {
@@ -160,6 +240,7 @@ struct State {
     output_size: usize,
     output_dropped: bool,
     script_outcomes: BTreeMap<u64, &'static str>,
+    running: Arc<Mutex<BTreeSet<u64>>>,
     script_waiting: BTreeSet<u64>,
     active_scripts: BTreeSet<u64>,
     target_error: Option<String>,
@@ -325,6 +406,7 @@ impl State {
     }
 
     fn record_script_outcome(&mut self, script_id: u64, outcome: &'static str) {
+        self.running.lock().unwrap().remove(&script_id);
         self.script_outcomes.insert(script_id, outcome);
         if self.script_outcomes.len() > 512 {
             self.script_outcomes.pop_first();
@@ -475,7 +557,42 @@ impl State {
         message: String,
         stack: Option<String>,
     ) {
+        self.report_script_error(id, kind, message, stack, None);
+    }
+
+    fn report_script_error(
+        &mut self,
+        id: Option<u64>,
+        kind: &str,
+        mut message: String,
+        stack: Option<String>,
+        detail: Option<Value>,
+    ) {
+        if let Some(detail) = &detail
+            && detail["code"] == "SCRIPT_OUT_OF_MEMORY"
+        {
+            message = format!(
+                "SCRIPT_OUT_OF_MEMORY (heap {} of {} bytes, server total {} bytes, available {} bytes, heap may increase by {} bytes). Use dbg.setScriptHeapLimit(bytes).",
+                detail["used_bytes"],
+                detail["limit_bytes"],
+                detail["server_total_bytes"],
+                detail["server_available_bytes"],
+                detail["additional_bytes"],
+            );
+        } else if let Some(detail) = &detail {
+            message = format!(
+                "{} after {} ms (limit {} ms, {} target bytes read in {})",
+                detail["code"].as_str().unwrap(),
+                detail["elapsed_ms"],
+                detail["limit_ms"],
+                detail["bytes_read"],
+                detail["phase"].as_str().unwrap(),
+            );
+        }
         let mut report = json!({"kind":kind,"error":message,"message":message});
+        if let Some(detail) = detail {
+            report["diagnostic"] = detail;
+        }
         let mut origin = None;
         if let Some(stack) = stack {
             let (stack, script, location) = source_map::remap(&stack, &self.source_maps);
@@ -760,8 +877,7 @@ impl State {
         text_output: bool,
     ) {
         if !reply.is_closed() {
-            if text_output
-                && let Ok(value) = &mut result
+            if let Ok(value) = &mut result
                 && matches!(value["status"].as_str(), Some("accepted" | "wait_timeout"))
                 && let Some(outcome) = value["script_id"]
                     .as_u64()
@@ -1072,19 +1188,23 @@ fn run(
     commands: mpsc::Receiver<Message>,
     cancelled: Arc<AtomicBool>,
     wake: Arc<Wake>,
+    running: Arc<Mutex<BTreeSet<u64>>>,
 ) -> Result<()> {
     let mut poll = SessionPoll::default();
-    let deadline = Rc::new(std::cell::Cell::new(Instant::now() + SCRIPT_SLICE));
+    let execution = Rc::new(Execution::new());
     let flag = cancelled.clone();
     let runtime = Runtime::new()?;
     files::install(&runtime);
-    runtime.set_memory_limit(96 * 1024 * 1024);
+    runtime.set_memory_limit(heap::DEFAULT_LIMIT);
     runtime.set_max_stack_size(512 * 1024);
-    let limit = deadline.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        flag.load(Ordering::Relaxed) || Instant::now() >= limit.get()
-    })));
     let context = Context::full(&runtime)?;
+    let watchdog = execution.clone();
+    let raw_context = context.as_raw();
+    // This session runs JavaScript only in this context, which outlives all
+    // evaluations and pending job dispatches that can invoke the watchdog.
+    runtime.set_interrupt_handler(Some(Box::new(move || unsafe {
+        watchdog.interrupted(&flag, raw_context.as_ptr())
+    })));
     let state = Rc::new(RefCell::new(State {
         session_id,
         wake: wake.clone(),
@@ -1101,6 +1221,7 @@ fn run(
         output_size: 0,
         output_dropped: false,
         script_outcomes: BTreeMap::new(),
+        running,
         script_waiting: BTreeSet::new(),
         active_scripts: BTreeSet::new(),
         target_error: None,
@@ -1125,7 +1246,10 @@ fn run(
         let mut exports = Exports::default();
         let mut next_script = 0;
         let mut script_waits = BTreeMap::<u64, ScriptWait>::new();
+        ctx.store_userdata(heap::Heap::default())
+            .map_err(|_| error("could not register the script heap quota"))?;
         let host = state.clone();
+        let metering = execution.clone();
         let operation = Function::new(ctx.clone(), move |ctx: Ctx<'_>, op:String, args:String| {
             let result = serde_json::from_str::<Value>(&args).map_err(Into::into)
                 .and_then(|mut args| {
@@ -1139,7 +1263,15 @@ fn run(
                     state.operation(&op, args)
                 });
             match result {
-                Ok(value) => Ok(value.to_string()),
+                Ok(value) => {
+                    let bytes = match op.as_str() {
+                        "read" | "readPrefix" => value.as_array().map_or(0, |bytes| bytes.len() as u64),
+                        "xref" => value["scanned_bytes"].as_u64().unwrap_or_default(),
+                        _ => 0,
+                    };
+                    metering.read(bytes);
+                    Ok(value.to_string())
+                },
                 Err(err) => {
                     let message = err.to_string();
                     if let Some(reason) = message.strip_prefix("NotSupport: ") {
@@ -1155,7 +1287,9 @@ fn run(
         let generation_state = state.clone();
         let generation = Function::new(ctx.clone(), move || generation_state.borrow().generation)?;
         let background = snapshot_worker(&ctx,state.clone())?;
-        initialize.call::<_, ()>((operation, regs::ARCH, generation, background))?;
+        let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
+        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search))?;
+        memory::install(&ctx, &api, &state, &execution)?;
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
         let event_result: Function = api.get("eventResult")?;
@@ -1167,14 +1301,14 @@ fn run(
         let mut current_generation = 0;
         while !cancelled.load(Ordering::Relaxed) {
             wake.clear()?;
-            deadline.set(Instant::now() + SCRIPT_SLICE);
+            execution.begin(false, "callback");
             tick(&state, &dispatch, &input, &ctx)?;
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
             files::poll(&ctx)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             let mut state_ref = state.borrow_mut();
             let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
@@ -1191,7 +1325,7 @@ fn run(
                 state_ref.send_reply(wait.reply, Ok(wait.response), &pending, wait.text_output);
             }
             drop(state_ref);
-            let (command, reply, text_output) = match commands.try_recv() {
+            let Message { command, reply, mut submitted, text_output } = match commands.try_recv() {
                 Ok(message) => message,
                 Err(mpsc::TryRecvError::Disconnected) => break,
                 Err(mpsc::TryRecvError::Empty) => {
@@ -1208,7 +1342,7 @@ fn run(
                 let _ = reply.send(state.tool_reply(Ok(json!(text)), &pending, false, text_output).0);
                 continue;
             }
-            deadline.set(Instant::now() + SCRIPT_SLICE);
+            execution.begin(false, "callback");
             let wait_ms = match &command {
                 Command::Script(request) => request.wait_ms,
                 Command::ScriptWait(_,ms) => *ms,
@@ -1274,15 +1408,19 @@ fn run(
                         if let Some(run) = run {
                             response["run"] = state.borrow_mut().launch(run)?;
                             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-                            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
+                            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
                         }
                         let generation = current_generation;
                         let id = next_script;
                         next_script += 1;
-                        let (mut diagnostics, compiled) = crate::snapshot_timing::measure("script_check", || compiler.session_compile(&src,&exports.declarations(),id,|name| {
+                        let (mut diagnostics, compiled) = crate::snapshot_timing::measure("script_check", || compiler.session_compile(&src,&exports.declarations(),id,|method, name| {
                             let state = state.borrow();
                             let target = state.target.as_ref().ok_or_else(no_target)?;
-                            crate::snapshot_timing::measure("dwarf_query", || target.resolve_dwarf_type(name))
+                            if method == "fromBtf" {
+                                target.resolve_btf_type(name)
+                            } else {
+                                crate::snapshot_timing::measure("dwarf_query", || target.resolve_dwarf_type(name))
+                            }
                         }))?;
                         let Some((js,declarations,map)) = compiled else {
                             state.borrow_mut().record_script_outcome(id, "check_failed");
@@ -1293,6 +1431,16 @@ fn run(
                                     row.message.push_str(hint);
                                 }
                             }
+                            let diagnostics = diagnostics.into_iter().map(|row| {
+                                let source_line = row.range.as_ref()
+                                    .filter(|_| row.file.as_deref() == Some("/aidbg/script.ts"))
+                                    .and_then(|range| script_types::source_line(&src, u64::from(range.line)));
+                                let mut diagnostic = json!(row);
+                                if let Some(line) = source_line {
+                                    diagnostic["source_line"] = json!(&line[..line.floor_char_boundary(512)]);
+                                }
+                                diagnostic
+                            }).collect::<Vec<_>>();
                             response["diagnostics"] = json!(diagnostics);
                             return Ok(response);
                         };
@@ -1301,14 +1449,43 @@ fn run(
                         current.source_maps.insert(id,source_map::SourceMap::parse(&map,src,_timing.as_ref().and_then(|t|t.request_id()))?);
                         drop(current);
                         let js = format!("const [console, fmt] = globalThis.__aidbgOutput({id}, {generation}, {text_output});\n{js}");
-                        deadline.set(Instant::now() + SCRIPT_SLICE);
-                        state.borrow_mut().active_scripts.insert(id);
-                        let evaluated = crate::snapshot_timing::measure("script_execute", || Module::declare(ctx.clone(), format!("script-{id}.js"), js)
-                            .and_then(|module| module.eval()).catch(&ctx).map_err(|err| error(err.to_string())));
-                        let (module, promise) = evaluated.inspect_err(|_| { state.borrow_mut().active_scripts.remove(&id); })?;
-                        pending.push(Pending { id, generation, module, promise, declarations });
                         response["script_id"] = json!(id);
                         response["status"] = json!("accepted");
+                        let core = {
+                            let mut state = state.borrow_mut();
+                            state.active_scripts.insert(id);
+                            state.running.lock().unwrap().insert(id);
+                            matches!(state.target, Some(Target::Core(_)))
+                        };
+                        if let Some(submitted) = submitted.take() {
+                            let _ = submitted.send(response.clone());
+                        }
+                        execution.begin(core, "top_level");
+                        let evaluated = crate::snapshot_timing::measure("script_execute", || Module::declare(ctx.clone(), format!("script-{id}.js"), js)
+                            .and_then(|module| module.eval()).catch(&ctx));
+                        if let Some(failure) = execution.failure() {
+                            clear_exception(&ctx);
+                            let mut state = state.borrow_mut();
+                            state.active_scripts.remove(&id);
+                            state.report_script_error(
+                                Some(id), "script_error", "interrupted".into(), None,
+                                Some(failure.diagnostic()),
+                            );
+                        } else {
+                            match evaluated {
+                                Ok((module, promise)) => {
+                                    pending.push(Pending { id, generation, module, promise, declarations });
+                                }
+                                Err(err) => {
+                                    let stack = exception_stack(&err);
+                                    let message = exception_text(&ctx, err);
+                                    let failure = heap::failure(&ctx, &message);
+                                    let mut state = state.borrow_mut();
+                                    state.active_scripts.remove(&id);
+                                    state.report_script_error(Some(id), "script_error", message, stack, failure);
+                                }
+                            }
+                        }
                         Ok(response)
                     }
                     Command::ScriptWait(id, _) => {
@@ -1334,17 +1511,18 @@ fn run(
                     Command::Result(result) => result,
                 }
             })();
+            drop(submitted);
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-            deadline.set(Instant::now() + SCRIPT_SLICE);
+            execution.begin(false, "callback");
             tick(&state, &dispatch, &input, &ctx)?;
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &deadline)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             match result {
-                Ok(response) if wait_ms > 0 && response["status"] == "accepted" => {
+                Ok(response) if !reply.is_closed() && wait_ms > 0 && response["status"] == "accepted" => {
                     let id = response["script_id"].as_u64().unwrap();
                     state.borrow_mut().script_waiting.insert(id);
                     script_waits.insert(id, ScriptWait {
@@ -1653,18 +1831,32 @@ fn pump<'js>(
     publish: &Function<'js>,
     exports: &mut Exports,
     pending: &mut Vec<Pending<'js>>,
-    deadline: &std::cell::Cell<Instant>,
+    execution: &Execution,
 ) -> Result<()> {
     // Each promise continuation is a separate JS job. A long sequence of short
     // jobs must yield to MCP commands without consuming the next job's watchdog.
     let turn_end = Instant::now() + Duration::from_millis(20);
     let mut ran_jobs = false;
+    let core = matches!(state.borrow().target, Some(Target::Core(_)));
     for _ in 0..256 {
-        deadline.set(Instant::now() + SCRIPT_SLICE);
+        execution.begin(core, "continuation");
         if !ctx.execute_pending_job() {
             break;
         }
         ran_jobs = true;
+        if let Some(failure) = execution.failure() {
+            clear_exception(ctx);
+            let id = failure.script_id.or_else(|| (pending.len() == 1).then(|| pending[0].id));
+            let mut kind = "callback_error";
+            if let Some(index) = pending.iter().position(|script| Some(script.id) == id) {
+                pending.remove(index);
+                kind = "script_error";
+            }
+            state.borrow_mut().report_script_error(
+                id, kind, "interrupted".into(), None, Some(failure.diagnostic()),
+            );
+            break;
+        }
         if Instant::now() >= turn_end {
             break;
         }
@@ -1699,15 +1891,11 @@ fn pump<'js>(
                 Ok(())
             })(),
             Err(err) => {
-                let stack = match &err {
-                    rquickjs::CaughtError::Exception(exception) => exception.stack(),
-                    _ => None,
-                };
-                state.borrow_mut().report_error(
-                    Some(script.id),
-                    "script_error",
-                    exception_text(ctx, err),
-                    stack,
+                let stack = exception_stack(&err);
+                let message = exception_text(ctx, err);
+                let detail = heap::failure(ctx, &message);
+                state.borrow_mut().report_script_error(
+                    Some(script.id), "script_error", message, stack, detail,
                 );
                 return false;
             }
@@ -1774,6 +1962,19 @@ fn script_hint(message: &str) -> Option<&'static str> {
         )
     } else {
         None
+    }
+}
+
+fn clear_exception(ctx: &Ctx<'_>) {
+    if ctx.has_exception() {
+        let _ = ctx.catch();
+    }
+}
+
+fn exception_stack(error: &rquickjs::CaughtError<'_>) -> Option<String> {
+    match error {
+        rquickjs::CaughtError::Exception(exception) => exception.stack(),
+        _ => None,
     }
 }
 

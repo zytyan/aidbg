@@ -2,6 +2,24 @@ use super::{CompactValue, extra_bytes, install};
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Runtime, Value, class::JsCell};
 use std::{cell::Cell, time::Instant};
 
+fn initialize<'js>(ctx: &Ctx<'js>, api: &Object<'js>, operation: Function<'js>) {
+    let generation = Function::new(ctx.clone(), || 1).unwrap();
+    api.get::<_, Function>("initialize")
+        .unwrap()
+        .call::<_, ()>((operation.clone(), crate::regs::ARCH, generation))
+        .unwrap();
+    let binary_read: Function = ctx.eval(r#"
+        host => (address, length) => Uint8Array.from(
+            JSON.parse(host("read", JSON.stringify({address, length, format: false})))
+        )
+    "#).unwrap();
+    let read: Function = binary_read.call((operation,)).unwrap();
+    api.get::<_, Function>("installMemory")
+        .unwrap()
+        .call::<_, ()>((read,))
+        .unwrap();
+}
+
 fn setup(ctx: &Ctx<'_>) {
     let api: Object = ctx.eval(include_str!("../runtime.js")).catch(ctx).unwrap();
     install(ctx, &api).unwrap();
@@ -21,11 +39,7 @@ fn setup(ctx: &Ctx<'_>) {
         }
     })
     .unwrap();
-    let generation = Function::new(ctx.clone(), || 1).unwrap();
-    api.get::<_, Function>("initialize")
-        .unwrap()
-        .call::<_, ()>((operation, crate::regs::ARCH, generation))
-        .unwrap();
+    initialize(ctx, &api, operation);
     eval(
         ctx,
         r#"
@@ -223,9 +237,7 @@ fn conversion_batches_reads_and_preserves_cycles() {
             counter.set((calls + 1, bytes + length));
             serde_json::to_string(&memory[offset..offset + length]).unwrap()
         }).unwrap();
-        let generation = Function::new(ctx.clone(), || 1).unwrap();
-        api.get::<_, Function>("initialize").unwrap()
-            .call::<_, ()>((operation, crate::regs::ARCH, generation)).unwrap();
+        initialize(&ctx, &api, operation);
 
         eval(&ctx,r#"
             globalThis.large = m.array(m.u32(), 32768).at(0x1000n);
@@ -345,9 +357,7 @@ fn bounded_formatting_keeps_siblings_and_strict_conversion() {
             }
             Err(rquickjs::Exception::throw_message(&ctx, "EFAULT"))
         }).unwrap();
-        let generation = Function::new(ctx.clone(), || 1).unwrap();
-        api.get::<_, Function>("initialize").unwrap()
-            .call::<_, ()>((operation, crate::regs::ARCH, generation)).unwrap();
+        initialize(&ctx, &api, operation);
 
         eval(&ctx, r#"
             const check = (condition, text) => { if (!condition) throw Error(text); };

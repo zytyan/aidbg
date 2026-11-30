@@ -9,8 +9,10 @@ a stopped target immediately.
 
 Use `status` to check target state and pending requests, `snapshot` to sample
 threads, and `gdb` for common debugger commands. Use `script_run({src: "..."})`
-for TypeScript, and `script_wait({script_id: ...})` if the script is still
-running. Follow stop events and input requests reported in tool responses.
+for TypeScript. Both `script_run` and `script_wait` accept `wait_ms` from 0
+through 300000. If the wait expires, pass the returned `script_id` to
+`script_wait`. Each continuous JS turn has a wall-clock limit of 180 seconds
+on a core and 2 seconds on a live target. Follow reported stops and requests.
 Snapshot sampling can temporarily stop threads and may report partial results.
 
 For a quick sample, call `snapshot` and keep its `snapshotId`. Call
@@ -215,6 +217,10 @@ console.log(await dbg.continueForStop("all", {pausedOnly: true, timeoutMs: 5000}
 For repeated hits, `await dbg.traceHits("main", {limit: 1, timeoutMs: 5000})`
 collects hits while allowing execution to continue. Use `await dbg.detach()`
 to release a target or `await dbg.kill()` to terminate it.
+
+## Inspect a core without symbols
+
+Call `docs({section: "core"})` for custom layouts, bulk reads and BTF.
 
 ## Reuse declarations across scripts
 

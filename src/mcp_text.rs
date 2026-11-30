@@ -104,7 +104,6 @@ impl Presentation {
         &mut self,
         mut reply: CallToolResult,
         tool: &str,
-        source: Option<&str>,
         path: Option<&str>,
         structured: bool,
     ) -> CallToolResult {
@@ -241,7 +240,7 @@ impl Presentation {
         }
 
         if status == "check_failed" {
-            blocks.push(diagnostics(id, rows(&result["diagnostics"]), source));
+            blocks.push(diagnostics(id, rows(&result["diagnostics"])));
         }
 
         let running: BTreeSet<_> = rows(&data["running_scripts"])
@@ -526,11 +525,15 @@ impl Presentation {
             limited_text(ordinary, blocks)
         };
         let content = vec![ContentBlock::text(text)];
-        if failed {
+        let mut reply = if failed {
             CallToolResult::error(content)
         } else {
             CallToolResult::success(content)
+        };
+        if status == "check_failed" && structured_fits(result) {
+            reply.structured_content = Some(result.clone());
         }
+        reply
     }
 }
 
@@ -632,7 +635,7 @@ fn append_source_excerpt(text: &mut String, excerpt: &str, column: u64, width: u
     write!(text, "\n  {excerpt}\n  {prefix}{}", "^".repeat(width)).unwrap();
 }
 
-fn diagnostics(script: Option<u64>, rows: &[Value], source: Option<&str>) -> String {
+fn diagnostics(script: Option<u64>, rows: &[Value]) -> String {
     let mut text = script
         .map(|id| format!("Script #{id}: compilation failed"))
         .unwrap_or_else(|| "Compilation failed".into());
@@ -664,20 +667,11 @@ fn diagnostics(script: Option<u64>, rows: &[Value], source: Option<&str>) -> Str
             "\n{file}{location_text}: {severity} {code_prefix}{code}: {message}"
         )
         .unwrap();
-        if let Some((line, col)) = location
-            && (file == "script.ts" || file.ends_with("/script.ts"))
-            && let Some(excerpt) =
-                source.and_then(|src| aidbg::script_types::source_line(src, line))
-        {
-            let width = if range["end_line"] == line {
-                range["end_column"]
-                    .as_u64()
-                    .unwrap_or(col)
-                    .saturating_sub(col)
-            } else {
-                1
-            };
-            append_source_excerpt(&mut text, excerpt, col, width);
+        if let Some((end_line, end_col)) = range["end_line"].as_u64().zip(range["end_column"].as_u64()) {
+            write!(text, " [end {end_line}:{end_col}]").unwrap();
+        }
+        if let Some(excerpt) = row["source_line"].as_str() {
+            write!(text, "\n  {}", clip(excerpt, 240)).unwrap();
         }
     }
     text
@@ -992,7 +986,7 @@ mod tests {
             ],
             "process_output":{"pid":10,"chunks":[["stdout","more"]],"more":true,"truncated":true}
         }));
-        let result = Presentation::default().render(reply, "script_run", None, None, false);
+        let result = Presentation::default().render(reply, "script_run", None, false);
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.len() <= TEXT_BUDGET);
         assert!(text.contains("Output truncated for display"));
@@ -1007,7 +1001,7 @@ mod tests {
             "result":"x".repeat(STRUCTURED_BUDGET),
             "paused_stops":[{"tid":9,"reason":"signal","signalName":"SIGSEGV"}],
         }));
-        let result = Presentation::default().render(reply, "script_run", None, None, true);
+        let result = Presentation::default().render(reply, "script_run", None, true);
         let text = &result.content[0].as_text().unwrap().text;
         assert_eq!(result.is_error, Some(true));
         assert!(result.structured_content.is_none());
@@ -1045,11 +1039,11 @@ mod tests {
                 }]
             }))
         };
-        let ordinary = presentation.render(reply(), "ps", None, None, false);
+        let ordinary = presentation.render(reply(), "ps", None, false);
         let text = &ordinary.content[0].as_text().unwrap().text;
         assert!(text.contains("Event queue full"));
         assert!(text.contains("breakpoint #1") && text.contains("watchpoint #2"));
-        let repeat = presentation.render(reply(), "ps", None, None, false);
+        let repeat = presentation.render(reply(), "ps", None, false);
         assert!(
             !repeat.content[0]
                 .as_text()
@@ -1057,7 +1051,7 @@ mod tests {
                 .text
                 .contains("breakpoint #1")
         );
-        let status = presentation.render(reply(), "status", None, None, false);
+        let status = presentation.render(reply(), "status", None, false);
         let text = &status.content[0].as_text().unwrap().text;
         assert!(text.contains("[event 5]") && text.contains("[event 6]"));
         assert!(!status.is_error.unwrap());

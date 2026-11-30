@@ -415,7 +415,7 @@ impl Compiler {
         source: &str,
         globals: &str,
         id: u64,
-        lookup: impl Fn(&str) -> Result<Graph>,
+        lookup: impl Fn(&str, &str) -> Result<Graph>,
     ) -> Result<(Vec<Diagnostic>, Option<(String, String, String)>)> {
         let base = Source::new(source);
         let input = base.edit(vec![Edit {
@@ -453,7 +453,7 @@ impl Compiler {
         source: &str,
         globals: &str,
         id: u64,
-        lookup: impl Fn(&str) -> Result<Graph>,
+        lookup: impl Fn(&str, &str) -> Result<Graph>,
     ) -> Result<(Vec<Edit>, Vec<Diagnostic>)> {
         let snapshot_id = self.load(source, globals)?;
         let snapshot = self.session.snapshot_data(snapshot_id)?;
@@ -473,7 +473,7 @@ impl Compiler {
         let mut edits = Vec::new();
         let mut errors = Vec::new();
         let mut aliases = String::new();
-        let mut graphs = BTreeMap::<&str, (String, String)>::new();
+        let mut graphs = BTreeMap::<(&str, &str), (String, String)>::new();
         for &node in &nodes {
             let Some((name, _)) = method(node) else {
                 continue;
@@ -499,7 +499,8 @@ impl Compiler {
                     layouts.variables.insert(name, alias);
                 }
             }
-            if name != "fromDwarf" {
+            let method = name;
+            if !matches!(method, "fromDwarf" | "fromBtf") {
                 continue;
             }
             let Some(arg) = call.arguments.nodes().first().copied() else {
@@ -512,17 +513,17 @@ impl Compiler {
             let Some(name) = name else {
                 continue;
             };
-            if !graphs.contains_key(name) {
-                match lookup(name) {
+            if !graphs.contains_key(&(method, name)) {
+                match lookup(method, name) {
                     Ok(graph) => {
                         let (ty, defs) = graph.typescript(&format!("__AidbgDwarf{id}_{}", span.0));
                         aliases.push_str(&defs);
-                        graphs.insert(name, (ty, defs));
+                        graphs.insert((method, name), (ty, defs));
                     }
                     Err(_) => continue,
                 }
             }
-            let ty = &graphs[name].0;
+            let ty = &graphs[&(method, name)].0;
             layouts.dwarf.insert(span, ty.clone());
             insert(&mut edits, span.0, "(");
             insert(&mut edits, span.1, format!(" as {ty})"));

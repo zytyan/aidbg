@@ -24,7 +24,7 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 
 ## MCP 工具
 
-工具默认在 MCP `content` 中返回可读文本。需要兼容原有的结构化 MCP 客户端时，可传入 `output_format: "structured"`。脚本内继续使用结构化的 `dbg` 和 `Value` API 处理数据。
+工具默认在 MCP `content` 中返回可读文本。编译错误也会在 `structuredContent` 中返回错误代码和源码范围。需要完整的结构化工具响应时，可传入 `output_format: "structured"`。脚本内继续使用结构化的 `dbg` 和 `Value` API 处理数据。
 
 | 工具 | 参数和用法 |
 | --- | --- |
@@ -32,8 +32,8 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 | `docs` | 默认返回 Quick Start。用 `section` 查询章节，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。目标默认继续运行，`pause: true` 在 exec 后暂停。结果包含当前目标状态。 |
 | `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
-| `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable` 和 `debug_symbols`。 |
-| `script_run` | 传入 TypeScript 模块源码 `src` 或服务端的 `.ts` 规则文件 `rule_file`。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒。传入 `wait_ms: 0` 可立即收集当前进度。 |
+| `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。 |
+| `script_run` | 传入 TypeScript 模块源码 `src` 或服务端的 `.ts` 规则文件 `rule_file`。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒，`wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
 | `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 5 秒。超时后脚本继续执行。 |
 | `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
@@ -98,9 +98,11 @@ dbg.resumeAll();
 
 `m.findTypes()` 查询 DWARF 类型及模块。同步 `dbg.attachDwarf(file, position?)` 可加载额外的 ELF 调试文件。`position` 支持 ELF 加载偏移或节起始地址映射，省略时要求唯一匹配模块。加载后可在下一次 `script_run` 中用 `m.fromDwarf()` 获取静态类型检查。调用栈提供 `missingDebugSections` 以标识缺少的符号和 DWARF 节。
 
-`dbg.coredump` 将压缩 core 写到服务端路径。使用 `core_open` 可以重新打开它。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
+`dbg.coredump` 将压缩 core 写到服务端路径。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
 
 软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
+
+脚本每次连续执行按墙钟计时，core 默认 180 秒，live 默认 2 秒。`wait_ms` 单独控制工具响应等待时间，范围为 0–300000 毫秒。更多示例见 [Quick Start](docs/quick-start.md)。
 
 ## 测试
 

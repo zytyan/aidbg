@@ -4,7 +4,7 @@
  * 目标：
  * - 面向 AI Agent 的强类型脚本环境，配合 tsrs 在脚本编译期完成类型与常量校验（验证左移）。
  * - 统一 live 调试（run / attach）与 coredump 调试（core_open）接口；不支持的操作在运行时抛出 NotSupport 异常。
- * - `fromDwarf`、`lazy`、`self` 与 `Length` 回调中的 `ctx` 由两遍式编译在第二遍注入精确类型。
+ * - `fromDwarf`、`fromBtf`、`lazy`、`self` 与 `Length` 回调中的 `ctx` 由两遍式编译在第二遍注入精确类型。
  * - 全局命名空间 `$`（GlobalScope）通过每次 `script_run` 导出的声明增量合并维护强类型。
  */
 
@@ -363,6 +363,15 @@ export interface WaitOutputResult {
 // mcp help: breakpoints | Breakpoints, watchpoints and callbacks
 export type BreakpointCallback = (hit: BreakpointHit) => void | Promise<void>;
 
+export interface ScriptHeap {
+    used_bytes: number;
+    limit_bytes: number;
+    max_limit_bytes: number;
+    additional_bytes: number;
+    server_total_bytes: number | null;
+    server_available_bytes: number | null;
+}
+
 export interface Debugger {
     /** 按原始 ELF 符号持续绑定软件断点。映像或共享库尚未加载时 address 为 null。 */
     pendingBreakpoint(name: string, callback: BreakpointCallback | null, options?: { module?: string }): PendingBreakpoint;
@@ -606,6 +615,8 @@ export interface MemoryView {
     // 3. 块级与特殊格式操作
     /** 读取一段连续内存，每次调用返回独立的 Uint8Array */
     readBytes(address: bigint, length: number): Uint8Array;
+    /** Read into a reusable, non-shared view. Returns the bytes filled. A failed read may modify a prefix. */
+    readBytesInto(dst: Uint8Array, address: bigint, length?: number): number;
     /** 将字节数组写入目标内存 */
     writeBytes(address: bigint, data: Uint8Array): void;
     /** 以 Null-Terminated (C-String) 方式读取字符串，默认 maxLen 如 4096 */
@@ -614,7 +625,7 @@ export interface MemoryView {
     readAsType<V>(address: bigint, type: Type.Base<V>): V;
 
     // 4. 内存搜索
-    /** 在目标地址范围内搜索字节特征码或字符串，返回匹配地址列表 */
+    /** Search readable bytes in [startRange, endRange). Core scans skip uncaptured ranges. */
     search(
         pattern: Uint8Array | string,
         startRange: bigint,
@@ -713,6 +724,12 @@ export interface Debugger {
     setForkPolicy(mode: "parent" | "child"): void;
     /** Load additional DWARF for the active target. An explicit position may be needed for cores. */
     attachDwarf(file: string, position?: bigint | Readonly<Record<string, bigint>>): void;
+    /** Inspect the QuickJS heap and the server's current memory headroom. */
+    scriptHeap(): ScriptHeap;
+    /** Change the heap limit in bytes for the rest of the current session. */
+    setScriptHeapLimit(bytes: number): ScriptHeap;
+    /** Load matching raw BTF or ELF .BTF into the current core target. */
+    attachBtf(file: string): { path: string; type_count: number; size_bytes: number };
     /** 分离调试器并丢弃待投递信号，再发送指定信号。默认 SIGKILL。 */
     kill(signal?: number): Promise<void>;
     /** 在 MCP 回包中携带 payload 和 handler，等待 send_input 提供字符串。默认 180 秒。 */
@@ -1360,6 +1377,8 @@ export interface TypeSystem {
     /** 第二遍编译根据 DWARF 信息替换为精确类型 */
     /** Use the exact qualified type name, or "module!Namespace::Type" to select one module. */
     fromDwarf(name: string): Type.Base<unknown>;
+    /** Resolve a type by name in the BTF loaded for the current core. */
+    fromBtf(name: string): Type.Base<unknown>;
     /** 为同一类型描述符注册结构化日志和调试值的格式化函数。 */
     setPrettyPrinter<V>(type: Type.Base<V>, printer: ((value: V) => string | undefined) | null): void;
     findTypes(query: string, options?: { exact?: boolean; module?: string }): readonly { readonly name: string; readonly module: string; readonly size: number | null }[];
