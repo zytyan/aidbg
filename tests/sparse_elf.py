@@ -26,8 +26,8 @@ def elf_header(kind, programs, *, sections=0, shoff=0, shstrndx=0):
     )
 
 
-def program(kind, flags, offset, address, size, extent):
-    return struct.pack("<IIQQQQQQ", kind, flags, offset, address, 0, size, extent, 4096)
+def program(kind, flags, offset, address, size, extent, align=4096):
+    return struct.pack("<IIQQQQQQ", kind, flags, offset, address, 0, size, extent, align)
 
 
 def note(owner, kind, desc):
@@ -70,7 +70,7 @@ def make_executable(path, name):
     text = {"x86_64": b"\xc3", "aarch64": b"\xc0\x03\x5f\xd6"}[platform.machine()]
     strtab = b"\0" + name.encode() + b"\0"
     symtab = bytes(24) + struct.pack("<IBBHQQ", 1, 0x12, 0, 2, ENTRY, len(text))
-    names = b"\0.note.gnu.build-id\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    names = b"\0.note.gnu.build-id\0.text\0.symtab\0.strtab\0.shstrtab\0.bss\0"
     strings_at = HIGH_OFFSET + 4090
     symbols_at = HIGH_OFFSET + 8192
     names_at = HIGH_OFFSET + 12288
@@ -87,10 +87,12 @@ def make_executable(path, name):
         section(b".symtab", 2, 0, 0, symbols_at, len(symtab), link=4, info=1, align=8, entsize=24),
         section(b".strtab", 3, 0, 0, strings_at, len(strtab)),
         section(b".shstrtab", 3, 0, 0, names_at, len(names)),
+        section(b".bss", 8, 3, BASE + 0x1000, 0x2000, 0x200),
     ]
     with path.open("xb") as file:
-        file.write(elf_header(2, 1, sections=len(sections), shoff=headers_at, shstrndx=5))
-        file.write(program(1, 5, 0x1000, BASE, 0x1000, 0x1000))
+        file.write(elf_header(2, 2, sections=len(sections), shoff=headers_at, shstrndx=5))
+        file.write(program(1, 5, 0x1000, BASE, 0x1000, 0x1200))
+        file.write(program(4, 4, 0x1040, BASE + 0x40, len(BUILD_NOTE), len(BUILD_NOTE), align=4))
         write_at(file, 0x1040, BUILD_NOTE)
         write_at(file, 0x1100, text)
         write_at(file, strings_at, strtab)
@@ -225,14 +227,75 @@ def validate_watchdog(client):
 
 
 
+def validate_elf_metadata(client, directory, executable):
+    def elf(**options):
+        return client.tool("elf_info", **options)["result"]
+
+    path = str(executable)
+    summary = elf(path=path)
+    assert summary["elf_type"] == "ET_EXEC" and summary["load_segments"] == 1, summary
+    assert summary["note_records"] == summary["note_segments"] == 1, summary
+    assert summary["build_id"] == BUILD_ID.hex() and summary["symtab_section"], summary
+    notes = elf(path=path, view="notes", name="GNU", type="NT_GNU_BUILD_ID")
+    assert notes["total"] == 1 and notes["items"][0]["decode_state"] == "decoded", notes
+    bss = elf(path=path, view="sections", name=".bss")["items"][0]
+    assert bss["file_state"] == "no_file_bytes" and bss["file_offset"] is None, bss
+    sections = elf(path=path, view="sections", type="SHT_STRTAB", limit=1)
+    assert sections["total"] == 2 and sections["next_offset"] == 1, sections
+    next_page = elf(path=path, view="sections", type="SHT_STRTAB", offset=1, limit=1)
+    assert next_page["next_offset"] is None and next_page["items"][0]["name"] == ".shstrtab", next_page
+    location = elf(path=path, view="address", address=hex(BASE + 0x1000))
+    assert location["items"][0]["state"] == "zero_fill", location
+
+    # Extended phnum uses sh_info in section zero. A zeroed PRSTATUS is
+    # modeled on kcore, but the fixture is an ordinary file.
+    record = note(b"CORE\0", 1, bytes(144))
+    core_path = directory / "kcore"
+    loads = (program(1, 4, 0x1000, HIGH_ADDRESS, 8, 32),
+             program(4, 0, 0x2000, 0, len(record) + 12, 0, align=4))
+    header = elf_header(4, 0xffff, sections=1, shoff=176)
+    first_section = bytearray(64)
+    struct.pack_into("<I", first_section, 44, len(loads))
+    with core_path.open("xb") as file:
+        file.write(header + b"".join(loads) + first_section)
+        write_at(file, 0x1000, b"recorded")
+        write_at(file, 0x2000, record + struct.pack("<III", 8, 128, 42))
+    result = client.tool("core_open", path=str(core_path))["result"]
+    summary = result["elf"]
+    assert summary["source"] == "file" and summary["section_table"] == "present", summary
+    assert summary["program_headers"] == 2 and summary["note_records"] == 1, summary
+    assert summary["section_headers"] == 1 and summary["sections"] == 0, summary
+    assert summary["note_scan"] == "partial" and summary["thread_registers"] == "unavailable", summary
+    assert any(w["code"] == "CORE_NOTE_UNAVAILABLE" for w in result["warnings"]), result
+    status = client.tool("status")
+    assert status["elf"] == summary == elf(), status
+    assert isinstance(status["result"], str) and "1 load segments" in status["result"], status
+    notes = elf(view="notes")
+    assert notes["note_scan"] == "partial" and notes["items"][0]["decode_state"] == "unavailable", notes
+    tail = elf(view="address", address=hex(HIGH_ADDRESS + 8))
+    assert tail["items"][0]["state"] == "not_captured", tail
+    script = client.script(f"""
+        const summary = dbg.elfInfo();
+        const saved = dbg.elfInfo({{view: "address", address: {HIGH_ADDRESS}n}});
+        console.log(summary.load_segments, saved.items[0]?.file_offset);
+    """)
+    assert probe_values(script) == [[1, "0x1000"]], script
+
+
 def validate(client, directory):
     validate_watchdog(client)
     core, partial, executable, debug = generate(directory)
+    validate_elf_metadata(client, directory, executable)
     info = client.tool("core_open", path=str(core))["result"]
     assert info["threads"] == 0, info
     assert int(info["captured_bytes"]) == STORED + 4096, info
     assert int(info["mapped_bytes"]) == STORED + 8192, info
     assert "NO_THREAD_REGISTERS" in {warning["code"] for warning in info["warnings"]}, info
+    second_load = client.tool("elf_info", view="segments", type="PT_LOAD", limit=1, offset=1)["result"]
+    assert second_load["items"][0]["file_offset"] == hex(LOAD_OFFSET), second_load
+    file_location = client.tool("elf_info", view="address",
+                                address=hex(HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET))["result"]
+    assert file_location["items"][0]["file_offset"] == hex(HIGH_OFFSET + 16), file_location
     snapshot = client.tool("snapshot", sync_symbols=True)["result"]
     assert snapshot["threads"] == [] and len(snapshot["mappings"]) == 2, snapshot
 

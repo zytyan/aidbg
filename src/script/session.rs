@@ -30,6 +30,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -70,6 +71,7 @@ pub enum Command {
     Attach(i32, bool),
     Status,
     Core(OpenCoreRequest),
+    ElfInfo(crate::rpc::ElfInfoRequest),
     Script(RunScriptRequest),
     ScriptWait(u64, u32),
     Input(String, std::result::Result<String, String>),
@@ -331,7 +333,19 @@ impl State {
         text.push_str(&match &self.target {
             Some(Target::Live(live)) => live.describe_status(),
             Some(Target::Core(core)) => {
-                format!("Target: core (PID {})\nState: core\n", core.session_pid())
+                let summary = &core.elf_summary;
+                let kind = if summary["source"] == "linux_live_kernel_core" {
+                    "Linux live kernel core"
+                } else {
+                    "ELF core"
+                };
+                let notes = if summary["note_scan"] == "partial" { " (partial scan)" } else { "" };
+                let pid = (core.session_pid() > 0)
+                    .then(|| format!(" (PID {})", core.session_pid()))
+                    .unwrap_or_default();
+                format!("Target: core{pid}\nState: core\nELF: {kind}, {} load segments, {} note segments, {} notes{notes}; thread registers {}\n",
+                    summary["load_segments"], summary["note_segments"], summary["note_records"],
+                    summary["thread_registers"].as_str().unwrap_or("unknown"))
             }
             None => String::from("Target: none\n"),
         });
@@ -643,6 +657,7 @@ impl State {
     fn operation(&mut self, op: &str, args: Value) -> Result<Value> {
         match op {
             "sessionStatus" => Ok(json!(self.status())),
+            "elfInfo" => Target::elf_info(self.target.as_ref(), &serde_json::from_value(args)?),
             "clock" => Ok(json!(self.started.elapsed().as_millis() as u64)),
             "monotonic" => Ok(json!(self.started.elapsed().as_secs_f64() * 1000.0)),
             "reportError" => {
@@ -1105,6 +1120,8 @@ impl State {
                 pending_events: self.events.len() as u32,
                 event_queue_full: self.events.len() >= events::QUEUE_LIMIT,
                 process_output_json: Vec::new(),
+                elf_summary_json: Vec::new(),
+                server_version: None,
             },
             collected,
         )
@@ -1358,7 +1375,11 @@ fn run(
             if matches!(command, Command::Status) {
                 let mut state = state.borrow_mut();
                 let text = state.status();
-                let _ = reply.send(state.tool_reply(Ok(json!(text)), &pending, false, text_output).0);
+                let mut response = state.tool_reply(Ok(json!(text)), &pending, false, text_output).0;
+                if let Some(Target::Core(core)) = &state.target {
+                    response.elf_summary_json = serde_json::to_vec(&core.elf_summary).unwrap();
+                }
+                let _ = reply.send(response);
                 continue;
             }
             execution.begin(false, "callback");
@@ -1369,6 +1390,7 @@ fn run(
             };
             let (operation,script_id) = match &command {
                 Command::Run(_) => ("run",None), Command::Attach(..) => ("attach",None),
+                Command::ElfInfo(_) => ("elf_info",None),
                 Command::Core(_) => ("core_open",None), Command::Snapshot(..) => ("snapshot",None), Command::SnapshotSymbols(_) => ("snapshot_symbols",None),
                 Command::Script(..) => ("script_run",Some(next_script)),
                 Command::ScriptWait(id,_) => ("script_wait",Some(*id)),
@@ -1398,6 +1420,7 @@ fn run(
                         if pause { live.pause(None)?; } else { live.resume_attach_stops()?; }
                         Ok(json!({"pid":pid,"state":live.execution_state(),"attached":true,"released":[]}))
                     }
+                    Command::ElfInfo(args) => Target::elf_info(state.borrow().target.as_ref(), &args),
                     Command::Core(args) => {
                         let (target, mut info) = Target::open(args)?;
                         info["released"] = json!(state.borrow_mut().replace(Some(target)));
@@ -1523,7 +1546,7 @@ fn run(
                     }
                     Command::Processes(mut args) => {
                         if text_output { args.limit = Some(args.limit.unwrap_or(128).min(128)); }
-                        processes(args)
+                        processes(args, text_output)
                     },
                     Command::SyscallTable(id, name) => Ok(syscalls::query(id, name.as_deref())),
                     Command::SetForkPolicy(mode) => state.borrow_mut().operation("setForkPolicy", json!({"mode":mode})),
@@ -2027,7 +2050,21 @@ fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> Str
     }
 }
 
-fn processes(args: crate::rpc::ProcessListRequest) -> Result<Value> {
+fn process_argv0(path: &std::path::Path) -> Option<String> {
+    let cmdline = fs::File::open(path.join("cmdline")).ok()?;
+    let mut bytes = Vec::new();
+    BufReader::new(cmdline)
+        .take(4096)
+        .read_until(0, &mut bytes)
+        .ok()?;
+    if bytes.last() != Some(&0) {
+        return None;
+    }
+    bytes.pop();
+    (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn processes(args: crate::rpc::ProcessListRequest, text_output: bool) -> Result<Value> {
     let fields = if args.fields.is_empty() {
         vec![
             "pid",
@@ -2039,8 +2076,10 @@ fn processes(args: crate::rpc::ProcessListRequest) -> Result<Value> {
         args.fields.iter().map(String::as_str).collect()
     };
     if let Some(field) = fields.iter().find(|&&field| {
-        !matches!(field, "pid" | "ppid" | "name" | "threads" | "tid" | "args")
-            || (field == "tid" && !args.threads)
+        !matches!(
+            field,
+            "pid" | "ppid" | "name" | "threads" | "tid" | "argv0" | "args"
+        ) || (field == "tid" && !args.threads)
     }) {
         return Err(error(format!("invalid process list field {field:?}")));
     }
@@ -2073,6 +2112,26 @@ fn processes(args: crate::rpc::ProcessListRequest) -> Result<Value> {
         } else {
             Vec::new()
         };
+        // Linux comm stores at most 15 bytes. Use a matching full argv[0] for
+        // display only, while preserving comm in structured results.
+        let use_display_name = text_output && fields.contains(&"name") && name.len() == 15;
+        let argv0 = command_line
+            .first()
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .or_else(|| {
+                (use_display_name || fields.contains(&"argv0"))
+                    .then(|| process_argv0(&path))
+                    .flatten()
+            });
+        let display_name = argv0
+            .as_deref()
+            .and_then(|arg| arg.rsplit('/').next())
+            .filter(|arg| {
+                use_display_name && arg.len() > name.len()
+                    && arg.starts_with(&name) && !arg.chars().any(char::is_control)
+            })
+            .unwrap_or(&name);
         if let Some(pattern) = &pattern
             && !pid.to_string().contains(pattern)
             && !name.to_lowercase().contains(pattern)
@@ -2091,7 +2150,8 @@ fn processes(args: crate::rpc::ProcessListRequest) -> Result<Value> {
             let value = match *field {
                 "pid" => json!(pid),
                 "ppid" => json!(ppid),
-                "name" => json!(name),
+                "name" => json!(display_name),
+                "argv0" => json!(argv0),
                 "threads" => json!(count),
                 "args" => json!(command_line),
                 _ => continue,

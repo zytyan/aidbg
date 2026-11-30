@@ -35,6 +35,10 @@ impl ElfFile {
             .read(true)
             .custom_flags(nix::libc::O_NONBLOCK)
             .open(path)?;
+        Self::from_file(file, budget)
+    }
+
+    pub(crate) fn from_file(file: File, budget: Arc<ElfBudget>) -> Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(error("expected a regular ELF file"));

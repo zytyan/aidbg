@@ -5,10 +5,13 @@ use super::super::{
 use crate::{
     Result,
     breakpoint::{self, Kind, WatchAccess},
-    code, coredump, disassembly, error, hex, modules, procfs, regs,
+    code, coredump, disassembly,
+    elf_file::ElfFile,
+    elf_inspect::{self, Inspection},
+    error, hex, modules, procfs, regs,
     rpc::{
-        CoreMode, OpenCoreRequest, RunProcessRequest, SearchMemoryRequest, SearchSymbolsRequest,
-        SymbolMatch,
+        CoreMode, ElfInfoRequest, OpenCoreRequest, RunProcessRequest, SearchMemoryRequest,
+        SearchSymbolsRequest, SymbolMatch,
     },
     symbols,
     trace::{Stop, Trace, read_process_prefix},
@@ -586,16 +589,26 @@ impl Live {
             ));
         }
         let root = PathBuf::from(format!("/proc/{pid}"));
-        if procfs::Status::read(&root)?.field("Tgid") != Some(&pid.to_string()) {
+        let proc_error = |file: &str, issue| {
+            error(format!(
+                "attach: pid {pid}: cannot read {} ({issue})",
+                root.join(file).display()
+            ))
+        };
+        let status = procfs::Status::read(&root).map_err(|issue| proc_error("status", issue))?;
+        if status.field("Tgid") != Some(&pid.to_string()) {
             return Err(error("attach requires a process ID"));
         }
-        let start = procfs::start_ticks(&root)?;
-        if crate::machine(&root)? != regs::ARCH {
+        let start = procfs::start_ticks(&root).map_err(|issue| proc_error("stat", issue))?;
+        if crate::machine(&root).map_err(|issue| proc_error("exe", issue))? != regs::ARCH {
             return Err(error("target ABI does not match the debugger"));
         }
-        let mut trace = Trace::new(pid, &root, start)?;
+        let tracing_error = |issue| error(format!("attach: pid {pid}: cannot attach ({issue})"));
+        let mut trace = Trace::new(pid, &root, start).map_err(tracing_error)?;
         trace.monitor();
-        trace.freeze(Instant::now() + DEADLINE)?;
+        trace
+            .freeze(Instant::now() + DEADLINE)
+            .map_err(tracing_error)?;
         let mut live = Self::new(pid, root, start, trace, false);
         live.paused.extend(live.trace.threads.keys().copied());
         live.initial_attach.clone_from(&live.paused);
@@ -798,6 +811,76 @@ impl Live {
         } else {
             "running"
         }
+    }
+
+    fn elf_info(&self, name: &str, args: &ElfInfoRequest) -> Result<Value> {
+        self.verify()?;
+        let executable = fs::metadata(self.root.join("exe")).ok();
+        let is_main =
+            |module: &modules::Module| executable.as_ref().is_some_and(|meta| module.matches(meta));
+        let loaded = modules::read(&self.root)?;
+        let mut matches = loaded.iter().filter(|module| {
+            if name == "main" {
+                is_main(module)
+            } else {
+                let path = module.path();
+                path == Path::new(name)
+                    || (!name.contains('/') && path.file_name().is_some_and(|base| base == name))
+            }
+        });
+        let module = matches
+            .next()
+            .ok_or_else(|| error(format!("no loaded ELF module matches {name:?}")))?;
+        if matches.next().is_some() {
+            return Err(error(format!(
+                "module {name:?} is ambiguous; specify its absolute path"
+            )));
+        }
+        let path = module.path();
+        let file = module
+            .open(&self.root, is_main(module))
+            .map_err(|issue| error(format!("elf_info: {}: {issue}", path.display())))?;
+        let elf = Target::inspect_elf_file(&file)?;
+        let segments = elf
+            .programs
+            .iter()
+            .filter(|p| p.kind == object::elf::PT_LOAD)
+            .map(|p| p.load_segment())
+            .collect();
+        let layout = modules::Layout::from_module_segments(segments, module)?;
+        let requested = args
+            .instance
+            .as_deref()
+            .map(elf_inspect::address)
+            .transpose()?;
+        let instance = match (requested, layout.instances.as_slice()) {
+            (None, [instance]) => *instance,
+            (Some(base), instances) => *instances
+                .iter()
+                .find(|instance| instance.base == base)
+                .ok_or_else(|| error(format!("module has no instance at {}", hex(base))))?,
+            (None, []) => return Err(error("no verified load instance for this module")),
+            (None, instances) => {
+                let bases = instances
+                    .iter()
+                    .take(16)
+                    .map(|instance| hex(instance.base))
+                    .collect::<Vec<_>>();
+                return Err(error(format!(
+                    "module has {} load instances; specify an instance base ({}{})",
+                    instances.len(),
+                    bases.join(", "),
+                    if instances.len() > bases.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+        };
+        let mut result = elf.query(args, Some(instance))?;
+        result["path"] = json!(path);
+        Ok(result)
     }
 
     pub(super) fn describe_status(&self) -> String {
@@ -2609,6 +2692,7 @@ impl Target {
         let core = core::open_path(path)?;
         let (target, info) = Core::open(
             "session-core".into(),
+            path,
             core,
             CoreSymbols {
                 executable: args.executable.map(PathBuf::from),
@@ -2621,6 +2705,44 @@ impl Target {
             info["btf"] = target.attach_btf(Path::new(path))?;
         }
         Ok((Self::Core(Arc::new(target)), info))
+    }
+
+    pub(super) fn elf_info(target: Option<&Self>, args: &ElfInfoRequest) -> Result<Value> {
+        elf_inspect::validate(args)?;
+        if let Some(path) = &args.path {
+            let file = core::open_path(Path::new(path))
+                .map_err(|issue| error(format!("elf_info: {path}: {issue}")))?;
+            let mut result = Self::inspect_elf_file(&file)?.query(args, None)?;
+            result["path"] = json!(path);
+            return Ok(result);
+        }
+        if let Some(name) = &args.module {
+            return match target {
+                Some(Self::Live(live)) => live.elf_info(name, args),
+                _ => Err(error("elf_info module requires a live target")),
+            };
+        }
+        match target {
+            Some(Self::Core(core)) if args.view.as_deref().unwrap_or("summary") == "summary" => {
+                Ok(core.elf_summary.clone())
+            }
+            Some(Self::Core(core)) => {
+                let mut result = core.elf.query(args, None)?;
+                result["path"] = core.elf_summary["path"].clone();
+                Ok(result)
+            }
+            _ => Err(error(
+                "elf_info requires a current core, an absolute server path, or a live module",
+            )),
+        }
+    }
+
+    fn inspect_elf_file(file: &File) -> Result<Inspection> {
+        let reader = ElfFile::from_file(file.try_clone()?, Arc::default())?;
+        let mut elf = Inspection::read(&reader, elf_inspect::is_kernel_core(file))?;
+        drop(reader);
+        elf.scan_notes(file, false);
+        Ok(elf)
     }
 
     pub fn live(&mut self) -> Result<&mut Live> {

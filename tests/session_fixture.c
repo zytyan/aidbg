@@ -247,6 +247,12 @@ static void *paused_worker(void *unused) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "ps-long-name") == 0) {
+        if (prctl(PR_SET_NAME, argv[0], 0, 0, 0) < 0) return 98;
+        puts("ready");
+        fflush(stdout);
+        for (;;) pause();
+    }
     if (argc > 1 && strcmp(argv[1], "frame-fields") == 0)
         return frame_outer() == 59 ? 23 : 99;
     if (argc >= 3 && argc <= 4 && strcmp(argv[1], "storage") == 0)

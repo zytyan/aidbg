@@ -11,6 +11,7 @@ service Debugger {
   rpc ScriptRun (RunScriptRequest) returns (ToolReply);
   rpc ScriptWait (WaitScriptRequest) returns (ToolReply);
   rpc CoreOpen (OpenCoreRequest) returns (ToolReply);
+  rpc ElfInfo (ElfInfoRequest) returns (ToolReply);
   rpc SendInput (SendInputRequest) returns (ToolReply);
   rpc InterruptInput (InterruptInputRequest) returns (ToolReply);
   rpc Snapshot (SessionSnapshotRequest) returns (ToolReply);
@@ -21,7 +22,9 @@ service Debugger {
   rpc SyscallTable (SyscallTableRequest) returns (ToolReply);
 }
 
-message HeartbeatRequest {}
+message HeartbeatRequest {
+  optional bool create_session = 1;
+}
 message RunProcessRequest {
   string path = 1;
   repeated string arg = 2;
@@ -40,6 +43,18 @@ message OpenCoreRequest {
   optional string executable = 2;
   optional string debug_symbols = 3;
   optional string btf = 4;
+}
+message ElfInfoRequest {
+  optional string path = 1;
+  optional string view = 2;
+  optional string type = 3;
+  optional string name = 4;
+  optional string address = 5;
+  optional uint32 limit = 6;
+  optional uint32 offset = 7;
+  optional string module = 8;
+  optional string instance = 9;
+  optional bool runtime = 10;
 }
 message SendInputRequest {
   string handler = 1;
@@ -101,4 +116,6 @@ message ToolReply {
   bool event_queue_full = 12;
   bytes process_output_json = 13;
   bytes paused_stops_json = 14;
+  bytes elf_summary_json = 15;
+  optional string server_version = 16;
 }

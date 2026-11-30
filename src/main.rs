@@ -6,9 +6,9 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
-use tonic::{Request, metadata::AsciiMetadataValue};
+use tonic::{Code, Request, Status, metadata::AsciiMetadataValue};
 
 mod mcp_text;
 
@@ -28,7 +28,8 @@ For TCP (including Windows clients), use a trusted network or SSH forwarding:
 
 Configure the MCP host to run aidbg with args [\"mcp\"]. Then call the connect tool
 with socket set to the absolute socket path or endpoint set to http://HOST:PORT.
-Use the optional session token to reconnect to the same debugging session within 30 seconds.";
+Set AIDBG_SERVER to a socket path or HTTP endpoint to use connect without an address.
+Reuse the session token to resume after a client restart within the 30-second lease.";
 
 #[derive(Parser)]
 #[command(version = aidbg::BUILD_VERSION, about = "Expose the aidbg debugger over MCP stdio", after_help = START_SERVER)]
@@ -45,6 +46,7 @@ enum Command {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ConnectArgs {
     #[schemars(description = "Absolute path to the server Unix socket")]
     socket: Option<PathBuf>,
@@ -54,6 +56,15 @@ struct ConnectArgs {
         description = "Session token to reuse within 30 seconds (24–128 ASCII letters, digits, hyphens, or underscores)"
     )]
     session: Option<String>,
+    /// Explicitly start a fresh session. A supplied token must be unused.
+    #[serde(default)]
+    new_session: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct DebugArgs {
+    #[serde(flatten)]
+    arguments: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -146,7 +157,7 @@ struct PsArgs {
     #[serde(default)]
     offset: u32,
     #[serde(default)]
-    #[schemars(description = "Choose pid, ppid, name, threads, tid or args")]
+    #[schemars(description = "Choose pid, ppid, name, threads, tid, argv0 or args")]
     fields: Vec<String>,
 }
 
@@ -185,12 +196,110 @@ struct Mcp {
     connection: Arc<Mutex<Option<Connection>>>,
 }
 
+const SESSION_LOST: &str = "The debugger session is unavailable. Call connect with new_session=true, then select the target again.";
+
+#[derive(Clone, PartialEq, Eq)]
+enum ServerAddress {
+    Socket(PathBuf),
+    Tcp(String),
+}
+
+impl ServerAddress {
+    fn configured() -> Result<Self> {
+        match std::env::var("AIDBG_SERVER") {
+            Ok(value) if value.starts_with("http://") => return Ok(Self::Tcp(value)),
+            Ok(value) if PathBuf::from(&value).is_absolute() => {
+                return Ok(Self::Socket(value.into()));
+            }
+            Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(
+                    "AIDBG_SERVER must be an absolute Unix socket path or http://HOST:PORT".into(),
+                );
+            }
+            Err(std::env::VarError::NotPresent) => {}
+        }
+        #[cfg(unix)]
+        if let Some(home) = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            let path = home.join(".aidbg/aidbg.sock");
+            if path.exists() {
+                return Ok(Self::Socket(path));
+            }
+        }
+        Err("No server address. Supply socket or endpoint, or configure AIDBG_SERVER.".into())
+    }
+
+    async fn open(&self) -> Result<Client> {
+        let endpoint = match self {
+            Self::Socket(path) => endpoint(Some(path), None),
+            Self::Tcp(url) => endpoint(None, Some(url)),
+        }?
+        .expect("a server address was supplied");
+        let address = match self {
+            Self::Socket(path) => path.display().to_string(),
+            Self::Tcp(url) => url.clone(),
+        };
+        connect(endpoint)
+            .await
+            .map_err(|issue| format!("Cannot connect to {address} ({issue})").into())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkHealth {
+    Ready,
+    Verify,
+    Lost,
+}
+
 #[derive(Clone)]
 struct Connection {
     client: Client,
+    server: ServerAddress,
     session: AsciiMetadataValue,
+    server_version: Option<String>,
+    health: Arc<Mutex<LinkHealth>>,
     presentation: Arc<Mutex<mcp_text::Presentation>>,
     text_output: bool,
+}
+
+fn version_warning(client: &str, server: Option<&str>) -> Option<&'static str> {
+    match server {
+        Some(server) if server != client => Some("The aidbg client and server builds differ."),
+        None => {
+            Some("The server did not report its version. Verified session recovery is unavailable.")
+        }
+        _ => None,
+    }
+}
+
+fn report_versions(data: &mut Value, version: Option<&str>) {
+    data["client_version"] = json!(aidbg::BUILD_VERSION);
+    data["server_version"] = json!(version);
+    if let Some(warning) = version_warning(aidbg::BUILD_VERSION, version) {
+        data["version_warning"] = json!(warning);
+    }
+}
+
+async fn heartbeat(
+    client: &Client,
+    session: &AsciiMetadataValue,
+    create_session: bool,
+) -> std::result::Result<Option<String>, Status> {
+    let mut request = Request::new(HeartbeatRequest {
+        create_session: Some(create_session),
+    });
+    request
+        .metadata_mut()
+        .insert("aidbg-session", session.clone());
+    let timeout = Duration::from_secs(2);
+    request.set_timeout(timeout);
+    let response = tokio::time::timeout(timeout, client.clone().heartbeat(request))
+        .await
+        .map_err(|_| Status::deadline_exceeded("Debugger heartbeat timed out"))??;
+    Ok(response.into_inner().server_version)
 }
 
 impl Connection {
@@ -199,6 +308,9 @@ impl Connection {
         request
             .metadata_mut()
             .insert("aidbg-session", self.session.clone());
+        request
+            .metadata_mut()
+            .insert("aidbg-session-v1", "1".parse().unwrap());
         if self.text_output {
             request
                 .metadata_mut()
@@ -207,12 +319,86 @@ impl Connection {
         request
     }
 
-    async fn heartbeat(&self) -> std::result::Result<(), tonic::Status> {
-        let mut request = self.request(HeartbeatRequest {});
-        request.set_timeout(Duration::from_secs(2));
-        self.client.clone().heartbeat(request).await?;
-        Ok(())
+    async fn verify(&self, periodic: bool) -> std::result::Result<(), Status> {
+        let mut health = self.health.lock().await;
+        if *health == LinkHealth::Lost {
+            return Err(Status::not_found(SESSION_LOST));
+        }
+        if *health == LinkHealth::Ready && !periodic {
+            return Ok(());
+        }
+        if *health == LinkHealth::Verify && self.server_version.is_none() {
+            *health = LinkHealth::Lost;
+            return Err(Status::not_found(SESSION_LOST));
+        }
+        // tonic reconnects the underlying channel when the transport fails.
+        // Probe with the same token before dispatching any further commands.
+        match heartbeat(&self.client, &self.session, false).await {
+            Ok(Some(_)) => {
+                *health = LinkHealth::Ready;
+                Ok(())
+            }
+            Ok(None) if self.server_version.is_none() => Ok(()),
+            Ok(None) => {
+                *health = LinkHealth::Lost;
+                Err(Status::not_found(SESSION_LOST))
+            }
+            Err(issue) => {
+                *health = if issue.code() == Code::NotFound {
+                    LinkHealth::Lost
+                } else {
+                    LinkHealth::Verify
+                };
+                Err(issue)
+            }
+        }
     }
+
+    async fn observe(&self, result: &Value) {
+        let next = match result["error_code"].as_str() {
+            Some("SESSION_LOST") => LinkHealth::Lost,
+            Some("TRANSPORT_ERROR") => LinkHealth::Verify,
+            _ => return,
+        };
+        let mut health = self.health.lock().await;
+        if *health != LinkHealth::Lost {
+            *health = next;
+        }
+    }
+}
+
+fn add_argument_keys(data: &mut Value, keys: &[String]) {
+    let message = data["error"]
+        .as_str()
+        .unwrap_or("Invalid connect arguments");
+    data["error"] = json!(format!(
+        "{message} Received argument keys: {}.",
+        json!(keys)
+    ));
+    data["argument_keys"] = json!(keys);
+}
+
+fn rpc_error(issue: Status, dispatched: bool) -> CallToolResult {
+    let mut result = json!({"error": issue.message()});
+    match issue.code() {
+        Code::NotFound => result["error_code"] = json!("SESSION_LOST"),
+        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
+            result["error_code"] = json!("TRANSPORT_ERROR");
+            result["error"] = if dispatched {
+                json!(format!(
+                    "Debugger transport failed: {}. The command may have executed. Check status before retrying.",
+                    issue.message()
+                ))
+            } else {
+                json!(format!(
+                    "Debugger server is temporarily unreachable: {}. Retry status to check the connection.",
+                    issue.message()
+                ))
+            };
+        }
+        _ => {}
+    }
+    mcp_text::document_error(result)
 }
 
 impl rmcp::ServerHandler for Mcp {
@@ -291,6 +477,15 @@ impl rmcp::ServerHandler for Mcp {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> std::result::Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         use rmcp::handler::server::tool::ToolCallContext;
+        let connect_keys = (request.name == "connect").then(|| {
+            request
+                .arguments
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        });
         let format = request
             .arguments
             .as_mut()
@@ -299,7 +494,17 @@ impl rmcp::ServerHandler for Mcp {
             Some("structured") => true,
             Some("text") => false,
             None if format.is_none() => false,
-            _ => return Ok(mcp_text::error("output_format must be text or structured").into()),
+            _ => {
+                let text = "output_format must be text or structured";
+                if let Some(keys) = &connect_keys {
+                    let mut data = json!({"error": text});
+                    add_argument_keys(&mut data, keys);
+                    return Ok(mcp_text::Presentation::default()
+                        .render(mcp_text::document_error(data), "connect", None, false)
+                        .into());
+                }
+                return Ok(mcp_text::error(text).into());
+            }
         };
         let name = request.name.clone();
         if !Self::tool_router().has_route(&name) && !Connection::tool_router().has_route(&name) {
@@ -326,28 +531,65 @@ impl rmcp::ServerHandler for Mcp {
         if let Some(connection) = &mut connection {
             connection.text_output = !structured;
         }
-        if name == "docs" && request.arguments.is_none() {
+        if matches!(
+            name.as_ref(),
+            "connect" | "docs" | "debug_args" | "elf_info"
+        ) && request.arguments.is_none()
+        {
             request.arguments = Some(Default::default());
         }
-        let response = if matches!(name.as_ref(), "connect" | "docs") {
-            Self::tool_router()
+        let local = Self::tool_router().has_route(&name);
+        let response = if local {
+            match Self::tool_router()
                 .call(ToolCallContext::new(self, request, context))
-                .await?
+                .await
+            {
+                Ok(response) => response,
+                Err(error) if connect_keys.is_some() => {
+                    mcp_text::document_error(json!({"error": error.message})).into()
+                }
+                Err(error) => return Err(error),
+            }
         } else if let Some(connection) = &connection {
-            Connection::tool_router()
-                .call(ToolCallContext::new(connection, request, context))
-                .await?
+            match connection.verify(false).await {
+                Ok(()) => {
+                    Connection::tool_router()
+                        .call(ToolCallContext::new(connection, request, context))
+                        .await?
+                }
+                Err(issue) => rpc_error(issue, false).into(),
+            }
         } else {
             mcp_text::document_error(json!({
                 "error": "Call connect with a server socket or endpoint first."
             }))
             .into()
         };
-        let rmcp::model::CallToolResponse::Complete(result) = response else {
+        let rmcp::model::CallToolResponse::Complete(mut result) = response else {
             return Ok(response);
         };
+        if let Some(keys) = connect_keys
+            && result.is_error == Some(true)
+        {
+            let data = result.structured_content.get_or_insert_with(|| {
+                let message = result.content.iter().find_map(|block| block.as_text())
+                    .map_or("Invalid connect arguments", |text| text.text.as_str());
+                json!({"error": message})
+            });
+            add_argument_keys(data, &keys);
+        }
+        if let Some(data) = &mut result.structured_content {
+            if let Some(connection) = &connection
+                && !local
+            {
+                connection.observe(data).await;
+                if name == "status" {
+                    report_versions(data, connection.server_version.as_deref());
+                }
+            }
+        }
         let rendered = if let Some(connection) = &connection
-            && !matches!(name.as_ref(), "connect" | "docs")
+            && !local
         {
             connection.presentation.lock().await.render(
                 result,
@@ -404,52 +646,85 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Connect to an aidbg-server. Supply exactly one of socket or endpoint. Reuse the returned session token to reconnect to the same session."
+        description = "Echo the JSON arguments received by aidbg for MCP diagnostics. Avoid sending secrets. The standard output_format selector is consumed by MCP."
+    )]
+    async fn debug_args(&self, Parameters(args): Parameters<DebugArgs>) -> CallToolResult {
+        let keys = args.arguments.keys().cloned().collect::<Vec<_>>();
+        mcp_text::document(json!({"argument_keys": keys, "arguments": args.arguments}))
+    }
+
+    #[tool(
+        description = "Connect to an aidbg-server using an explicit socket or endpoint, AIDBG_SERVER, or the default local socket. Calls to the current address reuse its session when available. Supply a returned session token to resume, or set new_session=true to start fresh."
     )]
     async fn connect(&self, Parameters(args): Parameters<ConnectArgs>) -> CallToolResult {
         match self.open_connection(args).await {
             Ok(result) => mcp_text::document(result),
-            Err(error) => mcp_text::document_error(json!({"error": error.to_string()})),
+            Err(error) => match error.downcast::<Status>() {
+                Ok(status) => rpc_error(*status, false),
+                Err(error) => mcp_text::document_error(json!({"error": error.to_string()})),
+            },
         }
     }
 
     async fn open_connection(&self, args: ConnectArgs) -> Result<Value> {
-        if args.socket.is_some() == args.endpoint.is_some() {
-            return Err("provide exactly one of socket or endpoint".into());
-        }
-        let endpoint = endpoint(args.socket.as_deref(), args.endpoint.as_deref())?
-            .expect("exactly one address was provided");
-        let session = match args.session {
-            Some(session) => session,
-            None => {
+        let explicit_address = match (args.socket, args.endpoint) {
+            (Some(_), Some(_)) => return Err("Supply either socket or endpoint.".into()),
+            (Some(path), None) => Some(ServerAddress::Socket(path)),
+            (None, Some(url)) => Some(ServerAddress::Tcp(url)),
+            (None, None) => None,
+        };
+        let mut active = self.connection.lock().await;
+        let reuse = args.session.is_none() && !args.new_session;
+        let server = match (explicit_address, active.as_ref()) {
+            (Some(server), _) => server,
+            (None, Some(current)) => current.server.clone(),
+            (None, None) => ServerAddress::configured()?,
+        };
+        let existing = active.as_ref().filter(|current| current.server == server);
+        let previous_token = if reuse {
+            existing.map(|current| current.session.clone())
+        } else {
+            None
+        };
+        let (session, create) = match (args.session, previous_token) {
+            (Some(session), _) => (session.parse()?, args.new_session),
+            (None, Some(session)) => (session, false),
+            (None, None) => {
                 let file = tempfile::Builder::new()
                     .prefix("session-")
                     .rand_bytes(32)
                     .tempfile()?;
-                file.path()
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+                (
+                    file.path().file_name().unwrap().to_string_lossy().parse()?,
+                    true,
+                )
             }
         };
-        let mut active = self.connection.lock().await;
-        let connection = Connection {
-            client: connect(endpoint).await?,
-            session: session.parse()?,
-            presentation: Arc::default(),
+        let client = server.open().await?;
+        let server_version = heartbeat(&client, &session, create).await?;
+        if !create && server_version.is_none() {
+            return Err("The server cannot verify session recovery. Call connect with new_session=true or upgrade aidbg-server.".into());
+        }
+        let mut result = json!({
+            "status": "connected", "session": session.to_str()?, "resumed": !create,
+        });
+        match &server {
+            ServerAddress::Socket(path) => result["socket"] = json!(path),
+            ServerAddress::Tcp(url) => result["endpoint"] = json!(url),
+        }
+        report_versions(&mut result, server_version.as_deref());
+        let presentation = existing
+            .filter(|current| current.session == session)
+            .map_or_else(Arc::default, |current| current.presentation.clone());
+        *active = Some(Connection {
+            client,
+            server,
+            session,
+            server_version,
+            health: Arc::new(Mutex::new(LinkHealth::Ready)),
+            presentation,
             text_output: false,
-        };
-        connection.heartbeat().await?;
-        *active = Some(connection);
-
-        let mut result = json!({"status": "connected", "session": session});
-        if let Some(socket) = args.socket {
-            result["socket"] = json!(socket);
-        }
-        if let Some(endpoint) = args.endpoint {
-            result["endpoint"] = json!(endpoint);
-        }
+        });
         Ok(result)
     }
 }
@@ -459,7 +734,7 @@ fn reply(
 ) -> CallToolResult {
     let result = match response {
         Ok(response) => response.into_inner(),
-        Err(error) => return mcp_text::document_error(json!({"error":error.message()})),
+        Err(error) => return rpc_error(error, true),
     };
     let inputs: Vec<_> = result
         .waiting_inputs
@@ -499,7 +774,7 @@ fn reply(
             "The target event queue is full. Consume queued events before waiting for fresh stops.",
         );
     }
-    let document = json!({
+    let mut document = json!({
         "result":serde_json::from_slice::<Value>(&result.result_json).unwrap_or(Value::Null),
         "error":result.error,
         "paused_threads":result.paused_threads,
@@ -516,6 +791,9 @@ fn reply(
         "target_error":result.target_error,
         "prompts":prompts,
     });
+    if let Ok(summary) = serde_json::from_slice::<Value>(&result.elf_summary_json) {
+        document["elf"] = summary;
+    }
     if result.error.is_some() {
         mcp_text::document_error(document)
     } else {
@@ -561,7 +839,9 @@ impl Connection {
         reply(
             self.client
                 .clone()
-                .status(self.request(HeartbeatRequest {}))
+                .status(self.request(HeartbeatRequest {
+                    create_session: None,
+                }))
                 .await,
         )
     }
@@ -585,9 +865,14 @@ impl Connection {
         description = "Run GDB commands. Use help for forms, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. c waits for a stop, resume returns immediately."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
-        if args.command.is_empty() || args.command.len() > 4096 {
+        if !args
+            .command
+            .chars()
+            .any(|ch| !ch.is_whitespace() && ch != ';')
+            || args.command.len() > 4096
+        {
             return mcp_text::document_error(
-                json!({"error":"expected a GDB command of 1–4096 bytes"}),
+                json!({"error":"GDB command must include a nonempty command and be at most 4096 bytes"}),
             );
         }
         reply(
@@ -650,7 +935,16 @@ impl Connection {
         )
     }
 
-    #[tool(description = "Open an ELF core (plain or zstd). Optionally load matching DWARF or BTF from server paths.")]
+    #[tool(
+        description = "Inspect the current core, an absolute server path, or a live module. Views: summary, segments, sections, notes, address. Use type and name to filter, limit and offset to page. Use an instance base for a module loaded multiple times. The address view accepts a hexadecimal address; add runtime=true to look up a live module runtime address."
+    )]
+    async fn elf_info(&self, Parameters(args): Parameters<ElfInfoRequest>) -> CallToolResult {
+        reply(self.client.clone().elf_info(self.request(args)).await)
+    }
+
+    #[tool(
+        description = "Open an ELF core (plain or zstd). Optionally load matching DWARF or BTF from server paths."
+    )]
     async fn core_open(&self, Parameters(args): Parameters<CoreArgs>) -> CallToolResult {
         reply(
             self.client
@@ -756,7 +1050,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "List processes. Use threads for individual TIDs and fields to include command lines."
+        description = "List processes. Use threads for individual TIDs and fields to include argv0 or command-line arguments."
     )]
     async fn ps(&self, Parameters(args): Parameters<PsArgs>) -> CallToolResult {
         reply(
@@ -790,7 +1084,7 @@ async fn serve_mcp() -> Result<()> {
             interval.tick().await;
             let active = heartbeat.connection.lock().await.clone();
             if let Some(active) = active {
-                let _ = active.heartbeat().await;
+                let _ = active.verify(true).await;
             }
         }
     });
@@ -801,4 +1095,24 @@ async fn serve_mcp() -> Result<()> {
     }
     task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_distinguish_matching_mismatched_and_legacy_servers() {
+        assert_eq!(version_warning("0.10.1+a", Some("0.10.1+a")), None);
+        assert!(
+            version_warning("0.10.1+a", Some("0.10.1+b"))
+                .unwrap()
+                .contains("differ")
+        );
+        assert!(
+            version_warning("0.10.1+a", None)
+                .unwrap()
+                .contains("did not report")
+        );
+    }
 }

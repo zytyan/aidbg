@@ -20,7 +20,7 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 
 在 MCP 客户端配置中，将 `command` 设为 `aidbg` 可执行文件的绝对路径，`args` 设为 `["mcp"]`。启动后调用 MCP 工具 `connect`，传入 `{"socket": "/absolute/path/to/aidbg.sock"}`。跨主机或从 Windows 连接时，在服务端使用 `--listen HOST:PORT`，再向 `connect` 传入 `{"endpoint": "http://HOST:PORT"}`。明文服务应仅绑定可信网络或通过 SSH 转发访问。`aidbg help mcp` 提供两种服务端启动方式。
 
-每个调试会话拥有一个调试目标。`connect` 返回 `session` 令牌，客户端重启后可将该令牌传给 `connect` 以恢复同一个会话。也可以指定自己的令牌，须包含 24 至 128 个 ASCII 字母、数字、连字符或下划线。服务端在 30 秒内未收到客户端请求或心跳后释放调试目标。
+每个调试会话拥有一个调试目标。连接地址按显式参数、当前连接地址、`AIDBG_SERVER` 的顺序选取。Unix 上还可使用已存在的 `~/.aidbg/aidbg.sock`。服务端需通过 `--socket` 或 `--listen` 监听对应地址。客户端通过心跳维持会话，短暂断线后自动恢复原目标。服务端在 30 秒内未收到客户端请求或心跳后释放目标。客户端重启后，可在租约内传回 `connect` 返回的 `session` 令牌来恢复会话。已过期的令牌会收到明确错误。需要新建会话时可传 `new_session: true`。显式指定新令牌时也需传该选项，并使用 24 至 128 个 ASCII 字母、数字、连字符或下划线组成的未使用令牌。调用响应在断线中丢失时，先用 `status` 核对结果。 `connect` 和 `status` 均显示 client/server 的构建版本。
 
 ## MCP 工具
 
@@ -28,10 +28,12 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 
 | 工具 | 参数和用法 |
 | --- | --- |
-| `connect` | 连接服务端。填写 `socket` 或 `endpoint`，可传入 `session` 复用会话。 |
-| `docs` | 默认返回 Quick Start。用 `section` 查询章节，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
+| `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
+| `docs` | 默认返回 6 KiB 以内的 Quick Start 与索引。用 `section: "guide"` 查看完整示例，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
+| `debug_args` | 回显收到的 JSON 参数和键名，可在连接前调用。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。目标默认继续运行，`pause: true` 在 exec 后暂停。结果包含当前目标状态。 |
 | `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
+| `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。 |
 | `script_run` | 传入 TypeScript 模块源码 `src` 或服务端的 `.ts` 规则文件 `rule_file`。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒，`wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
 | `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 5 秒。超时后脚本继续执行。 |
@@ -42,7 +44,7 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 | `send_input` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
 | `interrupt_input` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
 | `perf` | 传入 `pid`，选择 `hotspot` 或 `stack`。可选 `tid`、`duration_ms`、`frequency_hz`。 |
-| `ps` | 列出进程，默认省略命令行参数并隐藏内核线程。支持 `threads`、`pattern`、`fields`、`limit`、`offset`。 |
+| `ps` | 列出进程，默认省略命令行参数并隐藏内核线程。支持 `threads`、`pattern`、`fields`、`limit`、`offset`。结构化 `name` 保留内核的进程名，`fields` 可加 `argv0` 查看完整启动名称。 |
 | `syscall_table` | 列出服务端原生架构的 Linux syscall ID、名称和六个顺序固定的参数槽。可按 `id` 或 `name` 筛选。 |
 | `set_fork_policy` | 传入 `mode: "parent"` 或 `mode: "child"`，设置普通 fork 后跟踪哪一侧。 |
 

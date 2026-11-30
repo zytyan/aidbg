@@ -433,11 +433,18 @@ impl Layout {
         obj: &object::File<'data, impl object::ReadRef<'data>>,
         module: &Module,
     ) -> Result<Self> {
+        Self::from_module_segments(load_segments(obj).collect(), module)
+    }
+
+    pub(crate) fn from_module_segments(
+        segments: Vec<LoadSegment>,
+        module: &Module,
+    ) -> Result<Self> {
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
         if page == 0 || !page.is_power_of_two() {
             return Err(error("invalid system page size"));
         }
-        Self::from_segments(load_segments(obj).collect(), module, page)
+        Self::from_segments(segments, module, page)
     }
 
     pub(crate) fn from_segments(

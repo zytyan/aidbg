@@ -1,3 +1,4 @@
+use crate::elf_inspect::{Inspection, Note, is_kernel_core};
 mod images;
 pub(super) mod memory;
 
@@ -12,7 +13,10 @@ use crate::{
     error, hex,
     modules::{Backing, Mapping, Module},
     regs::{self, Registers},
-    symbols::inspect::{offline::DwarfImage, type_graph::{Graph, btf::Btf}},
+    symbols::inspect::{
+        offline::DwarfImage,
+        type_graph::{Graph, btf::Btf},
+    },
     unwind::{MissingMemory, OfflineFrame, OfflineImage, UnwindMemory, offline_frames},
 };
 use object::{Object, ObjectSection, ObjectSegment, elf};
@@ -43,6 +47,7 @@ pub struct CoreInfo {
     executable: Option<ExecutableMetadata>,
     missing_range_details: Vec<Missing>,
     pub warnings: Vec<Diagnostic>,
+    elf: Value,
 }
 
 #[derive(Default, Deserialize)]
@@ -102,6 +107,8 @@ pub(super) struct Target {
     use_recorded_symbols: bool,
     shared_images: Mutex<images::SharedImages>,
     pub(super) warnings: Vec<Diagnostic>,
+    pub(super) elf: Inspection,
+    pub(super) elf_summary: Value,
 }
 
 fn uint(bytes: &[u8], offset: usize, width: usize) -> u64 {
@@ -226,22 +233,24 @@ impl DebugImage {
 impl Target {
     pub fn open(
         id: String,
+        path: &Path,
         file: File,
         symbols: CoreSymbols,
         use_recorded_symbols: bool,
     ) -> Result<(Self, CoreInfo)> {
         let file_len = file.metadata()?.len();
-        let mut header = [0; 64];
-        file.read_exact_at(&mut header, 0)?;
-        if &header[..7] != b"\x7fELF\x02\x01\x01"
-            || uint(&header, 16, 2) != u64::from(elf::ET_CORE.0)
-        {
+        let reader = ElfFile::from_file(file.try_clone()?, Arc::default())?;
+        let elf = Inspection::read(&reader, is_kernel_core(&file))?;
+        drop(reader);
+        if !elf.is_supported_core() {
             return Err(error("expected a little-endian 64-bit ELF core"));
         }
-        let machine = elf::Machine(uint(&header, 18, 2) as u16);
-        let (architecture, object_arch) = match machine {
-            elf::EM_X86_64 => ("x86_64", object::Architecture::X86_64),
-            elf::EM_AARCH64 => ("aarch64", object::Architecture::Aarch64),
+        let architecture = elf
+            .architecture()
+            .ok_or_else(|| error("unsupported ELF core architecture"))?;
+        let object_arch = match architecture {
+            "x86_64" => object::Architecture::X86_64,
+            "aarch64" => object::Architecture::Aarch64,
             _ => return Err(error("unsupported ELF core architecture")),
         };
         if architecture != regs::ARCH {
@@ -249,23 +258,7 @@ impl Target {
                 "open this {architecture} core with the {architecture} debugger"
             )));
         }
-        let phoff = uint(&header, 32, 8);
-        let phsize = uint(&header, 54, 2);
-        let mut phnum = uint(&header, 56, 2);
-        if phnum == u64::from(elf::PN_XNUM) {
-            let mut sh0 = [0; 64];
-            file.read_exact_at(&mut sh0, uint(&header, 40, 8))?;
-            phnum = uint(&sh0, 44, 4);
-        }
-        if (phnum != 0 && phsize != 56)
-            || phnum > 262_144
-            || (phnum != 0
-                && phoff
-                    .checked_add(phsize * phnum)
-                    .is_none_or(|end| end > file_len))
-        {
-            return Err(error("invalid or oversized ELF core program header table"));
-        }
+        elf.validate_core_programs()?;
         let mut target = Self {
             last_snapshot: Mutex::default(),
             id: id.clone(),
@@ -288,26 +281,25 @@ impl Target {
             use_recorded_symbols,
             shared_images: Mutex::default(),
             warnings: Vec::new(),
+            elf,
+            elf_summary: Value::Null,
         };
         let mut entry = None;
         let mut metadata = None;
         let mut notes_remaining = MAX_NOTES;
         let mut note_tid = None;
-        let mut headers = vec![0; (phsize * phnum) as usize];
-        if !headers.is_empty() {
-            target.file.read_exact_at(&mut headers, phoff)?;
-        }
-        for row in headers.chunks_exact(56) {
-            let kind = elf::ProgramType(uint(row, 0, 4) as u32);
-            let offset = uint(row, 8, 8);
-            let size = uint(row, 32, 8);
+        for index in 0..target.elf.programs.len() {
+            let program = &target.elf.programs[index];
+            let kind = program.kind;
+            let offset = program.offset;
+            let size = program.file_size;
             match kind {
                 elf::PT_LOAD => {
                     if size != 0 && offset.checked_add(size).is_none_or(|end| end > file_len) {
                         return Err(error("truncated ELF core load segment"));
                     }
-                    let start = uint(row, 16, 8);
-                    let mapped = uint(row, 40, 8);
+                    let start = program.address;
+                    let mapped = program.memory_size;
                     let end = start
                         .checked_add(mapped)
                         .ok_or_else(|| error("ELF core mapping overflows"))?;
@@ -320,32 +312,29 @@ impl Target {
                             end,
                             offset,
                             size,
-                            executable: uint(row, 4, 4) & 1 != 0,
-                            flags: uint(row, 4, 4) as u32,
+                            executable: program.flags.contains(elf::PF_X),
+                            flags: program.flags.0,
                         });
                     }
                 }
                 elf::PT_NOTE if size != 0 => {
-                    let notes = if offset.checked_add(size).is_none_or(|end| end > file_len) {
-                        Err(error("truncated ELF core note segment"))
-                    } else {
-                        target.read_notes(
-                            offset,
-                            size,
-                            &mut notes_remaining,
-                            &mut entry,
-                            &mut metadata,
-                            &mut note_tid,
-                        )
-                    };
-                    if let Err(issue) = notes {
+                    if let Err(issue) = target.read_notes(
+                        index,
+                        &mut notes_remaining,
+                        &mut entry,
+                        &mut metadata,
+                        &mut note_tid,
+                    ) {
                         note_tid = None;
-                        target.note_warning(issue);
+                        target.note_warning(&issue);
+                        target.elf.note_issue(issue);
                     }
                 }
                 _ => {}
             }
         }
+        target.elf.scan_notes(&target.file, true);
+        target.elf.set_core_threads(target.threads.len());
         target.segments.sort_unstable_by_key(|s| s.start);
         if target
             .segments
@@ -477,6 +466,9 @@ impl Target {
             ));
         }
         target.warnings = warnings.clone();
+        target.elf_summary = target.elf.summary();
+        target.elf_summary["path"] = json!(path);
+        target.elf_summary["core_diagnostics"] = json!(warnings);
         let info = CoreInfo {
             target_id: id,
             architecture,
@@ -498,6 +490,7 @@ impl Target {
             executable: target.executable.clone().or(executable),
             missing_range_details: coverage.missing,
             warnings,
+            elf: target.elf_summary.clone(),
         };
         Ok((target, info))
     }
@@ -676,87 +669,85 @@ impl Target {
 
     fn read_notes(
         &mut self,
-        mut offset: u64,
-        size: u64,
+        index: usize,
         remaining: &mut u64,
         entry: &mut Option<u64>,
         metadata: &mut Option<CoreMetadata>,
         note_tid: &mut Option<i32>,
     ) -> Result<()> {
-        let end = offset + size;
-        while end - offset >= 12 {
+        let program = &self.elf.programs[index];
+        let mut scan = self
+            .elf
+            .note_scan(program.offset, program.file_size, 4)?;
+        while let Some(mut note) = scan.next(&self.file)? {
+            self.elf.account_note()?;
             *remaining = remaining
                 .checked_sub(12)
                 .ok_or_else(|| error("ELF core notes exceed the parsing budget"))?;
-            let mut header = [0; 12];
-            self.file.read_exact_at(&mut header, offset)?;
-            if header == [0; 12] {
-                break;
-            }
-            let name_len = uint(&header, 0, 4);
-            let desc_len = uint(&header, 4, 4);
-            let kind = elf::NoteType(uint(&header, 8, 4) as u32);
-            let name_offset = offset + 12;
-            let desc_offset = name_offset
-                .checked_add(name_len.next_multiple_of(4))
-                .ok_or_else(|| error("ELF core note offset overflows"))?;
-            offset = desc_offset
-                .checked_add(desc_len.next_multiple_of(4))
-                .filter(|&next| next <= end)
-                .ok_or_else(|| error("truncated ELF core note"))?;
-            if name_len != 5 && name_len != 6 {
+            if self.elf.has_note(note.offset) {
                 continue;
             }
-            let mut owner = [0; 6];
-            self.file
-                .read_exact_at(&mut owner[..name_len as usize], name_offset)?;
-            let aidbg = name_len == 6 && owner == *b"AIDBG\0" && kind.0 == 1 && metadata.is_none();
-            let pac = self.architecture == "aarch64"
-                && name_len == 6
-                && owner == *b"LINUX\0"
-                && kind.0 == regs::NT_ARM_PAC_MASK
-                && desc_len == 16;
-            let core = &owner[..name_len as usize] == b"CORE\0";
-            let read_len = if core {
-                match kind {
-                    elf::NT_FILE | elf::NT_AUXV => desc_len,
-                    elf::NT_PRPSINFO => desc_len.min(28),
-                    elf::NT_PRSTATUS => {
-                        *note_tid = None;
-                        desc_len.min(1024)
-                    }
-                    elf::NT_FPREGSET if note_tid.is_some() && desc_len <= 4096 => desc_len,
-                    _ => continue,
+            let decoded = self.decode_note(&note, remaining, entry, metadata, note_tid);
+            note.state = match decoded {
+                Ok(state) => state,
+                Err(issue) => {
+                    self.note_warning(issue);
+                    "unavailable"
                 }
-            } else if aidbg || pac {
-                desc_len
-            } else {
-                continue;
             };
-            let Some(left) = remaining.checked_sub(read_len) else {
-                self.note_warning("ELF core note exceeds the remaining parsing budget");
-                continue;
-            };
-            *remaining = left;
-            let mut desc = vec![0; read_len as usize];
-            self.file.read_exact_at(&mut desc, desc_offset)?;
-            let result = if aidbg {
-                serde_json::from_slice(&desc)
-                    .map(|data| *metadata = Some(data))
-                    .map_err(Into::into)
-            } else if pac {
-                if let Some(thread) = note_tid.and_then(|tid| self.threads.get_mut(&tid)) {
-                    thread.regs.set_instruction_pac_mask(uint(&desc, 8, 8));
-                }
-                Ok(())
-            } else {
-                self.read_core_note(kind, desc, entry, note_tid)
-            };
-            if let Err(issue) = result {
-                self.note_warning(issue);
-            }
+            self.elf.record_note(note);
         }
         Ok(())
+    }
+
+    fn decode_note(
+        &mut self,
+        note: &Note,
+        remaining: &mut u64,
+        entry: &mut Option<u64>,
+        metadata: &mut Option<CoreMetadata>,
+        note_tid: &mut Option<i32>,
+    ) -> Result<&'static str> {
+        let kind = note.kind;
+        let desc_len = note.desc_size;
+        let aidbg = note.owner == b"AIDBG\0" && kind.0 == 1 && metadata.is_none();
+        let pac = self.architecture == "aarch64"
+            && note.owner == b"LINUX\0"
+            && kind.0 == regs::NT_ARM_PAC_MASK
+            && desc_len == 16;
+        let read_len = if note.owner == b"CORE\0" {
+            match kind {
+                elf::NT_FILE | elf::NT_AUXV => desc_len,
+                elf::NT_PRPSINFO => desc_len.min(28),
+                elf::NT_PRSTATUS => {
+                    *note_tid = None;
+                    desc_len.min(1024)
+                }
+                elf::NT_FPREGSET if note_tid.is_some() && desc_len <= 4096 => desc_len,
+                _ => return Ok("not_decoded"),
+            }
+        } else if aidbg || pac {
+            desc_len
+        } else {
+            return Ok("not_decoded");
+        };
+        *remaining = remaining
+            .checked_sub(read_len)
+            .ok_or_else(|| error("ELF core note exceeds the remaining parsing budget"))?;
+        let mut desc = vec![0; read_len as usize];
+        self.file.read_exact_at(&mut desc, note.desc_offset)?;
+        if aidbg {
+            *metadata = Some(serde_json::from_slice(&desc)?);
+        } else if pac {
+            if let Some(thread) = note_tid.and_then(|tid| self.threads.get_mut(&tid)) {
+                thread.regs.set_instruction_pac_mask(uint(&desc, 8, 8));
+            } else {
+                return Ok("not_decoded");
+            }
+        } else {
+            self.read_core_note(kind, desc, entry, note_tid)?;
+        }
+        Ok("decoded")
     }
 
     fn read_core_note(

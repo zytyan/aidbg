@@ -58,6 +58,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/backend.proto");
     let mut cfg = prost_build::Config::new();
     cfg.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
+    cfg.type_attribute(
+        ".aidbg.ElfInfoRequest",
+        "#[derive(serde::Deserialize, schemars::JsonSchema)]",
+    );
+    cfg.field_attribute(".aidbg.ElfInfoRequest.type", "#[serde(rename = \"type\")]");
     tonic_prost_build::configure().compile_with_config(
         cfg,
         &["proto/aidbg.proto", "proto/backend.proto"],

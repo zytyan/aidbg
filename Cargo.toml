@@ -26,7 +26,7 @@ tonic = "0.14"
 tonic-prost = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-object = { version = "=0.41.0", default-features = false, features = ["elf", "read_core", "std", "compression"] }
+object = { version = "=0.41.0", default-features = false, features = ["elf", "read_core", "std", "compression", "names"] }
 gimli = { version = "=0.34.0", default-features = false, features = ["read-all"] }
 nix = { version = "=0.31.2", features = ["event", "fs", "ptrace", "sched", "signal", "uio"] }
 signal-hook-registry = "1.4"

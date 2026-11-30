@@ -168,6 +168,15 @@ impl Presentation {
         if let Some(message) = data["error"].as_str() {
             blocks.push(message.to_owned());
         }
+        if matches!(tool, "connect" | "status")
+            && let Some(client) = data["client_version"].as_str()
+        {
+            let server = data["server_version"].as_str().unwrap_or("unknown");
+            blocks.push(format!("aidbg client {client}, server {server}"));
+            if let Some(warning) = data["version_warning"].as_str() {
+                blocks.push(warning.into());
+            }
+        }
         let target = &session["target"];
         let launch = if tool == "run" {
             result
@@ -221,6 +230,7 @@ impl Presentation {
                     scalar(&data["session"])
                 ));
             }
+            "debug_args" => ordinary.push(data.to_string()),
             "script_run" | "script_wait" | "gdb" => {}
             "run" | "attach" => {}
             "send_input" | "interrupt_input" if result["handler"].is_string() => {
@@ -230,6 +240,14 @@ impl Presentation {
                     "Interrupted"
                 };
                 blocks.push(format!("{verb} {}.", scalar(&result["handler"])));
+            }
+            "elf_info" if result["items"].is_array() => ordinary.push(elf_page(result)),
+            "core_open" if result["elf"].is_object() => {
+                let mut result = result.clone();
+                if let Some(elf) = result["elf"].as_object_mut() {
+                    elf.remove("core_diagnostics");
+                }
+                ordinary.push(readable(&result, true));
             }
             "ps" | "syscall_table" if !result.is_null() => {
                 ordinary.push(table(result, tool));
@@ -877,6 +895,102 @@ fn snapshot_text(result: &Value) -> String {
     text
 }
 
+fn elf_page(result: &Value) -> String {
+    let view = result["view"].as_str().unwrap_or_default();
+    let fields: &[&str] = match view {
+        "segments" => &[
+            "index",
+            "type",
+            "permissions",
+            "virtual_address",
+            "runtime_address",
+            "file_offset",
+            "file_size",
+            "memory_size",
+            "alignment",
+        ],
+        "sections" => &[
+            "index",
+            "name",
+            "type",
+            "flags",
+            "virtual_address",
+            "runtime_address",
+            "file_offset",
+            "size",
+            "alignment",
+            "file_state",
+        ],
+        "notes" => &[
+            "index",
+            "file_offset",
+            "owner",
+            "type",
+            "description_size",
+            "decode_state",
+        ],
+        "address" => &["segment_index", "file_offset", "state"],
+        _ => return readable(result, true),
+    };
+    let items = rows(&result["items"]);
+    let total = result["total"].as_u64().unwrap_or_default();
+    let offset = result["offset"].as_u64().unwrap_or_default();
+    let mut text = format!("ELF {view} ({total} matching rows)");
+    for key in ["path", "virtual_address", "runtime_address", "note_scan"] {
+        if let Some(value) = result[key].as_str() {
+            write!(text, "\n{key}: {value}").unwrap();
+        }
+    }
+    if let Some(base) = result["instance"]["base"].as_str() {
+        write!(
+            text,
+            "\ninstance: {base}, load bias {}",
+            scalar(&result["instance"]["load_bias"])
+        )
+        .unwrap();
+    }
+    for issue in rows(&result["diagnostics"]) {
+        write!(
+            text,
+            "\n* {}: {}",
+            scalar(&issue["code"]),
+            scalar(&issue["message"])
+        )
+        .unwrap();
+    }
+    if items.is_empty() {
+        return text;
+    }
+    let fields = fields
+        .iter()
+        .filter(|&&field| items.iter().any(|item| item.get(field).is_some()))
+        .copied()
+        .collect::<Vec<_>>();
+    write!(text, "\n{}", fields.join("  ").to_uppercase()).unwrap();
+    let mut shown = 0;
+    for item in items {
+        let line = fields
+            .iter()
+            .map(|&field| match &item[field] {
+                Value::Null => "-".into(),
+                Value::String(value) => value.escape_debug().to_string(),
+                value => scalar(value),
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        if text.len() + line.len() + 1 > TEXT_BUDGET / 2 {
+            break;
+        }
+        write!(text, "\n{line}").unwrap();
+        shown += 1;
+    }
+    let next = offset + shown;
+    if next < total {
+        write!(text, "\nNext offset: {next}").unwrap();
+    }
+    text
+}
+
 fn table(result: &Value, tool: &str) -> String {
     let rows = if tool == "ps" {
         rows(&result["items"])
@@ -892,7 +1006,7 @@ fn table(result: &Value, tool: &str) -> String {
         .into();
     }
     let preferred = if tool == "ps" {
-        &["pid", "ppid", "tid", "name", "threads", "args"][..]
+        &["pid", "ppid", "tid", "name", "threads", "argv0", "args"][..]
     } else {
         &["id", "name", "parameters"][..]
     };
@@ -917,6 +1031,9 @@ fn table(result: &Value, tool: &str) -> String {
                 let value = &row[field];
                 if value.is_null() {
                     return String::from("-");
+                }
+                if *field == "argv0" {
+                    return value.to_string();
                 }
                 if *field == "args" {
                     return value
