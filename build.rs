@@ -62,6 +62,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".aidbg.ElfInfoRequest",
         "#[derive(serde::Deserialize, schemars::JsonSchema)]",
     );
+    cfg.type_attribute(
+        ".aidbg.SessionSnapshotRequest",
+        "#[derive(serde::Deserialize)] #[serde(default, rename_all = \"camelCase\")]",
+    );
     cfg.field_attribute(".aidbg.ElfInfoRequest.type", "#[serde(rename = \"type\")]");
     tonic_prost_build::configure().compile_with_config(
         cfg,

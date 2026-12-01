@@ -69,6 +69,8 @@ message SessionSnapshotRequest {
   bool context = 2;
   optional uint32 stop_timeout_ms = 3;
   bool sync_symbols = 4;
+  optional uint32 frame_limit = 5;
+  optional uint32 thread_limit = 6;
 }
 message SessionSnapshotSymbolsRequest { string snapshot_id = 1; }
 message ProcessListRequest {
@@ -118,4 +120,6 @@ message ToolReply {
   bytes paused_stops_json = 14;
   bytes elf_summary_json = 15;
   optional string server_version = 16;
+  uint64 dropped_events = 17;
+  uint64 dropped_signals = 18;
 }

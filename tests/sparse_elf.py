@@ -204,7 +204,7 @@ def validate_core_scripts(client, directory, core):
     assert probe_values(completed) == [["finished synchronous core script"]], completed
 
     client.script("dbg.setScriptHeapLimit(8 * 1024 * 1024);")
-    failed = client.tool("script_run", src=f"console.log(dbg.memory.readBytes({marker}n - 16n * 1024n * 1024n, 16 * 1024 * 1024).length);")
+    failed = client.tool("script_run", wait_ms=5000, src=f"console.log(dbg.memory.readBytes({marker}n - 16n * 1024n * 1024n, 16 * 1024 * 1024).length);")
     detail = next(row["value"]["diagnostic"] for row in failed["output"] if row["value"]["kind"] == "script_error")
     assert detail["code"] == "SCRIPT_OUT_OF_MEMORY" and detail["limit_bytes"] == 8 * 1024 * 1024, failed
     assert "server_available_bytes" in detail and "additional_bytes" in detail, detail
@@ -325,6 +325,23 @@ def validate(client, directory):
     """)
     assert reply["result"]["status"] == "completed", reply
     assert any(row["value"].get("values") == [17, True, True] for row in reply["output"]), reply
+
+    # Capture the build ID but omit the instruction. A branch in the matching
+    # ELF gives both a known instruction and a known reference address.
+    fallback = directory / "missing-code.core"
+    with fallback.open("wb") as file:
+        file.write(elf_header(4, 1) + program(1, 5, 0x1000, BASE, 0x100, 0x1000))
+        write_at(file, 0x1040, BUILD_NOTE)
+        file.truncate(0x1100)
+    branch = {"x86_64": bytes.fromhex("eb 02"), "aarch64": bytes.fromhex("01 00 00 14")}[platform.machine()]
+    with executable.open("r+b") as file:
+        write_at(file, 0x1100, branch)
+    client.tool("core_open", path=str(fallback), executable=str(executable))
+    decoded = client.script(f"""
+        const [op] = dbg.disassemble({ENTRY}n, 1);
+        console.log(op.byteSource, Array.from(op.bytes), op.references[0]?.address === {ENTRY + 4}n);
+    """)
+    assert probe_values(decoded) == [["executable", list(branch), True]], decoded
 
     empty = directory / "header-only.core"
     empty.write_bytes(elf_header(4, 0))

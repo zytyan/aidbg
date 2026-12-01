@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from server_fixture import wait_for_socket
 from session import Client, assert_raw_snapshot, assert_resolved_capture
 
 PREFIX = "aidbg snapshot timing "
@@ -89,11 +90,7 @@ def run_round(args, round_number, mode, symbols):
             [args.server, "--state-dir", work, "--socket", socket], env=env, stderr=output
         ) as daemon:
             try:
-                for _ in range(100):
-                    if socket.exists():
-                        break
-                    assert daemon.poll() is None, log.read_text()
-                    time.sleep(0.02)
+                wait_for_socket(daemon, socket, timeout=2)
                 client = Client(args.client, str(socket), "snapshot-timing-session-000001")
                 try:
                     pid = run_target(client, args.fixture)

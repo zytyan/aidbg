@@ -10,9 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from server_fixture import wait_for_socket
 
 
 def main():
@@ -44,14 +46,7 @@ def main():
             [server, "--socket", sock, "--state-dir", base / "state"]
         )
         try:
-            for _ in range(300):
-                if sock.exists():
-                    break
-                if daemon.poll() is not None:
-                    raise RuntimeError("debugger startup failed")
-                time.sleep(0.05)
-            else:
-                raise TimeoutError("debugger startup timed out")
+            wait_for_socket(daemon, sock, timeout=15)
             patch = base / "bench.yml"
             patch.write_text(f"""- id: agent-default-model
   config:

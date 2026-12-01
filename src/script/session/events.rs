@@ -86,6 +86,7 @@ pub(super) struct Queue {
     next_wait: u64,
     events: VecDeque<Entry>,
     waiters: BTreeMap<u64, Wait>,
+    dropped: u64,
     terminal: bool,
     exited: BTreeMap<i32, u64>,
 }
@@ -97,6 +98,7 @@ impl Queue {
 
     pub fn reset(&mut self) {
         self.events.clear();
+        self.dropped = 0;
         self.waiters.clear();
         self.terminal = false;
         self.exited.clear();
@@ -104,6 +106,7 @@ impl Queue {
 
     pub fn follow_fork(&mut self, old_threads: Vec<i32>) {
         self.events.clear();
+        self.dropped = 0;
         self.terminal = false;
         self.exited.clear();
         self.exited
@@ -112,6 +115,25 @@ impl Queue {
 
     pub fn len(&self) -> usize {
         self.events.len()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    // An unfinished callback still owns its stop. Only completed history may be evicted.
+    pub fn trim_history(&mut self) {
+        while self.events.len() > QUEUE_LIMIT {
+            let Some(index) = self
+                .events
+                .iter()
+                .position(|entry| entry.ready && entry.row["scope"] != "process")
+            else {
+                break;
+            };
+            self.events.remove(index);
+            self.dropped += 1;
+        }
     }
 
     pub fn push(&mut self, mut row: Value, ready: bool) -> u64 {
@@ -125,6 +147,7 @@ impl Queue {
             }
         }
         self.events.push_back(Entry { row, ready });
+        self.trim_history();
         self.sequence
     }
 
@@ -227,10 +250,12 @@ impl Queue {
         let mut results = Vec::new();
         let mut completed = Vec::new();
         for (&id, wait) in &self.waiters {
-            let first = self
-                .events
-                .iter()
-                .position(|entry| wait.deliverable(entry, &held));
+            // A process-exit waiter can sleep through arbitrarily many thread exits.
+            let first = if wait.kind == Kind::ProcessExit && !self.terminal {
+                None
+            } else {
+                self.events.iter().position(|entry| wait.deliverable(entry, &held))
+            };
             let mut result = None;
             if let Some(index) = first
                 && self.events[index].ready

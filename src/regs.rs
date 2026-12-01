@@ -328,3 +328,38 @@ pub(crate) fn api_write(tid: i32, values: &serde_json::Value) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(target_arch = "x86_64")]
+const VECTOR_NOTE: usize = 0x202; // NT_X86_XSTATE
+#[cfg(target_arch = "aarch64")]
+const VECTOR_NOTE: usize = 2; // NT_FPREGSET
+fn vector_regset(request: libc::c_uint, tid: i32, note: usize, data: &mut [u8]) -> Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr().cast(),
+        iov_len: data.len(),
+    };
+    Errno::result(unsafe { libc::ptrace(request as _, tid, note, &mut iov as *mut libc::iovec) })?;
+    Ok(iov.iov_len)
+}
+
+pub(crate) fn read_vectors(tid: i32) -> Result<Vec<u8>> {
+    let mut data = vec![0; 65_536];
+    let len = vector_regset(libc::PTRACE_GETREGSET as _, tid, VECTOR_NOTE, &mut data)?;
+    #[cfg(target_arch = "x86_64")]
+    let valid = (576..=data.len()).contains(&len);
+    #[cfg(target_arch = "aarch64")]
+    let valid = len == 528;
+    if !valid {
+        return Err(error("unsupported vector register layout"));
+    }
+    data.truncate(len);
+    Ok(data)
+}
+
+pub(crate) fn set_vectors(tid: i32, data: &mut [u8]) -> Result<()> {
+    let len = vector_regset(libc::PTRACE_SETREGSET as _, tid, VECTOR_NOTE, data)?;
+    if len != data.len() {
+        return Err(error("short vector register restore"));
+    }
+    Ok(())
+}

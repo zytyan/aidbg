@@ -1,5 +1,5 @@
 use super::target::{DEADLINE, Live, parse_address};
-use crate::{Result, breakpoint, error, hex, modules, regs, target_call, trace::Stop};
+use crate::{Result, breakpoint, error, hex, modules, regs, trace::Stop};
 use nix::{
     libc,
     sys::{ptrace, signal::Signal},
@@ -282,7 +282,7 @@ impl Live {
             thread.stop = Some(stop);
         }
         let general = ptrace::setregs(Pid::from_raw(tid), general);
-        let vectors = vectors.map_or(Ok(()), |vectors| target_call::set_vectors(tid, vectors));
+        let vectors = vectors.map_or(Ok(()), |vectors| regs::set_vectors(tid, vectors));
         let program = self.program(tid);
         general?;
         vectors?;
@@ -347,7 +347,7 @@ impl Live {
             }
             let pid = Pid::from_raw(tid);
             let general = ptrace::getregs(pid)?;
-            let mut vectors = target_call::read_vectors(tid)?;
+            let mut vectors = regs::read_vectors(tid)?;
             let caller = scratch.code + RETURN_OFFSET;
             let top = (scratch.code + scratch.size - (stack.len() * 8) as u64) & !15;
             let sp = top - if cfg!(target_arch = "x86_64") { 8 } else { 0 };
@@ -369,7 +369,7 @@ impl Live {
                         slot.fill(0);
                         slot[..8].copy_from_slice(&word.to_le_bytes());
                     }
-                    target_call::set_vectors(tid, &mut working)?;
+                    regs::set_vectors(tid, &mut working)?;
                 }
                 let mut working = general;
                 set_call(
@@ -391,7 +391,7 @@ impl Live {
                     let regs = regs::read(tid)?.stack;
                     if regs.get(regs::PC)? == caller && regs.get(regs::SP)? == top {
                         let bytes = if returns.starts_with('f') {
-                            let vectors = target_call::read_vectors(tid)?;
+                            let vectors = regs::read_vectors(tid)?;
                             vectors[vector_offset()..][..return_width].to_vec()
                         } else {
                             return_word(&ptrace::getregs(pid)?).to_le_bytes()[..return_width]

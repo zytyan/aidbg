@@ -34,12 +34,12 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。目标默认继续运行，`pause: true` 在 exec 后暂停。结果包含当前目标状态。 |
 | `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
 | `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
-| `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。 |
+| `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
 | `script_run` | 传入 TypeScript 模块源码 `src` 或服务端的 `.ts` 规则文件 `rule_file`。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒，`wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
 | `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 5 秒。超时后脚本继续执行。 |
-| `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。 |
+| `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。停点历史和信号报告各保留至多 4096 条已完成记录，溢出计数见 `dropped_events` 和 `dropped_signals`。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
-| `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。可用 `tid` 选择线程，`context: true` 附加进程状态。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `sync_symbols: true`。 |
+| `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。默认采集全部选定线程、每线程最多 64 帧。可用 `tid` 选择线程，`thread_limit` 和 `frame_limit` 限制采集范围，`context: true` 附加进程状态。文本展示截断后仍可按原快照 ID 补符号。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `sync_symbols: true`。 |
 | `snapshot_symbols` | 传入 `snapshot_id`，用采集时的寄存器和栈、解析时的模块映射补全符号。目标可继续运行，期间装卸模块可能影响归属。每个目标保留最近一次快速采集，新的快速采集会替换它。 |
 | `send_input` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
 | `interrupt_input` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
@@ -120,3 +120,5 @@ npm --prefix tests/types test
 集成测试使用本机 Unix 套接字及 ptrace。GCC 编译 DWARF 4 fixture，有 Clang 时同时编译 DWARF 5 版本。加上 `--lease` 会额外等待会话租约过期并检查目标已被释放。
 
 当前会话 API 的集成入口是 `tests/run.sh`。官方 dsh 的手动评测在 `tests/dsh/`。
+
+技术债的现状、共用入口和清理记录见[技术债清单](docs/technical-debt.md)。

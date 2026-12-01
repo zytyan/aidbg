@@ -1,10 +1,12 @@
 pub use crate::wait::start_server_notifications;
 pub(super) mod dwarf;
+mod core_open;
 mod events;
 mod execution;
 mod files;
 mod heap;
 mod inferior;
+mod inspection;
 mod instruction;
 mod link;
 mod memory;
@@ -12,6 +14,7 @@ mod native_value;
 mod resources;
 use crate::process_io;
 mod source_map;
+mod symbol_lookup;
 mod syscalls;
 mod target;
 
@@ -75,7 +78,7 @@ pub enum Command {
     Script(RunScriptRequest),
     ScriptWait(u64, u32),
     Input(String, std::result::Result<String, String>),
-    Snapshot(Option<i32>, bool, u32, bool),
+    Snapshot(crate::rpc::SessionSnapshotRequest),
     SnapshotSymbols(String),
     Processes(crate::rpc::ProcessListRequest),
     SyscallTable(Option<u64>, Option<String>),
@@ -97,8 +100,18 @@ type CommandQueue = Arc<Mutex<Option<VecDeque<Message>>>>;
 struct CommandReceiver(CommandQueue);
 
 impl CommandReceiver {
-    fn pop(&self) -> Option<Message> {
-        self.0.lock().unwrap().as_mut()?.pop_front()
+    fn pop(&self, opening: bool) -> Option<Message> {
+        let mut guard = self.0.lock().unwrap();
+        let queue = guard.as_mut()?;
+        if opening {
+            // Target-changing commands retain FIFO order until the new target is committed.
+            let index = queue
+                .iter()
+                .position(|message| matches!(message.command, Command::Status))?;
+            queue.remove(index)
+        } else {
+            queue.pop_front()
+        }
     }
 }
 
@@ -274,6 +287,7 @@ struct State {
     events: events::Queue,
     dispatches: BTreeMap<i32, Vec<u64>>,
     reported_signals: VecDeque<Value>,
+    dropped_signals: u64,
     started: Instant,
     source_maps: BTreeMap<u64, source_map::SourceMap>,
     timers: BTreeMap<u64, Instant>,
@@ -306,7 +320,7 @@ impl State {
             Some(Target::Live(live)) => Some(live),
             _ => None,
         };
-        if self.events.len() < events::QUEUE_LIMIT && live.is_some_and(Live::software_step_ready) {
+        if live.is_some_and(Live::software_step_ready) {
             return Ok(());
         }
         let pid = live.map(|live| live.pid);
@@ -439,6 +453,7 @@ impl State {
         self.events.reset();
         self.dispatches.clear();
         self.reported_signals.clear();
+        self.dropped_signals = 0;
         self.timers.clear();
         self.target_error = None;
         released
@@ -531,6 +546,7 @@ impl State {
                 report["paused"] = json!(held);
             }
         }
+        self.events.trim_history();
         for (sequence, text) in summaries {
             self.log(
                 0,
@@ -658,8 +674,6 @@ impl State {
 
     fn operation(&mut self, op: &str, args: Value) -> Result<Value> {
         match op {
-            "lookupGeneration" => Ok(json!(self.lookup_generation)),
-            "sessionStatus" => Ok(json!(self.status())),
             "elfInfo" => Target::elf_info(self.target.as_ref(), &serde_json::from_value(args)?),
             "clock" => Ok(json!(self.started.elapsed().as_millis() as u64)),
             "monotonic" => Ok(json!(self.started.elapsed().as_secs_f64() * 1000.0)),
@@ -1121,6 +1135,8 @@ impl State {
                     Vec::new()
                 },
                 pending_events: self.events.len() as u32,
+                dropped_events: self.events.dropped(),
+                dropped_signals: self.dropped_signals,
                 event_queue_full: self.events.len() >= events::QUEUE_LIMIT,
                 process_output_json: Vec::new(),
                 elf_summary_json: Vec::new(),
@@ -1273,6 +1289,7 @@ fn run(
         events: events::Queue::default(),
         dispatches: BTreeMap::new(),
         reported_signals: VecDeque::new(),
+        dropped_signals: 0,
         started: Instant::now(),
         source_maps: BTreeMap::new(),
         timers: BTreeMap::new(),
@@ -1289,6 +1306,7 @@ fn run(
         let mut pending = Vec::new();
         let mut exports = Exports::default();
         let mut next_script = 0;
+        let mut opening: Option<core_open::Opening> = None;
         let mut script_waits = BTreeMap::<u64, ScriptWait>::new();
         ctx.store_userdata(heap::Heap::default())
             .map_err(|_| error("could not register the script heap quota"))?;
@@ -1330,10 +1348,13 @@ fn run(
         let initialize: Function = api.get("initialize")?;
         let generation_state = state.clone();
         let generation = Function::new(ctx.clone(), move || generation_state.borrow().generation)?;
+        let address_state = state.clone();
+        let address_generation = Function::new(ctx.clone(), move || address_state.borrow().lookup_generation)?;
         let background = snapshot_worker(&ctx,state.clone())?;
         let lookup = lookup_worker(&ctx, state.clone())?;
         let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
-        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search, lookup))?;
+        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search, lookup, address_generation))?;
+        inspection::install(&ctx, &api, &state)?;
         memory::install(&ctx, &api, &state, &execution)?;
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
@@ -1370,7 +1391,14 @@ fn run(
                 state_ref.send_reply(wait.reply, Ok(wait.response), &pending, wait.text_output);
             }
             drop(state_ref);
-            let Some(Message { command, reply, mut submitted, text_output }) = commands.pop() else {
+            let message = if let Some(result) = opening.as_mut().and_then(core_open::Opening::poll) {
+                let job = opening.take().unwrap();
+                let Some(message) = job.commit(result, &mut state.borrow_mut()) else { continue };
+                Some(message)
+            } else {
+                commands.pop(opening.is_some())
+            };
+            let Some(Message { command, reply, mut submitted, text_output }) = message else {
                 if !cancelled.load(Ordering::Relaxed) {
                     state.borrow().wait_for_activity(&mut poll, &script_waits)?;
                 }
@@ -1379,7 +1407,8 @@ fn run(
             if cancelled.load(Ordering::Relaxed) || reply.is_closed() { continue; }
             if matches!(command, Command::Status) {
                 let mut state = state.borrow_mut();
-                let text = state.status();
+                let mut text = state.status();
+                if opening.is_some() { text.push_str("\nOpening core"); }
                 let mut response = state.tool_reply(Ok(json!(text)), &pending, false, text_output).0;
                 if let Some(Target::Core(core)) = &state.target {
                     response.elf_summary_json = serde_json::to_vec(&core.elf_summary).unwrap();
@@ -1387,11 +1416,22 @@ fn run(
                 let _ = reply.send(response);
                 continue;
             }
+            if let Command::Core(args) = command {
+                let reply = Arc::new(reply);
+                match core_open::start(args, &reply, cancelled.clone(), wake.clone()) {
+                    Ok(result) => opening = Some(core_open::Opening::new(result, reply, text_output, state.borrow().generation)),
+                    Err(err) => state.borrow_mut().send_reply(Arc::into_inner(reply).unwrap(), Err(err), &pending, text_output),
+                }
+                continue;
+            }
             execution.begin(false, "callback");
             let wait_ms = match &command {
                 Command::Script(request) => request.wait_ms,
                 Command::ScriptWait(_,ms) => *ms,
                 _ => 0,
+            };
+            let snapshot_output = |snapshot: Value| {
+                if text_output { Value::String(crate::presentation::snapshot_text(&snapshot)) } else { snapshot }
             };
             let (operation,script_id) = match &command {
                 Command::Run(_) => ("run",None), Command::Attach(..) => ("attach",None),
@@ -1426,15 +1466,11 @@ fn run(
                         Ok(json!({"pid":pid,"state":live.execution_state(),"attached":true,"released":[]}))
                     }
                     Command::ElfInfo(args) => Target::elf_info(state.borrow().target.as_ref(), &args),
-                    Command::Core(args) => {
-                        let (target, mut info) = Target::open(args)?;
-                        info["released"] = json!(state.borrow_mut().replace(Some(target)));
-                        Ok(info)
-                    }
-                    Command::SnapshotSymbols(id) => state.borrow_mut().target.as_mut().ok_or_else(no_target)?.snapshot_symbols(&id),
-                    Command::Snapshot(tid, context, stop_timeout_ms, sync_symbols) => {
+                    Command::Core(_) => unreachable!(),
+                    Command::SnapshotSymbols(id) => state.borrow_mut().target.as_mut().ok_or_else(no_target)?.snapshot_symbols(&id).map(snapshot_output),
+                    Command::Snapshot(request) => {
                         let mut state = state.borrow_mut();
-                        state.target.as_mut().ok_or_else(no_target)?.snapshot(tid, context, stop_timeout_ms, if text_output { 13 } else { 64 }, text_output.then_some(32), sync_symbols)
+                        state.target.as_mut().ok_or_else(no_target)?.snapshot(request).map(snapshot_output)
                     }
                     Command::Input(handler, result) => {
                         let wait = state.borrow_mut().waiting.remove(&handler).ok_or_else(||error("input handler is not waiting"))?;
@@ -1698,25 +1734,16 @@ fn tick(
     }
     let events = {
         let mut state = state.borrow_mut();
-        let backpressure = state.events.len() >= events::QUEUE_LIMIT;
         let State {
             target, signals, ..
         } = &mut *state;
         if let Some(Target::Live(live)) = target {
             let events = live.drain_io().and_then(|()| {
-                if backpressure {
-                    live.trace.stops.wake.clear()?;
-                    Ok(Vec::new())
-                } else {
-                    let events = live.tick(signals)?;
-                    if events
-                        .iter()
-                        .any(|event| matches!(event, Event::Exit { process: true, .. }))
-                    {
-                        live.drain_io()?;
-                    }
-                    Ok(events)
+                let events = live.tick(signals)?;
+                if events.iter().any(|event| matches!(event, Event::Exit { process: true, .. })) {
+                    live.drain_io()?;
                 }
+                Ok(events)
             });
             for branch in live.take_branches() {
                 state.log(0, branch);
@@ -1754,6 +1781,7 @@ fn tick(
                     state.events.follow_fork(old_threads);
                     state.dispatches.clear();
                     state.reported_signals.clear();
+                    state.dropped_signals = 0;
                     let sequence = state.events.push(
                         json!({"kind":"fork","reason":"fork","parentPid":parent,"tid":tid,"paused":true}),
                         true,
@@ -1814,6 +1842,10 @@ fn tick(
                     {
                         state.log(0, json!({"kind":"stop_summary", "text":text, "sequence":sequence, "tid":tid}));
                     }
+                    if state.reported_signals.len() >= events::QUEUE_LIMIT {
+                        state.reported_signals.pop_front();
+                        state.dropped_signals += 1;
+                    }
                     state.reported_signals.push_back(row.clone());
                     if callback {
                         by_tid.entry(tid).or_default().push(row);
@@ -1843,6 +1875,7 @@ fn tick(
                         for sequence in sequences {
                             state.events.complete(sequence, false, None);
                         }
+                        state.events.trim_history();
                     }
                 }
             }

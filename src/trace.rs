@@ -26,75 +26,10 @@ pub enum Stop {
     Group(Signal),
     Delivery(Signal),
     UnnamedDelivery(i32),
-    Event(Signal, i32),
+    Event(i32),
     Breakpoint { slots: u64, address: Option<u64> },
     Software { address: u64 },
     Step,
-}
-
-#[derive(Serialize)]
-pub struct StopInfo {
-    pub kind: &'static str,
-    pub signal: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<i32>,
-}
-
-impl Stop {
-    pub fn info(self) -> StopInfo {
-        match self {
-            Self::Software { .. } => StopInfo {
-                kind: "software_breakpoint",
-                signal: libc::SIGTRAP,
-                event: None,
-            },
-            Self::Step => StopInfo {
-                kind: "single_step",
-                signal: libc::SIGTRAP,
-                event: None,
-            },
-            Self::Breakpoint { .. } => StopInfo {
-                kind: "hardware_breakpoint",
-                signal: libc::SIGTRAP,
-                event: None,
-            },
-            Self::Syscall => StopInfo {
-                kind: "syscall",
-                signal: libc::SIGTRAP,
-                event: None,
-            },
-            Self::Interrupt => StopInfo {
-                kind: "snapshot_interrupt",
-                signal: libc::SIGTRAP,
-                event: None,
-            },
-            Self::ExecBoundary => StopInfo {
-                kind: "exec_boundary",
-                signal: libc::SIGTRAP,
-                event: None,
-            },
-            Self::Group(sig) => StopInfo {
-                kind: "group_stop",
-                signal: sig as i32,
-                event: None,
-            },
-            Self::Delivery(sig) => StopInfo {
-                kind: "signal_delivery",
-                signal: sig as i32,
-                event: None,
-            },
-            Self::UnnamedDelivery(signal) => StopInfo {
-                kind: "signal_delivery",
-                signal,
-                event: None,
-            },
-            Self::Event(sig, event) => StopInfo {
-                kind: "ptrace_event",
-                signal: sig as i32,
-                event: Some(event),
-            },
-        }
-    }
 }
 
 fn next_thread_identity() -> u64 {
@@ -495,7 +430,7 @@ impl Trace {
                         Stop::Group(sig)
                     },
                 ),
-                Ok(Wait::Named(WaitStatus::PtraceEvent(_, sig, event))) => {
+                Ok(Wait::Named(WaitStatus::PtraceEvent(_, _, event))) => {
                     if matches!(
                         event,
                         libc::PTRACE_EVENT_CLONE
@@ -516,7 +451,7 @@ impl Trace {
                             }
                         }
                     }
-                    Some(Stop::Event(sig, event))
+                    Some(Stop::Event(event))
                 }
                 Ok(Wait::Named(WaitStatus::Stopped(_, Signal::SIGTRAP)))
                     if self.monitored || thread.stepping =>
@@ -926,7 +861,7 @@ impl Trace {
     pub fn exec_observed(&self) -> bool {
         self.threads
             .values()
-            .any(|t| matches!(t.stop, Some(Stop::Event(_, libc::PTRACE_EVENT_EXEC))))
+            .any(|t| matches!(t.stop, Some(Stop::Event(libc::PTRACE_EVENT_EXEC))))
     }
 
     pub fn read_word(&self, addr: u64, size: usize) -> Result<u64> {
@@ -1088,7 +1023,7 @@ impl Trace {
             };
             // On x86 PTRACE_DETACH does not clear DR7 in the tracee.
             let disarm =
-                if self.monitored && !matches!(stop, Stop::Event(_, libc::PTRACE_EVENT_EXEC)) {
+                if self.monitored && !matches!(stop, Stop::Event(libc::PTRACE_EVENT_EXEC)) {
                     crate::breakpoint::disarm(tid).err()
                 } else {
                     None

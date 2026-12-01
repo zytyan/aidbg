@@ -253,6 +253,14 @@ int main(int argc, char **argv) {
         fflush(stdout);
         for (;;) pause();
     }
+    if (argc > 1 && strcmp(argv[1], "event-history") == 0) {
+        for (int i = 0; i < 4100; ++i) {
+            pthread_t worker;
+            if (pthread_create(&worker, NULL, event_worker, &packet) || pthread_join(worker, NULL))
+                return 98;
+        }
+        return 23;
+    }
     if (argc > 1 && strcmp(argv[1], "frame-fields") == 0)
         return frame_outer() == 59 ? 23 : 99;
     if (argc >= 3 && argc <= 4 && strcmp(argv[1], "storage") == 0)

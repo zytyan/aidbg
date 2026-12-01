@@ -9,6 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from server_fixture import wait_for_socket
 from session import Client
 
 
@@ -23,10 +24,7 @@ def check(bin_dir, fixture):
             )
             client = None
             try:
-                for _ in range(200):
-                    if socket.exists():
-                        break
-                    time.sleep(0.025)
+                wait_for_socket(server, socket)
                 client = Client(
                     str(bin_dir / "aidbg"), str(socket), os.urandom(20).hex()
                 )

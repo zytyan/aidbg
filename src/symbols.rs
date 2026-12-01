@@ -718,9 +718,6 @@ fn search_loaded<const N: usize>(
 
 pub(crate) struct BreakpointSite {
     pub address: u64,
-    pub size: u64,
-    pub(crate) build_id: Option<String>,
-    pub(crate) symbols: Vec<String>,
     backing: Backing,
     file_offset: u64,
 }
@@ -810,92 +807,10 @@ pub(crate) fn unique_breakpoint_location(
         address,
         Some(BreakpointSite {
             address,
-            size: found.symbol.size,
-            build_id: found.module.build_id.clone(),
-            symbols: vec![found.symbol.name.clone()],
             backing,
             file_offset,
         }),
     ))
-}
-
-pub(crate) fn breakpoint_site_matching(
-    root: &Path,
-    filter: &str,
-    base: Option<u64>,
-    matches: impl Fn(&str) -> bool,
-) -> Result<BreakpointSite> {
-    if filter.len() > 4096 {
-        return Err(error("module or symbol name exceeds length limit"));
-    }
-    let exe = fs::metadata(root.join("exe")).ok();
-    let mut found = None;
-    for module in modules::read(root)? {
-        if !path_matches(&module, filter) && !may_be_build_id(filter) {
-            continue;
-        }
-        let bytes = match module.read_image(root, exe.as_ref(), IMAGE_LIMIT) {
-            Ok(bytes) => bytes,
-            Err(e) if path_matches(&module, filter) => return Err(e),
-            Err(_) => continue,
-        };
-        let Ok(image) = object::File::parse(&*bytes) else {
-            continue;
-        };
-        if !modules::is_executable_module(&image)
-            || !module_matches(&module, filter, image.build_id().ok().flatten())
-        {
-            continue;
-        }
-        let layout = Layout::new(&image, &module)?;
-        let debug = DebugFile::discover(root, &module, &image);
-        let parsed = debug.as_ref().and_then(DebugFile::parse);
-        let mut addresses = BTreeMap::<u64, (u64, Vec<String>)>::new();
-        for (symbol, _, _) in symbol_entries(&image, parsed.as_ref()) {
-            if symbol.kind() == SymbolKind::Text
-                && has_elf_address(&symbol)
-                && let Ok(name) = symbol.name()
-                && matches(name)
-            {
-                let (size, names) = addresses.entry(symbol.address()).or_default();
-                *size = (*size).max(symbol.size());
-                if !names.iter().any(|existing| existing == name) {
-                    names.push(name.to_owned());
-                }
-            }
-        }
-        for &instance in layout
-            .instances
-            .iter()
-            .filter(|i| base.is_none_or(|base| i.base == base))
-        {
-            for (&elf_address, (size, symbols)) in &addresses {
-                let Some(address) = layout.runtime(instance, elf_address, &module, &[]) else {
-                    continue;
-                };
-                let Some(map) = module.executable_at(address) else {
-                    continue;
-                };
-                let file_offset = map
-                    .file_offset(address)
-                    .ok_or_else(|| error("invalid map offset"))?;
-                if found.is_some() {
-                    return Err(error(
-                        "ambiguous module or symbol; specify a full module path and load instance",
-                    ));
-                }
-                found = Some(BreakpointSite {
-                    address,
-                    size: *size,
-                    build_id: image.build_id()?.map(id_hex),
-                    symbols: symbols.clone(),
-                    backing: module.backing.clone(),
-                    file_offset,
-                });
-            }
-        }
-    }
-    found.ok_or_else(|| error("executable symbol not found in a loaded module instance"))
 }
 
 #[derive(Clone, Serialize)]
@@ -1128,9 +1043,6 @@ pub(crate) fn breakpoint_line(
                         address,
                         BreakpointSite {
                             address,
-                            size: 0,
-                            build_id: build_id.map(id_hex),
-                            symbols: Vec::new(),
                             backing: module.backing.clone(),
                             file_offset,
                         },

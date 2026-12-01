@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from server_fixture import wait_for_socket
 from session import Client, logs
 
 PROBE = """
@@ -41,10 +42,7 @@ def verify(bin_dir, service):
         )
         client, pidfd = None, None
         try:
-            for _ in range(200):
-                if sock.exists():
-                    break
-                time.sleep(0.025)
+            wait_for_socket(server, sock)
             client = Client(str(bin_dir / "aidbg"), str(sock), os.urandom(20).hex())
             pid = client.tool("run", path=str(service), arg=["B"])["result"]["pid"]
             pidfd = os.pidfd_open(pid)

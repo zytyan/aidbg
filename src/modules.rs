@@ -1,4 +1,4 @@
-use crate::{Result, error, hex};
+use crate::{Result, error};
 use nix::libc;
 use object::{Object, ObjectKind, ObjectSegment, ObjectSymbol, SegmentFlags, SymbolKind};
 use serde::Serialize;
@@ -47,17 +47,6 @@ pub struct Module {
     pub maps: Vec<Mapping>,
 }
 
-#[derive(Serialize)]
-pub struct ModuleInfo {
-    id: usize,
-    kind: &'static str,
-    #[serde(flatten)]
-    identity: ModuleIdentity,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    load_instances: Vec<LoadInstanceInfo>,
-    mappings: Vec<MappingInfo>,
-}
-
 #[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(crate) struct ModuleIdentity {
     pub(crate) path: String,
@@ -69,20 +58,6 @@ pub(crate) struct ModuleIdentity {
 
 pub(crate) fn id_hex(id: &[u8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[derive(Serialize)]
-struct LoadInstanceInfo {
-    base: String,
-    load_bias: String,
-}
-
-#[derive(Serialize)]
-struct MappingInfo {
-    start: String,
-    end: String,
-    offset: String,
-    permissions: String,
 }
 
 fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a str> {
@@ -228,38 +203,6 @@ pub fn read(base: &Path) -> Result<Vec<Module>> {
 }
 
 impl Module {
-    pub fn info(
-        &self,
-        id: usize,
-        exe: Option<&fs::Metadata>,
-        elf_kind: Option<&'static str>,
-    ) -> ModuleInfo {
-        let b = &self.backing;
-        let kind = if b.path == b"[vdso]" {
-            "vdso"
-        } else if exe.is_some_and(|m| self.matches(m)) {
-            "main"
-        } else {
-            elf_kind.unwrap_or("executable_mapping")
-        };
-        ModuleInfo {
-            id,
-            kind,
-            identity: self.identity(None),
-            load_instances: Vec::new(),
-            mappings: self
-                .maps
-                .iter()
-                .map(|m| MappingInfo {
-                    start: hex(m.start),
-                    end: hex(m.end),
-                    offset: hex(m.offset),
-                    permissions: m.perms.clone(),
-                })
-                .collect(),
-        }
-    }
-
     pub fn identity(&self, build_id: Option<&[u8]>) -> ModuleIdentity {
         let b = &self.backing;
         ModuleIdentity {
@@ -347,13 +290,7 @@ impl Module {
         Ok(bytes)
     }
 
-    pub fn image_kind(&self, root: &Path) -> Option<&'static str> {
-        let mut file = self.open(root, false).ok()?;
-        let mut h = [0u8; 20];
-        file.read_exact(&mut h).ok()?;
-        (h[..6] == [0x7f, b'E', b'L', b'F', 2, 1] && u16::from_le_bytes([h[16], h[17]]) == 3)
-            .then_some("shared_object")
-    }
+
 }
 
 pub fn is_executable_module<'data>(obj: &object::File<'data, impl object::ReadRef<'data>>) -> bool {
@@ -575,29 +512,6 @@ impl Layout {
                 })
                 .then_some((instance, elf_address))
         })
-    }
-}
-
-impl ModuleInfo {
-    pub fn with_elf(
-        mut self,
-        build_id: Option<&[u8]>,
-        layout: &Layout,
-        kind: &'static str,
-    ) -> Self {
-        self.identity.build_id = build_id.map(id_hex);
-        self.load_instances = layout
-            .instances
-            .iter()
-            .map(|instance| LoadInstanceInfo {
-                base: hex(instance.base),
-                load_bias: signed_hex(instance.bias),
-            })
-            .collect();
-        if self.kind == "executable_mapping" {
-            self.kind = kind;
-        }
-        self
     }
 }
 

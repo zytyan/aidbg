@@ -135,6 +135,10 @@ struct SnapshotSymbolsArgs {
 }
 #[derive(Deserialize, JsonSchema)]
 struct SnapshotArgs {
+    /// Maximum frames collected per thread (1 through 64, default 64).
+    frame_limit: Option<u32>,
+    /// Maximum threads collected (positive, default all).
+    thread_limit: Option<u32>,
     /// Resolve modules, symbols and locals during capture.
     #[serde(default)]
     sync_symbols: bool,
@@ -771,7 +775,7 @@ fn reply(
         serde_json::from_slice::<Value>(&result.signals_json).unwrap_or_else(|_| json!([]));
     if result.event_queue_full {
         prompts.push(
-            "The target event queue is full. Consume queued events before waiting for fresh stops.",
+            "The target event queue is full. Use dbg.waitStops() to consume retained events.",
         );
     }
     let mut document = json!({
@@ -786,6 +790,8 @@ fn reply(
         "process_output":serde_json::from_slice::<Value>(&result.process_output_json).unwrap_or(Value::Null),
         "pending_events":result.pending_events,
         "event_queue_full":result.event_queue_full,
+        "dropped_events":result.dropped_events,
+        "dropped_signals":result.dropped_signals,
         "output":output,
         "output_dropped":result.output_dropped,
         "target_error":result.target_error,
@@ -993,6 +999,8 @@ impl Connection {
             self.client
                 .clone()
                 .snapshot(self.request(SessionSnapshotRequest {
+                    frame_limit: args.frame_limit,
+                    thread_limit: args.thread_limit,
                     tid: args.tid,
                     stop_timeout_ms: args.stop_timeout_ms,
                     sync_symbols: args.sync_symbols,

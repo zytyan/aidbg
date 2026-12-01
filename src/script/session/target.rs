@@ -1,7 +1,9 @@
 use super::super::{
     CoreSymbols,
+    frame::{FrameSymbols, SessionFrame},
     core::{self, Target as Core},
 };
+use super::symbol_lookup::{LinkedSymbols, SymbolLookup, qualified_name};
 use crate::{
     Result,
     breakpoint::{self, Kind, WatchAccess},
@@ -11,7 +13,7 @@ use crate::{
     error, hex, modules, procfs, regs,
     rpc::{
         CoreMode, ElfInfoRequest, OpenCoreRequest, RunProcessRequest, SearchMemoryRequest,
-        SearchSymbolsRequest, SymbolMatch,
+        SymbolMatch,
     },
     symbols,
     trace::{Stop, Trace, read_process_prefix},
@@ -226,7 +228,7 @@ pub(super) struct Live {
     branches: Vec<Value>,
     suppress: BTreeSet<i32>,
     last_software_tid: i32,
-    linked: Vec<(std::ops::Range<u64>, Arc<[Value]>)>,
+    linked: Vec<LinkedSymbols>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub(super) scratch: Option<super::inferior::Scratch>,
 }
@@ -376,11 +378,11 @@ impl LiveSymbols<'_> {
                         {
                             for (key, value) in fields {
                                 if !value.is_null() {
-                                    frame[key] = value;
+                                    frame.variables.insert(key, value);
                                 }
                             }
                         }
-                        frames.push(frame);
+                        frames.push(serde_json::to_value(frame)?);
                     }
                     if frames.iter().any(|frame| frame["symbol"].is_null()) {
                         issues.push(json!({"tid":row["tid"],"stage":"symbols","error":"some captured frames could not be named"}));
@@ -419,7 +421,7 @@ impl LiveSymbols<'_> {
         limit: usize,
         deadline: Instant,
         loaded: &mut FrameImages,
-    ) -> Result<(Vec<(Value, VariableFrame)>, Option<String>)> {
+    ) -> Result<(Vec<(SessionFrame, VariableFrame)>, Option<String>)> {
         let mut frame_registers = Vec::new();
         let unwind = crate::snapshot_timing::phase("unwind");
         let mut stack = loaded.images.walk_registers(
@@ -468,13 +470,15 @@ impl LiveSymbols<'_> {
                 };
                 let lookup_address = frame.lookup_address;
                 let method = frame.method;
+                let pc = frame.pc.clone();
                 let frame = serde_json::to_value(frame)?;
                 let source = (Instant::now() < deadline)
                     .then(|| self.attached_source(lookup_address).ok().flatten())
                     .flatten();
-                let row = super::super::frame::SessionFrame::from_site(
+                let mut row = SessionFrame::from_site(
+                    pc,
                     &frame,
-                    super::super::frame::FrameSymbols {
+                    FrameSymbols {
                         symbol_match: &frame["symbol_match"],
                         demangled_name: &frame["demangled_name"],
                         missing_debug_sections: &frame["missing_debug_sections"],
@@ -485,17 +489,16 @@ impl LiveSymbols<'_> {
                     source,
                     inline_frames,
                 );
-                let mut row = serde_json::to_value(row)?;
                 if let Some(id) = variable_frame.module
                     && let Some(module) =
                         loaded
                             .images
                             .frame_module(id, &loaded.modules[id], lookup_address)
                 {
-                    if row["symbolMatch"].is_object() {
-                        row["symbolMatch"]["module"] = json!({"path":module["path"]});
+                    if row.symbol_match.is_object() {
+                        row.symbol_match["module"] = json!({"path":module["path"]});
                     }
-                    row["module"] = module;
+                    row.module = Some(module);
                 }
                 Ok((row, variable_frame))
             })
@@ -1302,7 +1305,7 @@ impl Live {
                         } else {
                             skipped = true;
                         }
-                        rows.push(row);
+                        rows.push(serde_json::to_value(row)?);
                     }
                     if skipped {
                         incomplete.push(
@@ -1323,9 +1326,7 @@ impl Live {
                 snapshot["snapshotId"] = json!(id);
                 snapshot["symbolStatus"] = json!("deferred");
             }
-            if thread_limit.is_some() {
-                snapshot["frameLimit"] = json!(limit);
-            }
+            snapshot["frameLimit"] = json!(limit);
             if let Some(limit) = thread_limit
                 && threads_requested.len() > limit
             {
@@ -1486,17 +1487,17 @@ impl Live {
         let limit = if kind == "signal" { 3 } else { 1 };
         if let Ok(rows) = self.frames_until(tid, limit, deadline) {
             for (index, row) in rows.iter().enumerate() {
-                let pc = row["pc"].as_str().unwrap_or_default();
+                let pc = &row.pc;
                 write!(text, "\n#{index} {pc}").unwrap();
-                if let Some(name) = row["symbol"].as_str() {
+                if let Some(name) = &row.symbol {
                     write!(text, " <{name}>").unwrap();
                 }
-                if let Some((file, line)) = row["file"].as_str().zip(row["line"].as_u64()) {
+                if let Some((file, line)) = row.file.as_ref().zip(row.line) {
                     write!(text, " {file}:{line}").unwrap();
                 }
                 if index == 0
                     && kind == "breakpoint"
-                    && let Some(values) = row["parameters"].as_object()
+                    && let Some(values) = row.variables.get("parameters").and_then(Value::as_object)
                 {
                     for (name, value) in values.iter().take(8) {
                         if !value["value"].is_null() {
@@ -1534,11 +1535,11 @@ impl Live {
         Some(text)
     }
 
-    fn frames(&self, tid: i32, limit: usize) -> Result<Vec<Value>> {
+    fn frames(&self, tid: i32, limit: usize) -> Result<Vec<SessionFrame>> {
         self.frames_until(tid, limit, Instant::now() + DEADLINE)
     }
 
-    fn frames_until(&self, tid: i32, limit: usize, deadline: Instant) -> Result<Vec<Value>> {
+    fn frames_until(&self, tid: i32, limit: usize, deadline: Instant) -> Result<Vec<SessionFrame>> {
         let regs = regs::read(tid)?.stack;
         let mut images = self.symbol_source().frame_images()?;
         Ok(self
@@ -1555,7 +1556,7 @@ impl Live {
 
     fn add_frame_values(
         &self,
-        row: &mut Value,
+        row: &mut SessionFrame,
         frame: VariableFrame,
         images: &mut FrameImages,
         deadline: Instant,
@@ -1585,7 +1586,7 @@ impl Live {
         if let Ok(Value::Object(fields)) = values {
             for (key, value) in fields {
                 if !value.is_null() {
-                    row[key] = value;
+                    row.variables.insert(key, value);
                 }
             }
         }
@@ -2167,7 +2168,7 @@ impl Live {
             self.paused
                 .retain(|tid| self.trace.threads.contains_key(tid));
             for (&tid, thread) in &mut self.trace.threads {
-                if matches!(thread.stop, Some(Stop::Event(_, libc::PTRACE_EVENT_EXEC))) {
+                if matches!(thread.stop, Some(Stop::Event(libc::PTRACE_EVENT_EXEC))) {
                     thread.stop = Some(Stop::ExecBoundary);
                     self.paused.insert(tid);
                     self.handled_stops.remove(&tid);
@@ -2689,12 +2690,16 @@ impl Drop for Live {
 }
 
 impl Target {
-    pub fn open(args: OpenCoreRequest) -> Result<(Self, Value)> {
+    pub(super) fn open_core(
+        args: OpenCoreRequest,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<(Arc<Core>, Value)> {
         let path = Path::new(&args.path);
         if !path.is_absolute() {
             return Err(error("core_open requires an absolute server path"));
         }
-        let core = core::open_path(path)?;
+        check()?;
+        let core = core::open_path(path, check)?;
         let (target, info) = Core::open(
             "session-core".into(),
             path,
@@ -2704,18 +2709,20 @@ impl Target {
                 debug_symbols: args.debug_symbols.map(PathBuf::from),
             },
             true,
+            check,
         )?;
+        check()?;
         let mut info = serde_json::to_value(info)?;
         if let Some(path) = &args.btf {
             info["btf"] = target.attach_btf(Path::new(path))?;
         }
-        Ok((Self::Core(Arc::new(target)), info))
+        Ok((Arc::new(target), info))
     }
 
     pub(super) fn elf_info(target: Option<&Self>, args: &ElfInfoRequest) -> Result<Value> {
         elf_inspect::validate(args)?;
         if let Some(path) = &args.path {
-            let file = core::open_path(Path::new(path))
+            let file = core::open_path(Path::new(path), &|| Ok(()))
                 .map_err(|issue| error(format!("elf_info: {path}: {issue}")))?;
             let mut result = Self::inspect_elf_file(&file)?.query(args, None)?;
             result["path"] = json!(path);
@@ -2764,18 +2771,21 @@ impl Target {
         }
     }
 
-    pub fn snapshot(
-        &mut self,
-        tid: Option<i32>,
-        context: bool,
-        stop_timeout_ms: u32,
-        limit: usize,
-        thread_limit: Option<usize>,
-        sync_symbols: bool,
-    ) -> Result<Value> {
-        if stop_timeout_ms > 1000 || !(1..=64).contains(&limit) {
+    pub fn snapshot(&mut self, request: crate::rpc::SessionSnapshotRequest) -> Result<Value> {
+        let crate::rpc::SessionSnapshotRequest {
+            tid,
+            context,
+            stop_timeout_ms,
+            frame_limit,
+            thread_limit,
+            sync_symbols,
+        } = request;
+        let limit = frame_limit.unwrap_or(64) as usize;
+        let thread_limit = thread_limit.map(|n| n as usize);
+        let stop_timeout_ms = stop_timeout_ms.unwrap_or(1000);
+        if stop_timeout_ms > 1000 || !(1..=64).contains(&limit) || thread_limit == Some(0) {
             return Err(error(
-                "snapshot requires a stop budget of 0..=1000 ms and a frame limit of 1..=64",
+                "snapshot requires a stop budget of 0..=1000 ms, a frame limit of 1..=64 and a positive thread limit",
             ));
         }
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2882,12 +2892,8 @@ impl Target {
                         Box::new(move || live_source_location(pid, &root, &dwarf, start, address))
                     }
                     Lookup::Symbol(name) => {
-                        let linked = live
-                            .linked
-                            .iter()
-                            .map(|(_, rows)| Arc::clone(rows))
-                            .collect::<Vec<_>>();
-                        Box::new(move || Ok(json!(live_unique_symbol(pid, &linked, &name)?)))
+                        let linked = live.linked.clone();
+                        Box::new(move || Ok(json!(SymbolLookup::Live(pid, &linked).unique(&name)?)))
                     }
                 };
                 Ok(Box::new(move || {
@@ -2910,7 +2916,7 @@ impl Target {
                     let target = Self::Core(core);
                     match request {
                         Lookup::SourceLine(address) => target.source_location(address),
-                        Lookup::Symbol(name) => Ok(json!(target.unique_symbol(&name)?)),
+                        Lookup::Symbol(name) => Ok(json!(target.with_symbol_lookup(|lookup| lookup.unique(&name))?)),
                     }
                 }))
             }
@@ -2925,16 +2931,13 @@ impl Target {
     ) -> Result<Value> {
         let tids: Vec<_> = match tid {
             Some(tid) => vec![tid],
-            None => serde_json::from_value::<Vec<ThreadId>>(core.threads())?
-                .into_iter()
-                .map(|row| row.tid)
-                .collect(),
+            None => core.tids().collect(),
         };
         let mut threads = Vec::new();
         let thread_count = tids.len();
         for tid in tids.into_iter().take(thread_limit.unwrap_or(usize::MAX)) {
             let frames = if symbols {
-                core.session_frames(tid, limit)?
+                json!(core.session_frames(tid, limit)?)
             } else {
                 core.raw_snapshot_frames(tid, limit)?
             };
@@ -2948,9 +2951,7 @@ impl Target {
         let mut snapshot = json!({"timestamp":procfs::epoch_ms(), "threads":threads,
                     "mappings":if symbols {core.session_mappings()} else {json!([])}, "threadCount":thread_count,
                     "consistency":if tid.is_some() { "thread" } else { "all-stopped" }});
-        if thread_limit.is_some() {
-            snapshot["frameLimit"] = json!(limit);
-        }
+        snapshot["frameLimit"] = json!(limit);
         if let Some(limit) = thread_limit
             && thread_count > limit
         {
@@ -3009,92 +3010,42 @@ impl Target {
         live.trace.write_memory(address, bytes)
     }
 
-    fn symbols(&self, pattern: &str, mode: SymbolMatch, limit: u32) -> Result<Value> {
-        Ok(json!(self.symbol_rows(pattern, mode, None, limit)?))
-    }
-
-    fn symbol_rows(
-        &self,
-        pattern: &str,
-        mode: SymbolMatch,
-        module: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<Value>> {
-        let report = match self {
+    fn with_symbol_lookup<T>(&self, query: impl FnOnce(SymbolLookup<'_>) -> Result<T>) -> Result<T> {
+        match self {
             Self::Live(live) => {
                 live.verify()?;
-                serde_json::to_value(symbols::search(
-                    live.pid,
-                    pattern,
-                    mode,
-                    module,
-                    limit,
-                    &[],
-                )?)?
+                let result = query(SymbolLookup::Live(live.pid, &live.linked));
+                live.verify()?;
+                result
             }
-            Self::Core(core) => core.symbols(&SearchSymbolsRequest {
-                pattern: pattern.into(),
-                match_mode: mode as i32,
-                limit: Some(limit),
-                module: module.map(str::to_owned),
-                ..Default::default()
-            })?,
-        };
-        let mut rows = script_symbol_rows(report);
-        if let Self::Live(live) = self {
-            let matcher = symbols::Matcher::new(mode, pattern)?;
-            rows.extend(
-                live.linked
-                    .iter()
-                    .flat_map(|(_, symbols)| symbols.iter())
-                    .filter(|symbol| linked_symbol_matches(symbol, &matcher, module))
-                    .cloned(),
-            );
+            Self::Core(core) => query(SymbolLookup::Core(core)),
         }
-        rows.truncate(limit as usize);
-        Ok(rows)
     }
 
-    fn lookup_symbols(&self, qualified: &str, all: bool, limit: u32) -> Result<Vec<Value>> {
-        let (module, name) = qualified_name(qualified);
-        let mut rows = Vec::new();
-        let mut seen = BTreeSet::new();
-        for mode in symbols::NAME_MATCH_MODES {
-            let found = self.symbol_rows(name, mode, module, limit)?;
-            if !all && !found.is_empty() {
-                return Ok(found);
-            }
-            for row in found {
-                let key = (
-                    row["address"].as_str().unwrap_or_default().to_owned(),
-                    row["module"].as_str().unwrap_or_default().to_owned(),
-                    row["name"].as_str().unwrap_or_default().to_owned(),
-                );
-                if seen.insert(key) {
-                    rows.push(row);
-                    if rows.len() == limit as usize {
-                        return Ok(rows);
-                    }
-                }
-            }
-        }
-        Ok(rows)
-    }
-
-    fn unique_symbol(&self, name: &str) -> Result<Option<Value>> {
-        unique_symbol_row(name, self.lookup_symbols(name, false, 2)?.into_iter())
+    fn symbols(&self, pattern: &str, mode: SymbolMatch, limit: u32) -> Result<Value> {
+        Ok(json!(self.with_symbol_lookup(|lookup| lookup.rows(pattern, mode, None, limit))?))
     }
 
     fn address(&self, arg: &Value) -> Result<u64> {
         match arg.as_str() {
             Some(text) if text.starts_with("0x") => parse_address(arg),
             Some(text) => {
-                let symbol = self.unique_symbol(text)?.ok_or_else(|| {
+                let symbol = self.with_symbol_lookup(|lookup| lookup.unique(text))?.ok_or_else(|| {
                     error(format!("symbol {text:?} was not found in loaded modules. Use fmt.modules(), then try a full C++ signature or module!symbol. For a library that has yet to load, use dbg.pendingBreakpoint(name, callback, {{module}})."))
                 })?;
                 parse_address(&symbol["address"])
             }
             None => Err(error("expected an address or symbol name")),
+        }
+    }
+
+    fn storage_location(&self, address: u64) -> Result<Option<Value>> {
+        match self {
+            Self::Live(live) => {
+                live.verify()?;
+                Ok(symbols::resolve(live.pid, address, &[])?.storage_location())
+            }
+            Self::Core(core) => core.storage_location(address),
         }
     }
 
@@ -3123,24 +3074,7 @@ impl Target {
                     after: Some(count as u32 - 1),
                     ..Default::default()
                 })?;
-                let window = serde_json::to_value(result)?;
-                let (_, width) = disassembly::decoder(regs::ARCH)?;
-                let code = self.read_prefix(address, width as usize * count)?;
-                let targets = disassembly::instruction_targets(regs::ARCH, address, &code)?;
-                return Ok(json!(
-                    window["instructions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(
-                            |insn| json!({"address":insn["address"], "bytes":insn["bytes"],
-                        "mnemonic":insn["mnemonic"].as_str().unwrap_or_default(),
-                        "opStr":insn["operands"].as_str().unwrap_or_default(),
-                        "references":parse_address(&insn["address"]).ok()
-                            .and_then(|address| targets.get(&address)).map_or(&[][..],Vec::as_slice)})
-                        )
-                        .collect::<Vec<_>>()
-                ));
+                return result.session_instructions();
             }
         };
         let (decoder, width) = disassembly::decoder(regs::ARCH)?;
@@ -3163,11 +3097,44 @@ impl Target {
                 .iter()
                 .map(
                     |insn| json!({"address":hex(insn.address()),"bytes":insn.bytes(),
-            "mnemonic":insn.mnemonic().unwrap_or(""),"opStr":insn.op_str().unwrap_or(""),
+            "mnemonic":insn.mnemonic().unwrap_or(""),"opStr":insn.op_str().unwrap_or(""),"byteSource":"live",
             "references": targets.get(&insn.address()).map_or(&[][..], Vec::as_slice)})
                 )
                 .collect::<Vec<_>>()
         ))
+    }
+
+    pub(super) fn thread_ids(&self) -> Result<Vec<i32>> {
+        match self {
+            Self::Live(live) => {
+                live.verify()?;
+                Ok(live.tids())
+            }
+            Self::Core(core) => Ok(core.tids().collect()),
+        }
+    }
+
+    pub(super) fn thread_status(&self, tid: i32) -> &'static str {
+        match self {
+            Self::Core(_) => "S",
+            Self::Live(live) => match procfs::Status::read(&procfs::task_path(&live.root, tid))
+                .ok()
+                .and_then(|s| s.state())
+                .as_deref()
+            {
+                Some("R") => "R",
+                Some("D") => "D",
+                Some("Z" | "X") | None => "Unexists",
+                _ => "S",
+            },
+        }
+    }
+
+    pub(super) fn backtrace(&mut self, tid: i32, limit: usize) -> Result<Vec<SessionFrame>> {
+        match self {
+            Self::Live(live) => live.with_stopped(tid, |live| live.frames(tid, limit)),
+            Self::Core(core) => core.session_frames(tid, limit),
+        }
     }
 
     pub fn operation(
@@ -3193,61 +3160,18 @@ impl Target {
         };
         match op {
             "pid" => Ok(json!(self.pid())),
-            "threads" => match self {
-                Self::Live(live) => {
-                    live.verify()?;
-                    Ok(json!(live.tids()))
-                }
-                Self::Core(core) => Ok(json!(
-                    core.threads()
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|row| &row["tid"])
-                        .collect::<Vec<_>>()
-                )),
-            },
             "identity" => match self {
                 Self::Live(live) => Ok(json!(live.identity(tid()?)?.to_string())),
                 Self::Core(core) => {
                     let tid = tid()?;
-                    if core
-                        .threads()
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["tid"] == tid)
-                    {
+                    if core.has_thread(tid) {
                         Ok(json!("core"))
                     } else {
                         Err(error("thread no longer exists"))
                     }
                 }
             },
-            "status" => match self {
-                Self::Core(_) => Ok(json!("S")),
-                Self::Live(live) => {
-                    let state = procfs::Status::read(&procfs::task_path(&live.root, tid()?))
-                        .ok()
-                        .and_then(|status| status.state());
-                    Ok(json!(match state.as_deref() {
-                        Some("R") => "R",
-                        Some("D") => "D",
-                        Some("Z" | "X") | None => "Unexists",
-                        _ => "S",
-                    }))
-                }
-            },
-            "storageLocation" => {
-                let at = parse_address(&args["address"])?;
-                Ok(json!(match self {
-                    Self::Live(live) => {
-                        live.verify()?;
-                        symbols::resolve(live.pid, at, &[])?.storage_location()
-                    }
-                    Self::Core(core) => core.storage_location(at)?,
-                }))
-            }
+            "storageLocation" => Ok(json!(self.storage_location(parse_address(&args["address"])?)?)),
             "resolveStorage" => {
                 let id = args["buildId"]
                     .as_str()
@@ -3279,12 +3203,7 @@ impl Target {
                     Self::Core(core) => core.resolve_storage(id, name, offset, instance)?,
                 };
                 // Module paths and build IDs share the underlying symbol filter. Verify the build explicitly.
-                let verified = match self {
-                    Self::Live(live) => {
-                        symbols::resolve(live.pid, address, &[])?.storage_location()
-                    }
-                    Self::Core(core) => core.storage_location(address)?,
-                };
+                let verified = self.storage_location(address)?;
                 if !verified
                     .as_ref()
                     .and_then(|v| v["buildId"].as_str())
@@ -3390,14 +3309,7 @@ impl Target {
                     Self::Core(core) => Ok(json!(core.symbol_at(address))),
                 }
             }
-            "snapshot" => self.snapshot(
-                args["tid"].as_i64().map(i32::try_from).transpose()?,
-                args["context"] == true,
-                u32::try_from(args["stopTimeoutMs"].as_u64().unwrap_or(1000))?,
-                usize::try_from(args["frameLimit"].as_u64().unwrap_or(64))?,
-                (args["presentation"] == true).then_some(32),
-                args["syncSymbols"] == true,
-            ),
+            "snapshot" => self.snapshot(serde_json::from_value(args)?),
             "snapshotSymbols" => self.snapshot_symbols(
                 args["snapshotId"]
                     .as_str()
@@ -3477,16 +3389,6 @@ impl Target {
                 self.live()?
                     .with_stopped(tid()?, |_| regs::api_write(tid()?, &args["values"]))?;
                 Ok(Value::Null)
-            }
-            "backtrace" => {
-                let tid = tid()?;
-                let limit = args["limit"].as_u64().unwrap_or(64).min(1024) as usize;
-                match self {
-                    Self::Live(live) => {
-                        live.with_stopped(tid, |live| Ok(json!(live.frames(tid, limit)?)))
-                    }
-                    Self::Core(core) => core.session_frames(tid, limit),
-                }
             }
             "locals" => match self {
                 Self::Live(live) => {
@@ -3758,7 +3660,7 @@ impl Target {
                     .as_str()
                     .ok_or_else(|| error("expected a symbol name"))?;
                 let limit = u32::try_from(number(&args, "limit")?)?;
-                Ok(json!(self.lookup_symbols(name, true, limit)?))
+                Ok(json!(self.with_symbol_lookup(|lookup| lookup.all_named(name, limit))?))
             }
             "disassemble" => self.disassemble(
                 self.address(&args["at"])?,
@@ -4244,71 +4146,6 @@ fn live_source_location(
     }
 }
 
-fn script_symbol_rows(report: Value) -> Vec<Value> {
-    report["matches"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|item| json!({
-            "name":item["name"],"demangledName":item["demangled_name"], "kind":item["kind"],
-            "address":item["runtime_address"],"size":item["size"],"module":item["module"]["path"]
-        }))
-        .collect()
-}
-
-fn linked_symbol_matches(symbol: &Value, matcher: &symbols::Matcher<'_>, module: Option<&str>) -> bool {
-    matcher.matches(symbol["name"].as_str().unwrap_or_default())
-        && module.is_none_or(|filter| {
-            symbol["module"]
-                .as_str()
-                .is_some_and(|path| symbols::matches_module_path(Path::new(path), filter))
-        })
-}
-
-fn unique_symbol_row(name: &str, mut rows: impl Iterator<Item = Value>) -> Result<Option<Value>> {
-    let first = rows.next();
-    if rows.next().is_some() {
-        return Err(error(format!(
-            "symbol {name:?} is ambiguous. List candidates with await fmt.symbols({{pattern: {name:?}, all: true}}). Use Namespace::function(args), module!symbol, or the candidate address."
-        )));
-    }
-    Ok(first)
-}
-
-fn live_unique_symbol(pid: i32, linked: &[Arc<[Value]>], qualified: &str) -> Result<Option<Value>> {
-    let (module, name) = qualified_name(qualified);
-    // For an unqualified lookup, check exact names across all modules before
-    // demangling symbols in unrelated images.
-    let mut prepared = module
-        .map(|module| symbols::search_name(pid, name, Some(module), 2))
-        .transpose()?
-        .map(IntoIterator::into_iter);
-    for mode in symbols::NAME_MATCH_MODES {
-        let report = match prepared.as_mut().and_then(Iterator::next) {
-            Some(report) => report,
-            None => symbols::search(pid, name, mode, module, 2, &[])?,
-        };
-        let matcher = symbols::Matcher::new(mode, name)?;
-        let rows = script_symbol_rows(serde_json::to_value(report)?);
-        let rows = rows.into_iter().chain(
-            linked
-                .iter()
-                .flat_map(|group| group.iter())
-                .filter(|symbol| linked_symbol_matches(symbol, &matcher, module))
-                .cloned(),
-        );
-        if let Some(row) = unique_symbol_row(qualified, rows)? {
-            return Ok(Some(row));
-        }
-    }
-    Ok(None)
-}
-
-#[derive(serde::Deserialize)]
-struct ThreadId {
-    tid: i32,
-}
-
 fn flatten_frame_values(frame: &Value) -> Vec<Value> {
     ["locals", "parameters"]
         .into_iter()
@@ -4378,18 +4215,6 @@ fn list_source(location: Value, radius: u64, source_paths: &[Value]) -> Result<V
         .map(|(number, text)| json!({"line":number,"text":text}))
         .collect();
     Ok(json!({"file":resolved,"originalFile":path,"line":line,"lines":lines}))
-}
-
-fn qualified_name(name: &str) -> (Option<&str>, &str) {
-    // A C++ operator! or operator!= can be part of an unqualified query.
-    match name.split_once('!') {
-        Some((module, symbol))
-            if !module.is_empty() && !symbol.is_empty() && !module.ends_with("operator") =>
-        {
-            (Some(module), symbol)
-        }
-        _ => (None, name),
-    }
 }
 
 fn evaluation(report: Value) -> Result<Value> {
