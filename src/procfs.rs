@@ -13,14 +13,6 @@ pub struct Signals {
     pub caught: Option<String>,
 }
 
-#[derive(Default, Serialize)]
-pub struct Memory {
-    pub rss_bytes: Option<u64>,
-    pub peak_rss_bytes: Option<u64>,
-    pub virtual_bytes: Option<u64>,
-    pub source: &'static str,
-}
-
 pub struct Status(String);
 
 impl Status {
@@ -58,20 +50,7 @@ impl Status {
         }
     }
 
-    pub fn memory(&self) -> Memory {
-        let bytes = |key| {
-            let mut parts = self.field(key)?.split_whitespace();
-            let kib = parts.next()?.parse::<u64>().ok()?;
-            (parts.next()? == "kB").then_some(())?;
-            kib.checked_mul(1024)
-        };
-        Memory {
-            rss_bytes: bytes("VmRSS"),
-            peak_rss_bytes: bytes("VmHWM"),
-            virtual_bytes: bytes("VmSize"),
-            source: "proc_status",
-        }
-    }
+
 }
 
 fn stat_number(base: &Path, field: usize) -> Result<u64> {

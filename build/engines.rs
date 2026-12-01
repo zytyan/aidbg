@@ -104,9 +104,9 @@ pub fn build() -> Result<()> {
     let arch = env::var("CARGO_CFG_TARGET_ARCH")?;
     let musl = env::var("CARGO_CFG_TARGET_ENV")? == "musl";
     let cross = env::var("HOST")? != target;
-    let (keystone, unicorn) = match arch.as_str() {
-        "aarch64" => ("AArch64", "aarch64"),
-        "x86_64" => ("X86", "x86"),
+    let keystone = match arch.as_str() {
+        "aarch64" => "AArch64",
+        "x86_64" => "X86",
         _ => {
             return Err(
                 io::Error::other(format!("unsupported engine architecture: {arch}")).into(),
@@ -153,20 +153,8 @@ pub fn build() -> Result<()> {
             &format!("-DLLVM_HOST_TRIPLE={target}"),
         ],
     )?;
-    let unicorn = build.engine(
-        "unicorn-engine-sys-2.1.5",
-        "unicorn_archive",
-        &[
-            "-DUNICORN_BUILD_TESTS=OFF",
-            "-DUNICORN_INSTALL=OFF",
-            "-DUNICORN_LEGACY_STATIC_ARCHIVE=ON",
-            &format!("-DUNICORN_ARCH={unicorn}"),
-        ],
-    )?;
     link_search(&keystone.join("llvm/lib"));
-    link_search(&unicorn);
     println!("cargo:rustc-link-lib=static=keystone");
-    println!("cargo:rustc-link-lib=static=unicorn");
     if musl {
         // The configured Zig linker resolves this to its static C++ runtime.
         println!("cargo:rustc-link-arg=-lc++");

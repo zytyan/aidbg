@@ -193,15 +193,7 @@ impl Debugger for Service {
         .await
     }
     async fn snapshot(&self, request: Request<SessionSnapshotRequest>) -> Reply {
-        self.command(request, |args| {
-            Command::Snapshot(
-                args.tid,
-                args.context,
-                args.stop_timeout_ms.unwrap_or(1000),
-                args.sync_symbols,
-            )
-        })
-        .await
+        self.command(request, Command::Snapshot).await
     }
     async fn snapshot_symbols(&self, request: Request<SessionSnapshotSymbolsRequest>) -> Reply {
         self.command(request, |args| Command::SnapshotSymbols(args.snapshot_id))

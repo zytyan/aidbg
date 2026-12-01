@@ -117,7 +117,7 @@ fn uint(bytes: &[u8], offset: usize, width: usize) -> u64 {
     u64::from_le_bytes(word)
 }
 
-pub(super) fn decompress(source: impl Read) -> Result<File> {
+pub(super) fn decompress(source: impl Read, check: &impl Fn() -> Result<()>) -> Result<File> {
     let mut decoder = zstd::stream::read::Decoder::new(source)?;
     decoder.window_log_max(27)?;
     let mut output = tempfile::tempfile()?;
@@ -127,6 +127,7 @@ pub(super) fn decompress(source: impl Read) -> Result<File> {
     loop {
         let mut len = 0;
         while len < buffer.len() {
+            check()?;
             let count = decoder.read(&mut buffer[len..])?;
             if count == 0 {
                 break;
@@ -152,7 +153,7 @@ pub(super) fn decompress(source: impl Read) -> Result<File> {
     Ok(output)
 }
 
-pub(super) fn open_path(path: &Path) -> Result<File> {
+pub(super) fn open_path(path: &Path, check: &impl Fn() -> Result<()>) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NONBLOCK)
@@ -165,7 +166,7 @@ pub(super) fn open_path(path: &Path) -> Result<File> {
     if magic == *b"\x7fELF" {
         Ok(file)
     } else {
-        decompress(file)
+        decompress(file, check)
     }
 }
 
@@ -237,6 +238,7 @@ impl Target {
         file: File,
         symbols: CoreSymbols,
         use_recorded_symbols: bool,
+        check: &impl Fn() -> Result<()>,
     ) -> Result<(Self, CoreInfo)> {
         let file_len = file.metadata()?.len();
         let reader = ElfFile::from_file(file.try_clone()?, Arc::default())?;
@@ -289,6 +291,7 @@ impl Target {
         let mut notes_remaining = MAX_NOTES;
         let mut note_tid = None;
         for index in 0..target.elf.programs.len() {
+            check()?;
             let program = &target.elf.programs[index];
             let kind = program.kind;
             let offset = program.offset;
@@ -345,6 +348,7 @@ impl Target {
         }
         target.entry = entry;
         for module in &mut target.file_modules {
+            check()?;
             for mapping in &mut module.maps {
                 let first = target
                     .segments
@@ -1113,62 +1117,63 @@ impl Target {
         Ok(registers)
     }
 
-    pub(super) fn session_frames(&self, tid: i32, limit: usize) -> Result<Value> {
+    pub(super) fn session_frames(
+        &self,
+        tid: i32,
+        limit: usize,
+    ) -> Result<Vec<super::frame::SessionFrame>> {
         let frames = self.frames_for(tid).ok_or_else(|| self.missing_thread())?;
         let metadata = self.frame_metadata(tid)?;
         let deadline = Instant::now() + std::time::Duration::from_millis(750);
-        Ok(json!(
-            frames
-                .iter()
-                .zip(metadata)
-                .take(limit)
-                .map(|(frame, site)| {
-                    let values = self
-                        .session_frame_values(frame, deadline)
-                        .unwrap_or(Value::Null);
-                    let source = self
-                        .attached_frame(frame.lookup_pc)
-                        .and_then(|(dwarf, link)| dwarf.image.line(link).ok().flatten());
-                    let inline_frames = if Instant::now() < deadline {
-                        self.attached_frame(frame.lookup_pc)
-                            .and_then(|(dwarf, link)| {
-                                dwarf.image.inline_frames(link, deadline).ok()
-                            })
-                            .or_else(|| {
-                                self.frame_dwarf(frame)
-                                    .ok()?
-                                    .inline_frames(frame.link?, deadline)
-                                    .ok()
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut row = json!(super::frame::SessionFrame::from_site(
-                        site,
-                        super::frame::FrameSymbols {
-                            symbol_match: &site["symbolMatch"],
-                            demangled_name: &site["demangledName"],
-                            missing_debug_sections: &site["missingDebugSections"],
-                        },
-                        frame.regs,
-                        frame.lookup_pc,
-                        frame.method,
-                        source,
-                        inline_frames,
-                    ));
-                    for key in [
-                        "locals",
-                        "parameters",
-                        "unavailableLocals",
-                        "unavailableParameters",
-                    ] {
-                        row[key] = values[key].clone();
-                    }
-                    row
-                })
-                .collect::<Vec<_>>()
-        ))
+        Ok(frames
+            .iter()
+            .zip(metadata)
+            .take(limit)
+            .map(|(frame, site)| {
+                let values = self
+                    .session_frame_values(frame, deadline)
+                    .unwrap_or(Value::Null);
+                let source = self
+                    .attached_frame(frame.lookup_pc)
+                    .and_then(|(dwarf, link)| dwarf.image.line(link).ok().flatten());
+                let inline_frames = if Instant::now() < deadline {
+                    self.attached_frame(frame.lookup_pc)
+                        .and_then(|(dwarf, link)| dwarf.image.inline_frames(link, deadline).ok())
+                        .or_else(|| {
+                            self.frame_dwarf(frame)
+                                .ok()?
+                                .inline_frames(frame.link?, deadline)
+                                .ok()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut row = super::frame::SessionFrame::from_site(
+                    hex(frame.pc),
+                    site,
+                    super::frame::FrameSymbols {
+                        symbol_match: &site["symbolMatch"],
+                        demangled_name: &site["demangledName"],
+                        missing_debug_sections: &site["missingDebugSections"],
+                    },
+                    frame.regs,
+                    frame.lookup_pc,
+                    frame.method,
+                    source,
+                    inline_frames,
+                );
+                for key in [
+                    "locals",
+                    "parameters",
+                    "unavailableLocals",
+                    "unavailableParameters",
+                ] {
+                    row.variables.insert(key.into(), values[key].clone());
+                }
+                row
+            })
+            .collect())
     }
 
     fn session_frame_values(&self, frame: &OfflineFrame, deadline: Instant) -> Result<Value> {
@@ -1265,8 +1270,12 @@ impl Target {
         )
     }
 
-    pub fn threads(&self) -> Value {
-        Value::Array(self.threads.keys().map(|tid| json!({"tid": tid})).collect())
+    pub(super) fn tids(&self) -> impl ExactSizeIterator<Item = i32> + '_ {
+        self.threads.keys().copied()
+    }
+
+    pub(super) fn has_thread(&self, tid: i32) -> bool {
+        self.threads.contains_key(&tid)
     }
 
     fn frame_metadata(&self, tid: i32) -> Result<&[Value]> {
@@ -1691,7 +1700,7 @@ mod tests {
         bytes[..4].copy_from_slice(b"head");
         bytes[2 * 1024 * 1024..][..4].copy_from_slice(b"body");
         let compressed = zstd::stream::encode_all(bytes.as_slice(), 1)?;
-        let file = decompress(compressed.as_slice())?;
+        let file = decompress(compressed.as_slice(), &|| Ok(()))?;
         let stat = file.metadata()?;
         assert_eq!(stat.len(), bytes.len() as u64);
         assert!(stat.blocks() * 512 < stat.len() / 2);

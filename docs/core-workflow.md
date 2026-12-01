@@ -37,6 +37,8 @@ heap with `dbg.scriptHeap()` or change its byte limit for this session with
 `dbg.setScriptHeapLimit(bytes)`. The heap report includes available debugger
 server memory and how much higher the limit can be raised.
 
+For instructions, `dbg.disassemble` reports each row’s `byteSource`. A missing code page can be decoded from a verified executable. Its instruction bytes and references come from the same source.
+
 ### Load Linux kernel types from BTF
 
 Open the dump with `core_open({path, btf: "/server/path/to/matching.btf"})`

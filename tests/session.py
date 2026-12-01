@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 
+from server_fixture import wait_for_socket
 from sparse_elf import elf_header, validate as validate_sparse_elf
 from transport_mock import TransportMock, validate_transport_recovery
 
@@ -391,7 +392,7 @@ def validate_text_output(client, fixture, owned):
     assert "68 more elements" in limited and "truncated string" in limited, limited
     deep = script('let row: unknown = 0; for (let i=0; i<10; i++) row = {child:row}; console.log(row);')
     assert "truncated at depth limit" in deep, deep
-    huge = script('console.log("é".repeat(1100000));')
+    huge = script('console.log("é".repeat(1100000));', wait_ms=3000)
     assert "Output truncated for display" in huge and "dropped" not in huge, huge[-200:]
     assert len(huge.encode()) <= 32768
 
@@ -1016,6 +1017,27 @@ def validate_deferred_snapshot(client, fixture, owned):
         if (stop.kind !== "breakpoint") throw Error("fixture stop not reached");
     ''')
     assert stop["result"]["status"] == "completed" and stop["paused_threads"] == [pid], stop
+    # Text rendering must leave the complete capture available for later resolution.
+    text = client.rpc("tools/call", name="snapshot", arguments={"frame_limit": 2, "thread_limit": 1})["content"][0]["text"]
+    snap_id = re.search(r"Deferred snapshot ID: (\d+)", text).group(1)
+    shown = client.tool("snapshot_symbols", snapshot_id=snap_id)["result"]
+    limited = client.tool("snapshot", frame_limit=2, thread_limit=1, sync_symbols=True)["result"]
+    assert logs(client.script('console.log(dbg.disassemble("fixture_stop", 1)[0].byteSource);')) == [["live"]]
+    def frames(snap):
+        return [f["pc"] for f in snap["threads"][0]["frames"]]
+
+    assert len(frames(shown)) == 2 and frames(shown) == frames(limited)
+    probe = client.script("""
+        const snapshot = dbg.snapshotSync({frameLimit:2,threadLimit:1,syncSymbols:true});
+        const thread = dbg.threads().find(t => t.tid === dbg.pid)!;
+        console.log(snapshot.threads[0].frames.map(f => f.pc.toString(16)),
+            thread.backtrace(2).map(f => f.pc.toString(16)));
+    """)
+    assert logs(probe) == [[[pc[2:] for pc in frames(limited)]] * 2], probe
+    gdb = client.rpc("tools/call", name="gdb", arguments={"command": "bt"})["content"][0]["text"]
+    assert "fixture_stop" in gdb and "memory_fixture" in gdb, gdb
+    for options in ({"frame_limit": 65}, {"frame_limit": 0}, {"thread_limit": 0}):
+        assert client.tool("snapshot", error=True, **options)["error"], options
     raw = client.tool("snapshot")["result"]
     assert_raw_snapshot(raw)
     snapshot_id = raw["snapshotId"]
@@ -1209,8 +1231,8 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     live_frames = logs(client.script(frame_probe))
     assert len(live_frames) == 2 and live_frames[0][3] == "registers", live_frames
     # Instruction xref needs captured code bytes across all pages of main.
-    client.script(f'dbg.coredump({json.dumps(dump)}, "full");')
-    assert Path(dump).is_file()
+    saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', wait_ms=15000)
+    assert saved["result"]["status"] == "completed" and Path(dump).is_file(), saved
     reply = client.tool("core_open", path=dump, executable=fixture)
     assert not reply["paused_threads"] and reply["result"]["dwarf_available"], reply
     raw_core = client.tool("snapshot")["result"]
@@ -1258,6 +1280,26 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     """, wait_ms=5000)
     assert logs(reply) == [["18446744073709551615"], [8, 6, 29], [True], ["NotSupport"]], reply
     os.kill(pid, signal.SIGKILL)
+    owned.remove(pid)
+
+
+def validate_saturated_exit(client, fixture, owned):
+    pid = client.tool("run", pause=True, path=fixture, arg=["event-history"])["result"]["pid"]
+    owned.add(pid)
+    client.script("dbg.resumeAll();")
+    # No wait consumes thread exits while the history fills.
+    result = client.script("""
+        const exit = await dbg.waitExit(180000);
+        console.log(exit.kind, exit.kind === "exit" && exit.reason === "code" && exit.code);
+    """, wait_ms=100)
+    script_id = result["result"]["script_id"]
+    deadline = time.monotonic() + 190
+    while not logs(result) and time.monotonic() < deadline:
+        result = client.tool("script_wait", script_id=script_id, wait_ms=2000)
+    assert logs(result) == [["exit", 23]], result
+    assert result["dropped_events"] > 0 and result["pending_events"] <= 4096, result
+    drained = client.script("await dbg.waitStops(1, 0);")
+    assert drained["pending_events"] < result["pending_events"], drained
     owned.remove(pid)
 
 
@@ -1800,12 +1842,20 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         const parent = dbg.pid;
         const pending = dbg.pendingBreakpoint("fixture_stop", null);
         if (pending.address === null) throw new Error("initial symbol was not bound");
+        const parentView = m.u8().at(pending.address);
+        const stale = (view: typeof parentView) => {
+            try { view.$read(); } catch (e) { return String(e).includes("previous target"); }
+            return false;
+        };
         dbg.setForkPolicy("child");
         const fork = await dbg.continueForStop(parent, {timeoutMs:3000});
         if (fork.kind !== "fork") throw new Error(fork.kind);
         console.log(fork.parentPid === parent && fork.tid !== parent && dbg.pid === fork.tid, fork.paused);
+        if (!stale(parentView)) throw Error("parent view survived fork");
+        const childView = m.u8().at(pending.address!);
         const exec = await dbg.continueForStop(dbg.pid, {timeoutMs:3000});
         if (exec.kind !== "exec") throw new Error(exec.kind);
+        if (!stale(childView)) throw Error("child view survived exec");
         console.log(exec.paused, pending.address !== null);
         const hit = await dbg.continueForStop(dbg.pid, {timeoutMs:3000});
         if (hit.kind !== "breakpoint") throw new Error(hit.kind);
@@ -2190,11 +2240,7 @@ def main():
             owned = set()
             client = None
             try:
-                for _ in range(200):
-                    if Path(socket).exists() or server.poll() is not None:
-                        break
-                    time.sleep(.025)
-                assert Path(socket).exists(), "debugger server did not start"
+                wait_for_socket(server, socket)
                 token = "integration-session-" + os.urandom(16).hex()
                 client = Client(client_exe, socket, token)
                 if args.known_issues:
@@ -2234,6 +2280,7 @@ def main():
                     validate_stripped_cfi(client, os.path.abspath(args.stripped), os.path.abspath(args.debug_image), owned)
                     validate_variable_query_budget(client, os.path.abspath(args.stripped), directory, owned)
                 validate_event_queue(client, fixtures[0], owned)
+                validate_saturated_exit(client, fixtures[0], owned)
                 validate_next_call(client, fixtures[0], owned)
                 validate_next_hit(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)

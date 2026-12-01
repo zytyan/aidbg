@@ -2,7 +2,6 @@ mod compiler;
 mod core;
 mod frame;
 pub mod session;
-pub mod synchronization;
 
 use serde::Serialize;
 use std::path::PathBuf;

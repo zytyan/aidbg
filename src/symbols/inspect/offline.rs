@@ -83,24 +83,6 @@ impl DwarfImage {
         .collect())
     }
 
-    pub fn parameters(
-        &self,
-        memory: &dyn UnwindMemory,
-        frame: &crate::unwind::OfflineFrame,
-        limit: usize,
-        deadline: Instant,
-    ) -> Result<Json> {
-        self.variable_page(
-            memory,
-            Some(frame),
-            "*",
-            0,
-            limit,
-            deadline,
-            VariableMode::Parameters,
-        )
-    }
-
     pub(crate) fn frame_values(
         &self,
         memory: &dyn UnwindMemory,

@@ -1,4 +1,4 @@
-use crate::modules::{self, Layout, Module, ModuleInfo};
+use crate::modules::{self, Layout, Module};
 use crate::regs::{FP, PC, Registers, SP};
 use crate::trace::Trace;
 use crate::{Result, error, hex};
@@ -428,7 +428,7 @@ fn syscall_return(c: Context<'_>, modules: &[Module]) -> Option<Step> {
 
 #[derive(Serialize)]
 pub struct Frame {
-    pc: String,
+    pub(crate) pc: String,
     lookup_pc: String,
     sp: String,
     pub(crate) module_id: Option<usize>,
@@ -456,8 +456,6 @@ pub struct Frame {
     #[serde(skip)]
     pub(crate) lookup_address: u64,
 }
-
-impl Frame {}
 
 #[derive(Serialize)]
 pub struct Stack {
@@ -528,33 +526,6 @@ impl Images {
             serde_json::json!({"name":path.file_name()?.to_string_lossy(),"path":path,
             "base":hex(instance.base),"size":image.layout.memory_span()?}),
         )
-    }
-
-    pub fn module_info(
-        &self,
-        id: usize,
-        m: &Module,
-        root: Option<&Path>,
-        exe: Option<&Metadata>,
-    ) -> ModuleInfo {
-        let info = m.info(id, exe, None);
-        if let Some(Ok(image)) = self.data.get(&id)
-            && let Ok(obj) = object::File::parse(image.bytes.as_slice())
-        {
-            let kind = match obj.kind() {
-                object::ObjectKind::Dynamic => "shared_object",
-                _ => "executable_mapping",
-            };
-            return info.with_elf(obj.build_id().ok().flatten(), &image.layout, kind);
-        }
-        if let Some(kind) = root.and_then(|root| m.image_kind(root)) {
-            return m.info(id, exe, Some(kind));
-        }
-        info
-    }
-
-    pub fn symbolize(&self, stack: &mut Stack) {
-        self.symbolize_frames(stack, None, None);
     }
 
     pub(crate) fn symbolize_until(

@@ -5,7 +5,7 @@
     const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
     const apply = Reflect.apply;
     const typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
-    let host, arch, targetGeneration, backgroundSymbols, backgroundLookup;
+    let inspect, host, arch, targetGeneration, addressGeneration, backgroundSymbols, backgroundLookup;
     let lookupTail = Promise.resolve();
     let nextPoint = 0;
     let callbackTid;
@@ -339,14 +339,14 @@
         const resolveAddress = at => typeof at === "bigint" ? at : /^\d+$/.test(at) ? BigInt(at) :
             BigInt(rpc("address", {at:checkedAddress(at)}));
         const currentTid = () => callbackTid ?? selectedTid ?? dbg.pid;
-        const trace = tid => rpc("backtrace", {tid, limit:25}).map(frame);
+        const trace = tid => inspect.frames(tid, 25).map(frame);
         const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
             const source = row.file ? " at " + row.file.split("/").pop() + ":" + row.line : "";
             const args = Object.entries(parametersOf(row)).map(([name, item]) => name + "=" + shownVariable(item)).join(", ");
             const inline = (row.inlineFrames ?? []).slice(0,8).map(item =>
                 "    [inline] " + item.symbol + (item.callFile ? " at " + item.callFile.split("/").pop() + ":" + item.callLine : ""));
             return [...inline, "#" + i + " " + (row.demangledName ?? row.symbol ?? word(row.pc)) + "(" + args + ")" + source];
-        }).concat(rows.length > 24 ? ["… more frames (capture limit)"] : []);
+        }).concat(rows.length > 24 ? ["… more captured frames hidden for display"] : []);
         const shownVariable = item => item.value == null ? ({
             optimized_out:"<optimized out>", read_failed:"<unreadable>", missing_page:"<unreadable>",
         }[item.availability] ?? "<not available>") : display(item.value);
@@ -362,8 +362,6 @@
         };
         const snapshotText = options => {
             const request = typeof options === "object" ? {...options} : {tid:options};
-            request.frameLimit = 25;
-            request.presentation = true;
             const row = captureSnapshot(request);
             const lines = [row.incomplete?.length ? "Snapshot: partial" : "Snapshot",
                 "Captured threads: " + row.threads.length + "/" + (row.threadCount ?? row.threads.length)];
@@ -375,8 +373,9 @@
                 lines.push(...group);
                 shown++;
             }
-            const remaining = row.threads.length - shown + (row.threadsOmitted ?? 0);
-            if (remaining > 0) lines.push("* Output truncated: " + remaining + " more threads.");
+            const hidden = row.threads.length - shown;
+            if (hidden > 0) lines.push("* Display truncated: " + hidden + " captured threads hidden.");
+            if (row.threadsOmitted) lines.push("* Thread capture limit omitted " + row.threadsOmitted + " threads.");
             for (const item of row.incomplete ?? []) {
                 lines.push((item.tid ? "Thread " + item.tid + ": " : "") + item.stage + ": " + item.error);
             }
@@ -466,7 +465,7 @@
             printf(format,...args) { write("fmt",sprintf(format,...args)); },
             sprintf, hexdump, bytesFromHex,
             pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
-            status() { print(rpc("sessionStatus")); },
+            status() { print(inspect.status()); },
             snapshot:snapshotText,
             backtrace(tid = currentTid()) { print(["Thread " + tid,...frames(trace(tid))].join("\n")); },
             backtraceAll:() => snapshotText({syncSymbols:true}),
@@ -589,7 +588,7 @@
                 if (/^thread apply all (?:bt|backtrace|where) (?:full(?: -?\d+)?|-?\d+)$/.test(commands[0])) {
                     const previousTid = selectedTid, previousFrame = selectedFrame;
                     try {
-                        for (const tid of rpc("threads")) {
+                        for (const tid of inspect.threads()) {
                             selectedTid = tid; selectedFrame = 0;
                             print("Thread " + tid);
                             await fmt.gdb(commands[0].slice("thread apply all ".length));
@@ -599,7 +598,7 @@
                 }
                 if (verb === "thread" && /^\d+$/.test(sub) && !rest.length) {
                     const tid = Number(sub);
-                    if (!rpc("threads").includes(tid)) throw new RangeError("thread is unavailable");
+                    if (!inspect.threads().includes(tid)) throw new RangeError("thread is unavailable");
                     selectedTid = tid;
                     selectedFrame = 0;
                     return fmt.frame();
@@ -634,7 +633,7 @@
                     if (!rest.length && ["locals","args","registers"].includes(sub)) return fmt[sub]();
                     if (!rest.length && sub === "breakpoints") return fmt.status();
                     if (!rest.length && sub === "threads") {
-                        return print(rpc("threads").map(tid => (tid === currentTid() ? "* " : "  ") + tid).join("\n"));
+                        return print(inspect.threads().map(tid => (tid === currentTid() ? "* " : "  ") + tid).join("\n"));
                     }
                     if (sub === "symbol" && rest.length === 1) {
                         const row = dbg.symbolAt(resolveAddress(rest[0]));
@@ -1003,9 +1002,9 @@
         return snapshot(parse(result));
     }
     async function queryInBackground(operation, input) {
-        const generation = rpc("lookupGeneration");
+        const generation = addressGeneration();
         const verify = () => {
-            if (generation !== rpc("lookupGeneration")) throw new Error("debugger target changed");
+            if (generation !== addressGeneration()) throw new Error("debugger target changed");
         };
         // Keep at most one queued native lookup per session, including callers
         // using Promise.all. Waiting callers remain ordinary QuickJS promises.
@@ -1129,7 +1128,7 @@
         try { identity = rpc("identity", {tid}); } catch (_) {}
         const exists = () => {
             if (generation !== targetGeneration() || identity === undefined) return false;
-            try { return rpc("identity", {tid}) === identity && rpc("status", {tid}) !== "Unexists"; }
+            try { return rpc("identity", {tid}) === identity && inspect.threadStatus(tid) !== "Unexists"; }
             catch (_) { return false; }
         };
         const check = () => { if (!exists()) throw new Error("thread no longer exists"); };
@@ -1149,7 +1148,7 @@
         });
         const thread = {
             get tid() { check(); return tid; },
-            get status() { return exists() ? rpc("status", {tid}) : "Unexists"; },
+            get status() { return exists() ? inspect.threadStatus(tid) : "Unexists"; },
             get registers() { check(); return proxy(false); },
             set registers(values) { access("writeRegisters", {values:Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))}); },
             get fullRegisters() { check(); return proxy(true); },
@@ -1160,7 +1159,11 @@
                     || /^0x[0-9a-f]+$/i.test(result.value));
                 return {...result,type:optional(result.type),value:bigint ? BigInt(result.value) : result.value};
             },
-            backtrace(limit) { return Object.freeze(access("backtrace", {limit}).map(frame)); },
+            backtrace(limit) {
+                check();
+                const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;
+                return Object.freeze(inspect.frames(tid, count).map(frame));
+            },
             locals() { return access("locals").map(variable); },
             async waitThreadStop(timeoutMs) {
                 return waitEvent({kind:"stop",tid,timeoutMs}, callback?.active ? callback : callbackContext);
@@ -1224,7 +1227,7 @@
             },
             get tid() {
                 if (generation !== targetGeneration()) return Object.freeze([]);
-                return Object.freeze(targetOptions.tid === undefined ? rpc("threads") : [targetOptions.tid]);
+                return Object.freeze(targetOptions.tid === undefined ? inspect.threads() : [targetOptions.tid]);
             },
             get callback() { return callback; },
             set callback(value) {
@@ -1324,7 +1327,7 @@
         }),
         memory,
         thread:tid => makeThread(tid),
-        threads:() => Object.freeze(rpc("threads").map(tid => makeThread(tid))),
+        threads:() => Object.freeze(inspect.threads().map(tid => makeThread(tid))),
         mappings:() => Object.freeze(rpc("mappings").map(mapping)),
         snapshotSync:captureSnapshot,
         async snapshot(options) {
@@ -1726,7 +1729,7 @@
     const typeMethods = {
         at(type,address,tid) {
             word(address);
-            return makeValue(type, {[valueKeys.address]:address, [valueKeys.tid]:tid, [valueKeys.root]:targetGeneration()});
+            return makeValue(type, {[valueKeys.address]:address, [valueKeys.tid]:tid, [valueKeys.root]:addressGeneration()});
         },
         $readBytes(type,address) {
             word(address);
@@ -2251,7 +2254,7 @@
 
     function bound(store) {
         const root = store[valueKeys.root];
-        if (root !== undefined && root !== targetGeneration()) {
+        if (root !== undefined && root !== addressGeneration()) {
             const error = new Error("value belongs to a previous target");
             hostErrors.add(error);
             throw error;
@@ -2376,7 +2379,7 @@
         const size = element.$size;
         if (size === undefined && index !== 0) throw new TypeError("element size is unknown");
         return makeValue(element,{[valueKeys.address]:valueOffset(base,BigInt(index) * BigInt(size ?? 0)), [valueKeys.parent]:store[valueKeys.value],
-            [valueKeys.inheritTid]:true, [valueKeys.self]:store[valueKeys.self], [valueKeys.root]:store[valueKeys.root] ?? targetGeneration()});
+            [valueKeys.inheritTid]:true, [valueKeys.self]:store[valueKeys.self], [valueKeys.root]:store[valueKeys.root] ?? addressGeneration()});
     }
 
     function derefTerminated(store) {
@@ -3490,16 +3493,17 @@
             lookupNativeValue = lookup;
             compactValueKeys = keys;
         },
+        installInspection(api) { inspect = api; },
         installMemory(read, readInto, heap) {
             nativeReadBytes = read;
             nativeReadInto = readInto;
             heapInfo = heap;
         },
-        initialize(operation, architecture, generation, resolveSymbols, search, lookup) {
+        initialize(operation, architecture, generation, resolveSymbols, search, lookup, addressSpace = generation) {
             coreSearch = search;
             backgroundSymbols = resolveSymbols;
             backgroundLookup = lookup;
-            host = operation; arch = architecture; targetGeneration = generation;
+            host = operation; arch = architecture; targetGeneration = generation; addressGeneration = addressSpace;
             const scope = new Proxy(exports,{
                 get(target,key) { return target[key]?.[key]; },
                 set() { return false; },

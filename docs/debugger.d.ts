@@ -114,6 +114,7 @@ export interface ModuleAddressMatch {
 export type AddressSymbol = SymbolMatch | ModuleAddressMatch;
 
 export interface Instruction {
+    readonly byteSource: "live" | "core" | "executable";
     readonly address: bigint;
     readonly bytes: Uint8Array;
     readonly mnemonic: string;
@@ -320,6 +321,10 @@ export interface SourceListing {
 }
 
 export interface SnapshotOptions {
+    /** Frames captured per thread, 1 through 64. Default 64. */
+    frameLimit?: number;
+    /** Maximum threads captured. Default all threads. */
+    threadLimit?: number;
     tid?: number;
     context?: boolean;
     stopTimeoutMs?: number;
@@ -332,6 +337,8 @@ export interface DebugSnapshot {
     /** Live 快照开始后补符号的时间（Unix 毫秒）。timestamp 始终是原始采集时间。 */
     readonly symbolsTimestamp?: number;
     readonly threadCount: number;
+    readonly frameLimit: number;
+    readonly threadsOmitted?: number;
     readonly timestamp: number;
     readonly threads: readonly ThreadSnapshot[];
     readonly mappings: readonly MemoryMapping[];

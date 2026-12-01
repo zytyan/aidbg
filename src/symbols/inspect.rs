@@ -59,32 +59,6 @@ enum Access {
     Index(u64),
 }
 
-fn stopped_parameters(
-    root: &Path,
-    memory: &dyn crate::unwind::UnwindMemory,
-    registers: Registers,
-    limit: usize,
-    deadline: Instant,
-) -> Result<serde_json::Value> {
-    let (dwarf, frame) = stopped_dwarf(root, memory, registers)?;
-    let result = dwarf.parameters(memory, &frame, limit, deadline);
-    result.map_err(|error| {
-        if error
-            .downcast_ref::<Failure>()
-            .is_some_and(|failure| failure.0 == "limit_reached")
-        {
-            crate::Diagnostic::new(
-                "LIMIT_REACHED",
-                error.to_string(),
-                Some("Use a smaller page or increase the callback timeout."),
-            )
-            .into()
-        } else {
-            error
-        }
-    })
-}
-
 pub(crate) fn live_source_images(
     root: &Path,
     module: &modules::Module,
@@ -365,63 +339,6 @@ pub(crate) fn stopped_dwarf(
             cfa,
         },
     ))
-}
-
-pub(crate) fn enrich_arguments(
-    result: Result<serde_json::Value>,
-    deadline: Instant,
-    mut symbolize: impl FnMut(u64) -> Option<serde_json::Value>,
-) -> serde_json::Value {
-    use serde_json::json;
-
-    let mut page = match result {
-        Ok(page) => page,
-        Err(error) => {
-            return json!({"status": "unavailable", "items": [], "issue": error.to_string()});
-        }
-    };
-    page["status"] = json!(if page["next_offset"].is_null() {
-        "complete"
-    } else {
-        "partial"
-    });
-    if let Some(items) = page["items"].as_array_mut() {
-        for item in items {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let value = &mut item["value"]["result"];
-            if value["type"]["kind"] == "pointer"
-                && let Some(address) = value["value"].as_str()
-                && let Ok(address) = u64::from_str_radix(address.trim_start_matches("0x"), 16)
-                && address != 0
-                && let Some(symbol) = symbolize(address)
-            {
-                value["symbol"] = symbol;
-            }
-        }
-    }
-    page
-}
-
-pub(crate) fn stopped_arguments(
-    pid: i32,
-    root: &Path,
-    memory: &dyn crate::unwind::UnwindMemory,
-    registers: Registers,
-    deadline: Instant,
-) -> serde_json::Value {
-    let result = if Instant::now() < deadline {
-        stopped_parameters(root, memory, registers, 8, deadline)
-    } else {
-        Err(failure(
-            "limit_reached",
-            "argument capture deadline reached",
-        ))
-    };
-    enrich_arguments(result, deadline, |address| {
-        super::resolve(pid, address, &[]).ok()?.symbol_location()
-    })
 }
 
 struct Parser<'a> {

@@ -9,7 +9,8 @@ const MAX_LOOKBACK: u64 = 64 * 1024;
 
 #[derive(Serialize)]
 struct Instruction {
-    address: String,
+    #[serde(serialize_with = "serialize_address")]
+    address: u64,
     bytes: String,
     mnemonic: Option<String>,
     operands: Option<String>,
@@ -26,7 +27,30 @@ pub struct Window {
     truncated_after: bool,
     instructions: Vec<Instruction>,
     byte_source: &'static str,
+    #[serde(skip)]
+    source: (u64, Vec<u8>),
     pub(crate) warnings: Vec<crate::Diagnostic>,
+}
+
+fn serialize_address<S: serde::Serializer>(
+    address: &u64,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&hex(*address))
+}
+
+impl Window {
+    pub(crate) fn session_instructions(self) -> Result<serde_json::Value> {
+        let references = instruction_targets(self.architecture, self.source.0, &self.source.1)?;
+        Ok(serde_json::json!(self.instructions.into_iter().map(|insn| {
+            serde_json::json!({
+                "address":hex(insn.address), "bytes":insn.bytes,
+                "mnemonic":insn.mnemonic.unwrap_or_default(), "opStr":insn.operands.unwrap_or_default(),
+                "byteSource":self.byte_source,
+                "references":references.get(&insn.address).map_or(&[][..], Vec::as_slice),
+            })
+        }).collect::<Vec<_>>()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +246,7 @@ pub(crate) fn decode_window(
                 (
                     insn.address(),
                     Instruction {
-                        address: hex(insn.address()),
+                        address: insn.address(),
                         bytes: modules::id_hex(insn.bytes()),
                         mnemonic: insn.mnemonic().map(str::to_owned),
                         operands: insn.op_str().map(str::to_owned),
@@ -232,6 +256,7 @@ pub(crate) fn decode_window(
             .collect())
     };
     let mut result = Vec::new();
+    let mut decode_start = anchor;
     if width == 4 {
         for (i, bytes) in buffer.chunks_exact(4).enumerate() {
             let pc = anchor + i as u64 * 4;
@@ -239,7 +264,7 @@ pub(crate) fn decode_window(
                 (
                     pc,
                     Instruction {
-                        address: hex(pc),
+                        address: pc,
                         bytes: modules::id_hex(bytes),
                         mnemonic: None,
                         operands: None,
@@ -257,13 +282,10 @@ pub(crate) fn decode_window(
         {
             // No uninterrupted decoding path reaches the requested address.
             boundary = "uncertain";
-            result = decode(
-                buffer
-                    .get(usize::try_from(address - anchor)?..)
-                    .unwrap_or_default(),
-                address,
-                usize::try_from(after)? + 1,
-            )?;
+            decode_start = address;
+            let skip = usize::try_from(address - anchor)?.min(buffer.len());
+            buffer.drain(..skip);
+            result = decode(&buffer, decode_start, usize::try_from(after)? + 1)?;
         }
     }
     let position = result
@@ -279,6 +301,7 @@ pub(crate) fn decode_window(
     Ok(Window {
         architecture,
         byte_source,
+        source: (decode_start, buffer),
         warnings: if byte_source == "executable" {
             vec![crate::Diagnostic::new(
                 "CORE_BYTES_UNAVAILABLE",
@@ -700,6 +723,34 @@ impl ArmReferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_follow_the_restarted_x86_window() -> Result<()> {
+        let bytes = [0x06, 0xeb, 0x02]; // Invalid in long mode, followed by a short jump.
+        let mapping = modules::Mapping {
+            start: 0x1000,
+            end: 0x1003,
+            offset: 0,
+            perms: "r-xp".into(),
+        };
+        let window = decode_window(
+            "x86_64",
+            0x1001,
+            0,
+            1,
+            Some(0x1000),
+            &mapping,
+            None,
+            "core",
+            |_, buf| {
+                buf.copy_from_slice(&bytes);
+                Ok(bytes.len())
+            },
+        )?;
+        let rows = window.session_instructions()?;
+        assert_eq!(rows[0]["references"][0]["address"], "0x1005");
+        Ok(())
+    }
 
     #[test]
     fn classifies_stepping_flow_without_detail() -> Result<()> {
