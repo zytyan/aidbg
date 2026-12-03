@@ -116,6 +116,10 @@ enum Spec03Status spec03_status = SPEC03_NEGATIVE;
 char *spec03_string = spec03_text;
 char *spec03_edge;
 
+void fixture_disassembly(void) {
+    __asm__ volatile (".rept 1024\n\tnop\n\t.endr");
+}
+
 __attribute__((noinline)) int32_t fixture_sum(int32_t a, int32_t b) {
     return a + b;
 }

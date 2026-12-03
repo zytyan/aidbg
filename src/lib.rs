@@ -40,6 +40,7 @@ pub mod presentation;
 pub mod rpc;
 #[cfg(target_os = "linux")]
 pub mod script;
+pub mod script_source;
 pub mod script_types;
 #[cfg(target_os = "linux")]
 mod snapshot_timing;

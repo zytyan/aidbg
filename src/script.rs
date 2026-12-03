@@ -11,8 +11,6 @@ pub(super) struct CoreSymbols {
     debug_symbols: Option<PathBuf>,
 }
 
-const MAX_SOURCE_BYTES: usize = 64 * 1024;
-
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Range {
     // Offsets are zero-based UTF-16 code units, with the end exclusive.

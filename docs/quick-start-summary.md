@@ -26,6 +26,7 @@ If a command reply was lost in transit, check `status` before retrying it.
 ## TypeScript scripts
 
 Use `script_run({src: "fmt.backtraceAll()"})`. Top-level code runs automatically.
+For a TypeScript file use `client` for a path on the MCP client or `server` for a path on the debugger server. Supply one of `src`, `client`, or `server`.
 Await Promise-returning operations whose result you need. Addresses and
 64-bit values use `bigint`. Exports survive on `$` until the target changes.
 Use `fmt` for readable output and `dbg` for values you want to compute with.

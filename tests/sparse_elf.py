@@ -343,6 +343,20 @@ def validate(client, directory):
     """)
     assert probe_values(decoded) == [["executable", list(branch), True]], decoded
 
+    code_core = directory / "code.core"
+    nop = {"x86_64": b"\x90", "aarch64": bytes.fromhex("1f 20 03 d5")}[platform.machine()]
+    instructions = nop * 1024
+    with code_core.open("wb") as file:
+        file.write(elf_header(4, 1)
+                   + program(1, 5, 0x1000, BASE, len(instructions), len(instructions)))
+        write_at(file, 0x1000, instructions)
+    client.tool("core_open", path=str(code_core))
+    decoded = client.script(f"""
+        const rows = dbg.disassemble({BASE}n, 1024);
+        console.log(rows.length, rows.every(row => row.mnemonic === "nop" && row.byteSource === "core"));
+    """, wait_ms=5000)
+    assert probe_values(decoded) == [[1024, True]], decoded
+
     empty = directory / "header-only.core"
     empty.write_bytes(elf_header(4, 0))
     info = client.tool("core_open", path=str(empty), executable=str(executable))["result"]

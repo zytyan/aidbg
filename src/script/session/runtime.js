@@ -28,6 +28,8 @@
         }
     };
     const maxAddress = 0xffffffffffffffffn;
+    const maxInstructions = 1024;
+    const maxFormatBytes = 14 * 1024;
     const word = value => {
         if (typeof value !== "bigint" || value < 0n || value > maxAddress) {
             throw new RangeError("expected an unsigned 64-bit bigint");
@@ -222,7 +224,7 @@
     }
 
     function boundedText(text) {
-        const limit = 14 * 1024;
+        const limit = maxFormatBytes;
         if (text.length <= limit / 3) return text;
         let bytes = 0, end = 0;
         for (const char of text) {
@@ -326,7 +328,7 @@
             const parts = [];
             let size = 0;
             for (const item of items) {
-                if (size >= 14 * 1024) {
+                if (size >= maxFormatBytes) {
                     parts.push("\n* Output truncated for display.");
                     break;
                 }
@@ -335,6 +337,19 @@
                 size += text.length + 1;
             }
             write("fmt",parts.join(" "));
+        };
+        const printInstructions = lines => {
+            let start = 0, size = 0;
+            for (let i = 0; i < lines.length; i++) {
+                const bytes = utf8(lines[i]).length;
+                if (i > start && size + 1 + bytes > maxFormatBytes) {
+                    print(lines.slice(start,i).join("\n"));
+                    start = i;
+                    size = 0;
+                }
+                size += bytes + (i === start ? 0 : 1);
+            }
+            print(lines.slice(start).join("\n"));
         };
         const resolveAddress = at => typeof at === "bigint" ? at : /^\d+$/.test(at) ? BigInt(at) :
             BigInt(rpc("address", {at:checkedAddress(at)}));
@@ -416,7 +431,8 @@
             const match = /^(-?\d*)([xduotacfis]?)([bhwg]?)$/.exec(normalized);
             if (!match) throw new Error("Use x/[count][format][unit] ADDRESS, e.g. x/80i main or x/16xb $sp.");
             const signedCount = Number(match[1] || 1), count = Math.abs(signedCount), format = match[2] || examineFormat, unit = match[3] || examineUnit;
-            if (!Number.isInteger(count) || count < 1 || count > 128) throw new RangeError("Examine count must be 1..128.");
+            const maxCount = format === "i" ? maxInstructions : 128;
+            if (!Number.isInteger(count) || count < 1 || count > maxCount) throw new RangeError("Examine count must be 1.." + maxCount + ".");
             let at = expr ? addressOf(expr) : examineNext ?? currentFrame().pc;
             const size = {b:1,h:2,w:4,g:8}[unit];
             if (signedCount < 0) {
@@ -425,7 +441,7 @@
             }
             if (format === "i") {
                 const rows = dbg.disassemble(at,count);
-                print(rows.map(r => word(r.address) + "  " + r.mnemonic + " " + r.opStr).join("\n"));
+                printInstructions(rows.map(r => word(r.address) + "  " + r.mnemonic + " " + r.opStr));
                 const last = rows.at(-1);
                 if (last) at = last.address + BigInt(last.bytes.length);
             } else {
@@ -462,6 +478,7 @@
         }
         const fmt = {
             print,
+            log: print,
             printf(format,...args) { write("fmt",sprintf(format,...args)); },
             sprintf, hexdump, bytesFromHex,
             pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
@@ -514,11 +531,11 @@
                 const start = instructions[0]?.address;
                 const row = start === undefined ? null : dbg.symbolAt(start);
                 const heading = row?.match === "module" ? [location(start,row)] : [];
-                print(heading.concat(instructions.map(row => word(row.address) + "  " + row.mnemonic + " " + row.opStr +
+                printInstructions(heading.concat(instructions.map(row => word(row.address) + "  " + row.mnemonic + " " + row.opStr +
                     (row.references?.length ? "  ; " + row.references.map(ref => ref.requested ?
                         ref.kind + " " + location(ref.address) + " requested: " + ref.requested +
                             (ref.resolved ? ", resolved: " + ref.resolved : "") :
-                        ref.kind + " " + location(ref.address)).join(", ") : ""))).join("\n"));
+                        ref.kind + " " + location(ref.address)).join(", ") : ""))));
             },
             modules() {
                 const paths = new Map();
@@ -687,7 +704,7 @@
                     }
                     if (end !== null && end <= start) throw new RangeError("END must exceed START");
                     if (!match[1] && end === null) return fmt.disassemble(start);
-                    const rows = dbg.disassemble(start,end === null ? 16 : Math.min(128,Number(end-start)));
+                    const rows = dbg.disassemble(start,end === null ? 16 : Math.min(maxInstructions,Number(end-start)));
                     const lines = [];
                     for (const row of rows) {
                         if (end !== null && row.address >= end) break;
@@ -697,8 +714,8 @@
                         lines.push(word(row.address) + "  " + bytes + row.mnemonic + " " + row.opStr);
                     }
                     const last = rows.at(-1);
-                    if (end !== null && (!last || last.address + BigInt(last.bytes.length) < end)) lines.push("Requested range only partially decoded (up to 128 instructions).");
-                    return print(lines.join("\n"));
+                    if (end !== null && (!last || last.address + BigInt(last.bytes.length) < end)) lines.push("Requested range only partially decoded (up to " + maxInstructions + " instructions).");
+                    return printInstructions(lines);
                 }
                 if (["b","tbreak","hbreak"].includes(verb)) {
                     const scoped = /^(.*?)\s+thread\s+(\d+)$/.exec(expression);

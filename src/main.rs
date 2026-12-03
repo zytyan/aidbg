@@ -1,4 +1,4 @@
-use aidbg::{Result, rpc::*, script_types};
+use aidbg::{Result, rpc::*, script_source, script_types};
 use clap::{Parser, Subcommand};
 use rmcp::{
     ServiceExt, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router,
@@ -95,11 +95,14 @@ struct GdbArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ScriptArgs {
-    /// TypeScript module source. Supply either src or rule_file.
+    /// Inline TypeScript module source. Supply exactly one of src, client, or server.
     src: Option<String>,
-    /// Explicitly load a reviewable .ts rule file from the debugging server.
-    rule_file: Option<String>,
+    /// Path to a UTF-8 .ts file on the MCP client. Relative paths use the client's working directory.
+    client: Option<PathBuf>,
+    /// Path to a UTF-8 .ts file on the debugger server. Relative paths use the server's working directory.
+    server: Option<String>,
     /// Wait after checking and submitting the script, from 0 to 300000 ms. A timeout leaves it running.
     wait_ms: Option<u32>,
     /// Optionally launch a new target before checking and executing the script.
@@ -885,8 +888,8 @@ impl Connection {
             self.client
                 .clone()
                 .script_run(self.request(RunScriptRequest {
-                    src: format!("await fmt.gdb({});", json!(args.command)),
-                    rule_file: None,
+                    src: Some(format!("await fmt.gdb({});", json!(args.command))),
+                    server: None,
                     wait_ms: 5_000,
                     run: None,
                 }))
@@ -895,20 +898,36 @@ impl Connection {
     }
 
     #[tool(
-        description = "Type-check a TypeScript module and execute its top-level code. Exports are available on $ across calls. See docs for the API."
+        description = "Type-check and execute a TypeScript module on the debugger server. Supply exactly one of src (inline), client (client .ts path), or server (server .ts path). Exports are available on $ across calls."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
-        if args.src.is_some() == args.rule_file.is_some() {
-            return mcp_text::document_error(
-                json!({"error":"supply exactly one of src or rule_file"}),
-            );
-        }
+        let (src, server) = match (args.src, args.client, args.server) {
+            (Some(src), None, None) => (Some(src), None),
+            (None, None, Some(path)) => (None, Some(path)),
+            (None, Some(path), None) => {
+                match tokio::task::spawn_blocking(move || {
+                    script_source::read(&path)
+                        .map_err(|err| format!("cannot read client script {path:?}: {err}"))
+                })
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()))
+                {
+                    Ok(src) => (Some(src), None),
+                    Err(err) => return mcp_text::document_error(json!({"error":err})),
+                }
+            }
+            _ => {
+                return mcp_text::document_error(
+                    json!({"error":"supply exactly one of src, client, or server"}),
+                );
+            }
+        };
         reply(
             self.client
                 .clone()
                 .script_run(self.request(RunScriptRequest {
-                    src: args.src.unwrap_or_default(),
-                    rule_file: args.rule_file,
+                    src,
+                    server,
                     wait_ms: args.wait_ms.unwrap_or(if self.text_output {
                         100
                     } else if args.run.is_some() {

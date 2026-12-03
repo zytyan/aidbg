@@ -4,7 +4,7 @@ use nix::{sys::uio, unistd::Pid};
 use serde::Serialize;
 use std::{fs::File, io::IoSliceMut, os::fd::AsRawFd, path::PathBuf};
 
-const MAX_WINDOW: u32 = 128;
+pub(crate) const MAX_INSTRUCTIONS: usize = 1024;
 const MAX_LOOKBACK: u64 = 64 * 1024;
 
 #[derive(Serialize)]
@@ -192,8 +192,10 @@ pub(crate) fn decode_window(
     byte_source: &'static str,
     read: impl FnOnce(u64, &mut [u8]) -> Result<usize>,
 ) -> Result<Window> {
-    if before > MAX_WINDOW || after > MAX_WINDOW {
-        return Err(error("before and after must be in 0..=128"));
+    if before as usize > MAX_INSTRUCTIONS || after as usize > MAX_INSTRUCTIONS {
+        return Err(error(format!(
+            "before and after must be in 0..={MAX_INSTRUCTIONS}"
+        )));
     }
     let (engine, width) = decoder(architecture)?;
     if start.is_some_and(|start| {

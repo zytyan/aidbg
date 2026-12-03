@@ -3061,8 +3061,11 @@ impl Target {
     }
 
     fn disassemble(&self, address: u64, count: usize) -> Result<Value> {
-        if !(1..=128).contains(&count) {
-            return Err(error("instruction count must be in 1..=128"));
+        if !(1..=disassembly::MAX_INSTRUCTIONS).contains(&count) {
+            return Err(error(format!(
+                "instruction count must be in 1..={}",
+                disassembly::MAX_INSTRUCTIONS
+            )));
         }
         let live = match self {
             Self::Live(live) => live,

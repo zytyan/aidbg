@@ -32,10 +32,10 @@ message RunProcessRequest {
 }
 message AttachRequest { int32 pid = 1; bool pause = 2; }
 message RunScriptRequest {
-  string src = 1;
+  optional string src = 1;
   uint32 wait_ms = 2;
   RunProcessRequest run = 3;
-  optional string rule_file = 4;
+  optional string server = 4;
 }
 message WaitScriptRequest { uint64 script_id = 1; uint32 wait_ms = 2; }
 message OpenCoreRequest {

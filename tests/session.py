@@ -1266,7 +1266,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         console.log(loc.buildId, String(loc.offset));
     """, wait_ms=5000))[0]
     rule_file.write_text(f'm.annotate({{buildId:{json.dumps(location[0])},offset:{int(location[1])}n}},m.u32());')
-    load = client.tool("script_run",rule_file=str(rule_file),wait_ms=5000)
+    load = client.tool("script_run",server=str(rule_file),wait_ms=5000)
     assert load["result"]["status"] == "completed", load
     assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());', wait_ms=5000)) == [["42"]]
     validate_xref(client)
@@ -1685,7 +1685,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     pid, stripped, build2, offset2 = launch(second)
     assert (build, offset) == (build2, offset2)
     # This test also runs on hosts where ASLR is disabled.
-    replay = client.tool("script_run", rule_file=str(rule), wait_ms=5000)
+    replay = client.tool("script_run", server=str(rule), wait_ms=5000)
     assert logs(replay) == [[str(stripped), "305419896"]], replay
     finish(pid)
     multi_probe = '''
@@ -1733,7 +1733,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     print(f"verified storage rule replay: module relocated={original != stripped}, two instances", flush=True)
 
 
-def validate_known_issues(client, fixture, owned):
+def validate_known_issues(client, fixture, owned, directory):
     unknown = client.rpc("tools/call", protocol_error=True, name="debug_backtrace", arguments={})
     assert "tools/list" in unknown["message"] and "script_run" in unknown["message"], unknown
     hints = client.script("""
@@ -1746,9 +1746,39 @@ def validate_known_issues(client, fixture, owned):
     for hint in ("hit.thread.backtrace()", "dbg.resumeAll()", "console.log(value)", "dbg.pid"):
         assert hint in messages, messages
 
+    script = directory / "script.ts"
+    script.write_text('console.log(fmt.log === fmt.print); fmt.log("源码文件", 42);', encoding="utf-8")
+    for location in ({"client": os.path.relpath(script)}, {"server": str(script)}):
+        loaded = client.tool("script_run", wait_ms=5000, **location)
+        assert loaded["result"]["status"] == "completed" and logs(loaded) == [[True]], loaded
+        assert any(row["value"].get("text") == "源码文件 42" and row["value"]["kind"] == "fmt"
+                   for row in loaded["output"]), loaded
+    for arguments in ({}, {"src": "", "client": str(script)}, {"client": str(script), "server": str(script)}):
+        rejected = client.rpc("tools/call", name="script_run", arguments=arguments)
+        assert rejected["isError"] and "supply exactly one" in rejected["content"][0]["text"], rejected
+    script.write_bytes(b" " * (64 * 1024 + 1))
+    rejected = client.rpc("tools/call", name="script_run", arguments={"client": str(script)})
+    assert rejected["isError"] and "exceeds 65536 bytes" in rejected["content"][0]["text"], rejected
+
     launched = client.tool("run", pause=True, path=fixture, arg=["child"])
     pid = launched["result"]["pid"]
     owned.add(pid)
+    large = client.tool("script_run", wait_ms=5000, src="""
+        const at = (await dbg.getSymbol("fixture_disassembly"))!.address;
+        const rows = dbg.disassemble(at, 1024);
+        let rejected = false;
+        try { dbg.disassemble(at, 1025); }
+        catch (error) { rejected = String(error).includes("1..=1024"); }
+        console.log(rows.length, rejected);
+        fmt.disassemble(at, 1024);
+    """)
+    assert logs(large) == [[1024, True]], large
+    formatted = "\n".join(row["value"]["text"] for row in large["output"] if row["value"]["kind"] == "fmt")
+    assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
+    for command in ("disassemble fixture_disassembly", "x/1024i fixture_disassembly"):
+        large = client.tool("gdb", command=command)
+        formatted = "\n".join(row["value"]["text"] for row in large["output"] if row["value"]["kind"] == "fmt")
+        assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
     reply = client.tool("script_run", wait_ms=5000, src="""
         const at = (await dbg.getSymbol("fixture_sum"))!.address;
         const instructions = dbg.disassemble(at, 3);
@@ -2244,7 +2274,7 @@ def main():
                 token = "integration-session-" + os.urandom(16).hex()
                 client = Client(client_exe, socket, token)
                 if args.known_issues:
-                    validate_known_issues(client, fixtures[0], owned)
+                    validate_known_issues(client, fixtures[0], owned, directory)
                     validate_process_lifecycle(client, fixtures[0], os.path.abspath(args.library), owned,
                                                verify_frame_values=False)
                     print("MCP known-issues regressions passed")
@@ -2284,7 +2314,7 @@ def main():
                 validate_next_call(client, fixtures[0], owned)
                 validate_next_hit(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
-                validate_known_issues(client, fixtures[0], owned)
+                validate_known_issues(client, fixtures[0], owned, directory)
                 if args.cases:
                     validate_debug_cases(client, args.cases.resolve(), owned)
                 if args.library:
