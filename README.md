@@ -29,14 +29,14 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 | 工具 | 参数和用法 |
 | --- | --- |
 | `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
-| `docs` | 默认返回 6 KiB 以内的 Quick Start 与索引。用 `section: "guide"` 查看完整示例，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
+| `docs` | 默认返回 6 KiB 以内的 Quick Start 定位流程。用 `section: "guide"` 查看更多示例和主题索引，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
 | `debug_args` | 回显收到的 JSON 参数和键名，可在连接前调用。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。目标默认继续运行，`pause: true` 在 exec 后暂停。结果包含当前目标状态。 |
 | `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
 | `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
-| `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。可通过 `run: {path, arg, pause}` 先启动目标，通过 `wait_ms` 等待完成并收集输出。文本模式默认等 100 毫秒，`wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
-| `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 5 秒。超时后脚本继续执行。 |
+| `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。可通过 `run: {path, arg, pause}` 先启动目标，默认等待完成并收集输出，最长 90 秒。`wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
+| `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 90 秒。超时后脚本继续执行。 |
 | `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。停点历史和信号报告各保留至多 4096 条已完成记录，溢出计数见 `dropped_events` 和 `dropped_signals`。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
 | `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。默认采集全部选定线程、每线程最多 64 帧。可用 `tid` 选择线程，`thread_limit` 和 `frame_limit` 限制采集范围，`context: true` 附加进程状态。文本展示截断后仍可按原快照 ID 补符号。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `sync_symbols: true`。 |

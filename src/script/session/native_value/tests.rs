@@ -249,8 +249,16 @@ fn conversion_batches_reads_and_preserves_cycles() {
             const node = m.struct({next:m.pointer(m.self(),1), value:m.u32()}).at(0x1000n);
             const data = node.$toJS();
             if (data.next[0] !== data || data.value !== 7) throw Error("cycle did not preserve identity");
+            if (!dbg.stringify(data).includes("[Circular]")) throw Error("cycle serialization");
+            const nested = m.array(m.array(m.u8().withFormatter(() => "x"), 128), 128).at(0x1000n);
+            try { nested.$toJson(); throw Error("large JSON did not hit the node limit"); }
+            catch (err) {
+                if (!(err instanceof RangeError) || !String(err).includes("node limit")) throw err;
+            }
             const fmt = m.u32().withFormatter(value => "[" + value.$format() + "]");
-            if (String(fmt.value(1)) !== "[1]" || fmt.value(1).$toJS() !== 1) throw Error("format recursion");
+            const value = fmt.value(1);
+            if (String(value) !== "[1]" || value.$toJS() !== 1) throw Error("format recursion");
+            if ("value=" + value !== "value=[1]" || value + "!" !== "[1]!") throw Error("default conversion");
             try { Number(fmt.value(1)); throw Error("implicit numeric conversion"); }
             catch (err) { if (!(err instanceof TypeError)) throw err; }
         "#);

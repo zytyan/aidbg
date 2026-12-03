@@ -120,6 +120,14 @@ void fixture_disassembly(void) {
     __asm__ volatile (".rept 1024\n\tnop\n\t.endr");
 }
 
+void fixture_dense_disassembly(void) {
+    __asm__ volatile (".rept 2049\n\tnop\n\t.endr");
+}
+
+void fixture_oversized_disassembly(void) {
+    __asm__ volatile (".space 16388");
+}
+
 __attribute__((noinline)) int32_t fixture_sum(int32_t a, int32_t b) {
     return a + b;
 }

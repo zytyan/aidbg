@@ -51,11 +51,12 @@ still needs an address from the dump, symbol information, or your analysis.
 
 ## Wait for a long script
 
-`script_run({src, wait_ms: 100})` waits up to 100 ms after checking the
-script. Both `script_run` and `script_wait` accept `wait_ms` from 0 through
-300000. Zero collects initial progress without waiting for completion. Use the returned
-`script_id` with `script_wait({script_id, wait_ms: 5000})` to collect completion.
-A wait timeout leaves the script running, including synchronous code.
+Both `script_run` and `script_wait` default to 90 seconds and accept `wait_ms`
+from 0 through 300000. Zero collects initial progress without waiting for
+completion. Use the returned `script_id` with `script_wait({script_id})` to
+collect completion. A wait timeout leaves the script running, including
+synchronous code. A script input request returns early with a handler for
+`send_input`.
 
 The watchdog measures wall-clock time in each uninterrupted JS turn,
 including synchronous target reads. It allows 180 seconds with a core and

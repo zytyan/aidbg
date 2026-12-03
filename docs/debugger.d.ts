@@ -124,8 +124,14 @@ export interface Instruction {
         kind: string;
         slot?: bigint;
         requested?: string;
+        /** The reference is a branch to a recognized PLT stub or a GOT jump inside the PLT. */
+        plt?: boolean;
         resolved?: string;
         resolvedAddress?: bigint;
+        /** Path to the module containing the resolved target. */
+        resolvedModule?: string;
+        /** Resolved target offset from that module's load base. */
+        resolvedOffset?: bigint;
     }[];
 }
 
@@ -787,7 +793,11 @@ export interface Debugger {
     iterSymbols(pattern: RegExp): AsyncIterableIterator<SymbolInfo>;
 
     linkObjAt(objfile: string, address: bigint): Promise<void>;
-    /** Return instructions, e.g. dbg.disassemble("main", 3). Count is 1–1024 and defaults to 16. */
+    /**
+     * Return the whole function for a symbol with a known function size when count is omitted.
+     * For functions larger than 16 KiB or 2048 instructions, pass count explicitly to read a window.
+     * Otherwise return up to count instructions. Count is 1–1024 and defaults to 16.
+     */
     disassemble(at: bigint | string, count?: number): Instruction[];
     assemble(at: bigint | string, src: string): Uint8Array;
 
@@ -1122,7 +1132,10 @@ export interface Format {
     registers(): void;
     address(at: bigint | string): Promise<void>;
     memory(at: bigint | string, length: number): void;
-    /** Print instructions, e.g. fmt.disassemble("main", 3). Count is 1–1024 and defaults to 16. */
+    /**
+     * Print instructions using the same range and count rules as dbg.disassemble.
+     * Recognized imports use a name@plt label. A resolved binding prints as name@module+offset<address>.
+     */
     disassemble(at: bigint | string, count?: number): void;
     modules(): void;
     /** A string pattern is interpreted as a JavaScript regular expression. */
@@ -1174,7 +1187,7 @@ export interface ValueToJSOptions {
      * Address-valued pointers use bigint by default or hexadecimal strings
      * with "string". Applies recursively. Null pointers remain null, and
      * string and known-length pointers retain their existing conversions.
-     * Bigint integers and cycles may still prevent JSON.stringify.
+     * Use dbg.stringify to serialize the converted data, which can contain bigint and cycles.
      */
     pointer?: "bigint" | "string";
 }
@@ -1284,11 +1297,11 @@ export declare namespace Value {
         $tid: number | undefined;
 
         $asType<T extends Type.Base<unknown>>(type: T): Infer<T>;
-        /** Bounded, best-effort presentation for reading. */
+        /** Bounded presentation used by String(value), template literals and string concatenation. */
         $format(options?: ValueFormatOptions): string;
         /** Strict conversion to ordinary JavaScript data for computation. */
         $toJS(options?: ValueToJSOptions): PlainValue;
-        /** Serialize the Value to JSON text. */
+        /** Serialize the Value to JSON text. Throws if more than 16384 Value nodes are visited. */
         $toJson(): string;
         $dumpString(): string;
     }

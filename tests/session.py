@@ -42,6 +42,7 @@ class Client:
         assert node_types == docs["modules"]
         text = self.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
         assert "Quick Start" in text and len(text.encode()) <= 6 * 1024 and "guide" in text, text
+        self.basic_help = text
         self.quick_start = self.rpc("tools/call", name="docs",
                                     arguments={"section": "guide"})["content"][0]["text"]
         full = self.rpc("tools/call", name="docs", arguments={"section": "all"})["content"][0]["text"]
@@ -228,8 +229,8 @@ def validate_types_and_input(client):
     assert "interface TypeSystem" in api["contents"][0]["text"]
     assert logs(client.script("export const triple = (n: number) => n * 3; console.log(triple(7));")) == [[21]]
     assert logs(client.script("console.log($.triple(14));")) == [[42]]
-    published = client.tool("script_run", wait_ms=2000, src="""
-        await sleep(20);
+    published = client.tool("script_run", src="""
+        await sleep(150);
         export const probe = () => 7n;
         console.log(dbg.stringify({value: probe()}));
     """)
@@ -238,7 +239,7 @@ def validate_types_and_input(client):
     assert logs(client.script("console.log($.probe());")) == [["7"]]
     pending = client.tool("script_run", wait_ms=1, src="await sleep(100); console.log('finished');")
     assert pending["result"]["status"] == "wait_timeout", pending
-    completed = client.tool("script_wait", script_id=pending["result"]["script_id"], wait_ms=2000)
+    completed = client.tool("script_wait", script_id=pending["result"]["script_id"])
     assert completed["result"]["status"] == "completed" and logs(completed) == [["finished"]], completed
     assert logs(client.script("""
         const number = m.u64();
@@ -360,6 +361,7 @@ def validate_text_output(client, fixture, owned):
         return int(match[1])
 
     assert script("await Promise.resolve();") == "OK"
+    assert script('await sleep(150); console.log("finished");') == "finished"
     source = 'const text: string = 123; console.log(text);'
     invalid = client.rpc("tools/call", name="script_run", arguments={"src": source})
     assert invalid["isError"], invalid
@@ -510,6 +512,17 @@ def validate_quick_start(client, fixture, owned):
     assert reply["result"]["status"] == "completed", reply
     owned.remove(pid)
 
+    pid = client.tool("run", pause=True, path=fixture, arg=["frame-fields"])["result"]["pid"]
+    owned.add(pid)
+    output = []
+    for snippet in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S):
+        reply = client.tool("script_run", src=snippet, wait_ms=6000)
+        assert reply["result"]["status"] == "completed", (snippet, reply)
+        output.extend(row["value"]["text"] for row in reply["output"] if row["value"]["kind"] == "fmt")
+    assert all(text in output for text in ("17", "42", "packet.length = 3",
+                                           "packet.length + 1 = 4", "Exit code 23")), output
+    owned.remove(pid)
+
 
 def validate_presentation(client, fixture, owned):
     result = client.tool("run", path="/bin/sleep", arg=["30"])
@@ -538,12 +551,28 @@ def validate_presentation(client, fixture, owned):
             assert "Attached: true" in status["result"] and "State: running" in status["result"], status
             relocated = client.tool("script_run", wait_ms=3000, src="""
                 const rows = dbg.disassemble("event_fixture",128);
-                if (!rows.some(row => row.references.some(ref =>
-                    ref.requested === "puts" && ref.resolvedAddress !== undefined))) {
+                const row = rows.find(row => row.references.some(ref =>
+                    ref.plt && ref.kind === "branch_target" && ref.requested === "puts"));
+                const ref = row?.references.find(ref =>
+                    ref.plt && ref.kind === "branch_target" && ref.requested === "puts");
+                if (!row || !ref?.resolved || ref.resolvedAddress === undefined ||
+                    !ref.resolvedModule || ref.resolvedOffset === undefined) {
                     throw new Error("runtime PLT binding unavailable");
                 }
+                console.log(ref.resolved, ref.resolvedModule.split("/").pop(),
+                            "0x" + ref.resolvedOffset.toString(16), "0x" + ref.resolvedAddress.toString(16),
+                            dbg.symbolAt(ref.resolvedAddress)?.module?.path === ref.resolvedModule);
+                fmt.disassemble(row.address, 1);
+                await fmt.gdb("disassemble /r 0x" + row.address.toString(16) + ",+" + row.bytes.length);
+                fmt.disassemble(ref.address, 5);
             """)
             assert relocated["result"]["status"] == "completed", relocated
+            [[name, module, offset, address, same_module]] = logs(relocated)
+            formatted = [row["value"]["text"] for row in relocated["output"] if row["value"]["kind"] == "fmt"]
+            assert same_module and len(formatted) == 3, relocated
+            assert all(f"resolved: {name}@{module}+{offset}<{address}>" in text
+                       for text in formatted), relocated
+            assert all("<puts@plt>" in text for text in formatted[:2]), relocated
             detached = client.tool("gdb", command="detach")
             assert detached["result"]["status"] == "completed", detached
         finally:
@@ -553,6 +582,14 @@ def validate_presentation(client, fixture, owned):
     pid = launched["result"]["pid"]
     owned.add(pid)
     assert launched["result"]["state"] == "paused" and launched["paused_threads"] == [pid], launched
+    unresolved = client.script("""
+        const call = dbg.disassemble("event_fixture", 128).find(row => row.references.some(ref =>
+            ref.plt && ref.kind === "branch_target" && ref.requested === "puts"));
+        if (!call) throw new Error("PLT stub unavailable");
+        fmt.disassemble(call.address, 1);
+    """)
+    formatted = next(row["value"]["text"] for row in unresolved["output"] if row["value"]["kind"] == "fmt")
+    assert "<puts@plt>" in formatted and "resolved:" not in formatted, unresolved
     reply = client.tool("script_run", wait_ms=3000, src="""
         const Packet = m.fromDwarf("Packet");
         const packetSymbol = await dbg.getSymbol("packet");
@@ -1276,9 +1313,14 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         console.log(packet.length.$read(), packet.flag.$read(),
                     packet.node.$deref().next.$deref().value.$read());
         console.log(dbg.disassemble("fixture_sum", 3).every(instruction => instruction.bytes.length > 0));
+        const symbol = (await dbg.getSymbol("fixture_sum"))!;
+        const instructions = dbg.disassemble("fixture_sum");
+        const last = instructions[instructions.length - 1];
+        console.log(instructions[0].address === symbol.address &&
+                    last.address + BigInt(last.bytes.length) === symbol.address + BigInt(symbol.size!));
         try { await dbg.pauseThread(dbg.pid); } catch(error) { console.log((error as Error).name); }
     """, wait_ms=5000)
-    assert logs(reply) == [["18446744073709551615"], [8, 6, 29], [True], ["NotSupport"]], reply
+    assert logs(reply) == [["18446744073709551615"], [8, 6, 29], [True], [True], ["NotSupport"]], reply
     os.kill(pid, signal.SIGKILL)
     owned.remove(pid)
 
@@ -1769,16 +1811,51 @@ def validate_known_issues(client, fixture, owned, directory):
         let rejected = false;
         try { dbg.disassemble(at, 1025); }
         catch (error) { rejected = String(error).includes("1..=1024"); }
-        console.log(rows.length, rejected);
+        console.log(rows.length, rejected, rows.every(row =>
+            typeof row.address === "bigint" && row.bytes instanceof Uint8Array && Array.isArray(row.references)));
         fmt.disassemble(at, 1024);
     """)
-    assert logs(large) == [[1024, True]], large
+    assert logs(large) == [[1024, True, True]], large
     formatted = "\n".join(row["value"]["text"] for row in large["output"] if row["value"]["kind"] == "fmt")
     assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
-    for command in ("disassemble fixture_disassembly", "x/1024i fixture_disassembly"):
+    whole = client.tool("script_run", wait_ms=5000, src="""
+        const symbol = (await dbg.getSymbol("fixture_disassembly"))!;
+        const rows = dbg.disassemble("fixture_disassembly");
+        const last = rows[rows.length - 1];
+        console.log(rows.length, rows[0].address === symbol.address,
+                    last.address + BigInt(last.bytes.length) === symbol.address + BigInt(symbol.size!),
+                    dbg.disassemble(symbol.address).length);
+        fmt.disassemble("fixture_disassembly");
+    """)
+    assert whole["result"]["status"] == "completed", whole
+    [[whole_count, exact_start, exact_end, address_count]] = logs(whole)
+    assert whole_count > 1024 and exact_start and exact_end and address_count == 16, whole
+    formatted = "\n".join(row["value"]["text"] for row in whole["output"] if row["value"]["kind"] == "fmt")
+    assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == whole_count, whole
+    for command, count in (("disassemble fixture_disassembly", whole_count),
+                           ("x/1024i fixture_disassembly", 1024)):
         large = client.tool("gdb", command=command)
         formatted = "\n".join(row["value"]["text"] for row in large["output"] if row["value"]["kind"] == "fmt")
-        assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
+        assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == count, large
+    with_source = client.tool("gdb", command="disassemble /m fixture_disassembly")
+    assert with_source["result"]["status"] == "completed", with_source
+    formatted = "\n".join(row["value"]["text"] for row in with_source["output"] if row["value"]["kind"] == "fmt")
+    source_lines = re.findall(r"(?m)^.+session_fixture\.c:\d+$", formatted)
+    assert 0 < len(source_lines) < 20 and len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == whole_count, with_source
+    for name, limit in (("fixture_dense_disassembly", "2048 instruction limit"),
+                        ("fixture_oversized_disassembly", "16 KiB limit")):
+        bounded = client.script(f"""
+            const name = {json.dumps(name)};
+            const limit = {json.dumps(limit)};
+            for (const disassemble of [dbg.disassemble, fmt.disassemble]) {{
+                try {{ disassemble(name); }}
+                catch (error) {{ console.log(error instanceof RangeError && error.message.includes(limit)); }}
+            }}
+            console.log(dbg.disassemble(name, 1).length);
+        """, wait_ms=5000)
+        assert logs(bounded) == [[True], [True], [1]], bounded
+        rejected = client.rpc("tools/call", name="gdb", arguments={"command": f"disassemble /m {name}"})
+        assert rejected["isError"] and limit in rejected["content"][0]["text"], rejected
     reply = client.tool("script_run", wait_ms=5000, src="""
         const at = (await dbg.getSymbol("fixture_sum"))!.address;
         const instructions = dbg.disassemble(at, 3);

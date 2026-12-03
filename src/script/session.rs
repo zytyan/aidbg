@@ -13,6 +13,7 @@ mod memory;
 mod native_value;
 mod resources;
 use crate::process_io;
+mod disassembly_view;
 mod source_map;
 mod symbol_lookup;
 mod syscalls;
@@ -1356,6 +1357,7 @@ fn run(
         let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
         initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search, lookup, address_generation))?;
         inspection::install(&ctx, &api, &state)?;
+        disassembly_view::install(&ctx, &api, &state)?;
         memory::install(&ctx, &api, &state, &execution)?;
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
@@ -1379,7 +1381,7 @@ fn run(
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             let mut state_ref = state.borrow_mut();
             let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
-                let awaiting_input = wait.text_output && state_ref.waiting.values().any(|input| input.script_id == Some(*id));
+                let awaiting_input = state_ref.waiting.values().any(|input| input.script_id == Some(*id));
                 let status = state_ref.script_outcomes.get(id).copied()
                     .or_else(|| (awaiting_input || Instant::now() >= wait.until).then_some("wait_timeout"));
                 if let Some(status) = status {
@@ -1649,30 +1651,33 @@ fn lookup_worker<'js>(
     ctx: &Ctx<'js>,
     state: Rc<RefCell<State>>,
 ) -> rquickjs::Result<Function<'js>> {
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, operation: String, input: String| {
-        let request = match operation.as_str() {
-            "source" => target::parse_address(&Value::String(input)).map(Lookup::SourceLine),
-            "symbol" => Ok(Lookup::Symbol(input)),
-            _ => Err(error("unknown debugger lookup")),
-        };
-        let state = state.borrow();
-        let task = request
-            .and_then(|request| {
-                state
-                    .target
-                    .as_ref()
-                    .ok_or_else(no_target)?
-                    .lookup_in_background(request)
+    Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, operation: String, input: String| {
+            let request = match operation.as_str() {
+                "source" => target::parse_address(&Value::String(input)).map(Lookup::SourceLine),
+                "symbol" => Ok(Lookup::Symbol(input)),
+                _ => Err(error("unknown debugger lookup")),
+            };
+            let state = state.borrow();
+            let task = request
+                .and_then(|request| {
+                    state
+                        .target
+                        .as_ref()
+                        .ok_or_else(no_target)?
+                        .lookup_in_background(request)
+                })
+                .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+            let cancelled = state.cancelled.clone();
+            files::submit_lookup(&ctx, move || {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(error("debugger session ended"));
+                }
+                task()
             })
-            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
-        let cancelled = state.cancelled.clone();
-        files::submit_lookup(&ctx, move || {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(error("debugger session ended"));
-            }
-            task()
-        })
-    })
+        },
+    )
 }
 
 fn sync_generation(

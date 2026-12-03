@@ -183,6 +183,13 @@ pub(super) fn submit_lookup<'js>(
     ctx: &Ctx<'js>,
     task: impl FnOnce() -> crate::Result<serde_json::Value> + Send + 'static,
 ) -> rquickjs::Result<Promise<'js>> {
+    submit_lookup_text(ctx, move || task().map(|value| value.to_string()))
+}
+
+pub(super) fn submit_lookup_text<'js>(
+    ctx: &Ctx<'js>,
+    task: impl FnOnce() -> crate::Result<String> + Send + 'static,
+) -> rquickjs::Result<Promise<'js>> {
     static WORKER: OnceLock<io::Result<mpsc::SyncSender<BackgroundTask>>> = OnceLock::new();
     let sender = WORKER
         .get_or_init(|| {
@@ -202,7 +209,7 @@ pub(super) fn submit_lookup<'js>(
         ctx,
         move || {
             task()
-                .map(|value| Output::Text(value.to_string()))
+                .map(Output::Text)
                 .map_err(|err| io::Error::other(err.to_string()))
         },
         |task| {

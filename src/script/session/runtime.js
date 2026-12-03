@@ -5,7 +5,7 @@
     const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
     const apply = Reflect.apply;
     const typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
-    let inspect, host, arch, targetGeneration, addressGeneration, backgroundSymbols, backgroundLookup;
+    let inspect, disassembly, host, arch, targetGeneration, addressGeneration, backgroundSymbols, backgroundLookup;
     let lookupTail = Promise.resolve();
     let nextPoint = 0;
     let callbackTid;
@@ -30,6 +30,21 @@
     const maxAddress = 0xffffffffffffffffn;
     const maxInstructions = 1024;
     const maxFormatBytes = 14 * 1024;
+    const instructionCount = count => {
+        if (count === undefined) return undefined;
+        count = integer(count, "invalid instruction count");
+        if (count < 1 || count > maxInstructions) {
+            throw new RangeError("instruction count must be in 1..=" + maxInstructions);
+        }
+        return count;
+    };
+    function nativeDisassembly(method, ...args) {
+        try { return disassembly[method](...args); }
+        catch (error) {
+            if (error instanceof Error) hostErrors.add(error);
+            throw error;
+        }
+    }
     const word = value => {
         if (typeof value !== "bigint" || value < 0n || value > maxAddress) {
             throw new RangeError("expected an unsigned 64-bit bigint");
@@ -120,12 +135,15 @@
 
     function jsonText(value) {
         const ancestors = [];
+        let chargeValue;
+        let remaining = 1_048_576;
         return stringify(value, function (_, value) {
+            if (remaining-- === 0) throw new RangeError("JSON serialization node limit reached");
             if (typeof value === "bigint") return value.toString();
             if (typeof value === "function") return String(value);
             if (value instanceof Uint8Array) return Array.from(value);
             if (value && typeof value === "object") {
-                if (valueStore(value)) return summarize(value);
+                if (valueStore(value)) return summarize(value, chargeValue ??= valueJsonBudget());
                 while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
                 if (ancestors.includes(value)) return "[Circular]";
                 ancestors.push(value);
@@ -338,19 +356,6 @@
             }
             write("fmt",parts.join(" "));
         };
-        const printInstructions = lines => {
-            let start = 0, size = 0;
-            for (let i = 0; i < lines.length; i++) {
-                const bytes = utf8(lines[i]).length;
-                if (i > start && size + 1 + bytes > maxFormatBytes) {
-                    print(lines.slice(start,i).join("\n"));
-                    start = i;
-                    size = 0;
-                }
-                size += bytes + (i === start ? 0 : 1);
-            }
-            print(lines.slice(start).join("\n"));
-        };
         const resolveAddress = at => typeof at === "bigint" ? at : /^\d+$/.test(at) ? BigInt(at) :
             BigInt(rpc("address", {at:checkedAddress(at)}));
         const currentTid = () => callbackTid ?? selectedTid ?? dbg.pid;
@@ -440,10 +445,7 @@
                 at -= BigInt(count * size);
             }
             if (format === "i") {
-                const rows = dbg.disassemble(at,count);
-                printInstructions(rows.map(r => word(r.address) + "  " + r.mnemonic + " " + r.opStr));
-                const last = rows.at(-1);
-                if (last) at = last.address + BigInt(last.bytes.length);
+                at = nativeDisassembly("print", id, generation, word(at), count, undefined, "examine");
             } else {
                 const lines = [];
                 for (let i = 0; i < count; i++) {
@@ -527,15 +529,7 @@
                     ...(length > count ? ["… " + (length - count) + " more bytes"] : [])].join("\n"));
             },
             disassemble(at, count) {
-                const instructions = dbg.disassemble(at, count);
-                const start = instructions[0]?.address;
-                const row = start === undefined ? null : dbg.symbolAt(start);
-                const heading = row?.match === "module" ? [location(start,row)] : [];
-                printInstructions(heading.concat(instructions.map(row => word(row.address) + "  " + row.mnemonic + " " + row.opStr +
-                    (row.references?.length ? "  ; " + row.references.map(ref => ref.requested ?
-                        ref.kind + " " + location(ref.address) + " requested: " + ref.requested +
-                            (ref.resolved ? ", resolved: " + ref.resolved : "") :
-                        ref.kind + " " + location(ref.address)).join(", ") : ""))));
+                nativeDisassembly("print", id, generation, checkedAddress(at), instructionCount(count), undefined, "script");
             },
             modules() {
                 const paths = new Map();
@@ -693,29 +687,19 @@
                 if (verb === "disassemble") {
                     const match = /^(?:\/([rbms])(?:\s+|$))?([^,]*)(?:,\s*(.+))?$/.exec(expression);
                     if (!match || match[2].trim().startsWith("/")) throw new Error("Use disassemble [/r|/b|/m|/s] START[, END or +LENGTH].");
-                    let start = match[2].trim() ? addressOf(match[2]) : currentFrame().pc;
-                    let end = match[3] ? (match[3].startsWith("+") ? start + BigInt(match[3].slice(1)) : addressOf(match[3])) : null;
-                    if (end === null) {
-                        const symbol = dbg.symbolAt(start);
-                        if (symbol?.kind === "text" && ["within","exact"].includes(symbol.match) && symbol.size) {
-                            start = symbol.address;
-                            end = start + BigInt(symbol.size);
-                        }
+                    const start = match[2].trim() ? addressOf(match[2]) : currentFrame().pc;
+                    const end = match[3] ?
+                        (match[3].startsWith("+") ? start + BigInt(match[3].slice(1)) : addressOf(match[3])) : undefined;
+                    if (end !== undefined && end <= start) throw new RangeError("END must exceed START");
+                    const from = word(start), to = end === undefined ? undefined : word(end);
+                    if (["s","m"].includes(match[1])) {
+                        const text = await queueLookup(() => nativeDisassembly("mixed", from, to));
+                        nativeDisassembly("emit", id, generation, text);
+                    } else {
+                        const format = ["r","b"].includes(match[1]) ? "bytes" : "gdb";
+                        nativeDisassembly("print", id, generation, from, undefined, to, format);
                     }
-                    if (end !== null && end <= start) throw new RangeError("END must exceed START");
-                    if (!match[1] && end === null) return fmt.disassemble(start);
-                    const rows = dbg.disassemble(start,end === null ? 16 : Math.min(maxInstructions,Number(end-start)));
-                    const lines = [];
-                    for (const row of rows) {
-                        if (end !== null && row.address >= end) break;
-                        const source = ["s","m"].includes(match[1]) ? await dbg.addrToLine(row.address) : null;
-                        if (source) lines.push(source.file + ":" + source.line);
-                        const bytes = ["r","b"].includes(match[1]) ? Array.from(row.bytes,b => b.toString(16).padStart(2,"0")).join(" ") + "  " : "";
-                        lines.push(word(row.address) + "  " + bytes + row.mnemonic + " " + row.opStr);
-                    }
-                    const last = rows.at(-1);
-                    if (end !== null && (!last || last.address + BigInt(last.bytes.length) < end)) lines.push("Requested range only partially decoded (up to " + maxInstructions + " instructions).");
-                    return printInstructions(lines);
+                    return;
                 }
                 if (["b","tbreak","hbreak"].includes(verb)) {
                     const scoped = /^(.*?)\s+thread\s+(\d+)$/.exec(expression);
@@ -1018,7 +1002,7 @@
         if (generation !== targetGeneration()) throw new Error("debugger target changed");
         return snapshot(parse(result));
     }
-    async function queryInBackground(operation, input) {
+    async function queueLookup(lookup) {
         const generation = addressGeneration();
         const verify = () => {
             if (generation !== addressGeneration()) throw new Error("debugger target changed");
@@ -1027,17 +1011,20 @@
         // using Promise.all. Waiting callers remain ordinary QuickJS promises.
         const pending = lookupTail.then(() => {
             verify();
-            return backgroundLookup(operation, input);
+            return lookup();
         });
         lookupTail = pending.then(() => {}, () => {});
         try {
             const result = await pending;
             verify();
-            return parse(result);
+            return result;
         } catch (error) {
             if (error instanceof Error) hostErrors.add(error);
             throw error;
         }
+    }
+    async function queryInBackground(operation, input) {
+        return parse(await queueLookup(() => backgroundLookup(operation, input)));
     }
     function captureSnapshot(options) {
         const request = typeof options === "object" ? options : {tid:options};
@@ -1578,9 +1565,7 @@
         softwareWatchpoint(at, callback, options) { return install("software_watchpoint",at,callback,options); },
         assemble(at, src) { return bytesFromHex(rpc("assemble", {at:checkedAddress(at), src}).bytes); },
         disassemble(at, count) {
-            return rpc("disassemble", {at:checkedAddress(at), count:count === undefined ? undefined : integer(count, "invalid instruction count")}).map(row => ({...row,address:BigInt(row.address), bytes:typeof row.bytes === "string" ? bytesFromHex(row.bytes) : Uint8Array.from(row.bytes), references:(row.references ?? []).map(ref => ({...ref,address:BigInt(ref.address),
-                resolvedAddress:ref.resolvedAddress == null ? undefined : BigInt(ref.resolvedAddress),
-                slot:ref.slot == null ? undefined : BigInt(ref.slot)}))}));
+            return nativeDisassembly("read", checkedAddress(at), instructionCount(count));
         },
         async linkObjAt(path, address) { rpc("linkObjAt", {path, address:word(address)}); },
         coredump(path, kind) { rpc("coredump", {path, kind}); },
@@ -2432,7 +2417,7 @@
 
     const isIndexed = kind => kind === "ptr" || kind === "array";
     const arrayIndex = key => typeof key === "string" && /^(?:0|[1-9][0-9]*)$/.test(key);
-    const summarizeValue = store => jsonText(summarize(store[valueKeys.value]));
+    const summarizeValue = store => jsonText(summarize(store[valueKeys.value], valueJsonBudget()));
     const uncheckedIndex = (store,index) => valueAtIndex(store,index,false);
     const derefPointer = store => valueAtIndex(store,0,false);
     const valueTargets = new WeakMap();
@@ -2859,7 +2844,9 @@
         case "$toJS": return options => presentValue(store,options);
         case "$format": return options => formatValue(store,options);
         case Symbol.toPrimitive: return hint => {
-            if (hint !== "string") throw new TypeError("Value requires an explicit numeric read");
+            if (hint !== "string" && hint !== "default") {
+                throw new TypeError("Value requires an explicit numeric read");
+            }
             return formatValue(store);
         };
         case "$size": return valueSize(info,store);
@@ -2982,7 +2969,15 @@
         else throw new TypeError("value storage is not assignable");
     }
 
-    function summarize(value, depth = 0) {
+    function valueJsonBudget() {
+        let remaining = 16_384;
+        return () => {
+            if (remaining-- === 0) throw new RangeError("Value JSON serialization node limit reached");
+        };
+    }
+
+    function summarize(value, charge, depth = 0) {
+        charge();
         const type = valueStore(value)[valueKeys.type];
         const info = typeInfo(type);
         const printer = prettyPrinters.get(type);
@@ -3003,9 +2998,12 @@
             return typeof result === "bigint" ? (info.kind === "ptr" ? word(result) : result.toString()) : result;
         }
         if (depth >= 16) return "[Depth limit]";
-        if (info.fields) return Object.fromEntries(Object.keys(info.fields).map(name => [name,summarize(value[name],depth+1)]));
-        if (info.kind === "array" && value.$length !== undefined) {
-            return Array.from({length:Math.min(value.$length,1024)}, (_,i) => summarize(value[i],depth+1));
+        if (info.fields) return Object.fromEntries(Object.keys(info.fields).map(name => [name,summarize(value[name],charge,depth+1)]));
+        if (info.kind === "array") {
+            const length = value.$length;
+            if (length !== undefined) {
+                return Array.from({length:Math.min(length,1024)}, (_,i) => summarize(value[i],charge,depth+1));
+            }
         }
         if (info.kind === "fn") return word(value.$address());
         return "[Unsized array]";
@@ -3511,6 +3509,7 @@
             compactValueKeys = keys;
         },
         installInspection(api) { inspect = api; },
+        installDisassembly(api) { disassembly = api; },
         installMemory(read, readInto, heap) {
             nativeReadBytes = read;
             nativeReadInto = readInto;

@@ -45,7 +45,7 @@ pub fn section_index() -> String {
 
 pub fn section(name: &str) -> Option<String> {
     if name == "guide" {
-        return Some(GUIDE.into());
+        return Some(format!("{}\n\n{}", GUIDE.trim_end(), section_index()));
     }
     if name == "core" {
         return Some(CORE_WORKFLOW.into());

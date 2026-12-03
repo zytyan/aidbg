@@ -122,6 +122,30 @@ impl Image {
         object::File::parse(self.bytes.as_slice())
     }
 
+    pub fn imports(&self, image: &object::File<'_>) -> Arc<super::ElfImports> {
+        static CACHE: Mutex<Cache<Stamp, Arc<super::ElfImports>>> = Mutex::new(Cache::new());
+        if let Some(imports) = CACHE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&self.stamp, |_| true)
+        {
+            return imports;
+        }
+        let imports = Arc::new(super::elf_imports(image, &self.bytes));
+        let size = imports
+            .slots
+            .values()
+            .map(|name| name.len() + 64)
+            .sum::<usize>()
+            + imports.plt.len() * std::mem::size_of::<(u64, u64)>();
+        let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(existing) = cache.get(&self.stamp, |_| true) {
+            return existing;
+        }
+        cache.insert(self.stamp, Arc::clone(&imports), size);
+        imports
+    }
+
     pub fn debug(
         &self,
         root: &Path,
