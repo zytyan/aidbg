@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 mod image;
@@ -1388,6 +1389,12 @@ pub(crate) fn symbol_at(pid: i32, address: u64) -> Result<Option<serde_json::Val
     Ok(resolve_address(pid, address, &[], true)?.symbol_at())
 }
 
+pub(crate) struct ExactTextSymbol {
+    pub name: String,
+    pub module: String,
+    pub module_offset: String,
+}
+
 fn resolve_address(
     pid: i32,
     address: u64,
@@ -1395,6 +1402,16 @@ fn resolve_address(
     lookup_only: bool,
 ) -> Result<ResolvedAddress> {
     let process = Process::open(pid)?;
+    resolve_in_process(&process, pid, address, overrides, lookup_only)
+}
+
+fn resolve_in_process(
+    process: &Process,
+    pid: i32,
+    address: u64,
+    overrides: &[OverrideRule],
+    lookup_only: bool,
+) -> Result<ResolvedAddress> {
     let mut result = ResolvedAddress {
         runtime_address: hex(address),
         module: None,
@@ -1574,7 +1591,12 @@ fn resolve_address(
 }
 
 pub(crate) struct RuntimeImports {
-    pub slots: BTreeMap<u64, String>,
+    elf: Arc<ElfImports>,
+    process: Process,
+    pid: i32,
+    module_index: usize,
+    instance: modules::Instance,
+    layout: Layout,
     plt: Vec<std::ops::Range<u64>>,
 }
 
@@ -1582,21 +1604,88 @@ impl RuntimeImports {
     pub fn is_plt(&self, address: u64) -> bool {
         self.plt.iter().any(|range| range.contains(&address))
     }
+
+    pub fn requested(&self, address: u64) -> Option<&str> {
+        let link = self.instance.unrelocate(address)?;
+        let name = self.elf.slots.get(&link)?;
+        let module = &self.process.modules[self.module_index];
+        (self
+            .layout
+            .runtime(self.instance, link, module, &self.process.anonymous)?
+            == address)
+            .then_some(name.as_str())
+    }
+
+    pub fn bound_symbol(&self, address: u64) -> Result<Option<ExactTextSymbol>> {
+        if !self
+            .process
+            .modules
+            .iter()
+            .any(|module| module.executable_at(address).is_some())
+        {
+            return Ok(None);
+        }
+        let resolved = resolve_in_process(&self.process, self.pid, address, &[], true)?;
+        let (Some(symbol), Some(module), Some(module_offset)) =
+            (resolved.symbol, resolved.module, resolved.module_offset)
+        else {
+            return Ok(None);
+        };
+        if symbol.kind != "text"
+            || resolved.elf_address.as_deref() != Some(symbol.elf_address.as_str())
+        {
+            return Ok(None);
+        }
+        Ok(Some(ExactTextSymbol {
+            name: symbol.name,
+            module: module.path,
+            module_offset,
+        }))
+    }
 }
 
 pub(crate) fn runtime_imports(pid: i32, pc: u64) -> Option<RuntimeImports> {
-    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
     let process = Process::open(pid).ok()?;
-    let (module, map) = process
+    let module_index = process
         .modules
         .iter()
-        .find_map(|module| Some((module, module.executable_at(pc)?)))?;
-    let bytes = module
-        .read_image(&process.root, process.exe.as_ref(), IMAGE_LIMIT)
-        .ok()?;
-    let image = object::File::parse(&*bytes).ok()?;
+        .position(|module| module.executable_at(pc).is_some())?;
+    let module = &process.modules[module_index];
+    let map = module.executable_at(pc)?;
+    let file = image::Image::open(&process.root, module, process.exe.as_ref()).ok()?;
+    let image = file.parse().ok()?;
     let layout = Layout::new(&image, module).ok()?;
     let (instance, _) = layout.for_address(map, pc)?;
+    let elf = file.imports(&image);
+    if elf.slots.is_empty() {
+        return None;
+    }
+    let plt = elf
+        .plt
+        .iter()
+        .filter_map(|&(address, size)| {
+            let start = layout.runtime(instance, address, module, &process.anonymous)?;
+            Some(start..start.checked_add(size)?)
+        })
+        .collect();
+    Some(RuntimeImports {
+        elf,
+        process,
+        pid,
+        module_index,
+        instance,
+        layout,
+        plt,
+    })
+}
+
+struct ElfImports {
+    slots: BTreeMap<u64, String>,
+    plt: Vec<(u64, u64)>,
+}
+
+fn elf_imports(image: &object::File<'_>, bytes: &[u8]) -> ElfImports {
+    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
     let architecture = image.architecture();
     let mut requested = BTreeMap::new();
     if let Some(table) = image.dynamic_symbol_table() {
@@ -1618,26 +1707,19 @@ pub(crate) fn runtime_imports(pid: i32, pc: u64) -> Option<RuntimeImports> {
         }
     }
     if requested.is_empty() {
-        requested = dynamic_segment_imports(&bytes, architecture).unwrap_or_default();
+        requested = dynamic_segment_imports(bytes, architecture).unwrap_or_default();
     }
-    let slots = requested
-        .into_iter()
-        .filter_map(|(address, name)| {
-            Some((
-                layout.runtime(instance, address, module, &process.anonymous)?,
-                name,
-            ))
-        })
-        .collect();
     let plt = [".plt", ".plt.sec", ".plt.got", ".iplt"]
         .into_iter()
         .filter_map(|name| {
             let section = image.section_by_name(name)?;
-            let start = layout.runtime(instance, section.address(), module, &process.anonymous)?;
-            Some(start..start.checked_add(section.size())?)
+            Some((section.address(), section.size()))
         })
         .collect();
-    Some(RuntimeImports { slots, plt })
+    ElfImports {
+        slots: requested,
+        plt,
+    }
 }
 
 fn import_relocation(

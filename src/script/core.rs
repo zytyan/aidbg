@@ -1391,14 +1391,7 @@ impl Target {
         let link = image
             .link(address)
             .ok_or_else(|| error("ELF address overflows"))?;
-        let attached_source = match self.attached_frame(address) {
-            Some((dwarf, link)) => dwarf.image.line(link)?,
-            None => None,
-        };
-        let source = match attached_source {
-            Some(source) => Some(source),
-            None => image.line(self, link)?,
-        };
+        let source = self.source_in_image(&image, address, link)?;
         if source.is_none() {
             if image.debug(self).is_none() && !obj.has_debug_symbols() {
                 warnings.push(Diagnostic::new(
@@ -1438,72 +1431,65 @@ impl Target {
         }))
     }
 
-    pub fn disassemble(
+    fn source_in_image(
         &self,
-        request: &crate::rpc::DisassembleRequest,
-    ) -> Result<crate::disassembly::Window> {
-        let address = request.address;
-        let image = self.image_at(address);
-        let object = image.as_ref().map(|image| image.parse()).transpose()?;
-        let link = image.as_ref().and_then(|image| image.link(address));
-        let entry =
-            image
-                .as_ref()
-                .zip(object.as_ref())
-                .zip(link)
-                .and_then(|((image, object), link)| {
-                    let (_, start) = crate::modules::text_symbol(object, link)?;
-                    image.runtime(start)
-                });
-        let before = request.before.unwrap_or(4);
-        let after = request.after.unwrap_or(8);
-        if let Some(segment) = self.segments.iter().find(|segment| {
-            segment.executable && address >= segment.start && address - segment.start < segment.size
-        }) {
-            let mapping = Mapping {
-                start: segment.start,
-                end: segment.end,
-                offset: 0,
-                perms: "r-x".into(),
-            };
-            return crate::disassembly::decode_window(
-                self.architecture,
-                address,
-                before,
-                after,
-                request.start,
-                &mapping,
-                entry,
-                "core",
-                |anchor, buffer| {
-                    let count =
-                        (segment.size - (anchor - segment.start)).min(buffer.len() as u64) as usize;
-                    self.read_at(anchor, &mut buffer[..count])?;
-                    Ok(count)
-                },
-            );
+        image: &images::Image<'_>,
+        address: u64,
+        link: u64,
+    ) -> Result<Option<crate::symbols::Line>> {
+        if let Some((dwarf, link)) = self.attached_frame(address)
+            && let Some(line) = dwarf.image.line(link)?
+        {
+            return Ok(Some(line));
         }
-        if let Some(image) = image.as_ref()
-            && let Some(link) = link
-            && let Some(obj) = object.as_ref()
-            && let Some(segment) = obj.segments().find(|segment| {
-                matches!(segment.flags(), object::SegmentFlags::Elf { p_flags, .. } if (p_flags & elf::PF_X).0 != 0)
-                    && link.checked_sub(segment.address()).is_some_and(|offset| offset < segment.file_range().1)
+        image.line(self, link)
+    }
+
+    pub(super) fn source_line(&self, address: u64) -> Result<Option<crate::symbols::Line>> {
+        let Some(image) = self.image_at(address) else {
+            return Ok(None);
+        };
+        let link = image
+            .link(address)
+            .ok_or_else(|| error("ELF address overflows"))?;
+        self.source_in_image(&image, address, link)
+    }
+
+    pub(super) fn disassemble(
+        &self,
+        address: u64,
+        count: usize,
+        end: Option<u64>,
+    ) -> Result<Vec<crate::disassembly::SessionInstruction>> {
+        crate::disassembly::session_instructions(self.architecture, address, count, end, |buffer| {
+            if let Some(segment) = self.segments.iter().find(|segment| {
+                segment.executable
+                    && address >= segment.start
+                    && address - segment.start < segment.size
             }) {
-            let start = image.runtime(segment.address()).ok_or_else(|| error("code address overflow"))?;
-            let end = start.checked_add(segment.file_range().1).ok_or_else(|| error("code range overflow"))?;
-            let mapping = Mapping {
-                start, end, offset: segment.file_range().0, perms: "r-x".into(),
-            };
-            return crate::disassembly::decode_window(self.architecture, address, before, after, request.start, &mapping, entry, "executable", |anchor, buffer| {
-                let count = (end - anchor).min(buffer.len() as u64) as usize;
-                let file_offset = mapping.offset.checked_add(anchor - start)
-                    .ok_or_else(|| error("executable offset overflow"))?;
-                image.file().read_at(file_offset, &mut buffer[..count])?;
-                Ok(count)
-            });
-        }
-        Err(self.missing_memory(address).into())
+                let length = (segment.size - (address - segment.start)).min(buffer.len() as u64);
+                self.read_at(address, &mut buffer[..length as usize])?;
+                return Ok((length as usize, "core"));
+            }
+            if let Some(image) = self.image_at(address)
+                && let Some(link) = image.link(address)
+            {
+                let object = image.parse()?;
+                if let Some((segment, offset)) = object.segments().find_map(|segment| {
+                    let offset = link.checked_sub(segment.address())?;
+                    (matches!(segment.flags(), object::SegmentFlags::Elf { p_flags, .. } if (p_flags & elf::PF_X).0 != 0)
+                        && offset < segment.file_range().1)
+                        .then_some((segment, offset))
+                }) {
+                    let (file_start, file_size) = segment.file_range();
+                    let length = (file_size - offset).min(buffer.len() as u64) as usize;
+                    let file_offset = file_start.checked_add(offset).ok_or_else(|| error("executable offset overflow"))?;
+                    image.file().read_at(file_offset, &mut buffer[..length])?;
+                    return Ok((length, "executable"));
+                }
+            }
+            Err(self.missing_memory(address).into())
+        })
     }
 
     pub(super) fn data_at(&self, address: u64, deadline: Instant) -> Option<Value> {

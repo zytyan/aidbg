@@ -14,6 +14,7 @@ mod mcp_text;
 
 const API_URI: &str = "aidbg://debugger.d.ts";
 const NODE_API_URI: &str = "aidbg://node.d.ts";
+const DEFAULT_SCRIPT_WAIT_MS: u32 = 90_000;
 
 const START_SERVER: &str =
     "Start aidbg-server on the Linux debugging host. For a local Unix socket:
@@ -103,7 +104,7 @@ struct ScriptArgs {
     client: Option<PathBuf>,
     /// Path to a UTF-8 .ts file on the debugger server. Relative paths use the server's working directory.
     server: Option<String>,
-    /// Wait after checking and submitting the script, from 0 to 300000 ms. A timeout leaves it running.
+    /// Wait after checking and submitting the script, from 0 to 300000 ms. Defaults to 90000. A timeout leaves it running.
     wait_ms: Option<u32>,
     /// Optionally launch a new target before checking and executing the script.
     run: Option<RunArgs>,
@@ -111,7 +112,7 @@ struct ScriptArgs {
 #[derive(Deserialize, JsonSchema)]
 struct ScriptWaitArgs {
     script_id: u64,
-    /// Completion wait in milliseconds, up to 300000. Defaults to 5000.
+    /// Completion wait in milliseconds, up to 300000. Defaults to 90000.
     wait_ms: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -412,7 +413,7 @@ impl rmcp::ServerHandler for Mcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(rmcp::model::Implementation::new("aidbg", aidbg::BUILD_VERSION))
-            .with_instructions("Call docs for the script API and connect to select a debugger server. Use run and attach to debug programs, and use a shell tool for shell commands. Use script_run for TypeScript debugging. Only top-level script code runs automatically. Tool results are plain text by default. Follow any reported script waits or debugger events and use status to inspect the current session.")
+            .with_instructions("Call docs for a worked debugging flow and connect to select a debugger server. Use run and attach to debug programs, and use a shell tool for shell commands. In script_run, use fmt for readable backtraces, variables, memory, and disassembly. Use structured values when TypeScript needs to process them. Only top-level script code runs automatically. Tool results are plain text by default. Follow any reported script waits or debugger events and use status to inspect the current session.")
     }
 
     fn list_tools(
@@ -624,7 +625,7 @@ impl Mcp {
     async fn docs(&self, Parameters(args): Parameters<DocsArgs>) -> CallToolResult {
         match args.section.as_deref() {
             None => mcp_text::document(json!({
-                "text": format!("{}\n{}", script_types::QUICK_START, script_types::section_index()),
+                "text": script_types::QUICK_START,
                 "full_api": API_URI,
             })),
             Some("all") => {
@@ -928,13 +929,7 @@ impl Connection {
                 .script_run(self.request(RunScriptRequest {
                     src,
                     server,
-                    wait_ms: args.wait_ms.unwrap_or(if self.text_output {
-                        100
-                    } else if args.run.is_some() {
-                        5000
-                    } else {
-                        0
-                    }),
+                    wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                     run: args.run.map(|run| RunProcessRequest {
                         path: run.path,
                         arg: run.arg,
@@ -954,7 +949,7 @@ impl Connection {
                 .clone()
                 .script_wait(self.request(WaitScriptRequest {
                     script_id: args.script_id,
-                    wait_ms: args.wait_ms.unwrap_or(5000),
+                    wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                 }))
                 .await,
         )

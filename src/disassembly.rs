@@ -2,9 +2,11 @@ use crate::{Result, error, hex, machine, modules, procfs, symbols};
 use capstone::prelude::*;
 use nix::{sys::uio, unistd::Pid};
 use serde::Serialize;
-use std::{fs::File, io::IoSliceMut, os::fd::AsRawFd, path::PathBuf};
+use std::{fs::File, io::IoSliceMut, os::fd::AsRawFd, path::PathBuf, sync::Arc};
 
 pub(crate) const MAX_INSTRUCTIONS: usize = 1024;
+pub(crate) const MAX_FUNCTION_INSTRUCTIONS: usize = 2048;
+pub(crate) const MAX_FUNCTION_BYTES: u64 = 16 * 1024;
 const MAX_LOOKBACK: u64 = 64 * 1024;
 
 #[derive(Serialize)]
@@ -27,8 +29,6 @@ pub struct Window {
     truncated_after: bool,
     instructions: Vec<Instruction>,
     byte_source: &'static str,
-    #[serde(skip)]
-    source: (u64, Vec<u8>),
     pub(crate) warnings: Vec<crate::Diagnostic>,
 }
 
@@ -39,18 +39,90 @@ fn serialize_address<S: serde::Serializer>(
     serializer.serialize_str(&hex(*address))
 }
 
-impl Window {
-    pub(crate) fn session_instructions(self) -> Result<serde_json::Value> {
-        let references = instruction_targets(self.architecture, self.source.0, &self.source.1)?;
-        Ok(serde_json::json!(self.instructions.into_iter().map(|insn| {
-            serde_json::json!({
-                "address":hex(insn.address), "bytes":insn.bytes,
-                "mnemonic":insn.mnemonic.unwrap_or_default(), "opStr":insn.operands.unwrap_or_default(),
-                "byteSource":self.byte_source,
-                "references":references.get(&insn.address).map_or(&[][..], Vec::as_slice),
-            })
-        }).collect::<Vec<_>>()))
+pub(crate) struct SessionInstruction {
+    pub address: u64,
+    pub bytes: Vec<u8>,
+    pub mnemonic: String,
+    pub op_str: String,
+    pub byte_source: &'static str,
+    pub references: Vec<SessionReference>,
+}
+
+pub(crate) struct SessionReference {
+    pub address: u64,
+    pub kind: &'static str,
+    pub import: Option<ImportReference>,
+}
+
+pub(crate) struct ImportReference {
+    pub slot: u64,
+    pub requested: String,
+    pub plt: bool,
+    pub binding: Option<Arc<ImportBinding>>,
+}
+
+pub(crate) struct ImportBinding {
+    pub address: u64,
+    pub name: String,
+    pub module: String,
+    pub offset: u64,
+}
+
+pub(crate) fn session_instructions(
+    architecture: &str,
+    address: u64,
+    count: usize,
+    end: Option<u64>,
+    read: impl FnOnce(&mut [u8]) -> Result<(usize, &'static str)>,
+) -> Result<Vec<SessionInstruction>> {
+    let arm64 = architecture == "aarch64";
+    let (mut engine, width) = decoder(architecture)?;
+    let length =
+        (width * count as u64).min(end.map_or(u64::MAX, |end| end.saturating_sub(address)));
+    let mut code = vec![0; length as usize];
+    let (read, byte_source) = read(&mut code)?;
+    let skip_invalid = arm64 && byte_source != "live";
+    if skip_invalid {
+        if !address.is_multiple_of(4) {
+            return Err(error("AArch64 start must be four-byte aligned"));
+        }
+        engine.set_skipdata(true)?;
     }
+    code.truncate(if skip_invalid { read & !3 } else { read });
+    if code.is_empty() {
+        return Ok(Vec::new());
+    }
+    engine.set_detail(true)?;
+    let instructions = engine.disasm_count(&code, address, count)?;
+    let references = analyze_references(&engine, &instructions, arm64)?;
+    Ok(instructions
+        .iter()
+        .zip(references)
+        .map(|(insn, row)| SessionInstruction {
+            address: row.pc,
+            bytes: insn.bytes().to_vec(),
+            mnemonic: if row.skipped {
+                String::new()
+            } else {
+                row.mnemonic.unwrap_or_default()
+            },
+            op_str: if row.skipped {
+                String::new()
+            } else {
+                insn.op_str().unwrap_or_default().to_owned()
+            },
+            byte_source,
+            references: row
+                .references
+                .into_iter()
+                .map(|(address, kind)| SessionReference {
+                    address,
+                    kind,
+                    import: None,
+                })
+                .collect(),
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +330,6 @@ pub(crate) fn decode_window(
             .collect())
     };
     let mut result = Vec::new();
-    let mut decode_start = anchor;
     if width == 4 {
         for (i, bytes) in buffer.chunks_exact(4).enumerate() {
             let pc = anchor + i as u64 * 4;
@@ -284,10 +355,9 @@ pub(crate) fn decode_window(
         {
             // No uninterrupted decoding path reaches the requested address.
             boundary = "uncertain";
-            decode_start = address;
             let skip = usize::try_from(address - anchor)?.min(buffer.len());
             buffer.drain(..skip);
-            result = decode(&buffer, decode_start, usize::try_from(after)? + 1)?;
+            result = decode(&buffer, address, usize::try_from(after)? + 1)?;
         }
     }
     let position = result
@@ -303,7 +373,6 @@ pub(crate) fn decode_window(
     Ok(Window {
         architecture,
         byte_source,
-        source: (decode_start, buffer),
         warnings: if byte_source == "executable" {
             vec![crate::Diagnostic::new(
                 "CORE_BYTES_UNAVAILABLE",
@@ -402,7 +471,7 @@ pub(crate) fn instruction_targets(
     architecture: &str,
     start: u64,
     code: &[u8],
-) -> Result<std::collections::BTreeMap<u64, Vec<serde_json::Value>>> {
+) -> Result<std::collections::BTreeMap<u64, Vec<(u64, &'static str)>>> {
     let (mut engine, _) = decoder(architecture)?;
     engine.set_detail(true)?;
     let arm64 = architecture == "aarch64";
@@ -413,15 +482,7 @@ pub(crate) fn instruction_targets(
     Ok(analyze_references(&engine, &instructions, arm64)?
         .into_iter()
         .filter(|row| !row.references.is_empty())
-        .map(|row| {
-            (
-                row.pc,
-                row.references
-                    .into_iter()
-                    .map(|(address, kind)| serde_json::json!({"address":hex(address),"kind":kind}))
-                    .collect(),
-            )
-        })
+        .map(|row| (row.pc, row.references))
         .collect())
 }
 
@@ -727,7 +788,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn references_follow_the_restarted_x86_window() -> Result<()> {
+    fn references_use_only_the_requested_x86_instructions() -> Result<()> {
         let bytes = [0x06, 0xeb, 0x02]; // Invalid in long mode, followed by a short jump.
         let mapping = modules::Mapping {
             start: 0x1000,
@@ -749,8 +810,12 @@ mod tests {
                 Ok(bytes.len())
             },
         )?;
-        let rows = window.session_instructions()?;
-        assert_eq!(rows[0]["references"][0]["address"], "0x1005");
+        assert_eq!(window.instructions[0].address, 0x1001);
+        let rows = session_instructions("x86_64", 0x1001, 1, Some(0x1003), |buffer| {
+            buffer.copy_from_slice(&bytes[1..]);
+            Ok((buffer.len(), "core"))
+        })?;
+        assert_eq!(rows[0].references[0].address, 0x1005);
         Ok(())
     }
 
@@ -837,10 +902,9 @@ mod tests {
         ];
         let code: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let rows = instruction_targets("aarch64", 0x1000, &code)?;
-        assert_eq!(rows[&0x1008][0]["kind"], "indirect_slot");
-        assert_eq!(rows[&0x1008][0]["address"], "0x1088");
-        assert_eq!(rows[&0x1014][0]["address"], "0x20001");
-        assert_eq!(rows[&0x101c][0]["address"], "0x1020");
+        assert_eq!(rows[&0x1008][0], (0x1088, "indirect_slot"));
+        assert_eq!(rows[&0x1014][0].0, 0x20001);
+        assert_eq!(rows[&0x101c][0].0, 0x1020);
         Ok(())
     }
 
@@ -854,6 +918,21 @@ mod tests {
         assert_eq!(instructions[0].mnemonic(), Some("nop"));
         assert_eq!(instructions[1].mnemonic(), Some("ret"));
         assert_eq!(instructions[1].address(), 0x1004);
+        Ok(())
+    }
+
+    #[test]
+    fn aarch64_session_disassembly_keeps_core_decode_gaps_and_the_range_end() -> Result<()> {
+        let bytes = [0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x94];
+        let rows = session_instructions("aarch64", 0x1000, 3, Some(0x1008), |buffer| {
+            buffer.copy_from_slice(&bytes);
+            Ok((buffer.len(), "core"))
+        })?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].bytes, bytes[..4]);
+        assert!(rows[0].mnemonic.is_empty());
+        assert_eq!(rows[1].mnemonic, "bl");
+        assert_eq!(rows[1].references[0].address, 0x1008);
         Ok(())
     }
 }

@@ -1,5 +1,9 @@
 # aidbg Quick Start
 
+**Avoid `JSON.stringify` on aidbg `Value` objects and on their `$toJS()`
+results.** Use `value.$toJson()` for a `Value`, or `dbg.stringify(data)` for
+data already converted with `$toJS()`.
+
 aidbg debugs Linux processes and core dumps. Connect to aidbg-server with
 `connect({socket: "/absolute/path/to/aidbg.sock"})` or supply its HTTP endpoint.
 With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
@@ -12,9 +16,10 @@ a stopped target immediately.
 
 Use `status` to check target state and pending requests, `snapshot` to sample
 threads, and `gdb` for common debugger commands. Use `script_run({src: "..."})`
-for TypeScript. Both `script_run` and `script_wait` accept `wait_ms` from 0
-through 300000. If the wait expires, pass the returned `script_id` to
-`script_wait`. Each continuous JS turn has a wall-clock limit of 180 seconds
+for TypeScript. Both `script_run` and `script_wait` default to 90 seconds and
+accept `wait_ms` from 0 through 300000. A script input request returns early
+so you can respond with `send_input`. If the wait expires, pass the returned
+`script_id` to `script_wait`. Each continuous JS turn has a wall-clock limit of 180 seconds
 on a core and 2 seconds on a live target. Follow reported stops and requests.
 Snapshot sampling can temporarily stop threads and may report partial results.
 
@@ -30,8 +35,10 @@ Scripts execute as TypeScript modules at the top level. A function executes
 when called. Await Promise-returning operations at the top level when the
 script needs their result. Addresses and 64-bit integers use `bigint`.
 Named exports from successful scripts become available on `$` until the target
-changes. `fmt` prints directly. Use structured `dbg` methods for calculations,
-and use MCP `output_format: "structured"` when a client needs structured results.
+changes. Start with `fmt` for variables, stack frames, memory and disassembly.
+Use structured `dbg` results when JavaScript needs to filter, compare or
+calculate with the data. Use MCP `output_format: "structured"` when the
+client needs a structured tool response.
 Text responses distinguish display truncation, buffered output, and buffer loss.
 Use `ps` offsets for more processes, or another collecting call such as
 `status` to read buffered output.
@@ -45,13 +52,8 @@ require usable DWARF and an appropriate stopped frame.
 ```ts
 fmt.status();
 fmt.backtraceAll();
-const main = await dbg.getSymbol("main");
-if (main) {
-    await fmt.address(main.address);
-    fmt.disassemble(main.address, 16);
-    console.log(dbg.symbolAt(main.address));
-    console.log(m.u32().at(main.address).$read());
-}
+await fmt.address("main");
+fmt.disassemble("main", 16);
 ```
 
 Use the `gdb` tool with `help` to list supported commands. For instructions use
@@ -59,8 +61,17 @@ Use the `gdb` tool with `help` to list supported commands. For instructions use
 libraries with `info sharedlibrary`, and combine commands with
 `frame 0; info locals; info args; info line`. Use `ptype NAME` for local
 variables or named DWARF types. Use `frame 1; p header.length` to read a
-field from a caller. The script equivalent for instructions is
-`dbg.disassemble("main", 80)` in `script_run`.
+field from a caller. In `script_run`, use `dbg.disassemble("main")` for
+instruction objects or `fmt.disassemble("main")` to print them. Omitting
+`count` decodes the whole named function when its symbol has a known size.
+Automatic function disassembly is limited to 16 KiB and 2048 instructions,
+including in `gdb`. For larger functions, pass a starting address and
+an explicit instruction count. An address or a symbol with no function size
+defaults to 16 instructions.
+Formatted disassembly labels recognized PLT targets as `<puts@plt>` and prints
+resolved bindings as `resolved: puts@libc.so.6+0x5678<0x12345678>`. Instruction
+objects expose the destination through `resolvedAddress`, `resolvedModule`, and
+`resolvedOffset`.
 
 Use `tools/list` to discover tools. In breakpoint callbacks call
 `hit.thread.backtrace()`. Use `dbg.resumeAll()` to resume and
@@ -103,6 +114,9 @@ if (type !== undefined) fmt.pType(type);
 ```
 
 `$format()` provides bounded display and marks unreadable memory inline.
+String concatenation uses the same formatter. For example,
+`fmt.print("length = " + header.length)` displays the field. Read a scalar
+with `$read()` before using it in arithmetic.
 `deref` defaults to 2 pointer hops. `maxElements` limits sequences and
 `maxFields` limits structure and union fields.
 `$read()` and `$toJS()` read strictly. `$toJS()` returns ordinary JS data,
@@ -118,8 +132,11 @@ console.log(counter.$toJS({pointer: "string"})); // 42n
 console.log(counter.$toJson()); // JSON text containing "42"
 ```
 
-If `JSON.stringify(value.$toJS())` throws on a BigInt or a cyclic reference,
-use `value.$toJson()`.
+Use `value.$toJson()` to serialize the original `Value`. To serialize the
+converted data, including any changes you made in JavaScript, use
+`dbg.stringify(data)`. It writes bigint values as decimal strings and
+marks cycles as `"[Circular]"`. If serialization reaches its node limit,
+select a smaller range or serialize only the fields you need.
 
 `m.cStr().at(address)` reads a pointer slot. If you have the address of
 the first character, use `dbg.memory.readCString(address, maxLen)`.

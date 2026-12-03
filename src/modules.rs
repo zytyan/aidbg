@@ -346,7 +346,7 @@ impl Instance {
         u64::try_from(i128::from(address) + self.bias).ok()
     }
 
-    fn unrelocate(self, address: u64) -> Option<u64> {
+    pub(crate) fn unrelocate(self, address: u64) -> Option<u64> {
         u64::try_from(i128::from(address) - self.bias).ok()
     }
 }

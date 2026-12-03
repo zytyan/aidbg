@@ -55,6 +55,7 @@ pub(super) enum Target {
 
 pub(super) enum Lookup {
     SourceLine(u64),
+    SourceLines(Vec<u64>),
     Symbol(String),
 }
 
@@ -693,74 +694,81 @@ impl Live {
 
     fn annotate_imports(
         &self,
-        targets: &mut BTreeMap<u64, Vec<Value>>,
+        instructions: &mut [disassembly::SessionInstruction],
         imports: &symbols::RuntimeImports,
     ) {
         let deadline = Instant::now() + Duration::from_millis(200);
         let mut resolved = BTreeMap::new();
-        for reference in targets.values_mut().flatten() {
+        let mut stubs = BTreeMap::new();
+        let mut requested_slots = BTreeMap::new();
+        let references = instructions.iter_mut().flat_map(|row| {
+            let pc = row.address;
+            row.references
+                .iter_mut()
+                .map(move |reference| (pc, reference))
+        });
+        for (pc, reference) in references {
             if Instant::now() >= deadline {
                 break;
             }
-            let Ok(target) = parse_address(&reference["address"]) else {
-                continue;
-            };
-            let slot = match reference["kind"].as_str() {
-                Some("indirect_slot" | "pc_relative" | "read") => target,
-                Some("branch_target") if imports.is_plt(target) => {
-                    let mut code = [0; 24];
-                    let Ok(size) = self.trace.read_code_prefix(target, &mut code) else {
+            let target = reference.address;
+            let (slot, plt) = match reference.kind {
+                "indirect_slot" => (target, imports.is_plt(pc)),
+                "pc_relative" | "read" => (target, false),
+                "branch_target" if imports.is_plt(target) => {
+                    let Some(slot) = *stubs.entry(target).or_insert_with(|| {
+                        let mut code = [0; 24];
+                        let size = self.trace.read_code_prefix(target, &mut code).ok()?;
+                        let stub =
+                            disassembly::instruction_targets(regs::ARCH, target, &code[..size])
+                                .ok()?;
+                        stub.values()
+                            .flatten()
+                            .take(4)
+                            .find_map(|&(address, kind)| {
+                                (kind == "indirect_slot").then_some(address)
+                            })
+                    }) else {
                         continue;
                     };
-                    let Ok(stub) =
-                        disassembly::instruction_targets(regs::ARCH, target, &code[..size])
-                    else {
-                        continue;
-                    };
-                    let Some(slot) = stub
-                        .values()
-                        .flatten()
-                        .take(4)
-                        .find(|row| row["kind"] == "indirect_slot")
-                        .and_then(|row| parse_address(&row["address"]).ok())
-                    else {
-                        continue;
-                    };
-                    slot
+                    (slot, true)
                 }
                 _ => continue,
             };
-            let Some(requested) = imports.slots.get(&slot) else {
+            let Some(requested) = *requested_slots
+                .entry(slot)
+                .or_insert_with(|| imports.requested(slot))
+            else {
                 continue;
             };
-            reference["requested"] = json!(requested);
-            reference["slot"] = json!(hex(slot));
-            if !matches!(
-                reference["kind"].as_str(),
-                Some("indirect_slot" | "branch_target")
-            ) {
-                continue;
-            }
-            let binding = resolved.entry(slot).or_insert_with(|| {
-                let mut bytes = [0; 8];
-                self.trace.read_memory(slot, &mut bytes).ok()?;
-                let observed = u64::from_le_bytes(bytes);
-                let map = modules::mapping_at(&self.root, observed).ok()??;
-                if observed == 0 || imports.is_plt(observed) || !map.executable() {
-                    return None;
-                }
-                let row = symbols::symbol_at(self.pid, observed).ok()??;
-                // Lazy binding stubs and addresses outside a symbol cannot establish
-                // the name of a resolved function.
-                if row["kind"] != "text" || row["match"] != "exact" {
-                    return None;
-                }
-                Some((observed, row["name"].as_str()?.to_owned()))
+            let binding = if matches!(reference.kind, "indirect_slot" | "branch_target") {
+                resolved
+                    .entry(slot)
+                    .or_insert_with(|| {
+                        let mut bytes = [0; 8];
+                        self.trace.read_memory(slot, &mut bytes).ok()?;
+                        let address = u64::from_le_bytes(bytes);
+                        if address == 0 || imports.is_plt(address) {
+                            return None;
+                        }
+                        let symbol = imports.bound_symbol(address).ok()??;
+                        Some(Arc::new(disassembly::ImportBinding {
+                            address,
+                            name: symbol.name,
+                            module: symbol.module,
+                            offset: parse_address_text(&symbol.module_offset).ok()?,
+                        }))
+                    })
+                    .clone()
+            } else {
+                None
+            };
+            reference.import = Some(disassembly::ImportReference {
+                slot,
+                requested: requested.to_owned(),
+                plt,
+                binding,
             });
-            if let Some((address, name)) = binding {
-                reference["resolvedAddress"] = json!(hex(*address));
-                reference["resolved"] = json!(name);
-            }
         }
     }
 
@@ -2891,6 +2899,35 @@ impl Target {
                         let root = root.clone();
                         Box::new(move || live_source_location(pid, &root, &dwarf, start, address))
                     }
+                    Lookup::SourceLines(addresses) => {
+                        let dwarf = live.dwarf.clone();
+                        let root = root.clone();
+                        Box::new(move || {
+                            let images = LiveSymbols {
+                                root: &root,
+                                dwarf: &dwarf,
+                                start,
+                            };
+                            let mut batch = None;
+                            let rows = addresses
+                                .into_iter()
+                                .map(|address| {
+                                    if let Some(line) = images.attached_source(address)? {
+                                        return Ok(json!({"file":line.file,"line":line.line}));
+                                    }
+                                    let batch = batch.get_or_insert_with(|| {
+                                        symbols::inspect::SourceBatch::new(&root)
+                                    });
+                                    let line = match batch {
+                                        Ok(batch) => batch.line(address),
+                                        Err(err) => Err(error(err.to_string())),
+                                    };
+                                    live_source_row(pid, address, line)
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            Ok(Value::Array(rows))
+                        })
+                    }
                     Lookup::Symbol(name) => {
                         let linked = live.linked.clone();
                         Box::new(move || Ok(json!(SymbolLookup::Live(pid, &linked).unique(&name)?)))
@@ -2916,7 +2953,14 @@ impl Target {
                     let target = Self::Core(core);
                     match request {
                         Lookup::SourceLine(address) => target.source_location(address),
-                        Lookup::Symbol(name) => Ok(json!(target.with_symbol_lookup(|lookup| lookup.unique(&name))?)),
+                        Lookup::SourceLines(addresses) => addresses
+                            .into_iter()
+                            .map(|address| target.source_location(address))
+                            .collect::<Result<Vec<_>>>()
+                            .map(Value::Array),
+                        Lookup::Symbol(name) => Ok(json!(
+                            target.with_symbol_lookup(|lookup| lookup.unique(&name))?
+                        )),
                     }
                 }))
             }
@@ -3026,16 +3070,34 @@ impl Target {
         Ok(json!(self.with_symbol_lookup(|lookup| lookup.rows(pattern, mode, None, limit))?))
     }
 
+    pub(super) fn named_symbol(&self, name: &str) -> Result<Value> {
+        self.with_symbol_lookup(|lookup| lookup.unique(name))?.ok_or_else(|| {
+            error(format!("symbol {name:?} was not found in loaded modules. Use fmt.modules(), then try a full C++ signature or module!symbol. For a library that has yet to load, use dbg.pendingBreakpoint(name, callback, {{module}})."))
+        })
+    }
+
     fn address(&self, arg: &Value) -> Result<u64> {
-        match arg.as_str() {
-            Some(text) if text.starts_with("0x") => parse_address(arg),
-            Some(text) => {
-                let symbol = self.with_symbol_lookup(|lookup| lookup.unique(text))?.ok_or_else(|| {
-                    error(format!("symbol {text:?} was not found in loaded modules. Use fmt.modules(), then try a full C++ signature or module!symbol. For a library that has yet to load, use dbg.pendingBreakpoint(name, callback, {{module}})."))
-                })?;
-                parse_address(&symbol["address"])
+        self.address_text(
+            arg.as_str()
+                .ok_or_else(|| error("expected an address or symbol name"))?,
+        )
+    }
+
+    pub(super) fn address_text(&self, at: &str) -> Result<u64> {
+        if at.starts_with("0x") {
+            parse_address_text(at)
+        } else {
+            parse_address(&self.named_symbol(at)?["address"])
+        }
+    }
+
+    pub(super) fn symbol_at(&self, address: u64) -> Result<Option<Value>> {
+        match self {
+            Self::Live(live) => {
+                live.verify()?;
+                symbols::symbol_at(live.pid, address)
             }
-            None => Err(error("expected an address or symbol name")),
+            Self::Core(core) => Ok(core.symbol_at(address)),
         }
     }
 
@@ -3050,61 +3112,58 @@ impl Target {
     }
 
     fn source_location(&self, address: u64) -> Result<Value> {
-        let resolved = match self {
+        match self {
             Self::Live(live) => {
                 live.verify()?;
-                return live_source_location(live.pid, &live.root, &live.dwarf, live.start, address);
+                live_source_location(live.pid, &live.root, &live.dwarf, live.start, address)
             }
-            Self::Core(core) => core.resolve(address)?,
-        };
-        Ok(source_line_row(&resolved))
+            Self::Core(core) => Ok(source_row(core.source_line(address)?)),
+        }
     }
 
-    fn disassemble(&self, address: u64, count: usize) -> Result<Value> {
-        if !(1..=disassembly::MAX_INSTRUCTIONS).contains(&count) {
-            return Err(error(format!(
-                "instruction count must be in 1..={}",
-                disassembly::MAX_INSTRUCTIONS
-            )));
+    pub(super) fn disassemble(
+        &self,
+        address: u64,
+        count: usize,
+        end: Option<u64>,
+        annotate: bool,
+    ) -> Result<Vec<disassembly::SessionInstruction>> {
+        if end.is_some_and(|end| end <= address) {
+            return Err(error("disassembly end must exceed its start"));
         }
-        let live = match self {
-            Self::Live(live) => live,
-            Self::Core(core) => {
-                let result = core.disassemble(&crate::rpc::DisassembleRequest {
-                    address,
-                    start: Some(address),
-                    before: Some(0),
-                    after: Some(count as u32 - 1),
-                    ..Default::default()
-                })?;
-                return result.session_instructions();
+        let limit = if end.is_some_and(|end| end - address <= disassembly::MAX_FUNCTION_BYTES) {
+            disassembly::MAX_FUNCTION_INSTRUCTIONS
+        } else {
+            disassembly::MAX_INSTRUCTIONS
+        };
+        if !(1..=limit).contains(&count) {
+            return Err(error(format!("instruction count must be in 1..={limit}")));
+        }
+        let instructions = match self {
+            Self::Core(core) => core.disassemble(address, count, end)?,
+            Self::Live(live) => {
+                live.verify()?;
+                let mut instructions =
+                    disassembly::session_instructions(regs::ARCH, address, count, end, |bytes| {
+                        Ok((live.trace.read_code_prefix(address, bytes)?, "live"))
+                    })?;
+                if annotate
+                    && instructions.iter().any(|row| {
+                        row.references.iter().any(|reference| {
+                            matches!(
+                                reference.kind,
+                                "branch_target" | "indirect_slot" | "pc_relative" | "read"
+                            )
+                        })
+                    })
+                    && let Some(imports) = symbols::runtime_imports(live.pid, address)
+                {
+                    live.annotate_imports(&mut instructions, &imports);
+                }
+                instructions
             }
         };
-        let (decoder, width) = disassembly::decoder(regs::ARCH)?;
-        live.verify()?;
-        let mut bytes = vec![0; width as usize * count];
-        let got = live.trace.read_code_prefix(address, &mut bytes)?;
-        bytes.truncate(got);
-        let mut targets = disassembly::instruction_targets(regs::ARCH, address, &bytes)?;
-        if !targets.is_empty()
-            && let Some(imports) = symbols::runtime_imports(live.pid, address)
-            && !imports.slots.is_empty()
-        {
-            live.annotate_imports(&mut targets, &imports);
-        }
-        let instructions = decoder
-            .disasm_count(&bytes, address, count)
-            .map_err(|e| error(e.to_string()))?;
-        Ok(json!(
-            instructions
-                .iter()
-                .map(
-                    |insn| json!({"address":hex(insn.address()),"bytes":insn.bytes(),
-            "mnemonic":insn.mnemonic().unwrap_or(""),"opStr":insn.op_str().unwrap_or(""),"byteSource":"live",
-            "references": targets.get(&insn.address()).map_or(&[][..], Vec::as_slice)})
-                )
-                .collect::<Vec<_>>()
-        ))
+        Ok(instructions)
     }
 
     pub(super) fn thread_ids(&self) -> Result<Vec<i32>> {
@@ -3302,16 +3361,7 @@ impl Target {
                     deadline,
                 )))
             }
-            "symbolAt" => {
-                let address = parse_address(&args["address"])?;
-                match self {
-                    Self::Live(live) => {
-                        live.verify()?;
-                        Ok(json!(symbols::symbol_at(live.pid, address)?))
-                    }
-                    Self::Core(core) => Ok(json!(core.symbol_at(address))),
-                }
-            }
+            "symbolAt" => Ok(json!(self.symbol_at(parse_address(&args["address"])?)?)),
             "snapshot" => self.snapshot(serde_json::from_value(args)?),
             "snapshotSymbols" => self.snapshot_symbols(
                 args["snapshotId"]
@@ -3665,10 +3715,6 @@ impl Target {
                 let limit = u32::try_from(number(&args, "limit")?)?;
                 Ok(json!(self.with_symbol_lookup(|lookup| lookup.all_named(name, limit))?))
             }
-            "disassemble" => self.disassemble(
-                self.address(&args["at"])?,
-                args["count"].as_u64().unwrap_or(16) as usize,
-            ),
             "assemble" => Ok(serde_json::to_value(code::assemble(
                 self.address(&args["at"])?,
                 args["src"]
@@ -4139,12 +4185,28 @@ fn live_source_location(
     if let Some(line) = images.attached_source(address)? {
         return Ok(json!({"file":line.file,"line":line.line}));
     }
-    match symbols::inspect::live_source_line(root, address) {
-        Ok(Some(line)) if line.line.is_some() => Ok(json!({"file":line.file,"line":line.line})),
-        Ok(_) => Ok(Value::Null),
+    live_source_row(
+        pid,
+        address,
+        symbols::inspect::live_source_line(root, address),
+    )
+}
+
+fn source_row(line: Option<symbols::Line>) -> Value {
+    match line {
+        Some(line) if line.line.is_some() => json!({"file":line.file,"line":line.line}),
+        _ => Value::Null,
+    }
+}
+
+fn live_source_row(pid: i32, address: u64, line: Result<Option<symbols::Line>>) -> Result<Value> {
+    match line {
+        Ok(line) => Ok(source_row(line)),
         // The direct reader supports a larger section budget than the shared cache.
         Err(_) => Ok(source_line_row(&serde_json::to_value(symbols::resolve(
-            pid, address, &[],
+            pid,
+            address,
+            &[],
         )?)?)),
     }
 }
@@ -4248,6 +4310,10 @@ pub(super) fn parse_address(value: &Value) -> Result<u64> {
     let text = value
         .as_str()
         .ok_or_else(|| error("expected a bigint address"))?;
+    parse_address_text(text)
+}
+
+pub(super) fn parse_address_text(text: &str) -> Result<u64> {
     Ok(u64::from_str_radix(
         text.strip_prefix("0x")
             .ok_or_else(|| error("expected a bigint address"))?,
