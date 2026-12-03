@@ -170,8 +170,10 @@ rule and save that identity as a literal. On replay call
 `m.refineType(original, savedIdentity, fields)`. The identity includes the
 ELF build ID and the DWARF type record. The session checks field layout before
 applying the refinement. Load the reviewed module explicitly with
-`script_run({rule_file:"/path/on/server/rules.ts", wait_ms:5000})` after
-selecting the target.
+`script_run({client:"./rules.ts", wait_ms:5000})` after selecting the target.
+Use `server` for a file on the debugger server or `src` for inline TypeScript.
+Supply one of these arguments. Relative paths use the working directory of
+the process that reads the file. The TypeScript executes on the debugger server.
 
 For a live polymorphic C++ object, pass a primary or secondary base subobject
 address to `dbg.rtti(address)`. The result includes the dynamic type name,

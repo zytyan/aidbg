@@ -6,9 +6,7 @@ use rquickjs::{
 };
 use std::{
     cell::RefCell,
-    fs::{self, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    fs, io,
     path::Path,
     sync::{
         OnceLock,
@@ -83,37 +81,10 @@ impl<'js> IntoJs<'js> for Output {
     }
 }
 
-fn read_file(path: &str, limit: u64) -> io::Result<Vec<u8>> {
-    // FIFOs and device nodes must not block the session worker.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("expected a regular file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other(format!("file exceeds {limit} bytes")));
-    }
-    Ok(bytes)
-}
-
-pub(super) fn rule_source(path: &str) -> crate::Result<String> {
-    if Path::new(path).extension().and_then(|s| s.to_str()) != Some("ts") {
-        return Err(crate::error("rule_file must identify a TypeScript file"));
-    }
-    Ok(String::from_utf8(read_file(
-        path,
-        super::MAX_SOURCE_BYTES as u64,
-    )?)?)
-}
-
 fn operate(op: &str, path: &str, option: Option<i32>) -> io::Result<Output> {
     Ok(match op {
         "read" => {
-            let bytes = read_file(path, 16 * 1024 * 1024)?;
+            let bytes = crate::script_source::read_file(Path::new(path), 16 * 1024 * 1024)?;
             if option == Some(1) {
                 Output::Text(String::from_utf8_lossy(&bytes).into_owned())
             } else {

@@ -22,7 +22,8 @@ use self::{
     execution::Execution,
     target::{Event, Live, Lookup, Target},
 };
-use super::{MAX_SOURCE_BYTES, compiler::Compiler};
+use super::compiler::Compiler;
+use crate::script_source::{self, MAX_SOURCE_BYTES};
 use crate::{Result, error, procfs, regs, rpc::*, script_types};
 use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Module, Object, Promise, Runtime,
@@ -34,7 +35,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -1480,10 +1481,11 @@ fn run(
                     }
                     Command::Script(request) => {
                         let run = request.run;
-                        let src = match request.rule_file {
-                            Some(path) if request.src.is_empty() => files::rule_source(&path)?,
-                            Some(_) => return Err(error("supply exactly one of src or rule_file")),
-                            None => request.src,
+                        let src = match (request.src, request.server) {
+                            (None, Some(path)) => script_source::read(Path::new(&path))
+                                .map_err(|err| error(format!("cannot read server script {path:?}: {err}")))?,
+                            (Some(src), None) => src,
+                            _ => return Err(error("supply exactly one of src or server")),
                         };
                         if src.len() > MAX_SOURCE_BYTES { return Err(error("script source exceeds 64 KiB")); }
                         if run.is_none() && pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }

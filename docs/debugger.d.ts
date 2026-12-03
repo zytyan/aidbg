@@ -787,7 +787,7 @@ export interface Debugger {
     iterSymbols(pattern: RegExp): AsyncIterableIterator<SymbolInfo>;
 
     linkObjAt(objfile: string, address: bigint): Promise<void>;
-    /** Return instructions, e.g. dbg.disassemble("main", 3). Defaults to 16. */
+    /** Return instructions, e.g. dbg.disassemble("main", 3). Count is 1–1024 and defaults to 16. */
     disassemble(at: bigint | string, count?: number): Instruction[];
     assemble(at: bigint | string, src: string): Uint8Array;
 
@@ -1105,6 +1105,8 @@ export interface Console {
 
 export interface Format {
     print(...values: unknown[]): void;
+    /** Alias for print. */
+    log(...values: unknown[]): void;
     printf(format: string, ...args: unknown[]): void;
     sprintf(format: string, ...args: unknown[]): string;
     hexdump(data: Uint8Array, options?: HexdumpOptions): string;
@@ -1120,7 +1122,7 @@ export interface Format {
     registers(): void;
     address(at: bigint | string): Promise<void>;
     memory(at: bigint | string, length: number): void;
-    /** Print instructions, e.g. fmt.disassemble("main", 3). Defaults to 16. */
+    /** Print instructions, e.g. fmt.disassemble("main", 3). Count is 1–1024 and defaults to 16. */
     disassemble(at: bigint | string, count?: number): void;
     modules(): void;
     /** A string pattern is interpreted as a JavaScript regular expression. */
