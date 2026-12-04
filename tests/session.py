@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from itertools import product
 import json
 import os
 import re
@@ -24,7 +25,7 @@ TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "
 
 
 class Client:
-    def __init__(self, executable, socket, token, *, resume=False, use_env=False):
+    def initialize(self, executable, socket, use_env=False):
         environment = {**os.environ, "AIDBG_SERVER": socket} if use_env else None
         self.process = subprocess.Popen(
             [executable, "mcp"], env=environment,
@@ -33,6 +34,9 @@ class Client:
         self.rpc("initialize", protocolVersion="2024-11-05", capabilities={},
                  clientInfo={"name": "aidbg integration test", "version": "1"})
         self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def __init__(self, executable, socket, token, *, resume=False, use_env=False):
+        self.initialize(executable, socket, use_env)
         docs = self.rpc("tools/call", name="docs", arguments={"section": "all", "output_format": "structured"})["structuredContent"]
         debugger_types = self.rpc("resources/read", uri=docs["full_api"])["contents"][0]["text"]
         node_types = self.rpc("resources/read", uri="aidbg://node.d.ts")["contents"][0]["text"]
@@ -404,8 +408,10 @@ def validate_text_output(client, fixture, owned):
     remainder = tool("syscall_table", name="read")
     assert "second chunk" in remainder and "dropped" not in remainder, remainder[-200:]
 
-    first = running_id(script('console.log("first"); await sleep(150); console.log("last");', wait_ms=0))
-    second = running_id(script('await sleep(60); fmt.print("second");', wait_ms=0))
+    # The second type check can take longer than a fixed sleep on debug ARM.
+    script('"I know this is a no-op script"; export const outputGate = { open: false };')
+    first = running_id(script('console.log("first"); while (!$.outputGate.open) await sleep(5); console.log("last");', wait_ms=0))
+    second = running_id(script('await sleep(60); fmt.print("second"); $.outputGate.open = true;', wait_ms=0))
     done = tool("script_wait", script_id=first, wait_ms=2000)
     assert f"Script #{first} completed" in done and f"Script #{second} completed" in done, done
     assert done.index("second") < done.index("last"), done
@@ -638,7 +644,8 @@ def validate_presentation(client, fixture, owned):
     continued = formatted("x")[0]
     assert int(continued.split(":")[0],16) == int(first.split(":")[0],16) + 4
     assert len(formatted("p/x &packet; disas /r fixture_sum,+1")) == 2
-    assert "session_fixture.c:" in formatted("disas /s fixture_sum,+1")[0]
+    first_instruction = 4 if os.uname().machine == "aarch64" else 1
+    assert "session_fixture.c:" in formatted(f"disas /s fixture_sum,+{first_instruction}")[0]
     assert "node" in formatted("ptype Packet")[0]
     client.script("await dbg.kill(15);")
     owned.remove(pid)
@@ -1482,6 +1489,425 @@ def validate_next_call(client, fixture, owned):
         assert logs(result) == [[True]], (action, result)
         client.script("await dbg.kill();")
         owned.remove(pid)
+
+
+def stop_on_call(name):
+    return f"""
+        const entry = dbg.softwareBreakpoint("{name}");
+        if ((await dbg.continueForStop(dbg.pid)).kind !== "breakpoint") throw Error("missing entry");
+        entry.remove();
+        const t = await dbg.pauseThread(dbg.pid);
+        await t.nextCall();
+        const frame = () => t.backtrace(1)[0];
+        const before = frame();
+        const call = dbg.disassemble(before.pc, 1)[0];
+        if (!["bl", "call"].includes(call.mnemonic)) throw Error(call.mnemonic);
+        const dest = before.pc + BigInt(call.bytes.length);
+        function checkReturn() {{
+            const after = frame();
+            if (after.pc !== dest || after.sp !== before.sp) throw Error("wrong return frame");
+        }}
+    """
+
+
+STEP_TIMING = stop_on_call("step_driver") + """
+    const next = await dbg.measure(() => t.next());
+    checkReturn();
+    const nop = dbg.disassemble("step_line").find(i => i.mnemonic === "nop")!;
+    dbg.softwareBreakpoint(nop.address);
+    const stop = await dbg.continueForStop(dbg.pid);
+    if (stop.kind !== "breakpoint" || stop.address !== nop.address) throw Error("missing NOP stop");
+    const line = await dbg.measure(() => fmt.gdb("step"));
+    if (frame().pc !== nop.address + 16n * BigInt(nop.bytes.length)) throw Error("wrong source line");
+    console.log(next.elapsedMs, line.elapsedMs);
+"""
+
+STEP_CATCH_TIMING = stop_on_call("step_driver") + """
+    dbg.catchSyscall(dbg.pid, "both");
+    const next = await dbg.measure(() => t.next());
+    checkReturn();
+    dbg.catchSyscall(dbg.pid, null);
+    console.log(next.elapsedMs);
+"""
+
+# Discover the execution bank size on this CPU. Use addresses outside the call.
+FULL_BANK = """
+    const base = (await dbg.getSymbol("fixture_dense_disassembly"))!.address;
+    const slots = [];
+    for (let i = 0; i <= 32; ++i) {
+        try { slots.push(dbg.hardwareBreakpoint(base + 4n * BigInt(i))); }
+        catch (e) { if (!String(e).includes("slots exhausted")) throw e; break; }
+    }
+    if (!slots.length || slots.length > 32) throw Error("failed to fill hardware bank");
+    const original = dbg.memory.readUint32(dest);
+    const checkCode = () => {
+        if (dbg.memory.readUint32(dest) !== original) throw Error("leaked return trap");
+    };
+"""
+
+STEP_FULL_TIMING = stop_on_call("step_driver") + FULL_BANK + """
+    const next = await dbg.measure(() => t.next());
+    checkReturn(); checkCode();
+    console.log(next.elapsedMs);
+"""
+
+
+def validate_tail_frames(client, directory, owned):
+    # Keep the machine code and .eh_frame identical in both runs. Disable
+    # build-id lookup so a separate debug file cannot undo the control.
+    source = Path(__file__).with_name("tail_calls.c")
+    full, stripped = directory / "tail-dwarf", directory / "tail-no-dwarf"
+    env = dict(os.environ, LC_ALL="C", DEBUGINFOD_URLS="")
+
+    def run(*args):
+        return subprocess.check_output(args, env=env, text=True, timeout=30)
+
+    run("gcc", "-O2", "-gdwarf-5", "-foptimize-sibling-calls", "-Wl,--build-id=none",
+        source, "-o", full)
+    run("objcopy", "--strip-debug", full, stripped)
+    branch = run("objdump", "-d", "--disassemble=tail_b", full)
+    assert re.search(r"\b(?:jmp|b)\s+\w+\s+<tail_c>", branch), branch
+    dwarf = run("readelf", "--debug-dump=info", full)
+    assert "DW_TAG_call_site" in dwarf and "DW_AT_call_origin" in dwarf, dwarf
+    assert re.search(r"DW_AT_call_tail_call\s*:\s*1\b", dwarf), dwarf
+    assert ".debug_info" not in run("readelf", "-SW", stripped)
+
+    physical = ["tail_c", "tail_a", "main"]
+    logical = ["tail_c", "tail_b", "tail_a", "main"]
+    for binary in (full, stripped):
+        pid = client.tool("run", path=str(binary), pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script("""
+            dbg.hardwareBreakpoint("tail_c");
+            const hit = await dbg.continueForStop(dbg.pid);
+            if (hit.kind !== "breakpoint") throw Error(hit.kind);
+            console.log(dbg.thread(hit.tid).backtrace(4).map(f => f.symbol ?? "?"));
+        """, wait_ms=8000)
+        assert reply["result"]["status"] == "completed", reply
+        [[frames]] = logs(reply)
+        assert frames[:3] == physical or (binary == full and frames == logical), frames
+        print(binary.name, "aidbg", frames[:frames.index("main") + 1])
+        client.script("await dbg.kill();")
+        owned.remove(pid)
+        if shutil.which("gdb"):
+            bt = run("gdb", "-q", "-nx", "-batch", "-ex", "set disable-randomization off",
+                     "-ex", "break *tail_c", "-ex", "run", "-ex", "bt 4",
+                     "-ex", "info frame 1", "--args", binary)
+            frames = re.findall(r"^#\d+\s+.*?\b(tail_[abc]|main)\s*\(", bt, re.M)
+            assert frames == (logical if binary == full else physical), bt
+            assert ("tail call frame" in bt) == (binary == full), bt
+            print(binary.name, "GDB", frames)
+        else:
+            print(binary.name, "GDB comparison skipped (GDB unavailable)")
+
+
+def validate_stepping(client, fixture, owned):
+    def check(arg, src, *, all_stop=False):
+        pid = client.tool("run", path=fixture, arg=[arg], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script(src, wait_ms=8000)
+        assert reply["result"]["status"] == "completed" and pid in reply["paused_threads"], reply
+        assert len(reply["paused_threads"]) == (2 if all_stop else 1), reply
+        client.script("await dbg.kill();")
+        owned.remove(pid)
+        return reply
+
+    check("steps", STEP_TIMING)
+    check("step-threads", STEP_TIMING, all_stop=True)
+    start = stop_on_call("step_schedule") + """
+        const peer = dbg.threads().find(row => row.tid !== dbg.pid)!.tid;
+        const ack = (await dbg.getSymbol("step_ack"))!.address;
+    """
+    check("step-schedule", start + "await t.next(); checkReturn();")
+    chain = """
+        checkReturn();
+        const read = async (name: string) => dbg.memory.readUint64((await dbg.getSymbol(name))!.address);
+        if (!dbg.memory.readUint32(ack) || await read("step_link") !== await read("step_outer_fp"))
+            throw Error("peer blocked or frame chain corrupted");
+        const seen = await read("step_observed_return");
+        const r = t.registers;
+        if ((dbg.arch === "aarch64" ? (r as {x30: bigint}).x30 : dbg.memory.readUint64(await read("step_saved_slot"))) !== dest)
+            throw Error("return link not restored");
+    """
+    check("step-schedule", start + 'await t.next(1, "scratchpad");' + chain + """
+        if (seen !== dest) throw Error("hardware must take precedence");
+    """)
+    for gdb in (False, True):
+        run = ('await fmt.gdb("set next-fallback scratchpad; ni");' if gdb
+               else 'await t.next(1, "scratchpad");')
+        check("step-reenter", start + FULL_BANK + run + chain + """
+            checkCode();
+            if (seen === dest) throw Error("scratchpad was not used");
+            if (await read("step_peer_return") !== dest) throw Error("changed peer return address");
+        """, all_stop=gdb)
+    bare = stop_on_call("step_bare_call") + FULL_BANK
+    check("step-bare", bare + """
+        await t.next(1, "scratchpad");
+        checkReturn(); checkCode();
+        const r = t.registers;
+        const seen = dbg.arch === "aarch64" ? (r as {x0: bigint}).x0 : (r as {rax: bigint}).rax;
+        if (seen === dest || !seen) throw Error("frameless call missed scratchpad");
+    """)
+    tail = stop_on_call("step_tail_call")
+    for arg in ("step-tail", "step-tail-jump"):
+        for method in ("hardware", "software", "scratchpad"):
+            check(arg, tail + (FULL_BANK if method != "hardware" else "") + f"""
+                await t.next(1, "{'software' if method == 'software' else 'scratchpad'}");
+                checkReturn();
+                {"checkCode();" if method != "hardware" else ""}
+                const r = t.registers;
+                const link = dbg.arch === "aarch64" ? (r as {{x0: bigint}}).x0 : (r as {{rax: bigint}}).rax;
+                if (!link || (link !== dest) !== {str(method == "scratchpad").lower()})
+                    throw Error("wrong inherited return address");
+            """)
+    check("step-tail", tail + """
+        await t.step();
+        for (const name of ["step_tail_head", "step_tail_hop"]) {
+            if (frame().pc !== (await dbg.getSymbol(name))!.address) throw Error("skipped " + name);
+            await fmt.gdb("ni");
+        }
+        if (frame().pc !== (await dbg.getSymbol("step_bare"))!.address) throw Error("missed tail target");
+        await fmt.gdb("finish"); checkReturn();
+    """)
+    check("step-tail-jump", tail + "await t.step(); await t.finish(); checkReturn();")
+    inner_stop = """
+        const inside = dbg.disassemble("step_bare", 4).find(i => i.mnemonic === "nop")!;
+        const bp = dbg.softwareBreakpoint(inside.address);
+        try { await t.next(1, "scratchpad"); throw Error("missed frameless stop"); }
+        catch (e) { if (!String(e).includes("interrupted")) throw e; }
+        const hit = await t.waitThreadStop(1000);
+        if (hit.kind !== "breakpoint" || t.backtrace(3)[1]?.pc !== dest)
+            throw Error("missing caller at frameless stop");
+        bp.remove();
+    """
+    check("step-tail", tail + FULL_BANK + inner_stop + """
+        slots[0].remove();
+        await fmt.gdb("finish"); checkReturn(); checkCode();
+    """)
+    interrupted = bare + inner_stop
+    check("step-bare", interrupted + """
+        slots[0].remove();
+        await t.until(dest); checkReturn(); checkCode();
+    """)
+    with tempfile.TemporaryDirectory() as directory:
+        marker = Path(directory) / "returned"
+        pid = client.tool("run", path=fixture, arg=["step-bare", str(marker)], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script(interrupted, wait_ms=8000)
+        assert reply["result"]["status"] == "completed", reply
+        client.tool("gdb", command="detach")
+        deadline = time.monotonic() + 3
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists(), "interrupted call did not return after detach"
+        owned.remove(pid)
+    check("step-fork", stop_on_call("step_fork") + FULL_BANK + """
+        try { await t.next(1, "scratchpad"); throw Error("missing fork"); }
+        catch (e) { if (!String(e).includes("interrupted")) throw e; }
+        const line = dbg.softwareBreakpoint("step_line");
+        const hit = await dbg.continueForStop(dbg.pid);
+        if (hit.kind !== "breakpoint" || hit.breakpointId !== line.id)
+            throw Error("fork child failed to return");
+    """)
+    check("step-schedule", start + FULL_BANK + """
+        const bp = dbg.softwareBreakpoint("step_reply");
+        await fmt.gdb("set next-fallback scratchpad; ni");
+        if (dbg.memory.readUint32(ack) || !t.backtrace(8).some(f => f.pc === dest))
+            throw Error("missing true caller at peer stop");
+        bp.remove(); slots[0].remove();
+        await fmt.gdb("thread " + dbg.pid + "; until 0x" + dest.toString(16));
+        checkReturn();
+    """, all_stop=True)
+    check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
+        await t.next(1, "scratchpad"); checkReturn(); checkCode();
+    """)
+    check("step-schedule", start + FULL_BANK + """
+        dbg.softwareBreakpoint("step_walk_chain");
+        try { await t.next(1, "scratchpad"); throw Error("missed inner stop"); }
+        catch (e) { if (!String(e).includes("interrupted")) throw e; }
+        const hit = await t.waitThreadStop(1000);
+        if (hit.kind !== "breakpoint" || !t.backtrace(6).some(f => f.pc === dest))
+            throw Error("missing true caller at inner stop");
+        const raw = dbg.snapshotSync({frameLimit:6});
+        if (!raw.threads.find(row => row.tid === dbg.pid)!.frames.some(f => f.pc === dest))
+            throw Error("missing true caller in frame-pointer snapshot");
+        slots[0].remove();
+        await t.until(dest);
+        checkCode(); checkReturn();
+    """)
+    check("step-schedule", start + """
+        await fmt.gdb("set scheduler-locking step; si; finish");
+        checkReturn();
+        await fmt.gdb("set scheduler-locking replay");
+    """, all_stop=True)
+    check("step-spawn", stop_on_call("step_spawn") + 'await fmt.gdb("ni"); checkReturn();', all_stop=True)
+    check("step-threads", stop_on_call("step_driver") + """
+        await dbg.pauseAll();
+        await t.next(); checkReturn();
+    """, all_stop=True)
+    check("step-schedule", """
+        await fmt.gdb("set scheduler-locking on");
+        const entry = dbg.softwareBreakpoint("step_schedule");
+        await fmt.gdb("continue");
+        const addr = (await dbg.getSymbol("step_started"))!.address;
+        if (dbg.threads().length !== 2 || dbg.memory.readUint32(addr)) throw Error("new thread ran");
+        entry.remove();
+        dbg.hardwareBreakpoint("step_reply");
+        await fmt.gdb("set scheduler-locking step; continue");
+        if (!dbg.memory.readUint32(addr)) throw Error("continue was locked in step mode");
+        await fmt.gdb("set scheduler-locking replay");
+    """, all_stop=True)
+    for command in ("nexti", "set scheduler-locking off; next; set scheduler-locking replay"):
+        check("step-schedule", start + f"""
+            await dbg.pauseAll();
+            await fmt.gdb("{command}");
+            checkReturn();
+            if (!dbg.memory.readUint32(ack)) throw Error("peer remained paused");
+        """, all_stop=True)
+    peer_stop = check("step-schedule", start + """
+        const bp = dbg.hardwareBreakpoint("step_reply");
+        await fmt.gdb("ni");
+        if (dbg.memory.readUint32(ack) || frame().pc === dest) throw Error("missed peer breakpoint");
+        await fmt.gdb("info threads");
+        console.log(peer);
+        bp.remove();
+        await fmt.gdb("thread " + dbg.pid);
+        await fmt.gdb("until 0x" + dest.toString(16));
+        checkReturn();
+    """, all_stop=True)
+    peer_id = logs(peer_stop)[0][0]
+    output = str(peer_stop["output"])
+    assert "Stopped: breakpoint" in output and f"* {peer_id}" in output, peer_stop
+    for mode in ("on", "step"):
+        check("step-schedule", start + f'await fmt.gdb("set scheduler-locking {mode}");' + """
+            try { await fmt.gdb("ni"); throw Error("peer ran despite scheduler lock"); }
+            catch (e) { if (!String(e).includes("deadline")) throw e; }
+            if (dbg.memory.readUint32(ack)) throw Error("peer ack despite scheduler lock");
+            await fmt.gdb("set scheduler-locking step");
+            await fmt.gdb("until 0x" + dest.toString(16));
+            checkReturn();
+            await fmt.gdb("set scheduler-locking replay");
+        """, all_stop=True)
+    check("step-recursion", stop_on_call("step_recursive") + "await t.next(); checkReturn();")
+    check("steps", STEP_CATCH_TIMING)
+    check("step-threads", STEP_FULL_TIMING)
+    check("step-identity", stop_on_call("step_identity") + FULL_BANK + """
+        await t.next(); checkReturn(); checkCode();
+        const seen = dbg.memory.readUint64((await dbg.getSymbol("step_caller"))!.address);
+        if (seen !== dest) throw Error("changed callee's return address");
+    """)
+    check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
+        dbg.catchSyscall(dbg.pid, "both");
+        await t.next(); checkReturn(); checkCode();
+        dbg.catchSyscall(dbg.pid, null);
+    """)
+    check("step-syscall", stop_on_call("step_syscall") + FULL_BANK + """
+        dbg.catchSyscall(dbg.pid, "exit");
+        try { await t.next(); throw Error("missed catch"); }
+        catch (e) { if (!String(e).includes("syscall catch")) throw e; }
+        const hit = await t.waitThreadStop(1000);
+        if (hit.kind !== "syscall" || hit.name !== "getpid" || hit.phase !== "exit") throw Error("wrong stop");
+        checkCode();
+        slots[0].remove();
+        await t.until(dest); checkReturn();
+        dbg.catchSyscall(dbg.pid, null);
+    """)
+    check("steps", stop_on_call("step_driver") + """
+        const user = dbg.hardwareBreakpoint(dest);
+        dbg.catchSyscall(dbg.pid, "both");
+        try { await t.next(); throw Error("unexpected success"); }
+        catch (e) { if (!String(e).includes("cannot preserve syscall capture")) throw e; }
+        if (frame().pc !== before.pc) throw Error("advanced despite conflicting slot");
+        user.remove();
+        await t.next(); checkReturn();
+        dbg.catchSyscall(dbg.pid, null);
+    """)
+    for scope, phase in (("dbg.pid", "both"), ('"all"', "exit"), ("dbg.pid", "entry")):
+        phases = ["entry", "exit"] if phase == "both" else [phase]
+        check("step-syscall", stop_on_call("step_syscall") + f"""
+            dbg.catchSyscall({scope}, "{phase}");
+            const expected = {json.dumps(phases)};
+            for (let i = 0; i < expected.length; i++) {{
+                try {{
+                    if (i === 0) await t.next();
+                    else await t.until(dest);
+                    throw Error("missed catch");
+                }} catch (e) {{
+                    if (!String(e).includes("syscall catch")) throw e;
+                }}
+                const hit = await t.waitThreadStop(1000);
+                if (hit.kind !== "syscall" || hit.phase !== expected[i] || hit.name !== "getpid")
+                    throw Error("unexpected syscall stop");
+                if (hit.phase === "exit" && Number(hit.result) !== dbg.pid) throw Error("wrong result");
+            }}
+            await t.until(dest);
+            checkReturn();
+            dbg.catchSyscall({scope}, null);
+        """)
+    check("steps", """
+        dbg.softwareBreakpoint("fixture_disassembly");
+        await new Promise<void>((resolve, reject) => {
+            dbg.softwareBreakpoint("step_driver", async hit => {
+                try {
+                    hit.preventOtherBreakpointOnThisThread();
+                    const t = hit.thread;
+                    await t.nextCall();
+                    const pc = t.backtrace(1)[0].pc;
+                    const dest = pc + BigInt(dbg.disassemble(pc, 1)[0].bytes.length);
+                    await t.next();
+                    if (t.backtrace(1)[0].pc !== dest) throw Error("suppressed breakpoint");
+                    hit.pause();
+                    resolve();
+                } catch (e) { reject(e); }
+            });
+            dbg.resumeAll();
+        });
+    """)
+    # Four user slots exhaust x86's bank. Also check reprogramming a
+    # partially occupied bank when the return slot is available.
+    for extra in ([], ["step_wait", "step_recursive", "step_blocked"]):
+        check("steps", stop_on_call("step_driver") + f"""
+            const user = dbg.hardwareBreakpoint("step_line");
+            for (const name of {json.dumps(extra)} as string[]) dbg.hardwareBreakpoint(name);
+            await t.next();
+            checkReturn();
+            const hit = await dbg.continueForStop(dbg.pid);
+            if (hit.kind !== "breakpoint" || hit.breakpointId !== user.id) throw Error("lost hardware slot");
+        """)
+    for op in ("await t.finish();", 'await fmt.gdb("finish");', "await t.until(dest);"):
+        check("steps", stop_on_call("step_driver") + "await t.step();" + op + "checkReturn();")
+    check("steps", stop_on_call("step_driver") + """
+        const user = dbg.softwareBreakpoint(dest);
+        await t.next();
+        checkReturn();
+        const hit = await dbg.continueForStop(dbg.pid);
+        if (hit.kind !== "breakpoint" || hit.breakpointId !== user.id) throw Error("lost breakpoint");
+    """)
+    for bank in ("", FULL_BANK):
+        check("steps", stop_on_call("step_driver") + bank + """
+            const user = dbg.softwareBreakpoint("fixture_disassembly");
+            let interrupted = false;
+            try { await t.next(); } catch { interrupted = true; }
+            if (!interrupted) throw Error("missed inner breakpoint");
+            const hit = await t.waitThreadStop(1000);
+            if (hit.kind !== "breakpoint" || hit.breakpointId !== user.id) throw Error("wrong breakpoint");
+            if (t.backtrace(2)[1].pc !== dest) throw Error("wrong caller");
+        """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.until(dest); checkReturn();")
+    stops = (("step-timeout", "deadline"), ("step-signal", "interrupted"))
+    for (arg, reason), bank in product(stops, ("", FULL_BANK, FULL_BANK + 'await fmt.gdb("set next-fallback scratchpad");')):
+        reply = check(arg, stop_on_call("step_blocked") + bank + """
+            try { await t.next(); throw Error("unexpected success"); }
+            catch (e) { console.log(String(e)); }
+        """ + ("checkCode();" if bank else "") + ("""
+            if (!t.backtrace(4).some(f => f.pc === dest)) throw Error("missing caller after timeout");
+            const user = dbg.softwareBreakpoint("step_line");
+            dbg.memory.writeUint32((await dbg.getSymbol("step_release"))!.address, 1);
+            const hit = await dbg.continueForStop(dbg.pid);
+            if (hit.kind !== "breakpoint" || hit.breakpointId !== user.id) throw Error("stale return point");
+        """ if arg == "step-timeout" else ""))
+        assert reason in logs(reply)[0][0], reply
+        if arg == "step-signal":
+            assert any(s.get("signalName") == "SIGUSR1" for s in reply["paused_stops"]), reply
 
 
 def validate_next_hit(client, fixture, owned):
@@ -2389,6 +2815,8 @@ def main():
                 validate_event_queue(client, fixtures[0], owned)
                 validate_saturated_exit(client, fixtures[0], owned)
                 validate_next_call(client, fixtures[0], owned)
+                validate_stepping(client, fixtures[0], owned)
+                validate_tail_frames(client, directory, owned)
                 validate_next_hit(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
                 validate_known_issues(client, fixtures[0], owned, directory)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 tests/test_benchmark.py
 
 profile=${AIDBG_TEST_PROFILE:-debug}
 binaries=${AIDBG_TEST_BIN_DIR:-"${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$profile"}
@@ -34,6 +35,9 @@ make -C tests/debug-cases OUT="$fixtures/cases" "$fixtures/cases"/{D02,D04,D05,D
 if command -v clang >/dev/null; then
   clang "${flags[@]}" -gdwarf-5 tests/session_fixture.c -ldl -o "$fixtures/clang-fixture"
   targets+=("$fixtures/clang-fixture")
+fi
+if [[ $# == 0 || ${1:-} == --lease ]]; then
+  python3 tests/async_timing.py "$binaries" "$fixtures/gcc-fixture"
 fi
 python3 tests/session.py "$binaries/aidbg" "$binaries/aidbg-server" \
   "${targets[@]}" "${cpp_targets[@]}" --object "$fixtures/link.o" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \

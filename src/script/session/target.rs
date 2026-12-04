@@ -1,3 +1,5 @@
+mod scratch_return;
+
 use super::super::{
     CoreSymbols,
     frame::{FrameSymbols, SessionFrame},
@@ -94,6 +96,7 @@ struct VariableFrame {
 // Saved bytes are private to the latest successful capture. Delayed CFI must
 // never substitute the target's newer stack after it resumes.
 struct CapturedThread {
+    return_sites: crate::trace::ReturnSites,
     regs: regs::Registers,
     stack_start: u64,
     stack: Vec<u8>,
@@ -102,6 +105,10 @@ struct CapturedThread {
 }
 
 impl crate::unwind::UnwindMemory for CapturedThread {
+    fn return_pc(&self, pc: u64) -> u64 {
+        self.return_sites.resolve(pc)
+    }
+
     fn read_word(&self, address: u64, size: usize) -> Result<u64> {
         if !(1..=8).contains(&size) {
             return Err(error("invalid unwind read width"));
@@ -127,7 +134,8 @@ impl crate::unwind::UnwindMemory for CapturedThread {
 }
 
 impl CapturedThread {
-    fn capture(pid: i32, registers: regs::Registers, budget: usize, deadline: Instant) -> Self {
+    fn capture(live: &Live, registers: regs::Registers, budget: usize, deadline: Instant) -> Self {
+        let pid = live.pid;
         let stack_start = registers.get(regs::SP).unwrap_or(0);
         let mut stack = vec![0; budget];
         let count = if budget == 0 || Instant::now() >= deadline {
@@ -155,6 +163,7 @@ impl CapturedThread {
             }
         }
         Self {
+            return_sites: live.trace.return_sites.clone(),
             regs: registers,
             stack_start,
             stack,
@@ -190,7 +199,7 @@ impl CapturedThread {
             if previous != 0 && previous < after {
                 break;
             }
-            pc = ret & !self.regs.instruction_pac_mask();
+            pc = self.return_pc(ret & !self.regs.instruction_pac_mask());
             sp = after;
             fp = Some(previous);
         }
@@ -224,6 +233,7 @@ pub(super) struct Live {
     syscall_catches: BTreeMap<Option<i32>, super::syscalls::Catch>,
     syscall_entries: BTreeMap<i32, super::syscalls::Entry>,
     programmed: BTreeMap<i32, u64>,
+    temporary: Option<ReturnPoint>,
     watch_values: BTreeMap<u32, u64>,
     branch_record: BTreeMap<i32, (u64, bool)>,
     branches: Vec<Value>,
@@ -232,6 +242,21 @@ pub(super) struct Live {
     linked: Vec<LinkedSymbols>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub(super) scratch: Option<super::inferior::Scratch>,
+}
+
+#[derive(Clone, Copy)]
+struct ReturnPoint {
+    tid: i32,
+    identity: u64,
+    target: u64,
+    trap: ReturnTrap,
+}
+
+#[derive(Clone, Copy)]
+enum ReturnTrap {
+    Scratch,
+    Hardware(usize),
+    Software,
 }
 
 pub(super) enum Event {
@@ -580,6 +605,7 @@ impl Live {
             syscall_catches: BTreeMap::new(),
             syscall_entries: BTreeMap::new(),
             programmed: BTreeMap::new(),
+            temporary: None,
             watch_values: BTreeMap::new(),
             branch_record: BTreeMap::new(),
             branches: Vec::new(),
@@ -662,7 +688,7 @@ impl Live {
                     if crate::machine(&root)? != regs::ARCH {
                         return Err(error("target ABI does not match the debugger"));
                     }
-                    trace.threads.get_mut(&pid).unwrap().stop = Some(Stop::ExecBoundary);
+                    crate::snapshot_timing::measure("exec_exit", || trace.finish_launch(deadline))?;
                     let mut live = Self::new(pid, root, start, trace, true);
                     live.trace.watch_output(stdio)?;
                     live.paused.insert(pid);
@@ -1236,7 +1262,7 @@ impl Live {
                 let _phase = crate::snapshot_timing::phase("raw_stack");
                 for (tid, registers, _) in captured {
                     let stack =
-                        CapturedThread::capture(live.pid, registers.stack, budget, deadline);
+                        CapturedThread::capture(live, registers.stack, budget, deadline);
                     if stack.stack.is_empty() {
                         incomplete.push(json!({"tid":tid,"stage":"stack","error":"stack bytes unavailable at capture"}));
                     }
@@ -1761,6 +1787,14 @@ impl Live {
     }
 
     fn resume(&mut self, tid: i32) -> Result<()> {
+        if self.temporary.is_some_and(|p| {
+            matches!(p.trap, ReturnTrap::Software)
+                || (p.tid == tid && matches!(p.trap, ReturnTrap::Scratch))
+        }) {
+            return Err(error(
+                "temporary return breakpoint cleanup is still pending",
+            ));
+        }
         self.initial_attach.remove(&tid);
         let Some(thread) = self.trace.threads.get(&tid) else {
             return Err(error("thread no longer exists"));
@@ -2125,8 +2159,22 @@ impl Live {
         Ok(())
     }
 
-    pub fn tick(&mut self, signals: &BTreeSet<i32>) -> Result<Vec<Event>> {
+    pub fn tick(&mut self, signals: &BTreeSet<i32>, locked: bool) -> Result<Vec<Event>> {
         self.trace.poll()?;
+        // An uninterruptible system call can outlast timeout recovery.
+        // Keep siblings frozen until any shared instruction has been restored.
+        if let Some(point) = self.temporary
+            && self
+                .trace
+                .threads
+                .get(&point.tid)
+                .is_none_or(|t| t.stop.is_some())
+        {
+            self.clear_return_point(point)?;
+        }
+        if matches!(self.temporary.map(|p| p.trap), Some(ReturnTrap::Software)) {
+            return Ok(Vec::new());
+        }
         if self.trace.awaiting_fork() {
             if let Some((pid, start, root, trace)) = self.trace.take_fork_child()? {
                 let parent = self.pid;
@@ -2173,6 +2221,7 @@ impl Live {
             self.dwarf.clear();
             self.raw_snapshot = None;
             self.scratch = None;
+            self.trace.return_sites = Default::default();
             self.paused
                 .retain(|tid| self.trace.threads.contains_key(tid));
             for (&tid, thread) in &mut self.trace.threads {
@@ -2191,6 +2240,11 @@ impl Live {
             self.refresh_pending_points()?;
         }
         self.trace.detach_foreign_children()?;
+        if locked {
+            self.paused.extend(
+                self.trace.threads.iter().filter_map(|(&tid, t)| t.newborn.then_some(tid)),
+            );
+        }
         self.syscall_entries
             .retain(|tid, _| self.trace.threads.contains_key(tid));
         self.syscall_catches
@@ -2650,6 +2704,15 @@ impl Live {
     }
 
     fn close_with_signal_delivery(&mut self, deliver_signals: bool) -> Result<()> {
+        if let Some(point) = self.temporary
+            && matches!(point.trap, ReturnTrap::Scratch)
+        {
+            if self.trace.threads.contains_key(&point.tid) {
+                self.trace
+                    .stop_thread(point.tid, Instant::now() + DEADLINE)?;
+            }
+            self.clear_return_point(point)?;
+        }
         self.release_scratch();
         let cleanup = self.trace.close_with_signal_delivery(deliver_signals);
         if self.launched {
@@ -3801,12 +3864,16 @@ impl Target {
                         .map(|site| hex(site.address))
                 ))
             }
+            "stepPc" => {
+                let tid = tid()?;
+                self.live()?
+                    .with_stopped(tid, |live| Ok(json!(hex(live.step_position(tid)?.0))))
+            }
             "step" => {
                 let live = self.live()?;
                 let tid = tid()?;
                 live.stop_sequences.remove(&tid);
-                live.step(tid, &args)?;
-                Ok(Value::Null)
+                live.step(tid, &args)
             }
             "recordBranch" => {
                 let tid = tid()?;
@@ -3889,9 +3956,13 @@ impl Target {
                     Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
                 }
             }
-            "fromBtf" => Ok(json!(self.resolve_btf_type(
-                args["name"].as_str().ok_or_else(|| error("expected a BTF type name"))?,
-            )?)),
+            "fromBtf" => Ok(json!(
+                self.type_source().resolve_btf_type(
+                    args["name"]
+                        .as_str()
+                        .ok_or_else(|| error("expected a BTF type name"))?,
+                )?
+            )),
             "attachDwarf" => {
                 let file = args["file"]
                     .as_str()
@@ -3940,7 +4011,7 @@ impl Target {
                 Ok(Value::Null)
             }
             "fromDwarf" => Ok(json!(
-                self.resolve_dwarf_type(
+                self.type_source().resolve_dwarf_type(
                     args["name"]
                         .as_str()
                         .ok_or_else(|| error("expected DWARF type name"))?,
@@ -3948,7 +4019,7 @@ impl Target {
             )),
             "types" => {
                 let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let rows = self.type_graphs(
+                let rows = self.type_source().type_graphs(
                     args["pattern"].as_str().unwrap_or("*"),
                     symbols::inspect::type_graph::TypeNameMatch::from_exact(args["exact"] == true),
                     args["typesOnly"] != true,
@@ -3969,7 +4040,7 @@ impl Target {
         if matches!(self, Self::Core(_)) {
             return Err(error("NotSupport: inferior calls require a live target"));
         }
-        let mut graphs = self.type_graphs(
+        let mut graphs = self.type_source().type_graphs(
             name,
             symbols::inspect::type_graph::TypeNameMatch::Exact,
             true,
@@ -4030,7 +4101,30 @@ impl Target {
         )
     }
 
-    pub fn type_graphs(
+    pub(super) fn type_source(&self) -> TypeSource {
+        match self {
+            Self::Core(core) => TypeSource::Core(core.clone()),
+            Self::Live(live) => TypeSource::Live {
+                root: live.root.clone(),
+                start: live.start,
+                dwarf: live.dwarf.clone(),
+            },
+        }
+    }
+}
+
+/// File-backed lookups only. The ptrace owner stays on the session thread.
+pub(super) enum TypeSource {
+    Core(Arc<Core>),
+    Live {
+        root: PathBuf,
+        start: u64,
+        dwarf: Vec<super::dwarf::AttachedDwarf>,
+    },
+}
+
+impl TypeSource {
+    fn type_graphs(
         &self,
         pattern: &str,
         name_match: symbols::inspect::type_graph::TypeNameMatch,
@@ -4053,11 +4147,13 @@ impl Target {
                 deadline,
                 module,
             ),
-            Self::Live(live) => {
-                live.verify()?;
+            Self::Live { root, start, dwarf } => {
+                if procfs::start_ticks(root).ok() != Some(*start) {
+                    return Err(error("target process no longer exists"));
+                }
                 let mut rows = Vec::new();
                 let mut skip = offset;
-                for attached in live.dwarf.iter().rev() {
+                for attached in dwarf.iter().rev() {
                     if module.is_some_and(|filter| {
                         !symbols::matches_module_path(&attached.image.path, filter)
                     }) {
@@ -4078,7 +4174,7 @@ impl Target {
                     skip = skip.saturating_sub(scanned);
                 }
                 rows.extend(symbols::inspect::type_graph::live_type_graphs(
-                    &live.root,
+                    root,
                     pattern,
                     name_match,
                     include_functions,
@@ -4092,10 +4188,13 @@ impl Target {
         }
     }
 
-    pub(super) fn resolve_btf_type(&self, name: &str) -> Result<symbols::inspect::type_graph::Graph> {
+    pub(super) fn resolve_btf_type(
+        &self,
+        name: &str,
+    ) -> Result<symbols::inspect::type_graph::Graph> {
         match self {
             Self::Core(core) => core.btf_type(name),
-            Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
+            Self::Live { .. } => Err(error("NotSupport: BTF requires a core target")),
         }
     }
 
@@ -4322,7 +4421,7 @@ pub(super) fn parse_address_text(text: &str) -> Result<u64> {
 }
 
 impl Live {
-    fn step(&mut self, tid: i32, args: &Value) -> Result<()> {
+    fn step(&mut self, tid: i32, args: &Value) -> Result<Value> {
         if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
             return Err(error(
                 "thread is not controlled by the debugger. Use interrupt in GDB or await dbg.pauseThread(tid) in a script.",
@@ -4334,7 +4433,17 @@ impl Live {
         if !(1..=10_000).contains(&count) {
             return Err(error("step count must be in 1..=10000"));
         }
-        self.with_frozen_until(deadline, |live| {
+        self.verify()?;
+        self.identity(tid)?;
+        let locked = args["locked"] == true;
+        let all_stop = args["allStop"] == true;
+        let execute = |live: &mut Self| {
+            if all_stop && !locked {
+                // GDB restarts the inferior, including siblings held by the previous stop.
+                for peer in live.tids().into_iter().filter(|other| *other != tid) {
+                    live.continue_threads(Some(peer))?;
+                }
+            }
             if mode == "step" {
                 for _ in 0..count {
                     while !live.controlled_step(tid, deadline)? {}
@@ -4346,13 +4455,22 @@ impl Live {
                 let frame_sp = (mode == "untilFrame")
                     .then(|| parse_address(&args["sp"]))
                     .transpose()?;
-                loop {
-                    let (pc, sp) = live.step_position(tid)?;
-                    if pc == target && frame_sp.is_none_or(|target_sp| sp == target_sp) {
-                        return Ok(());
-                    }
-                    live.controlled_step(tid, deadline)?;
-                }
+                return live.run_until(tid, target, frame_sp, None, locked, deadline);
+            }
+            if mode == "finish"
+                && let Ok(rows) = live.frames_until(tid, 2, deadline)
+                && let Some(caller) = rows.get(1)
+                && caller.unwind_method == "cfi"
+                && let Some(sp) = &caller.sp
+            {
+                return live.run_until(
+                    tid,
+                    parse_address(&json!(caller.pc))?,
+                    Some(parse_address(&json!(sp))?),
+                    None,
+                    locked,
+                    deadline,
+                );
             }
             use disassembly::Flow;
             if !matches!(mode, "next" | "call" | "branch" | "finish") {
@@ -4363,7 +4481,7 @@ impl Live {
             let mut bytes = [0; 15];
             let mut remaining = count;
             loop {
-                let (pc, _) = live.step_position(tid)?;
+                let (pc, sp) = live.step_position(tid)?;
                 let got = live
                     .trace
                     .read_code_prefix(pc, &mut bytes[..width as usize])?;
@@ -4381,15 +4499,10 @@ impl Live {
                         return Ok(());
                     }
                 }
-                if mode == "next" && flow == Flow::Call {
+                if matches!(mode, "next" | "finish") && flow == Flow::Call {
                     let return_pc = pc + insn.bytes().len() as u64;
-                    loop {
-                        if live.controlled_step(tid, deadline)?
-                            && live.step_position(tid)?.0 == return_pc
-                        {
-                            break;
-                        }
-                    }
+                    let call = (mode == "next" && args["scratchpad"] == true).then_some(pc);
+                    live.run_until(tid, return_pc, Some(sp), call, locked, deadline)?;
                 } else if !live.controlled_step(tid, deadline)? {
                     continue;
                 }
@@ -4403,7 +4516,41 @@ impl Live {
                     }
                 }
             }
-        })
+        };
+        let result = if locked && !all_stop {
+            self.with_frozen_until(deadline, execute)
+        } else {
+            if locked {
+                self.pause(None)?;
+            }
+            execute(self)
+        };
+        // Even an interrupted or timed-out GDB command must leave the inferior
+        // stopped. Script thread control instead preserves sibling ownership.
+        if all_stop && !self.trace.threads.is_empty() {
+            if self.trace.threads.len() > 1 || !self.trace.threads.contains_key(&tid) {
+                self.trace.freeze(Instant::now() + DEADLINE)?;
+            }
+            let peer = self.check_step_peers(tid, false);
+            self.paused.extend(self.trace.threads.keys().copied());
+            let event = match peer? {
+                Some(peer) => Some(peer),
+                None if result.is_err() && self.new_step_event(tid)? => Some(tid),
+                None => None,
+            };
+            if let Some(stopped) = event
+                && self.temporary.is_none()
+                && !self.callbacks.contains(&stopped)
+            {
+                // The session tick will publish this stop into its normal event queue.
+                return Ok(json!({"interrupted": stopped}));
+            }
+        }
+        result?;
+        if args["returnPc"] == true {
+            return Ok(json!(hex(self.step_position(tid)?.0)));
+        }
+        Ok(Value::Null)
     }
 
     fn step_position(&self, tid: i32) -> Result<(u64, u64)> {
@@ -4416,12 +4563,290 @@ impl Live {
         Ok((pc, sp))
     }
 
+    fn run_until(
+        &mut self,
+        tid: i32,
+        target: u64,
+        sp: Option<u64>,
+        mut call: Option<u64>,
+        locked: bool,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut fast = !self.traced(tid) && !self.suppress.contains(&tid);
+        loop {
+            let (pc, current_sp) = self.step_position(tid)?;
+            if pc == target && sp.is_none_or(|sp| current_sp == sp) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(error("step deadline reached"));
+            }
+            // Step off existing stops and recursive hits before rearming.
+            let can_resume = match self.trace.threads[&tid].stop {
+                Some(Stop::Step | Stop::Interrupt | Stop::ExecBoundary) => true,
+                Some(Stop::Syscall) => self.handled_stops.contains(&tid),
+                _ => false,
+            };
+            if fast && pc != target && can_resume {
+                // Stepping off a user breakpoint may already have executed the call.
+                let step_call = call.take().map(|at| pc == at);
+                fast = self.continue_to(tid, target, sp, step_call, locked, deadline)?;
+                continue;
+            }
+            if !fast && (self.trace.syscall_all || self.trace.syscall_threads.contains(&tid)) {
+                // PTRACE_SINGLESTEP cannot deliver paired syscall stops.
+                return Err(error(
+                    "cannot preserve syscall capture without a temporary breakpoint; free a slot and disable instruction tracing or breakpoint suppression",
+                ));
+            }
+            self.controlled_step(tid, deadline)?;
+        }
+    }
+
+    /// Prefer thread-local slots. For a known return (not an arbitrary until
+    /// address), frozen siblings also allow a temporary private code patch.
+    fn continue_to(
+        &mut self,
+        tid: i32,
+        target: u64,
+        sp: Option<u64>,
+        step_call: Option<bool>,
+        locked: bool,
+        deadline: Instant,
+    ) -> Result<bool> {
+        if self.temporary.is_some() {
+            return Err(error(
+                "previous temporary breakpoint cleanup is still pending",
+            ));
+        }
+        let mut slots: Vec<_> = self
+            .slots(tid)
+            .into_iter()
+            .map(|(_, point)| Some((point.address, point.kind)))
+            .collect();
+        if slots.contains(&Some((target, Kind::Hardware))) {
+            return Ok(false);
+        }
+        let mut point = ReturnPoint {
+            tid,
+            identity: self.identity(tid)?,
+            target,
+            trap: ReturnTrap::Hardware(slots.len()),
+        };
+        slots.push(Some((target, Kind::Hardware)));
+        self.programmed.remove(&tid);
+        self.temporary = Some(point);
+        if breakpoint::session_program(tid, &slots).is_err() {
+            // A failed bank update may have disabled previously active slots.
+            self.program(tid)?;
+            self.temporary = None;
+            let Some(sp) = sp else { return Ok(false) };
+            if let Some(step_call) = step_call {
+                return self.scratch_next(point, step_call, sp, locked, deadline);
+            }
+            return self.with_frozen_until(deadline, |live| {
+                if !live.trace.patch_return(target)? {
+                    return Ok(false);
+                }
+                point.trap = ReturnTrap::Software;
+                live.temporary = Some(point);
+                live.run_to_point(point, true, deadline)
+            });
+        }
+        self.run_to_point(point, locked, deadline)
+    }
+
+    fn run_to_point(
+        &mut self,
+        point: ReturnPoint,
+        locked: bool,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let tid = point.tid;
+        self.handled_stops.remove(&tid);
+        let result = self.wait_for_return_stop(tid, locked, deadline);
+        if self
+            .trace
+            .threads
+            .get(&tid)
+            .is_some_and(|t| t.stop.is_none())
+        {
+            self.trace.stop_thread(tid, Instant::now() + DEADLINE)?;
+        }
+        let hit = self.clear_return_point(point)?;
+        result?;
+        if hit {
+            Ok(true)
+        } else {
+            Err(error(
+                "step interrupted by a signal, breakpoint or target event",
+            ))
+        }
+    }
+
+    fn filtered_syscall(&mut self, tid: i32) -> Result<bool> {
+        let catches = [
+            self.syscall_catches.get(&Some(tid)),
+            self.syscall_catches.get(&None),
+        ];
+        super::syscalls::consume_filtered_stop(tid, &mut self.syscall_entries, catches)
+    }
+
+    fn wait_for_return_stop(&mut self, tid: i32, locked: bool, deadline: Instant) -> Result<()> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(error("step deadline reached"));
+            }
+            // Preserve the temporary slot and use PTRACE_SYSCALL when appropriate.
+            self.trace.resume(tid)?;
+            loop {
+                self.trace.poll()?;
+                self.trace.detach_foreign_children()?;
+                if !locked && let Some(peer) = self.check_step_peers(tid, true)? {
+                    return Err(error(format!("step interrupted by thread {peer}")));
+                }
+                if self
+                    .trace
+                    .threads
+                    .get(&tid)
+                    .is_none_or(|t| t.stop.is_some())
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(error("step deadline reached"));
+                }
+                self.trace.wait_for_change(deadline)?;
+            }
+            match self.trace.threads.get(&tid).and_then(|t| t.stop) {
+                Some(Stop::Event(libc::PTRACE_EVENT_CLONE)) => continue,
+                Some(Stop::Syscall) if self.filtered_syscall(tid)? => continue,
+                Some(Stop::Syscall) => return Err(error("step interrupted by a syscall catch")),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn new_step_event(&mut self, tid: i32) -> Result<bool> {
+        if self.handled_stops.contains(&tid) {
+            return Ok(false);
+        }
+        Ok(match self.trace.threads.get(&tid).and_then(|t| t.stop) {
+            Some(Stop::Software { address }) => {
+                Some(address) != self.loader_hook
+                    && self.points.values().any(|p| {
+                        p.active
+                            && p.kind == Kind::Software
+                            && p.address == address
+                            && p.thread.is_none_or(|(id, _)| id == tid)
+                    })
+            }
+            Some(Stop::Breakpoint { .. } | Stop::Delivery(_) | Stop::UnnamedDelivery(_)) => true,
+            Some(Stop::Syscall) if self.filtered_syscall(tid)? => {
+                self.handled_stops.insert(tid);
+                false
+            }
+            Some(Stop::Syscall) => true,
+            _ => false,
+        })
+    }
+
+    // Leave user events untouched for dispatch. During a hardware run, service
+    // internal syscall and clone stops so peers can still make progress.
+    fn check_step_peers(&mut self, tid: i32, running: bool) -> Result<Option<i32>> {
+        let stopped: Vec<_> = self
+            .trace
+            .threads
+            .iter()
+            .filter_map(|(&peer, t)| {
+                if peer == tid || self.paused.contains(&peer) || self.callbacks.contains(&peer) {
+                    None
+                } else {
+                    t.stop.map(|stop| (peer, stop, t.newborn))
+                }
+            })
+            .collect();
+        for (peer, stop, newborn) in stopped {
+            if self.new_step_event(peer)? {
+                return Ok(Some(peer));
+            }
+            if !running || self.traced(peer) {
+                continue;
+            }
+            match stop {
+                Stop::Interrupt if newborn => self.resume(peer)?,
+                Stop::Event(libc::PTRACE_EVENT_CLONE) | Stop::Syscall => self.resume(peer)?,
+                // Fork, exec or a shared code patch needs ordinary session handling.
+                Stop::Event(_) | Stop::Software { .. } => {
+                    return Err(error(format!("step interrupted by thread {peer}")));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn clear_return_point(&mut self, point: ReturnPoint) -> Result<bool> {
+        let ReturnPoint {
+            tid,
+            identity,
+            target,
+            trap,
+        } = point;
+        let same_thread = self
+            .trace
+            .threads
+            .get(&tid)
+            .is_some_and(|t| t.identity == identity)
+            && !self.trace.exec_observed();
+        if matches!(trap, ReturnTrap::Scratch) {
+            let hit = same_thread && self.restore_scratch_return(tid)?;
+            self.trace.redirected = None;
+            self.temporary = None;
+            return Ok(hit);
+        }
+        let ReturnTrap::Hardware(slot) = trap else {
+            let hit = same_thread
+                && matches!(self.trace.threads[&tid].stop, Some(Stop::Software { address }) if address == target);
+            if hit {
+                crate::software_breakpoint::set_pc(tid, target)?;
+            }
+            self.trace
+                .remove_return_trap(target, Instant::now() + DEADLINE)?;
+            self.temporary = None;
+            if hit {
+                self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Step);
+            }
+            return Ok(hit);
+        };
+        if !same_thread {
+            self.temporary = None;
+            return Ok(false);
+        }
+        self.program(tid)?;
+        self.temporary = None;
+        if let Some(Stop::Breakpoint { slots, address }) = self.trace.threads[&tid].stop {
+            let ours = if cfg!(target_arch = "x86_64") {
+                slots == 1 << slot
+            } else {
+                address == Some(target)
+            };
+            if ours && self.step_position(tid)?.0 == target {
+                self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Step);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // False means that a suppressed breakpoint still has to be stepped over.
     fn controlled_step(&mut self, tid: i32, deadline: Instant) -> Result<bool> {
         let stop = self.trace.threads[&tid].stop;
         match stop {
             Some(Stop::Software { address, .. }) => {
-                self.trace.step_software(tid, address, deadline)?;
+                self.with_frozen_until(deadline, |live| {
+                    live.trace.step_software(tid, address, deadline)
+                })?;
             }
             Some(Stop::Breakpoint { .. }) => {
                 breakpoint::disarm(tid)?;
@@ -4441,6 +4866,9 @@ impl Live {
             }
         }
         self.handled_stops.remove(&tid);
+        if let Some(peer) = self.check_step_peers(tid, false)? {
+            return Err(error(format!("step interrupted by thread {peer}")));
+        }
         if self.suppress.contains(&tid)
             && matches!(
                 self.trace.threads.get(&tid).and_then(|thread| thread.stop),

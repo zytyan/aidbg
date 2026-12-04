@@ -11,6 +11,26 @@
 - MCP 已提供 `gdb`，其中 `c` 继续执行并等待停点。补充分离、暂停和立即恢复的工具入口。沿用 `gdb` 命令还是增加 `debug({action})` 待定。
 - `fmt` 直接打印已落地。结构化数据继续由 `dbg` 等 API 提供，`fmt.sprintf()` 和字节数组版 `fmt.hexdump()` 返回字符串。
 
+### 尾调用与返回
+
+在 Linux x86-64 SysV 和 AArch64 上，设 A 普通调用 B，B 经一次或多次尾跳转进入 C，C 沿继承的返回地址回到 A。
+
+| 起点 | 操作 | 预期停点 |
+|---|---|---|
+| A 的调用指令 | `nexti` 或 `thread.next()` | A 中调用后的指令，栈指针与调用前一致 |
+| B 的尾跳转指令 | `nexti` 或 `thread.next()` | 本次跳转的目标入口 |
+| B 或 C 内，可通过调用帧信息（CFI）展开到 A | `finish` 或 `thread.finish()` | A 的真实返回点，栈指针与调用前一致 |
+
+跨过最初的调用时，硬件断点、临时软件断点和 scratchpad 都应满足上述约定。尾跳转可以是直接或间接跳转，最终返回可以使用 `ret` 或跳转到继承的返回地址。实现无需识别函数序言或预先枚举尾跳转。源码级 `next` 还受源码行变化影响。
+
+用户断点或信号仍可中断步进。在 C 内停下且展开信息可用时，物理栈回溯应显示真实调用者 A，即使返回地址曾指向 scratchpad。缺少可靠展开信息时，不能保证 `finish` 可识别通过跳转完成的返回。
+
+[固定汇编](../tests/session_fixture.c)中的 `step-tail` 和 `step-tail-jump` 验证步进和物理栈展开。它们提供 CFI，没有记录 B 到 C 的 DWARF 调用点，无法用来判断调试器能否重建 B。
+
+[优化 C 用例](../tests/tail_calls.c)单独验证[逻辑尾调用帧](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Tail-Call-Frames.html)。[对照测试](../tests/session.py)检查 B 到 C 的跳转和 DWARF 5 尾调用标记，再用 `objcopy --strip-debug` 生成对照，保留机器码、符号表和 `.eh_frame`。测试直接在 C 的入口断下，不启用 scratchpad。安装了 GDB 时还检查其 `bt` 和 `info frame 1`。
+
+本机 x86-64 和树莓派 ARM64 使用 GCC 14.2、GDB 16.3 的结果一致。带调用点信息时 GDB 显示 C → B → A，并将 B 标为尾调用帧。aidbg 当前显示 C → A，尚未利用调用点信息重建 B。剥离调试信息后两者都显示 C → A。
+
 ### 待排期建议
 
 1. 调用栈与 `symbolAt` 共享底层符号查找和缓存，为结构化结果提供 `demangledName`，展示优先采用可读名称。调用者帧使用 `lookupPc`，区分符号区间命中和最近符号候选。

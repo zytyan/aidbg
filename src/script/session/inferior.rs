@@ -14,12 +14,24 @@ const SYSCALL: &[u8] = &[0x0f, 0x05];
 #[cfg(target_arch = "aarch64")]
 const SYSCALL: &[u8] = &[0x01, 0, 0, 0xd4];
 const RETURN_OFFSET: u64 = 16;
+const NEXT_OFFSET: u64 = 32;
 const STACK_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct Scratch {
     code: u64,
     size: u64,
+    next: u64,
+}
+
+impl Scratch {
+    pub(super) fn next_stop(self) -> Option<u64> {
+        (self.next + 16 <= self.size - STACK_BYTES).then_some(self.code + self.next)
+    }
+
+    pub(super) fn retain_stop(&mut self, pad: u64) {
+        self.next = pad - self.code + 16;
+    }
 }
 
 impl Live {
@@ -146,6 +158,12 @@ impl Live {
                 #[cfg(target_arch = "aarch64")]
                 let nop = &[0x1f, 0x20, 0x03, 0xd5];
                 live.trace.write_memory(code + RETURN_OFFSET, nop)?;
+                // Each trap has room for an interrupted call's return stub.
+                let mut stops = vec![0u8; (page - NEXT_OFFSET) as usize];
+                for slot in stops.chunks_exact_mut(16) {
+                    slot[..4].copy_from_slice(&crate::software_breakpoint::TRAP.to_ne_bytes());
+                }
+                live.trace.write_memory(code + NEXT_OFFSET, &stops)?;
                 syscall_ok(live.raw_syscall(
                     tid,
                     site,
@@ -158,7 +176,11 @@ impl Live {
                 let _ = live.raw_syscall(tid, site, libc::SYS_munmap as u64, &[code, size]);
                 return Err(err);
             }
-            live.scratch = Some(Scratch { code, size });
+            live.scratch = Some(Scratch {
+                code,
+                size,
+                next: NEXT_OFFSET,
+            });
             Ok(())
         })
     }
@@ -172,11 +194,17 @@ impl Live {
         };
         let _ = self.with_stopped(tid, |live| {
             let site = live.vdso_syscall()?;
+            // Retired return stubs may still be referenced after detach.
+            let keep = if scratch.next > NEXT_OFFSET {
+                scratch.size - STACK_BYTES
+            } else {
+                0
+            };
             live.raw_syscall(
                 tid,
                 site,
                 libc::SYS_munmap as u64,
-                &[scratch.code, scratch.size],
+                &[scratch.code + keep, scratch.size - keep],
             )?;
             Ok(())
         });
@@ -507,3 +535,6 @@ fn return_word(regs: &libc::user_regs_struct) -> u64 {
 fn vector_offset() -> usize {
     if cfg!(target_arch = "x86_64") { 160 } else { 0 }
 }
+
+#[cfg(test)]
+mod return_methods;

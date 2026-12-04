@@ -181,7 +181,7 @@ impl Cfi {
         if pc == 0 {
             return Ok(Step::End);
         }
-        next.set(PC, Some(pc));
+        next.set(PC, Some(c.memory.return_pc(pc)));
         next.set(SP, Some(cfa));
         if cfg!(target_arch = "aarch64") {
             // The callee's saved LR is the caller's PC. It cannot also be used
@@ -272,10 +272,18 @@ impl std::fmt::Display for MissingMemory {
 impl std::error::Error for MissingMemory {}
 
 pub(crate) trait UnwindMemory {
+    fn return_pc(&self, pc: u64) -> u64 {
+        pc
+    }
+
     fn read_word(&self, address: u64, size: usize) -> Result<u64>;
 }
 
 impl UnwindMemory for Trace {
+    fn return_pc(&self, pc: u64) -> u64 {
+        self.return_sites.resolve(pc)
+    }
+
     fn read_word(&self, address: u64, size: usize) -> Result<u64> {
         Trace::read_word(self, address, size)
     }
@@ -367,6 +375,7 @@ fn frame_pointer(c: Context<'_>, modules: &[Module]) -> Result<Step> {
             .ok_or_else(|| error("frame pointer overflow"))?,
         8,
     )? & !c.regs.instruction_pac_mask();
+    let ret = c.memory.return_pc(ret);
     if ret == 0 && previous == 0 {
         return Ok(Step::End);
     }
@@ -409,7 +418,7 @@ fn syscall_return(c: Context<'_>, modules: &[Module]) -> Option<Step> {
         return None;
     }
     let sp = c.regs.get(SP).ok()?;
-    let ret = c.memory.read_word(sp, 8).ok()?;
+    let ret = c.memory.return_pc(c.memory.read_word(sp, 8).ok()?);
     let lookup = ret.checked_sub(1)?;
     if !modules
         .iter()

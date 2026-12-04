@@ -30,7 +30,8 @@ pub(super) fn start(
                 }
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Target::open_core(args, &check)
+                let _timing = crate::snapshot_timing::begin("core_open", None);
+                crate::snapshot_timing::measure("load_core", || Target::open_core(args, &check))
             }))
             .unwrap_or_else(|_| Err(error("core open worker failed")));
             let _ = send.send(result);

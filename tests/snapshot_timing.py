@@ -79,7 +79,7 @@ def snapshot(client, round_number, kind, symbols):
             "partial_stages": sorted({row["stage"] for row in result.get("incomplete", [])})}
 
 
-def run_round(args, round_number, mode, symbols):
+def run_round(args, round_number, mode, symbols, *, emit=True):
     timing = mode != "0"
     with tempfile.TemporaryDirectory(prefix="aidbg-timing-") as directory:
         work = Path(directory)
@@ -129,7 +129,8 @@ def run_round(args, round_number, mode, symbols):
                     forbidden = {"elf_image", "elf_names", "dwarf_lines", "dwarf_inline", "variables", "dwarf_sections"}
                     assert not (forbidden & capture["phases_ns"].keys()), capture
                     row["symbol_timing"] = records[1]
-            print(json.dumps({"timing": timing, "mode": mode, **row}), flush=True)
+            if emit:
+                print(json.dumps({"timing": timing, "mode": mode, **row}), flush=True)
         return rows
 
 

@@ -334,6 +334,15 @@
     }
 
     let selectedTid, selectedFrame = 0;
+    let nextFallback = "software";
+    function checkedFallback(mode) {
+        if (mode !== "software" && mode !== "scratchpad")
+            throw new Error("Expected next-fallback software|scratchpad.");
+        return mode;
+    }
+    let schedulerLocking = "replay";
+    const locksScheduler = mode => schedulerLocking === "on" ||
+        (schedulerLocking === "step" && !["continue", "until", "untilFrame", "finish"].includes(mode));
     let examineNext, examineFormat = "x", examineUnit = "w";
     const sourcePaths = new Map();
     const storedSourcePaths = () => [...sourcePaths].map(([from,to]) => ({from,to}));
@@ -359,6 +368,20 @@
         const resolveAddress = at => typeof at === "bigint" ? at : /^\d+$/.test(at) ? BigInt(at) :
             BigInt(rpc("address", {at:checkedAddress(at)}));
         const currentTid = () => callbackTid ?? selectedTid ?? dbg.pid;
+        const gdbStep = args => rpc("step", {...args, allStop:true, locked:locksScheduler(args.mode), scratchpad:nextFallback === "scratchpad"});
+        const showStop = row => {
+            if (row.paused && row.tid !== undefined) {
+                if (currentTid() !== row.tid) print("[Switching to Thread " + row.tid + "]");
+                selectedTid = row.tid;
+                selectedFrame = 0;
+            }
+            print(stopSummary(row));
+        };
+        const showStepStop = async tid => {
+            const row = await waitEvent({kind:"stop", tid, fresh:true, timeoutMs:1000});
+            if (row.kind === "timeout") throw new Error("Step interrupted in thread " + tid + ". Inspect status.");
+            showStop(row);
+        };
         const trace = tid => inspect.frames(tid, 25).map(frame);
         const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
             const source = row.file ? " at " + row.file.split("/").pop() + ":" + row.line : "";
@@ -584,7 +607,7 @@
                 const verb = aliases[name] ?? name;
                 if (head.includes("/") && !["x","p"].includes(verb)) throw new Error("Unexpected format on " + name);
                 const expression = [sub,...rest].filter(Boolean).join(" ");
-                if (verb === "help") return print("bt [full] [N], thread apply all bt, frame/up/down [N], info threads/registers/args/locals/sharedlibrary/proc mappings/files/functions/variables/address/symbol/line/breakpoints, x/[COUNT][xduotacfis][bhwg] ADDRESS, disassemble [/r|/b|/s|/m] START[,END|,+LENGTH], p[/FORMAT] EXPRESSION (e.g. p local.field), ptype NAME, list [LOCATION], break/tbreak/hbreak [LOCATION] [thread TID], enable/disable/delete ID..., continue, interrupt, resume, step/next/si/ni [N], until LOCATION, finish, detach. Separate commands with ; or newline.");
+                if (verb === "help") return print("bt [full] [N], thread apply all bt, frame/up/down [N], info threads/registers/args/locals/sharedlibrary/proc mappings/files/functions/variables/address/symbol/line/breakpoints, x/[COUNT][xduotacfis][bhwg] ADDRESS, disassemble [/r|/b|/s|/m] START[,END|,+LENGTH], p[/FORMAT] EXPRESSION (e.g. p local.field), ptype NAME, list [LOCATION], break/tbreak/hbreak [LOCATION] [thread TID], enable/disable/delete ID..., set scheduler-locking off|on|step|replay, show scheduler-locking, set next-fallback software|scratchpad, show next-fallback, continue, interrupt, resume, step/next/si/ni [N], until LOCATION, finish, detach. Separate commands with ; or newline.");
                 if (verb === "x") return examine(spec,expression);
                 const noArgs = sub === undefined;
                 if (verb === "bt" && /^(full ?)?(-?\d+)?$/.test(expression)) {
@@ -728,9 +751,27 @@
                     }
                     return;
                 }
+                if (verb === "show" && sub === "next-fallback" && !rest.length)
+                    return print("next-fallback = " + nextFallback);
+                if (verb === "set" && sub === "next-fallback") {
+                    nextFallback = checkedFallback(rest.join(" "));
+                    return;
+                }
+                if (verb === "show" && sub === "scheduler-locking" && rest.length === 0)
+                    return print('Mode for locking scheduler during execution is "' + schedulerLocking + '".');
+                if (verb === "set" && sub === "scheduler-locking") {
+                    if (rest.length !== 1 || !["off","on","step","replay"].includes(rest[0]))
+                        throw new Error("Expected set scheduler-locking off|on|step|replay.");
+                    schedulerLocking = rest[0];
+                    return;
+                }
                 if (verb === "c" && noArgs) {
-                    const row = await dbg.continueForStop("all", {pausedOnly:true});
-                    return print(stopSummary(row));
+                    const locked = locksScheduler("continue");
+                    if (locked) rpc("pause", {tid:"all"});
+                    const row = await waitEvent({kind:"stop", tid:locked ? currentTid() : undefined,
+                        resume:true, pausedOnly:true, locked}, callbackContext);
+                    if (row.paused) rpc("pause", {tid:"all"});
+                    return showStop(row);
                 }
                 if (noArgs && verb === "detach") return dbg.detach();
                 if (noArgs && verb === "interrupt") {
@@ -739,20 +780,21 @@
                 }
                 if (noArgs && verb === "resume") return dbg.resumeAll();
                 if (verb === "until" && expression && selectedFrame === 0) {
-                    rpc("step",{tid:currentTid(),mode:"until",at:word(addressOf(expression))});
+                    const result = gdbStep({tid:currentTid(),mode:"until",at:word(addressOf(expression))});
+                    if (result?.interrupted) return showStepStop(result.interrupted);
                     return fmt.frame();
                 }
                 if (["step","next"].includes(verb) && selectedFrame === 0 && (noArgs || /^\d+$/.test(expression))) {
                     const tid = currentTid(), count = Number(sub ?? 1);
                     if (!Number.isInteger(count) || count < 1 || count > 128) throw new Error("Source step count must be 1..128.");
-                    const lineAtPc = () => dbg.addrToLine(currentFrame().pc);
-                    let line = await lineAtPc();
+                    let line = await dbg.addrToLine(BigInt(rpc("stepPc", {tid})));
                     if (!line) throw new Error("No source at this PC; use stepi or nexti.");
                     for (let step = 0; step < count; step++) {
                         let advanced = false;
                         for (let i = 0; i < 128; i++) {
-                            rpc("step",{tid,mode:verb === "step" ? "step" : "next"});
-                            const next = await lineAtPc();
+                            const pc = gdbStep({tid,mode:verb,returnPc:true});
+                            if (pc?.interrupted) return showStepStop(pc.interrupted);
+                            const next = await dbg.addrToLine(BigInt(pc));
                             if (next && (next.line !== line.line || next.file !== line.file)) {
                                 line = next; advanced = true; break;
                             }
@@ -763,13 +805,15 @@
                 }
                 if (["si","ni","finish"].includes(verb) && (noArgs || verb !== "finish" && /^\d+$/.test(sub) && !rest.length) && selectedFrame === 0) {
                     const tid = currentTid();
+                    let result;
                     if (verb === "finish") {
                         const caller = trace(tid)[1];
                         if (!caller?.pc || !caller.sp) throw new Error("caller frame is unavailable");
-                        rpc("step",{tid,mode:"untilFrame",at:word(caller.pc),sp:word(caller.sp)});
+                        result = gdbStep({tid,mode:"untilFrame",at:word(caller.pc),sp:word(caller.sp)});
                     } else {
-                        rpc("step",{tid,count:Number(sub ?? 1),mode:verb === "si" ? "step" : "next"});
+                        result = gdbStep({tid,count:Number(sub ?? 1),mode:verb === "si" ? "step" : "next"});
                     }
+                    if (result?.interrupted) return showStepStop(result.interrupted);
                     return fmt.backtrace(tid);
                 }
                 if (verb === "list") {
@@ -1139,6 +1183,7 @@
         const access = (name, fields = {}) => { check(); return rpc(name, {...fields, tid}); };
         const control = (name, fields = {}) => {
             if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
+            if (name === "step") fields.locked = locksScheduler(fields.mode);
             return access(name,fields);
         };
         const proxy = full => new Proxy(Object.create(null), {
@@ -1191,7 +1236,9 @@
                 return waitEvent({kind:"hit",tid,timeoutMs,resume:true,fresh:true},callback);
             },
             async step(count) { control("step", {mode:"step", count}); },
-            async next(count) { control("step", {mode:"next", count}); },
+            async next(count, fallback = nextFallback) {
+                control("step", {mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
+            },
             async nextBranch(count) { control("step", {mode:"branch", count}); },
             async nextCall(count, follow) { control("step", {mode:"call", count, follow}); },
             async finish() { control("step", {mode:"finish"}); },
@@ -3563,6 +3610,7 @@
         dispatch,
         publish(namespace, keys) { for (const key of parse(keys)) exports[key] = namespace; },
         reset() {
+            nextFallback = "software";
             for (const timer of timers.values()) timer.cancel?.();
             timers.clear();
             for (const waiter of eventWaiters.values()) waiter.reject(new Error("target changed"));

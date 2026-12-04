@@ -116,10 +116,24 @@ pub(crate) fn private_code_mapping(
     address: u64,
     executable: bool,
 ) -> Result<Option<CodeMapping>> {
-    let Some((backing, map)) = map_entries(root)?.into_iter().find(|(_, map)| {
+    code_mapping(root, address, executable, false)
+}
+
+pub(crate) fn return_mapping(root: &Path, address: u64) -> Result<Option<CodeMapping>> {
+    code_mapping(root, address, true, true)
+}
+
+fn code_mapping(
+    root: &Path,
+    address: u64,
+    executable: bool,
+    read_only_file: bool,
+) -> Result<Option<CodeMapping>> {
+    let Some((backing, map)) = map_entries(root)?.into_iter().find(|(backing, map)| {
         map.contains(address)
             && (!executable || map.executable())
             && map.perms.as_bytes().get(3) == Some(&b'p')
+            && (!read_only_file || (backing.inode != 0 && !map.perms.contains('w')))
     }) else {
         return Ok(None);
     };
