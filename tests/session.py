@@ -644,8 +644,9 @@ def validate_presentation(client, fixture, owned):
     continued = formatted("x")[0]
     assert int(continued.split(":")[0],16) == int(first.split(":")[0],16) + 4
     assert len(formatted("p/x &packet; disas /r fixture_sum,+1")) == 2
-    first_instruction = 4 if os.uname().machine == "aarch64" else 1
-    assert "session_fixture.c:" in formatted(f"disas /s fixture_sum,+{first_instruction}")[0]
+    first_instruction = int(rows[1].split()[0], 16) - int(rows[0].split()[0], 16)
+    source = formatted(f"disas /s fixture_sum,+{first_instruction}")[0]
+    assert "session_fixture.c:" in source, (rows, source)
     assert "node" in formatted("ptype Packet")[0]
     client.script("await dbg.kill(15);")
     owned.remove(pid)
