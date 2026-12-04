@@ -8,12 +8,14 @@
 #endif
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -118,6 +120,100 @@ char *spec03_edge;
 
 void fixture_disassembly(void) {
     __asm__ volatile (".rept 1024\n\tnop\n\t.endr");
+}
+
+__attribute__((noinline)) void step_line(void) {
+    __asm__ volatile (".rept 16\n\tnop\n\t.endr");
+    __asm__ volatile ("nop");
+}
+
+__attribute__((noinline)) int step_driver(void) {
+    fixture_disassembly();
+    step_line();
+    return 23;
+}
+
+__attribute__((noinline)) int step_syscall(void) {
+    return (int)syscall(SYS_getpid);
+}
+
+volatile uintptr_t step_caller;
+__attribute__((noinline)) void step_observe(void) {
+    step_caller = (uintptr_t)__builtin_return_address(0);
+}
+
+// No frame pointer or standard prologue. ARM64 even moves the link out
+// of LR before the inner breakpoint, with CFI describing its new home.
+extern uintptr_t step_bare(void);
+__asm__(".text\n.p2align 2\n.globl step_bare\n.type step_bare, %function\n"
+        "step_bare:\n.cfi_startproc\n"
+#if defined(__aarch64__)
+        "mov x9,x30\n.cfi_register 30,9\nmov x30,xzr\nmov x0,x9\n"
+        "nop\nmov x30,x9\n.cfi_restore 30\nret\n"
+#else
+        "mov (%rsp),%rax\nnop\nmov %rax,(%rsp)\nret\n"
+#endif
+        ".cfi_endproc\n.size step_bare, .-step_bare\n");
+
+__attribute__((noinline)) int step_bare_call(void) {
+    step_caller = step_bare();
+    return 23;
+}
+
+// Keep the actual tail branches in -O0 builds. Both hops inherit the
+// original return link. The final function can even return without RET.
+extern uintptr_t step_tail_head(uintptr_t (*last)(void));
+extern uintptr_t step_jump_return(void);
+__asm__(".text\n.p2align 2\n.globl step_tail_hop\n.type step_tail_hop, %function\n"
+        "step_tail_hop:\n.cfi_startproc\n"
+#if defined(__aarch64__)
+        "br x0\n"
+#else
+        "jmp *%rdi\n"
+#endif
+        ".cfi_endproc\n.size step_tail_hop, .-step_tail_hop\n"
+        ".globl step_tail_head\n.type step_tail_head, %function\n"
+        "step_tail_head:\n.cfi_startproc\n"
+#if defined(__aarch64__)
+        "b step_tail_hop\n"
+#else
+        "jmp step_tail_hop\n"
+#endif
+        ".cfi_endproc\n.size step_tail_head, .-step_tail_head\n"
+        ".globl step_jump_return\n.type step_jump_return, %function\n"
+        "step_jump_return:\n.cfi_startproc\n"
+#if defined(__aarch64__)
+        "mov x0,x30\nbr x30\n"
+#else
+        "pop %rax\n.cfi_adjust_cfa_offset -8\n.cfi_register 16,0\njmp *%rax\n"
+#endif
+        ".cfi_endproc\n.size step_jump_return, .-step_jump_return\n");
+
+__attribute__((noinline)) int step_tail_call(int jump_return) {
+    step_caller = step_tail_head(jump_return ? step_jump_return : step_bare);
+    return 23;
+}
+
+__attribute__((noinline)) int step_identity(void) {
+    step_observe();
+    return 23;
+}
+
+__attribute__((noinline)) int step_recursive(int depth) {
+    if (depth == 0) return 0;
+    return step_recursive(depth - 1) + 1;
+}
+
+volatile int step_release;
+__attribute__((noinline)) void step_wait(int send_signal) {
+    if (send_signal) raise(SIGUSR1);
+    while (!step_release) {}
+}
+
+__attribute__((noinline)) int step_blocked(int send_signal) {
+    step_wait(send_signal);
+    step_line();
+    return 23;
 }
 
 void fixture_dense_disassembly(void) {
@@ -258,7 +354,102 @@ static void *paused_worker(void *unused) {
     return NULL;
 }
 
+// The callee cannot return until a *different* thread responds.
+_Atomic int step_request, step_ack, step_started;
+__attribute__((noinline)) void step_reply(void) { step_ack = 1; }
+static _Thread_local int is_step_peer;
+volatile uintptr_t step_peer_return;
+int step_schedule(void);
+static void *step_peer(void *unused) {
+    step_started = 1;
+    while (!step_request) sched_yield();
+    if (unused) {
+        is_step_peer = 1;
+        step_schedule(); // Return to the same PC before satisfying the waiting caller.
+    }
+    step_reply();
+    return paused_worker(unused);
+}
+volatile uintptr_t step_saved_slot, step_observed_return, step_outer_fp, step_link;
+// Walk the actual frame records across the redirected invocation.
+__attribute__((noinline)) void step_walk_chain(void *expected) {
+    volatile uintptr_t *inner = __builtin_frame_address(0);
+    volatile uintptr_t *outer = (volatile uintptr_t *)inner[0];
+    if (outer != expected) _exit(92);
+    if (is_step_peer) {
+        step_peer_return = outer[1];
+        return;
+    }
+    step_saved_slot = (uintptr_t)&outer[1];
+    step_observed_return = outer[1];
+    step_link = outer[0];
+    sched_yield(); // Keep this a non-leaf on ARM64.
+}
+__attribute__((noinline)) void step_request_peer(void) {
+    step_walk_chain(__builtin_frame_address(0));
+    if (is_step_peer) return;
+    step_request = 1;
+    while (!step_ack) sched_yield();
+}
+__attribute__((noinline)) int step_schedule(void) {
+    if (!is_step_peer) step_outer_fp = (uintptr_t)__builtin_frame_address(0);
+    step_request_peer();
+    return 23;
+}
+__attribute__((noinline)) void step_spawn_peer(void) {
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, step_peer, NULL)) _exit(91);
+    step_request_peer();
+}
+__attribute__((noinline)) int step_spawn(void) {
+    step_spawn_peer();
+    return 23;
+}
+
+__attribute__((noinline)) pid_t step_copy_frame(void) {
+    return fork();
+}
+__attribute__((noinline)) int step_fork(void) {
+    pid_t child = step_copy_frame();
+    if (!child) _exit(23);
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 23) _exit(92);
+    step_line();
+    return 23;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "step-tail")) return step_tail_call(0);
+    if (argc > 1 && !strcmp(argv[1], "step-tail-jump")) return step_tail_call(1);
+    if (argc > 1 && !strcmp(argv[1], "step-bare")) {
+        int status = step_bare_call();
+        if (argc > 2) {
+            int fd = open(argv[2], O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) return 91;
+            close(fd);
+        }
+        return status;
+    }
+    if (argc > 1 && !strcmp(argv[1], "step-fork")) return step_fork();
+    if (argc > 1 && strcmp(argv[1], "step-spawn") == 0) return step_spawn();
+    if (argc > 1 && (!strcmp(argv[1], "step-schedule") || !strcmp(argv[1], "step-reenter"))) {
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, step_peer, !strcmp(argv[1], "step-reenter") ? argv : NULL))
+            return 91;
+        return step_schedule();
+    }
+    if (argc > 1 && strcmp(argv[1], "step-threads") == 0) {
+        pthread_t worker;
+        if (pthread_create(&worker, NULL, paused_worker, NULL)) return 91;
+        return step_driver();
+    }
+    if (argc > 1 && strcmp(argv[1], "steps") == 0) return step_driver();
+    if (argc > 1 && strcmp(argv[1], "step-syscall") == 0) return step_syscall();
+    if (argc > 1 && strcmp(argv[1], "step-identity") == 0) return step_identity();
+    if (argc > 1 && strcmp(argv[1], "step-recursion") == 0) return step_recursive(4);
+    if (argc > 1 && strcmp(argv[1], "step-timeout") == 0) return step_blocked(0);
+    if (argc > 1 && strcmp(argv[1], "step-signal") == 0) return step_blocked(1);
     if (argc > 1 && strcmp(argv[1], "ps-long-name") == 0) {
         if (prctl(PR_SET_NAME, argv[0], 0, 0, 0) < 0) return 98;
         puts("ready");

@@ -1,6 +1,6 @@
 [package]
 name = "aidbg"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.100"
 default-run = "aidbg"
@@ -51,6 +51,10 @@ cc = "1"
 prost-build = "0.14"
 protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
+
+# Keep QuickJS interpreter frames small even during incremental debug builds.
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
 
 [profile.release]
 lto = true

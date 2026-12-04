@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Verify request attribution across debugger event and external input waits."""
+"""Verify launch ordering and request attribution across asynchronous waits."""
 
 import argparse
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import time
@@ -11,6 +12,21 @@ from pathlib import Path
 
 from server_fixture import wait_for_socket
 from session import Client
+
+
+def entry_pc(pid):
+    proc = Path(f"/proc/{pid}")
+    auxv = dict(struct.iter_unpack("=QQ", (proc / "auxv").read_bytes()))
+    base = auxv[7]  # AT_BASE, the ELF interpreter's load address
+    if not base:
+        return auxv[9]  # AT_ENTRY for a static executable
+    for row in (proc / "maps").read_text().splitlines():
+        fields = row.split(maxsplit=5)
+        if int(fields[0].split("-")[0], 16) == base:
+            with open(fields[5], "rb") as interpreter:
+                interpreter.seek(24)  # ELF64 e_entry
+                return base + struct.unpack("=Q", interpreter.read(8))[0]
+    raise AssertionError("missing ELF interpreter mapping")
 
 
 def check(bin_dir, fixture):
@@ -28,9 +44,14 @@ def check(bin_dir, fixture):
                 client = Client(
                     str(bin_dir / "aidbg"), str(socket), os.urandom(20).hex()
                 )
-                client.tool(
+                launched = client.tool(
                     "run", path=str(fixture.resolve()), pause=True, arg=["child"]
                 )
+                pid = launched["result"]["pid"]
+                assert launched["paused_threads"] == [pid] and not launched["signals"], launched
+                assert launched["result"]["reason"] == "exec" and launched["result"]["scratchpad"], launched
+                frame = client.tool("snapshot")["result"]["threads"][0]["frames"][0]
+                assert int(frame["pc"], 0) == entry_pc(pid), frame
                 reply = client.tool(
                     "script_run",
                     src='await dbg.waitStops(1,60); await dbg.ask({kind:"test"},3000);',
@@ -60,6 +81,11 @@ def check(bin_dir, fixture):
                 for line in log
                 if line.startswith(marker)
             ]
+            launch = next(row for row in rows if row["operation"] == "run")
+            assert {"launch_to_exec", "exec_exit", "scratchpad"} <= launch["phases_ns"].keys(), launch
+            assert not launch["counts"].get("scratchpad_retry"), launch
+            assert sum(launch["phases_ns"].values()) == launch["worker_ns"], launch
+            print("Verified first-attempt scratchpad setup at the initial entry PC")
             run = next(
                 row
                 for row in rows

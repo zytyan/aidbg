@@ -1,5 +1,6 @@
 pub use crate::wait::start_server_notifications;
 pub(super) mod dwarf;
+mod check;
 mod core_open;
 mod events;
 mod execution;
@@ -23,7 +24,6 @@ use self::{
     execution::Execution,
     target::{Event, Live, Lookup, Target},
 };
-use super::compiler::Compiler;
 use crate::script_source::{self, MAX_SOURCE_BYTES};
 use crate::{Result, error, procfs, regs, rpc::*, script_types};
 use rquickjs::{
@@ -102,14 +102,15 @@ type CommandQueue = Arc<Mutex<Option<VecDeque<Message>>>>;
 struct CommandReceiver(CommandQueue);
 
 impl CommandReceiver {
-    fn pop(&self, opening: bool) -> Option<Message> {
+    fn pop(&self, opening: bool, checking: bool) -> Option<Message> {
         let mut guard = self.0.lock().unwrap();
         let queue = guard.as_mut()?;
-        if opening {
+        if opening || checking {
             // Target-changing commands retain FIFO order until the new target is committed.
-            let index = queue
-                .iter()
-                .position(|message| matches!(message.command, Command::Status))?;
+            let index = queue.iter().position(|message| {
+                matches!(message.command, Command::Status)
+                    || (checking && matches!(message.command, Command::Input(..)))
+            })?;
             queue.remove(index)
         } else {
             queue.pop_front()
@@ -1302,7 +1303,8 @@ fn run(
         script_types::declarations(),
         script_types::NODE_DECLARATIONS
     );
-    let mut compiler = Compiler::new(&declarations);
+    let checker = check::Checker::new(declarations, wake.clone())?;
+    let mut checking: Option<check::Checking> = None;
     let result = context.with(|ctx| {
         ctx.store_userdata(files::Jobs::new(wake.clone())).map_err(|_| error("cannot initialize filesystem jobs"))?;
         let mut pending = Vec::new();
@@ -1324,7 +1326,7 @@ fn run(
                             args["scriptId"] = json!(script);
                         }
                     }
-                    state.operation(&op, args)
+                    crate::snapshot_timing::measure("debugger_api", || state.operation(&op, args))
                 });
             match result {
                 Ok(value) => {
@@ -1394,14 +1396,25 @@ fn run(
                 state_ref.send_reply(wait.reply, Ok(wait.response), &pending, wait.text_output);
             }
             drop(state_ref);
-            let message = if let Some(result) = opening.as_mut().and_then(core_open::Opening::poll) {
+            let mut checked = None;
+            let message = if let Some(result) = checking.as_mut().and_then(check::Checking::poll) {
+                let message = checking.take().unwrap().message;
+                match result {
+                    Ok(value) => checked = Some(value),
+                    Err(err) => {
+                        state.borrow_mut().send_reply(message.reply, Err(err), &pending, message.text_output);
+                        continue;
+                    }
+                }
+                Some(message)
+            } else if let Some(result) = opening.as_mut().and_then(core_open::Opening::poll) {
                 let job = opening.take().unwrap();
                 let Some(message) = job.commit(result, &mut state.borrow_mut()) else { continue };
                 Some(message)
             } else {
-                commands.pop(opening.is_some())
+                commands.pop(opening.is_some(), checking.is_some())
             };
-            let Some(Message { command, reply, mut submitted, text_output }) = message else {
+            let Some(Message { mut command, reply, mut submitted, text_output }) = message else {
                 if !cancelled.load(Ordering::Relaxed) {
                     state.borrow().wait_for_activity(&mut poll, &script_waits)?;
                 }
@@ -1409,8 +1422,9 @@ fn run(
             };
             if cancelled.load(Ordering::Relaxed) || reply.is_closed() { continue; }
             if matches!(command, Command::Status) {
+                let _timing = crate::snapshot_timing::begin("status", None);
                 let mut state = state.borrow_mut();
-                let mut text = state.status();
+                let mut text = crate::snapshot_timing::measure("status", || state.status());
                 if opening.is_some() { text.push_str("\nOpening core"); }
                 let mut response = state.tool_reply(Ok(json!(text)), &pending, false, text_output).0;
                 if let Some(Target::Core(core)) = &state.target {
@@ -1446,7 +1460,50 @@ fn run(
                 Command::SyscallTable(..) => ("syscall_table",None), Command::SetForkPolicy(_) => ("set_fork_policy",None),
                 Command::Status => ("status",None), Command::Result(_) => ("result",None),
             };
-            let _timing = crate::snapshot_timing::begin(operation,script_id);
+            let mut _timing = match &mut checked {
+                Some(job) => {
+                    let mut timing = job.script.timing.take();
+                    if let Some(t) = &mut timing { t.resume(); }
+                    timing
+                }
+                None => crate::snapshot_timing::begin(operation,script_id),
+            };
+            if let Command::Script(request) = &mut command
+                && checked.is_none() && wait_ms <= 300_000
+            {
+                let job = (|| {
+                    let run = request.run.take();
+                    let src = match (request.src.take(), request.server.take()) {
+                        (None, Some(path)) => script_source::read(Path::new(&path))
+                            .map_err(|err| error(format!("cannot read server script {path:?}: {err}")))?,
+                        (Some(src), None) => src,
+                        _ => return Err(error("supply exactly one of src or server")),
+                    };
+                    if src.len() > MAX_SOURCE_BYTES { return Err(error("script source exceeds 64 KiB")); }
+                    if run.is_none() && pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }
+                    let mut response = json!({});
+                    if let Some(run) = run {
+                        response["run"] = state.borrow_mut().launch(run)?;
+                        sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
+                        pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+                    }
+                    let generation = current_generation;
+                    let id = next_script;
+                    next_script += 1;
+                    let current = state.borrow();
+                    checker.submit(check::Submission {
+                        id, src, response, generation, lookup_generation:current.lookup_generation,
+                        globals:exports.declarations(), timing:_timing.take(),
+                    }, &current)
+                })();
+                match job {
+                    Ok(result) => checking = Some(check::Checking {
+                        message: Message {command,reply,submitted,text_output}, result,
+                    }),
+                    Err(err) => state.borrow_mut().send_reply(reply, Err(err), &pending, text_output),
+                }
+                continue;
+            }
             let result = (|| -> Result<Value> {
                 if wait_ms > 300_000 { return Err(error("wait_ms must be in 0..=300000")); }
                 match command {
@@ -1481,34 +1538,16 @@ fn run(
                         deliver(&input, &handler, result)?;
                         Ok(json!({"handler":handler}))
                     }
-                    Command::Script(request) => {
-                        let run = request.run;
-                        let src = match (request.src, request.server) {
-                            (None, Some(path)) => script_source::read(Path::new(&path))
-                                .map_err(|err| error(format!("cannot read server script {path:?}: {err}")))?,
-                            (Some(src), None) => src,
-                            _ => return Err(error("supply exactly one of src or server")),
-                        };
-                        if src.len() > MAX_SOURCE_BYTES { return Err(error("script source exceeds 64 KiB")); }
-                        if run.is_none() && pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }
-                        let mut response = json!({});
-                        if let Some(run) = run {
-                            response["run"] = state.borrow_mut().launch(run)?;
-                            sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-                            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+                    Command::Script(_) => {
+                        let checked = checked.expect("script check completed");
+                        let check::Submission {id, src, mut response, generation, lookup_generation, globals, ..} = checked.script;
+                        if generation != current_generation || lookup_generation != state.borrow().lookup_generation {
+                            return Err(error("target changed while checking script"));
                         }
-                        let generation = current_generation;
-                        let id = next_script;
-                        next_script += 1;
-                        let (mut diagnostics, compiled) = crate::snapshot_timing::measure("script_check", || compiler.session_compile(&src,&exports.declarations(),id,|method, name| {
-                            let state = state.borrow();
-                            let target = state.target.as_ref().ok_or_else(no_target)?;
-                            if method == "fromBtf" {
-                                target.resolve_btf_type(name)
-                            } else {
-                                crate::snapshot_timing::measure("dwarf_query", || target.resolve_dwarf_type(name))
-                            }
-                        }))?;
+                        if globals != exports.declarations() {
+                            return Err(error("script exports changed while checking script; retry with current declarations"));
+                        }
+                        let (mut diagnostics, compiled) = checked.compiled?;
                         let Some((js,declarations,map)) = compiled else {
                             state.borrow_mut().record_script_outcome(id, "check_failed");
                             response["script_id"] = json!(id);
@@ -1741,12 +1780,13 @@ fn tick(
     }
     let events = {
         let mut state = state.borrow_mut();
+        let locked = state.events.scheduler_locked();
         let State {
             target, signals, ..
         } = &mut *state;
         if let Some(Target::Live(live)) = target {
             let events = live.drain_io().and_then(|()| {
-                let events = live.tick(signals)?;
+                let events = live.tick(signals, locked)?;
                 if events.iter().any(|event| matches!(event, Event::Exit { process: true, .. })) {
                     live.drain_io()?;
                 }

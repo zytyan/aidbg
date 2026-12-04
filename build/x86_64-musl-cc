@@ -5,6 +5,10 @@ arch=${0##*/}
 arch=${arch%-musl-cc}
 args=()
 for arg in "$@"; do
+  # QuickJS falls back to a null-member offsetof without stddef.h on musl.
+  if [[ ${arg##*/} == quickjs.c ]]; then
+    args+=(-include stddef.h)
+  fi
   # cc-rs uses Rust's target-triple spelling, which Zig does not accept.
   if [[ $arg != "--target=$arch-unknown-linux-musl" ]]; then
     args+=("$arg")

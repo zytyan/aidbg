@@ -511,9 +511,15 @@ export interface Thread {
     ask(payload: object, timeoutMs?: number): Promise<string>;
 }
 
+/** 步进默认保留其它线程的运行或暂停状态。通过 fmt.gdb("set scheduler-locking step")
+ * 锁住指令步进，on 还会锁住 until 和 finish。软件返回断点生效期间其它线程始终暂停。
+ * 需要 all-stop 起停和自动切换线程时使用 fmt.gdb("nexti") 等 GDB 命令。
+ */
 export interface ControlledThread extends Thread {
-    /** 步进完成时线程仍暂停。步进完成本身不进入公共停点队列。 */
-    next(n?: number): Promise<void>;
+    /** 指令步进，跨过调用并匹配返回地址和栈指针。完成后仍暂停，不进入公共停点队列。
+     * 硬件槽位不足时使用所选后备策略。省略时使用目标的 next-fallback 设置。
+     * scratchpad 在函数入口替换返回地址。中断后目标可能经 scratchpad 返回，回溯显示真实调用者。 */
+    next(n?: number, fallback?: "software" | "scratchpad"): Promise<void>;
     /** 走到下 n 个分支指令时断住 */
     nextBranch(n?: number): Promise<void>;
     nextCall(n?: number, followCall?: boolean): Promise<void>;
@@ -521,7 +527,7 @@ export interface ControlledThread extends Thread {
     nextHit(timeoutMs?: number): Promise<WaitResult<BreakpointStop | ExitEvent>>;
 
     step(n?: number): Promise<void>;
-    /** 走到 ret 指令后断住 */
+    /** 运行至当前函数返回，仍会被用户断点或信号打断。 */
     finish(): Promise<void>;
     until(at: bigint): Promise<void>;
 

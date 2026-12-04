@@ -31,7 +31,7 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 | `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
 | `docs` | 默认返回 6 KiB 以内的 Quick Start 定位流程。用 `section: "guide"` 查看更多示例和主题索引，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
 | `debug_args` | 回显收到的 JSON 参数和键名，可在连接前调用。 |
-| `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。目标默认继续运行，`pause: true` 在 exec 后暂停。结果包含当前目标状态。 |
+| `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。启动时等 exec 系统调用退出后准备 scratchpad。目标默认继续运行，`pause: true` 停在新映像的首条用户态指令前。结果包含当前目标状态。 |
 | `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
 | `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
@@ -106,6 +106,34 @@ dbg.resumeAll();
 
 软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 
+GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
+
+GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
+
+| MODE | `step`、`next`、`si`、`ni` | `continue`、`until`、`finish` |
+|---|---|---|
+| `replay`（默认）、`off` | 其它线程可运行 | 其它线程可运行 |
+| `step` | 仅当前线程 | 其它线程可运行 |
+| `on` | 仅当前线程 | 仅当前线程 |
+
+表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。若需要 GDB 的全进程起停行为，可以直接调用 `await fmt.gdb("nexti")`。显式的 `dbg.resumeThread()` 等脚本控制操作保持原有作用范围。
+
+为防止其它线程误中或错过共享代码上的断点，跨调用使用临时软件断点期间仍暂停其它线程。越过已有软件断点时也会短暂停顿。在这些情况下或锁定调度时，被调函数若依赖暂停线程，仍可能超时。
+
+多线程竞争严重时，可以为当前目标设置 aidbg 扩展命令 `set next-fallback scratchpad`。用 `show next-fallback` 查看，用 `set next-fallback software` 恢复默认。切换目标后恢复默认。它只影响 `next`、`nexti` 和脚本 `thread.next()`。也可用 `await thread.next(1, "scratchpad")` 仅覆盖本次调用。硬件断点仍优先，线程调度仍遵循上表。
+
+scratchpad 后备路径单步执行调用，在被调函数第一条指令前核对返回地址。Linux x86-64 SysV 替换 `call` 压入的 `[RSP]`，AArch64 替换 `BL` 或 `BLR` 写入的 `LR`。无需解析序言、建立额外栈帧或修改共享调用点。正常返回命中陷阱后，aidbg 将 PC 恢复到真实返回地址。
+
+中途遇到断点、信号或超时，返回地址可能已被复制、转存或签名。aidbg 将该陷阱改为跳回真实地址的指令，继续执行或分离后仍可返回。aidbg 在线回溯和快照展开会将这样的返回地址还原为真实调用点。原始寄存器和内存仍按目标实际内容显示。
+
+每次在函数内部中断会保留一个 16 字节的返回入口，正常返回可复用入口。为避免悬空地址，分离时保留用过这些入口的一个可执行页，直到目标退出或 exec。入口用尽（4 KiB 页可保留 254 个）、缺少 scratchpad、入口校验失败或检测到返回栈保护时，退回单步。开启系统调用捕获而无法安全单步时会报错。
+
+运行中的目标沿帧指针链可以继续访问前面的帧，但会读到一个 scratchpad 地址。依赖真实返回地址、DWARF 异常展开、非局部跳转或切换栈的代码应保留默认策略。
+
+在调用指令上执行 `nexti` 会跨过整条尾调用链。在尾跳转指令上执行 `nexti` 则停在跳转目标入口。详见[尾调用与返回](docs/spec-04.md#尾调用与返回)。
+
+每个会话使用独立线程检查和编译 TypeScript。检查期间，运行中的目标可继续执行，QuickJS 继续处理已有脚本、回调和输入。新脚本与切换目标的请求按提交顺序处理。若检查期间目标、调试类型来源或已导出的类型声明发生变化，脚本会报错，可在状态稳定后重新提交。脚本自身的同步操作仍占用会话线程。
+
 脚本每次连续执行按墙钟计时，core 默认 180 秒，live 默认 2 秒。`wait_ms` 单独控制工具响应等待时间，范围为 0–300000 毫秒。更多示例见 [Quick Start](docs/quick-start.md)。
 
 ## 测试
@@ -117,7 +145,11 @@ npm --prefix tests/types ci
 npm --prefix tests/types test
 ```
 
+debug 构建单独为 QuickJS 的 `rquickjs-sys` 使用 `opt-level = 2`，aidbg 仍可增量编译。ARM64 musl 可用 `cargo build --locked --bins --target aarch64-unknown-linux-musl`。本机可用 `AIDBG_TEST_BIN_DIR=target/debug bash tests/run.sh` 验证 debug 版。
+
 集成测试使用本机 Unix 套接字及 ptrace。GCC 编译 DWARF 4 fixture，有 Clang 时同时编译 DWARF 5 版本。加上 `--lease` 会额外等待会话租约过期并检查目标已被释放。
+
+运行 `python3 tests/benchmark.py run` 可按 commit 保存本机 release 性能基准和阶段计时。查看历史、固定对比版本和复测旧 commit 的方法见[性能基准](docs/debugger-benchmarks.md#本机-release-性能基准)。
 
 当前会话 API 的集成入口是 `tests/run.sh`。官方 dsh 的手动评测在 `tests/dsh/`。
 

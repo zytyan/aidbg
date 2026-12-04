@@ -68,6 +68,52 @@ pub(super) fn verify_supported(tid: i32) -> Result<()> {
     }
 }
 
+// Leave requested stops intact for normal event dispatch. Exit-only catches
+// still need the number, arguments and pathname from the preceding entry.
+pub(super) fn consume_filtered_stop(
+    tid: i32,
+    entries: &mut BTreeMap<i32, Entry>,
+    catches: [Option<&Catch>; 2],
+) -> Result<bool> {
+    let (info, length) = syscall_info(tid)?;
+    match info.op {
+        1 if length >= 80 => {
+            if catches.into_iter().flatten().any(|c| c.entry) {
+                return Ok(false);
+            }
+            entries.insert(tid, read_entry(tid, &info));
+        }
+        2 if length >= 33 => {
+            if entries.contains_key(&tid) && catches.into_iter().flatten().any(|c| c.exit) {
+                return Ok(false);
+            }
+            entries.remove(&tid);
+        }
+        _ => return Err(error("unexpected syscall stop during step")),
+    }
+    Ok(true)
+}
+
+fn read_entry(tid: i32, info: &SyscallInfo) -> Entry {
+    let number = info.data[0];
+    let args: [u64; 6] = info.data[1..7].try_into().unwrap();
+    let pathname = native_signature(info.arch, number)
+        .and_then(|entry| {
+            entry.parameters.iter().position(|parameter| {
+                parameter.is_some_and(|(name, _)| {
+                    matches!(name, "pathname" | "filename" | "path")
+                })
+            })
+        })
+        .and_then(|index| read_pathname(tid, args[index]));
+    Entry {
+        number,
+        arch: info.arch,
+        args,
+        pathname,
+    }
+}
+
 pub(super) fn read_stop(
     tid: i32,
     entries: &mut BTreeMap<i32, Entry>,
@@ -82,23 +128,7 @@ pub(super) fn read_stop(
     };
     match info.op {
         1 if length >= 80 => {
-            let number = info.data[0];
-            let args: [u64; 6] = info.data[1..7].try_into().unwrap();
-            let pathname = native_signature(info.arch, number)
-                .and_then(|entry| {
-                    entry.parameters.iter().position(|parameter| {
-                        parameter.is_some_and(|(name, _)| {
-                            matches!(name, "pathname" | "filename" | "path")
-                        })
-                    })
-                })
-                .and_then(|index| read_pathname(tid, args[index]));
-            let entry = Entry {
-                number,
-                arch: info.arch,
-                args,
-                pathname,
-            };
+            let entry = read_entry(tid, &info);
             let result = rows(tid, &entry, None, catches);
             entries.insert(tid, entry);
             Ok(result)

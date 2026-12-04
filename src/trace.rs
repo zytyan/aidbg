@@ -32,6 +32,69 @@ pub enum Stop {
     Step,
 }
 
+/// A redirected call can survive a fork in both address spaces.
+#[derive(Clone, Copy)]
+pub(crate) struct SavedReturn {
+    pub tid: i32,
+    #[cfg(target_arch = "x86_64")]
+    pub slot: u64,
+    pub pad: u64,
+    pub real: u64,
+}
+
+impl SavedReturn {
+    pub fn disarm(self, tid: i32) -> Result<()> {
+        let pid = Pid::from_raw(tid);
+        // Publish the literal before replacing the trap. Ptrace writes also
+        // synchronize the instruction cache of an executable mapping.
+        #[cfg(target_arch = "aarch64")]
+        let jump = 0xd65f_03c0_5800_005eu64; // ldr x30, .+8; ret
+        #[cfg(target_arch = "x86_64")]
+        let jump = 0x9090_0000_0002_25ffu64; // jmp qword ptr [rip+2]
+        let at = self.pad as ptrace::AddressType;
+        let dest = (self.pad + 8) as ptrace::AddressType;
+        let instruction = ptrace::read(pid, at)? as u64;
+        if instruction == jump && ptrace::read(pid, dest)? as u64 == self.real {
+            return Ok(()); // A vfork child may share this page.
+        }
+        if instruction != software::TRAP as u64 {
+            return Err(error("scratchpad return trap changed during next"));
+        }
+        ptrace::write(pid, dest, self.real as libc::c_long)?;
+        ptrace::write(pid, at, jump as libc::c_long)?;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn restore(self, tid: i32) -> Result<()> {
+        let pid = Pid::from_raw(tid);
+        let slot = self.slot as ptrace::AddressType;
+        if ptrace::read(pid, slot)? as u64 == self.pad {
+            ptrace::write(pid, slot, self.real as libc::c_long)?;
+        }
+        Ok(())
+    }
+}
+
+/// Shared with captured stacks so deferred symbolization uses the same map.
+#[derive(Clone, Default)]
+pub(crate) struct ReturnSites(Option<std::sync::Arc<BTreeMap<u64, u64>>>);
+
+impl ReturnSites {
+    pub fn insert(&mut self, link: SavedReturn) {
+        std::sync::Arc::make_mut(self.0.get_or_insert_with(Default::default))
+            .insert(link.pad, link.real);
+    }
+
+    pub fn resolve(&self, pc: u64) -> u64 {
+        self.0
+            .as_ref()
+            .and_then(|sites| sites.get(&pc))
+            .copied()
+            .unwrap_or(pc)
+    }
+}
+
 fn next_thread_identity() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -90,6 +153,9 @@ pub struct Trace {
     pub(crate) syscall_all: bool,
     pub(crate) syscall_threads: std::collections::BTreeSet<i32>,
     patches: BTreeMap<u64, Patch>,
+    pub(crate) return_sites: ReturnSites,
+    pub(crate) redirected: Option<SavedReturn>,
+    inherited_returns: BTreeMap<i32, SavedReturn>,
     pub foreign_software: bool,
     _same_thread: PhantomData<Rc<()>>,
 }
@@ -173,6 +239,9 @@ impl Trace {
             syscall_all: false,
             syscall_threads: Default::default(),
             patches: BTreeMap::new(),
+            return_sites: ReturnSites::default(),
+            redirected: None,
+            inherited_returns: BTreeMap::new(),
             foreign_software: false,
             _same_thread: PhantomData,
         })
@@ -239,6 +308,30 @@ impl Trace {
                 stepping: false,
             },
         );
+        Ok(())
+    }
+
+    /// PTRACE_EVENT_EXEC precedes the kernel's syscall return-value writeback.
+    /// Reach the exit stop before changing registers for scratchpad setup.
+    pub(crate) fn finish_launch(&mut self, deadline: Instant) -> Result<()> {
+        let tid = self.pid.as_raw();
+        let Some(thread) = self.threads.get_mut(&tid) else {
+            return Err(error("launch thread exited"));
+        };
+        if !matches!(thread.stop, Some(Stop::Event(libc::PTRACE_EVENT_EXEC))) {
+            return Err(error("expected exec event during launch"));
+        }
+        let entry = software::pc(tid)?;
+        ptrace::syscall(self.pid, None)?;
+        thread.stop = None;
+        self.wait_for_stops(deadline)?;
+        let Some(thread) = self.threads.get_mut(&tid) else {
+            return Err(error("launch thread exited"));
+        };
+        if !matches!(thread.stop, Some(Stop::Syscall)) || software::pc(tid)? != entry {
+            return Err(error("expected exec syscall exit at the entry point"));
+        }
+        thread.stop = Some(Stop::ExecBoundary);
         Ok(())
     }
 
@@ -442,6 +535,12 @@ impl Trace {
                                 let private_fork =
                                     event == libc::PTRACE_EVENT_FORK && fork_copies_vm(tid);
                                 children.push((child as i32, private_fork));
+                                if let Some(link) = self.redirected
+                                    && (private_fork
+                                        || (link.tid == tid && event != libc::PTRACE_EVENT_CLONE))
+                                {
+                                    self.inherited_returns.insert(child as i32, link);
+                                }
                                 if self.follow_fork && private_fork {
                                     self.follow_child.get_or_insert(child as i32);
                                 }
@@ -489,7 +588,12 @@ impl Trace {
                             }
                         }
                         Some(libc::SI_KERNEL | libc::TRAP_BRKPT) => software::trap_address(tid)
-                            .filter(|address| self.patches.contains_key(address))
+                            .filter(|address| {
+                                self.patches.contains_key(address)
+                                    || self
+                                        .redirected
+                                        .is_some_and(|r| r.tid == tid && r.pad == *address)
+                            })
                             .map(|address| Stop::Software { address })
                             .or(Some(Stop::Delivery(Signal::SIGTRAP))),
                         _ => Some(Stop::Delivery(Signal::SIGTRAP)),
@@ -558,6 +662,23 @@ impl Trace {
                 newborn: true,
                 private_fork,
                 stepping: false,
+            });
+        }
+        if !self.inherited_returns.is_empty() {
+            // A newborn may reach its first stop after the parent link was
+            // restored. Complete its repair before detach or fork handover.
+            self.inherited_returns.retain(|tid, link| {
+                let Some(t) = self.threads.get(tid) else {
+                    return false;
+                };
+                if t.stop.is_none() {
+                    return true;
+                }
+                if let Err(err) = link.disarm(*tid) {
+                    failure.get_or_insert(err);
+                    return true;
+                }
+                false
             });
         }
         if let Some(e) = failure {
@@ -665,6 +786,7 @@ impl Trace {
                 | ptrace::Options::PTRACE_O_TRACEVFORK,
         )?;
         let mut child = Self::new(pid, &root, start)?;
+        child.return_sites = self.return_sites.clone();
         let mut thread = self.threads.remove(&pid).unwrap();
         thread.stop = Some(Stop::Interrupt);
         thread.newborn = false;
@@ -690,9 +812,24 @@ impl Trace {
     }
 
     pub fn patch(&mut self, address: u64) -> Result<()> {
-        let tid = self.stopped_tid()?;
         let mapping = modules::private_code_mapping(&self.root, address, true)?
             .ok_or_else(|| error("software breakpoints require a private executable mapping"))?;
+        self.install_trap(address, mapping)
+    }
+
+    pub(crate) fn patch_return(&mut self, address: u64) -> Result<bool> {
+        if self.patches.contains_key(&address) || self.foreign_software {
+            return Ok(false);
+        }
+        let Some(mapping) = modules::return_mapping(&self.root, address)? else {
+            return Ok(false);
+        };
+        // An existing trap or unwritable instruction is not ours to replace.
+        Ok(self.install_trap(address, mapping).is_ok())
+    }
+
+    fn install_trap(&mut self, address: u64, mapping: modules::CodeMapping) -> Result<()> {
+        let tid = self.stopped_tid()?;
         let original = software::read_instruction(tid, address)?;
         if original == software::TRAP {
             return Err(error(
@@ -709,6 +846,23 @@ impl Trace {
         self.restore_byte(tid, address, &self.patches[&address], &self.root)?;
         self.patches.remove(&address);
         Ok(())
+    }
+
+    pub(crate) fn remove_return_trap(&mut self, address: u64, deadline: Instant) -> Result<()> {
+        // A newborn may inherit the patch. Finish detaching foreign children
+        // while the original bytes are still registered.
+        if self.threads.values().any(|t| t.newborn) {
+            self.wait_for_stops(deadline)?;
+        }
+        if let Some(child) = self.follow_child {
+            let root = PathBuf::from(format!("/proc/{child}"));
+            self.restore_byte(child, address, &self.patches[&address], &root)?;
+        }
+        if self.threads.is_empty() || self.exec_observed() {
+            self.patches.remove(&address);
+            return Ok(());
+        }
+        self.unpatch(address)
     }
 
     fn restore_byte(&self, tid: i32, address: u64, patch: &Patch, root: &Path) -> Result<()> {
@@ -798,6 +952,33 @@ impl Trace {
         self.threads.get(&tid).is_some_and(|thread| thread.stepping)
     }
 
+    #[cfg(test)]
+    pub(crate) fn continue_until_stop(&mut self, tid: i32, deadline: Instant) -> Result<()> {
+        if Instant::now() >= deadline {
+            return Err(error("step deadline reached"));
+        }
+        self.resume(tid)?;
+        self.wait_for_thread(tid, deadline)
+    }
+
+    fn wait_for_thread(&mut self, tid: i32, deadline: Instant) -> Result<()> {
+        loop {
+            self.poll()?;
+            self.detach_foreign_children()?;
+            if self
+                .threads
+                .get(&tid)
+                .is_none_or(|thread| thread.stop.is_some())
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(error("single-step deadline reached"));
+            }
+            self.wait_for_change(deadline)?;
+        }
+    }
+
     pub fn step_one(&mut self, tid: i32, deadline: Instant) -> Result<Option<Stop>> {
         if Instant::now() >= deadline {
             return Err(error("single-step deadline reached"));
@@ -826,21 +1007,7 @@ impl Trace {
         ptrace::step(Pid::from_raw(tid), None)?;
         thread.stop = None;
         thread.stepping = true;
-        loop {
-            self.poll()?;
-            self.detach_foreign_children()?;
-            if self
-                .threads
-                .get(&tid)
-                .is_none_or(|thread| thread.stop.is_some())
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(error("single-step deadline reached"));
-            }
-            self.wait_for_change(deadline)?;
-        }
+        self.wait_for_thread(tid, deadline)?;
         let stop = self.threads.get(&tid).and_then(|thread| thread.stop);
         // Some kernels first report the synthetic trap from completing exec.
         // User-directed traps and traps from executed instructions are retained.

@@ -29,6 +29,7 @@ pub(super) struct Request {
     pub tid: Option<i32>,
     pub timeout_ms: Option<u64>,
     pub resume: Option<bool>,
+    pub locked: Option<bool>,
     pub fresh: Option<bool>,
     pub paused_only: Option<bool>,
     pub limit: Option<usize>,
@@ -39,6 +40,7 @@ struct Wait {
     kind: Kind,
     script_id: Option<u64>,
     paused_only: bool,
+    locked: bool,
     tid: Option<i32>,
     after: u64,
     deadline: Instant,
@@ -92,6 +94,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub fn scheduler_locked(&self) -> bool {
+        self.waiters.values().any(|w| w.locked)
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
         self.waiters.values().map(|wait| wait.deadline).min()
     }
@@ -218,6 +224,7 @@ impl Queue {
             kind: request.kind,
             script_id: request.script_id,
             paused_only: request.paused_only == Some(true),
+            locked: request.locked == Some(true),
             tid: request.tid,
             after: if request.fresh == Some(true) {
                 self.sequence

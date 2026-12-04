@@ -19,6 +19,7 @@ thread_local! {
 
 pub(crate) struct Report {
     request: Option<(&'static str, u64, Option<u64>)>,
+    parked: Option<Box<Timing>>,
 }
 
 pub(crate) fn begin(operation: &'static str, script_id: Option<u64>) -> Option<Report> {
@@ -50,11 +51,22 @@ pub(crate) fn begin(operation: &'static str, script_id: Option<u64>) -> Option<R
         });
     });
     Some(Report {
+        parked: None,
         request: request.then(|| (operation, NEXT.fetch_add(1, Ordering::Relaxed), script_id)),
     })
 }
 
 impl Report {
+    // Transfer a script's timing context with its type check. Concurrent
+    // session work cannot overwrite or be charged to a compiler phase.
+    pub(crate) fn park(&mut self) {
+        self.parked = CURRENT.with_borrow_mut(Option::take).map(Box::new);
+    }
+
+    pub(crate) fn resume(&mut self) {
+        CURRENT.with_borrow_mut(|slot| *slot = self.parked.take().map(|value| *value));
+    }
+
     pub(crate) fn request_id(&self) -> Option<u64> {
         self.request.map(|(_, id, _)| id)
     }
@@ -104,7 +116,12 @@ fn switch(timing: &mut Timing, next: &'static str, now: Instant) -> &'static str
 
 impl Drop for Report {
     fn drop(&mut self) {
-        if let Some(mut timing) = CURRENT.with_borrow_mut(Option::take) {
+        if let Some(mut timing) = self
+            .parked
+            .take()
+            .map(|value| *value)
+            .or_else(|| CURRENT.with_borrow_mut(Option::take))
+        {
             let now = Instant::now();
             switch(&mut timing, "other", now);
             let mut record = json!({
