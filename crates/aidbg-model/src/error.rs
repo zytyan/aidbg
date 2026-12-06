@@ -64,3 +64,18 @@ impl CompileDiagnostic {
         self.severity == "error"
     }
 }
+
+impl ModelError {
+    pub fn not_support(reason: impl Into<String>) -> Self {
+        Self::new(ErrorKind::NotSupport, reason)
+    }
+    pub fn coded(kind: ErrorKind, code: &str, message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self { code: Some(code.into()), hint: hint.map(String::from), ..Self::new(kind, message) }
+    }
+}
+
+impl crate::session::DiagnosticInfo {
+    pub fn new(code: &str, message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self { code: code.into(), message: message.into(), hint: hint.map(String::from) }
+    }
+}

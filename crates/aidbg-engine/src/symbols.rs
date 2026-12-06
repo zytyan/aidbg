@@ -1,7 +1,7 @@
 use crate::modules::{self, Backing, Layout, Mapping, Module, ModuleIdentity, id_hex, signed_hex};
 use crate::procfs::Status;
 use crate::rpc::SymbolMatch;
-use crate::{Diagnostic, Result, error, hex};
+use crate::{Result, error, hex};
 use gimli::{ColumnType, DwarfSections, EndianSlice, LittleEndian};
 use nix::libc;
 use object::ObjectSegment;

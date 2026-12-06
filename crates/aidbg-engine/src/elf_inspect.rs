@@ -1,5 +1,5 @@
 use crate::script::session::target::elf_report::{self as report, ElfReport, Item, Page};
-use crate::{Diagnostic, Result, elf_file::ElfFile, error, hex, modules, rpc::ElfInfoRequest};
+use crate::{Result, elf_file::ElfFile, error, hex, modules, rpc::ElfInfoRequest};
 use object::{
     elf,
     endian::Endianness,
@@ -253,7 +253,7 @@ pub(crate) struct Inspection {
     kernel_core: bool,
     threads: Option<usize>,
     build_id: Option<String>,
-    diagnostics: Vec<Diagnostic>,
+    diagnostics: Vec<aidbg_model::DiagnosticInfo>,
 }
 
 impl Inspection {
@@ -479,7 +479,7 @@ impl Inspection {
     fn warn(&mut self, code: &'static str, issue: impl std::fmt::Display) {
         if !self.diagnostics.iter().any(|row| row.code == code) {
             self.diagnostics
-                .push(Diagnostic::new(code, issue.to_string(), None));
+                .push(aidbg_model::DiagnosticInfo::new(code, issue.to_string(), None));
         }
     }
 
@@ -664,7 +664,7 @@ impl Inspection {
             btf_section: section_available
                 .then(|| section_names(|name| name == ".BTF"))
                 .flatten(),
-            diagnostics: self.diagnostics.iter().map(Into::into).collect(),
+            diagnostics: self.diagnostics.clone(),
         }
     }
 
@@ -719,7 +719,7 @@ impl Inspection {
             "address" => self.address(args, instance)?,
             _ => return Err(error("invalid ELF view")),
         };
-        result.diagnostics = Some(self.diagnostics.iter().map(Into::into).collect());
+        result.diagnostics = Some(self.diagnostics.clone());
         if view == "notes" {
             result.note_scan = Some(
                 if self.notes_partial {

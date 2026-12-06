@@ -2,7 +2,7 @@ use super::*;
 impl Target {
     pub(super) fn missing_thread(&self) -> Box<dyn std::error::Error + Send + Sync> {
         if self.threads.is_empty() {
-            error("NotSupport: core has no captured thread registers")
+            crate::unsupported("core has no captured thread registers")
         } else {
             error("thread no longer exists")
         }
@@ -58,7 +58,7 @@ impl Target {
             regs::add_vectors(
                 &mut registers,
                 thread.fp.as_deref().ok_or_else(|| {
-                    error("NotSupport: core has no floating-point registers for this thread")
+                    crate::unsupported("core has no floating-point registers for this thread")
                 })?,
             )?;
         }
@@ -294,7 +294,7 @@ impl Target {
         {
             return Ok(dwarf);
         }
-        Err(Diagnostic::new(
+        Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
             "NO_DWARF",
             "No verified DWARF image for this core frame",
             Some("Supply matching debug information for the frame's module."),

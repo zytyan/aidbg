@@ -76,17 +76,17 @@ impl Coverage {
         }
     }
 
-    pub(crate) fn warnings(&self) -> Vec<crate::Diagnostic> {
+    pub(crate) fn warnings(&self) -> Vec<aidbg_model::DiagnosticInfo> {
         let mut warnings = Vec::new();
         let status = self.status();
         if status == COMPLETE_WITHOUT_VVAR {
-            warnings.push(crate::Diagnostic::new(
+            warnings.push(aidbg_model::DiagnosticInfo::new(
                 "VVAR_UNAVAILABLE",
                 "Only kernel vvar pages are missing from the core.",
                 Some("The captured stacks, registers, and code remain available for debugging."),
             ));
         } else if status == "partial" {
-            warnings.push(crate::Diagnostic::new(
+            warnings.push(aidbg_model::DiagnosticInfo::new(
                 "PARTIAL_CORE",
                 format!(
                     "{} missing ranges, {} capture issues",
@@ -99,7 +99,7 @@ impl Coverage {
         warnings.extend(
             self.issues
                 .iter()
-                .map(|message| crate::Diagnostic::new("CAPTURE_ISSUE", message, None)),
+                .map(|message| aidbg_model::DiagnosticInfo::new("CAPTURE_ISSUE", message, None)),
         );
         warnings
     }
@@ -136,7 +136,7 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unbacked_protected_ranges: Vec<std::ops::Range<u64>>,
     issues: usize,
-    warnings: Vec<crate::Diagnostic>,
+    warnings: Vec<aidbg_model::DiagnosticInfo>,
     executable: Option<ExecutableMetadata>,
     conservative_shared_mappings: usize,
     compressed_bytes: u64,

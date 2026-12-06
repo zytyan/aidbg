@@ -2,7 +2,7 @@ use super::*;
 impl Target {
     pub(super) fn note_warning(&mut self, issue: impl std::fmt::Display) {
         if self.warnings.len() < 16 {
-            self.warnings.push(Diagnostic::new(
+            self.warnings.push(aidbg_model::DiagnosticInfo::new(
                 "CORE_NOTE_UNAVAILABLE",
                 issue.to_string(),
                 None,

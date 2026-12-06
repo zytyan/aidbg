@@ -239,7 +239,7 @@ pub(crate) fn stopped_dwarf(
         module,
         link,
     } = mapped_dwarf(root, pc)?.ok_or_else(|| {
-        crate::Diagnostic::new(
+        aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
             "NO_DWARF",
             "No verified DWARF image for the current frame",
             Some("Stop in a module with matching debug information."),
@@ -316,7 +316,7 @@ pub(crate) fn inspect_with_trace(
     let tid = tid.unwrap_or(pid);
     let timeout = timeout_ms.unwrap_or(750);
     if !(1..=5000).contains(&timeout) {
-        return Err(crate::Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "INVALID_ARGUMENT",
             "inspect timeout_ms must be in 1..=5000",
             None,
@@ -490,7 +490,7 @@ pub(super) fn expand_value(
         items,
         next_offset: (next < count).then_some(next),
         warnings: if next < end {
-            vec![crate::Diagnostic::new(
+            vec![aidbg_model::DiagnosticInfo::new(
                 "LIMIT_REACHED",
                 "Expansion reached the inspection deadline",
                 None,
@@ -569,5 +569,5 @@ struct Child<'a> {
 struct Children {
     items: Vec<serde_json::Value>,
     next_offset: Option<u64>,
-    warnings: Vec<crate::Diagnostic>,
+    warnings: Vec<aidbg_model::DiagnosticInfo>,
 }

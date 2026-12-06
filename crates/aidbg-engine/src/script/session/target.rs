@@ -706,7 +706,7 @@ impl TypeSource {
     pub fn resolve_btf_type(&self, name: &str) -> Result<symbols::inspect::type_graph::Graph> {
         match self {
             Self::Core(core) => core.btf_type(name),
-            Self::Live { .. } => Err(error("NotSupport: BTF requires a core target")),
+            Self::Live { .. } => Err(crate::unsupported("BTF requires a core target")),
         }
     }
 

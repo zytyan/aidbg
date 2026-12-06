@@ -397,7 +397,7 @@ pub(crate) fn unique_breakpoint_location(
     });
     let first = matches.next();
     if report.truncated || matches.next().is_some() {
-        return Err(Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Ambiguous,
             "AMBIGUOUS_SYMBOL",
             format!("symbol {symbol} is ambiguous across loaded locations"),
             Some("Specify module or instance."),
@@ -405,14 +405,14 @@ pub(crate) fn unique_breakpoint_location(
         .into());
     }
     let found = first.ok_or_else(|| {
-        Diagnostic::new(
+        aidbg_model::ModelError::coded(aidbg_model::ErrorKind::NotFound,
             "SYMBOL_NOT_FOUND",
             format!("symbol {symbol} is unavailable"),
             None,
         )
     })?;
     let invalid = || {
-        Diagnostic::new(
+        aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "INVALID_ARGUMENT",
             "symbol address plus offset overflows",
             None,

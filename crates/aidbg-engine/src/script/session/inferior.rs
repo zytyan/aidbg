@@ -37,7 +37,7 @@ impl Live {
         let (_, map) = modules::map_entries(&self.root)?
             .into_iter()
             .find(|(backing, _)| backing.path == b"[vdso]")
-            .ok_or_else(|| error("NotSupport: target has no vDSO syscall entry"))?;
+            .ok_or_else(|| crate::unsupported("target has no vDSO syscall entry"))?;
         let length = usize::try_from(map.end - map.start)?;
         if length > 1024 * 1024 {
             return Err(error("vDSO exceeds size limit"));
@@ -50,7 +50,7 @@ impl Live {
             .position(|(offset, code)| {
                 code == SYSCALL && (cfg!(target_arch = "x86_64") || offset.is_multiple_of(4))
             })
-            .ok_or_else(|| error("NotSupport: vDSO contains no syscall instruction"))?;
+            .ok_or_else(|| crate::unsupported("vDSO contains no syscall instruction"))?;
         Ok(map.start + offset as u64)
     }
 
@@ -452,8 +452,8 @@ pub fn scalar_width(kind: &str) -> Result<usize> {
         "u16" | "i16" => Ok(2),
         "u32" | "i32" | "f32" => Ok(4),
         "u64" | "i64" | "ptr" | "f64" => Ok(8),
-        _ => Err(error(
-            "NotSupport: native calls require scalar C arguments and return types",
+        _ => Err(crate::unsupported(
+            "native calls require scalar C arguments and return types",
         )),
     }
 }

@@ -196,7 +196,7 @@ impl Target {
         expressions: &[&str],
     ) -> Result<api::Evaluation> {
         if matches!(self, Self::Core(_)) {
-            return Err(error("NotSupport: inferior calls require a live target"));
+            return Err(crate::unsupported("inferior calls require a live target"));
         }
         let mut graphs = self.type_source().type_graphs(
             name,
@@ -213,7 +213,7 @@ impl Target {
         }
         let graph = graphs.pop().unwrap().1;
         let (signature, returns, variadic) = graph.signature().ok_or_else(|| {
-            error("NotSupport: inferior call requires scalar or pointer arguments")
+            crate::unsupported("inferior call requires scalar or pointer arguments")
         })?;
         if expressions.len() < signature.len()
             || (!variadic && expressions.len() != signature.len())

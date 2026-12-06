@@ -218,7 +218,7 @@ impl Debugger for Service {
                 || !(1..=1000).contains(&frequency)
                 || req.tid.is_some_and(|tid| tid <= 0)
             {
-                Err(io::Error::other(
+                Err(aidbg_model::ModelError::new(aidbg_model::ErrorKind::InvalidInput,
                     "expected duration 10–10000 ms, frequency 1–1000 Hz and a positive TID",
                 )
                 .into())
@@ -233,17 +233,18 @@ impl Debugger for Service {
                 .await
                 .map_err(internal)?
             } else {
-                Err(io::Error::other("a perf collection is already running").into())
+                Err(aidbg_model::ModelError::new(aidbg_model::ErrorKind::Unavailable, "a perf collection is already running").into())
             }
         } else {
             Err(
-                io::Error::other("select exactly one of hotspot or stack and a positive PID")
+                aidbg_model::ModelError::new(aidbg_model::ErrorKind::InvalidInput, "select exactly one of hotspot or stack and a positive PID")
                     .into(),
             )
         };
         if let Err(e) = result {
             return Ok(Response::new(ToolReply {
                 error: Some(e.to_string()),
+                diagnostic: serde_json::to_vec(&aidbg::into_model_error(e)).map_err(internal)?,
                 ..Default::default()
             }));
         }

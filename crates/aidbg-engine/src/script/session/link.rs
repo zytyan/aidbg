@@ -84,7 +84,7 @@ pub fn relocate(
             .copy_from_slice(data);
     }
     if !unsupported.is_empty() {
-        return Err(error("NotSupport: thread-local object sections"));
+        return Err(crate::unsupported("thread-local object sections"));
     }
     let resolve = |section: SectionIndex| -> Result<u64> {
         let (offset, _) = sections
@@ -121,7 +121,7 @@ pub fn relocate(
                                 }
                             }
                         }
-                        _ => return Err(error("NotSupport: ELF common symbol storage")),
+                        _ => return Err(crate::unsupported("ELF common symbol storage")),
                     }
                 }
                 _ => return Err(error("unsupported ELF relocation target")),
@@ -130,8 +130,8 @@ pub fn relocate(
                 return Err(error("expected ELF relocation"));
             };
             if relocation.has_implicit_addend() {
-                return Err(error(
-                    "NotSupport: ELF relocations without explicit addends",
+                return Err(crate::unsupported(
+                    "ELF relocations without explicit addends",
                 ));
             }
             let target = i128::from(target) + i128::from(relocation.addend());
@@ -181,8 +181,8 @@ fn apply(output: &mut [u8], kind: elf::RelocationType, target: i128, place: i128
         elf::R_X86_64_PC32 | elf::R_X86_64_PLT32 => {
             replace(output, &i32::try_from(target - place)?.to_le_bytes())
         }
-        _ => Err(error(format!(
-            "NotSupport: x86-64 ELF relocation {}",
+        _ => Err(crate::unsupported(format!(
+            "x86-64 ELF relocation {}",
             kind.0
         ))),
     }
@@ -233,8 +233,8 @@ fn apply(output: &mut [u8], kind: elf::RelocationType, target: i128, place: i128
             (0x003f_fc00, ((target as u32 & 4095) >> shift) << 10)
         }
         _ => {
-            return Err(error(format!(
-                "NotSupport: AArch64 ELF relocation {}",
+            return Err(crate::unsupported(format!(
+                "AArch64 ELF relocation {}",
                 kind.0
             )));
         }

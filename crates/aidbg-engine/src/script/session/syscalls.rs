@@ -60,8 +60,8 @@ fn syscall_info(tid: i32) -> nix::Result<(SyscallInfo, usize)> {
 pub fn verify_supported(tid: i32) -> Result<()> {
     match syscall_info(tid) {
         Ok(_) => Ok(()),
-        Err(Errno::EIO | Errno::EINVAL) => Err(error(
-            "NotSupport: syscall capture requires Linux PTRACE_GET_SYSCALL_INFO",
+        Err(Errno::EIO | Errno::EINVAL) => Err(crate::unsupported(
+            "syscall capture requires Linux PTRACE_GET_SYSCALL_INFO",
         )),
         Err(err) => Err(err.into()),
     }

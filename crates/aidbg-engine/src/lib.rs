@@ -3,18 +3,16 @@
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(target_os = "windows", target_arch = "x86_64")
+
 )))]
-compile_error!("aidbg supports Linux x86_64/AArch64 and the Windows x64 client");
+compile_error!("aidbg supports Linux x86_64/AArch64");
 
 #[cfg(target_os = "linux")]
 pub mod breakpoint;
 
 #[cfg(target_os = "linux")]
 pub mod coredump;
-#[cfg(target_os = "windows")]
-#[path = "coredump/config.rs"]
-pub mod coredump;
+
 #[cfg(target_os = "linux")]
 pub mod cpp_names;
 #[cfg(target_os = "linux")]
@@ -55,39 +53,16 @@ pub mod wait;
 pub mod rpc {
     pub use aidbg_model::{native::*, requests::*};
 }
-#[derive(Clone, serde::Serialize)]
-pub struct Diagnostic {
-    pub code: &'static str,
-    pub message: String,
-    pub hint: Option<&'static str>,
-}
-
-impl Diagnostic {
-    pub fn new(code: &'static str, message: impl Into<String>, hint: Option<&'static str>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            hint,
-        }
+pub fn into_model_error(err: Box<dyn std::error::Error + Send + Sync>) -> aidbg_model::ModelError {
+    match err.downcast::<aidbg_model::ModelError>() {
+        Ok(e) => *e,
+        Err(e) => aidbg_model::ModelError::new(aidbg_model::ErrorKind::Backend, e.to_string()),
     }
 }
 
-impl std::fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.message.fmt(f)
-    }
+pub fn unsupported(reason: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    aidbg_model::ModelError::not_support(reason).into()
 }
-
-impl std::fmt::Debug for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Diagnostic")
-            .field("code", &self.code)
-            .field("message", &self.message)
-            .finish()
-    }
-}
-
-impl std::error::Error for Diagnostic {}
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

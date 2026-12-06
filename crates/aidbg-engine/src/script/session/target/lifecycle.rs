@@ -669,7 +669,7 @@ impl Target {
     pub fn live(&mut self) -> Result<&mut Live> {
         match self {
             Self::Live(live) => Ok(live),
-            Self::Core(_) => Err(error("NotSupport: operation requires a live target")),
+            Self::Core(_) => Err(crate::unsupported("operation requires a live target")),
         }
     }
 

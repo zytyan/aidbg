@@ -1,16 +1,6 @@
 use super::{Live, Target, regs};
 use aidbg_model::{self as m, VAddr};
-fn backend(err: Box<dyn std::error::Error + Send + Sync>) -> m::ModelError {
-    if let Some(err) = err.downcast_ref::<m::ModelError>() {
-        return err.clone();
-    }
-    let mut e = m::ModelError::new(m::ErrorKind::Backend, err.to_string());
-    if let Some(d) = err.downcast_ref::<crate::Diagnostic>() {
-        e.code = Some(d.code.into());
-        e.hint = d.hint.map(String::from)
-    }
-    e
-}
+use crate::into_model_error as backend;
 impl m::MemoryView for Target {
     fn read_into(&mut self, at: VAddr, dst: &mut [u8]) -> m::Result<()> {
         Target::read_into(self, at.0, dst).map_err(backend)

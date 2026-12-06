@@ -53,7 +53,7 @@ pub(crate) fn resolve_module_offset(
     if addresses.len() == 1 {
         return Ok(addresses.into_iter().next().unwrap());
     }
-    Err(Diagnostic::new(
+    Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
         "MODULE_OFFSET_UNAVAILABLE",
         if addresses.is_empty() {
             "Module offset is not mapped"
@@ -92,7 +92,7 @@ pub(crate) fn symbol_module_offset(
         })
         .collect::<BTreeSet<_>>();
     if found.truncated || sites.len() != 1 {
-        return Err(Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
             "SYMBOL_OFFSET_UNAVAILABLE",
             "Symbol and offset must identify one loaded address",
             Some("Use an exact module path or build ID and a load instance."),

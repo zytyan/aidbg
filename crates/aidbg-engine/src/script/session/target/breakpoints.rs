@@ -241,8 +241,8 @@ impl Live {
             Ok(location) => location,
             Err(issue)
                 if issue
-                    .downcast_ref::<crate::Diagnostic>()
-                    .is_some_and(|d| matches!(d.code, "SYMBOL_NOT_FOUND" | "AMBIGUOUS_SYMBOL")) =>
+                    .downcast_ref::<aidbg_model::ModelError>()
+                    .is_some_and(|d| matches!(d.code.as_deref(), Some("SYMBOL_NOT_FOUND" | "AMBIGUOUS_SYMBOL"))) =>
             {
                 return Ok(());
             }
@@ -412,7 +412,7 @@ impl Live {
                         WatchAccess::Read
                     }
                     Some("read") => {
-                        return Err(error("NotSupport: x86 hardware cannot watch reads alone"));
+                        return Err(crate::unsupported("x86 hardware cannot watch reads alone"));
                     }
                     Some("read_write") => WatchAccess::ReadWrite,
                     _ => return Err(error("invalid watchpoint access")),

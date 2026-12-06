@@ -178,7 +178,7 @@ impl Target {
         let mut warnings = coverage.warnings();
         warnings.append(&mut target.warnings);
         if target.threads.is_empty() {
-            warnings.push(Diagnostic::new(
+            warnings.push(aidbg_model::DiagnosticInfo::new(
                 "NO_THREAD_REGISTERS",
                 "No captured thread registers are available in this core",
                 None,
@@ -197,11 +197,12 @@ impl Target {
                 Ok(()) => symbol_match = "matched",
                 Err(issue)
                     if issue
-                        .downcast_ref::<Diagnostic>()
-                        .is_some_and(|d| d.code == "EXECUTABLE_UNVERIFIED") =>
+                        .downcast_ref::<aidbg_model::ModelError>()
+                        .is_some_and(|d| d.code.as_deref() == Some("EXECUTABLE_UNVERIFIED")) =>
                 {
                     symbol_match = "unavailable";
-                    warnings.push(issue.downcast::<Diagnostic>().map(|d| *d).unwrap());
+                    let d = crate::into_model_error(issue);
+                    warnings.push(aidbg_model::DiagnosticInfo::new("EXECUTABLE_UNVERIFIED", d.message, d.hint.as_deref()));
                 }
                 Err(issue) => return Err(issue),
             }
@@ -217,7 +218,7 @@ impl Target {
                 Ok(()) => symbol_match = "matched",
                 Err(error) if symbols.debug_symbols.is_none() => {
                     symbol_match = "unavailable";
-                    warnings.push(Diagnostic::new(
+                    warnings.push(aidbg_model::DiagnosticInfo::new(
                         "EXECUTABLE_UNAVAILABLE",
                         error.to_string(),
                         Some("Supply a matching executable to core_open."),
@@ -231,7 +232,7 @@ impl Target {
             ));
         }
         if target.dwarf.is_none() {
-            warnings.push(Diagnostic::new(
+            warnings.push(aidbg_model::DiagnosticInfo::new(
                 "NO_DWARF",
                 "No verified DWARF image is available",
                 Some("Supply matching debug symbols, or define layouts with m.struct. See docs({section: 'core'})."),
@@ -240,7 +241,7 @@ impl Target {
         target.warnings = warnings.clone();
         target.elf_summary = target.elf.summary();
         target.elf_summary.path = Some(path.to_string_lossy().into_owned());
-        target.elf_summary.core_diagnostics = Some(warnings.iter().map(Into::into).collect());
+        target.elf_summary.core_diagnostics = Some(warnings.clone());
         let info = CoreInfo {
             target_id: id,
             architecture,
@@ -274,7 +275,7 @@ impl Target {
         entry: Option<u64>,
         object_arch: object::Architecture,
         recorded: Option<&ExecutableMetadata>,
-        warnings: &mut Vec<Diagnostic>,
+        warnings: &mut Vec<aidbg_model::DiagnosticInfo>,
     ) -> Result<()> {
         let file = ElfFile::open(&path, self.elf_budget.clone())?;
         let obj = file.parse()?;
@@ -311,7 +312,7 @@ impl Target {
                     u64::try_from(instance.bias).ok()
                 });
             bias.ok_or_else(|| {
-                Diagnostic::new(
+                aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
                     "EXECUTABLE_UNVERIFIED",
                     "Core has no AT_ENTRY or unique file mapping for the executable",
                     None,
@@ -328,7 +329,7 @@ impl Target {
         let build_id_hex = crate::modules::id_hex(build_id);
         let recorded_id = recorded.and_then(|image| image.build_id.as_deref());
         if recorded_id.is_some_and(|recorded| recorded != build_id_hex) {
-            return Err(Diagnostic::new(
+            return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
                 "SYMBOL_ID_MISMATCH",
                 "Executable GNU build ID does not match the saved core",
                 None,
@@ -346,7 +347,7 @@ impl Target {
         match self.read_at(note_address, &mut observed) {
             Ok(()) if observed == expected => {}
             Ok(()) => {
-                return Err(Diagnostic::new(
+                return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
                     "SYMBOL_ID_MISMATCH",
                     "Executable GNU build ID does not match the core",
                     None,
@@ -356,10 +357,10 @@ impl Target {
             Err(error)
                 if error.is::<MissingMemory>() && recorded_id == Some(build_id_hex.as_str()) =>
             {
-                warnings.push(Diagnostic::new("BUILD_ID_FROM_CAPTURE", "Executable identity matched the capture metadata. The core does not contain the in-memory build ID note.", None));
+                warnings.push(aidbg_model::DiagnosticInfo::new("BUILD_ID_FROM_CAPTURE", "Executable identity matched the capture metadata. The core does not contain the in-memory build ID note.", None));
             }
             Err(issue) if issue.is::<MissingMemory>() => {
-                return Err(Diagnostic::new(
+                return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
                     "EXECUTABLE_UNVERIFIED",
                     "Core does not contain the executable GNU build ID note",
                     None,

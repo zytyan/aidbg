@@ -23,7 +23,7 @@ pub(crate) fn cmd_info_target(ctx: &mut GdbContext<'_>) -> Result<()> {
     ctx.perform(Command::Identity)
 }
 pub(crate) fn cmd_info_tasks(_ctx: &mut GdbContext<'_>) -> Result<()> {
-    Err(Error::Backend("NotSupport: Ada runtime tasks".into()))
+    Err(aidbg_model::ModelError::not_support("Ada runtime tasks").into())
 }
 pub(crate) fn cmd_info_args(ctx: &mut GdbContext<'_>) -> Result<()> {
     ctx.perform(Command::FrameVariables { arguments: true })

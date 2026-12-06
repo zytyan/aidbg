@@ -161,8 +161,8 @@ impl Target {
                         matches!(*code, nix::errno::Errno::EFAULT | nix::errno::Errno::EIO)
                     })
                     || err
-                        .downcast_ref::<crate::Diagnostic>()
-                        .is_some_and(|diagnostic| diagnostic.code == "CORE_MEMORY_MISSING");
+                        .downcast_ref::<aidbg_model::ModelError>()
+                        .is_some_and(|diagnostic| diagnostic.code.as_deref() == Some("CORE_MEMORY_MISSING"));
                 let message = err.to_string();
                 if local || message.starts_with("short remote read:") {
                     Ok(Read::Unreadable {
@@ -342,7 +342,7 @@ impl Target {
     pub fn inspect_stdio(&mut self, args: StdioArgs) -> Result<Stdio> {
         let live = self.live()?;
         let io = live.trace.stdio.as_mut().ok_or_else(|| {
-            error("NotSupport: process I/O is only available for launched targets")
+            crate::unsupported("process I/O is only available for launched targets")
         })?;
         Ok(match Some(args.operation.as_str()) {
             Some("stdout") => io.read(0),
@@ -416,8 +416,8 @@ impl Target {
                     Ok(site) => Some(site.address),
                     Err(err)
                         if err
-                            .downcast_ref::<crate::Diagnostic>()
-                            .is_some_and(|diagnostic| diagnostic.code == "LINE_UNAVAILABLE") =>
+                            .downcast_ref::<aidbg_model::ModelError>()
+                            .is_some_and(|diagnostic| diagnostic.code.as_deref() == Some("LINE_UNAVAILABLE")) =>
                     {
                         None
                     }
@@ -573,7 +573,7 @@ impl Target {
     }
     pub fn inspect_link_obj_at(&mut self, path: &str, address: VAddr) -> Result<()> {
         if let Self::Core(_) = self {
-            return Err(error("NotSupport: linking requires a live target"));
+            return Err(crate::unsupported("linking requires a live target"));
         }
         let path = Path::new(path);
         let base = address.0;
@@ -617,13 +617,13 @@ impl Target {
     pub fn inspect_attach_btf(&mut self, file: &str) -> Result<BtfInfo> {
         match self {
             Self::Core(core) => core.attach_btf(Path::new(file)),
-            Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
+            Self::Live(_) => Err(crate::unsupported("BTF requires a core target")),
         }
     }
     pub fn inspect_btf_type_by_id(&mut self, id: u32, source: &str) -> Result<Graph> {
         match self {
             Self::Core(core) => core.btf_type_by_id(id, source),
-            Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
+            Self::Live(_) => Err(crate::unsupported("BTF requires a core target")),
         }
     }
     pub fn inspect_from_btf(&mut self, name: &str) -> Result<Graph> {

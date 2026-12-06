@@ -140,7 +140,7 @@ impl DwarfImage {
         deadline: Instant,
     ) -> Result<Vec<Local>> {
         if pattern.len() > 1024 {
-            return Err(crate::Diagnostic::new(
+            return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
                 "INVALID_ARGUMENT",
                 "Glob exceeds 1024 bytes",
                 None,

@@ -5,10 +5,11 @@ use aidbg_model::{JsInt, VAddr};
 use super::serde_qjs::Js;
 use gdb::Selection;
 
-pub(super) fn throw<T>(ctx: &Ctx<'_>, err: impl std::fmt::Display) -> rquickjs::Result<T> {
+pub(super) fn throw<T>(ctx: &Ctx<'_>, err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rquickjs::Result<T> {
+    let err = err.into();
     let message = err.to_string();
-    if let Some(reason) = message.strip_prefix("NotSupport: ") {
-        let exception = Exception::from_message(ctx.clone(), reason)?;
+    if err.downcast_ref::<aidbg_model::ModelError>().is_some_and(|e| e.kind == aidbg_model::ErrorKind::NotSupport) {
+        let exception = Exception::from_message(ctx.clone(), &message)?;
         exception.as_object().set("name", "NotSupport")?;
         return Err(exception.throw());
     }
@@ -452,8 +453,8 @@ impl State {
             Some("parent") => false,
             Some("child") => true,
             Some("both") => {
-                return Err(error(
-                    "NotSupport: following both processes requires multi-instance debugging",
+                return Err(crate::unsupported(
+                    "following both processes requires multi-instance debugging",
                 ));
             }
             _ => return Err(error("expected parent or child")),

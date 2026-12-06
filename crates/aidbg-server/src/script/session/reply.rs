@@ -91,26 +91,12 @@ impl State {
         pending: &[Pending<'_>],
         collect_output: bool,
     ) -> (ToolReply, Vec<usize>) {
-        let diagnostic = result
-            .as_ref()
-            .err()
-            .map(|e| {
-                let mut d = e
-                    .downcast_ref::<aidbg_model::ModelError>()
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        aidbg_model::ModelError::new(aidbg_model::ErrorKind::Backend, e.to_string())
-                    });
-                if let Some(old) = e.downcast_ref::<crate::Diagnostic>() {
-                    d.code = Some(old.code.into());
-                    d.hint = old.hint.map(String::from)
-                }
-                serde_json::to_vec(&d).expect("diagnostic contains only strings")
-            })
-            .unwrap_or_default();
-        let (result_json, error) = match result {
-            Ok(value) => (value.to_string().into_bytes(), None),
-            Err(err) => (Vec::new(), Some(err.to_string())),
+        let (result_json, error, diagnostic) = match result {
+            Ok(value) => (value.to_string().into_bytes(), None, Vec::new()),
+            Err(err) => {
+                let d = crate::into_model_error(err);
+                (Vec::new(), Some(d.to_string()), serde_json::to_vec(&d).expect("serializable error"))
+            }
         };
         let (script_output, collected, more) = take_page(
             &mut self.output,
@@ -119,23 +105,14 @@ impl State {
             collect_output,
         );
         let session = {
-            let target = match &self.target {
-                Some(Target::Live(live)) => serde_json::to_value(TargetStatus {
-                    pid: live.pid,
-                    state: (live.execution_state()),
-                })
-                .expect("serializable TargetStatus"),
-                Some(Target::Core(core)) => serde_json::to_value(TargetStatus {
-                    pid: core.session_pid(),
-                    state: "core",
-                })
-                .expect("serializable TargetStatus"),
-                None => Value::Null,
+            let (pid, state) = match &self.target {
+                Some(Target::Live(live)) => (Some(live.pid), live.execution_state()),
+                Some(Target::Core(core)) => (Some(core.session_pid()), "core"),
+                None => (None, ""),
             };
             let events = self.events.pending().collect::<Vec<_>>();
             Some(SessionState {
-                pid: target["pid"].as_i64().map(|p| p as i32),
-                state: target["state"].as_str().unwrap_or_default().to_owned(),
+                pid, state: state.into(),
                 events: serde_json::to_value(&events)
                     .expect("serializable report")
                     .to_string()
@@ -265,10 +242,4 @@ fn reserved_and_oversized_rows() {
     let (page, _, more) = take_page(&mut rows, &mut size, &BTreeSet::new(), true);
     assert_eq!(page.iter().map(|r| r.script_id).collect::<Vec<_>>(), [1, 3]);
     assert!(!more && size == 0);
-}
-
-#[derive(serde::Serialize)]
-struct TargetStatus<'a> {
-    pid: i32,
-    state: &'a str,
 }

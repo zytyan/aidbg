@@ -70,7 +70,7 @@ pub(crate) fn cmd_print(
 }
 
 pub(crate) fn unsupported(_: &mut GdbContext<'_>, _: Expr<'_>) -> Result<()> {
-    Err(syntax("NotSupport: use script_run"))
+    Err(aidbg_model::ModelError::not_support("use script_run").into())
 }
 pub(crate) fn cmd_examine(
     ctx: &mut GdbContext<'_>,

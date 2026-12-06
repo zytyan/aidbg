@@ -131,14 +131,14 @@ fn search(
     request: &crate::rpc::SearchMemoryRequest,
     architecture: &str,
     regions: &[SearchRegion],
-    mut warnings: Vec<Diagnostic>,
+    mut warnings: Vec<aidbg_model::DiagnosticInfo>,
     read: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Xref> {
     if request.instruction_references {
         return instruction_references(request, architecture, regions, warnings, read);
     }
     if request.resume_from.is_some() {
-        return Err(Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "INVALID_ARGUMENT",
             "resume_from requires instruction_references",
             None,
@@ -168,7 +168,7 @@ fn search(
         || alignment > 4096
         || (pointer_bytes.is_some() && !request.pattern.is_empty())
     {
-        return Err(Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "INVALID_ARGUMENT",
             "Invalid memory search range, pattern or budget",
             None,
@@ -188,14 +188,14 @@ fn search(
         next_address,
     } = scan_pattern(regions, pattern, start..end, budget, alignment, limit, read)?;
     if missing_bytes > 0 {
-        warnings.push(Diagnostic::new(
+        warnings.push(aidbg_model::DiagnosticInfo::new(
             "SEARCH_COVERAGE_GAPS",
             format!("{missing_bytes} mapped bytes in the requested interval were not captured"),
             None,
         ));
     }
     if next_address.is_some() {
-        warnings.push(Diagnostic::new(
+        warnings.push(aidbg_model::DiagnosticInfo::new(
             "SEARCH_TRUNCATED",
             "Search stopped at its result or byte limit",
             Some("Continue at next_address with the same pattern."),
@@ -213,7 +213,7 @@ fn search(
             "byte_pattern"
         }
         .into(),
-        warnings: warnings.iter().map(Into::into).collect(),
+        warnings,
     })
 }
 
@@ -320,7 +320,7 @@ fn instruction_references(
     request: &crate::rpc::SearchMemoryRequest,
     architecture: &str,
     regions: &[SearchRegion],
-    mut warnings: Vec<Diagnostic>,
+    mut warnings: Vec<aidbg_model::DiagnosticInfo>,
     mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Xref> {
     let limit = request.limit.unwrap_or(64) as usize;
@@ -330,7 +330,7 @@ fn instruction_references(
             (1..=u64::from(request.max_scan_bytes.unwrap_or(65_536).min(65_536))).contains(&length)
         })
     }) else {
-        return Err(Diagnostic::new("INVALID_ARGUMENT", "Instruction xref requires an address and a bounded start/end interval of at most 64 KiB", None).into());
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput, "INVALID_ARGUMENT", "Instruction xref requires an address and a bounded start/end interval of at most 64 KiB", None).into());
     };
     if !(1..=256).contains(&limit)
         || request.alignment.is_some()
@@ -340,7 +340,7 @@ fn instruction_references(
             .iter()
             .any(|segment| segment.executable && segment.start <= start && end <= segment.end)
     {
-        return Err(Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "INVALID_ARGUMENT",
             "Instruction xref requires one executable mapping and aligned instruction boundaries",
             None,
@@ -353,7 +353,7 @@ fn instruction_references(
     if !(start..end).contains(&resume_from)
         || (architecture == "aarch64" && !resume_from.is_multiple_of(4))
     {
-        return Err(Diagnostic::new(
+        return Err(aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "INVALID_ARGUMENT",
             "resume_from must be an instruction address within start/end",
             None,
@@ -363,7 +363,7 @@ fn instruction_references(
     let report =
         crate::disassembly::references(architecture, start, &code, address, resume_from, limit)?;
     if report.decoded_end < end && report.next_address.is_none() {
-        warnings.push(Diagnostic::new(
+        warnings.push(aidbg_model::DiagnosticInfo::new(
             "INSTRUCTION_DECODE_STOPPED",
             format!(
                 "Instruction decoding stopped at {}",
@@ -373,7 +373,7 @@ fn instruction_references(
         ));
     }
     if report.skipped_words > 0 {
-        warnings.push(Diagnostic::new(
+        warnings.push(aidbg_model::DiagnosticInfo::new(
             "INSTRUCTION_DECODE_GAPS",
             format!(
                 "Skipped {} undecodable AArch64 instruction words",
@@ -383,7 +383,7 @@ fn instruction_references(
         ));
     }
     if report.next_address.is_some() {
-        warnings.push(Diagnostic::new(
+        warnings.push(aidbg_model::DiagnosticInfo::new(
             "SEARCH_TRUNCATED",
             "Instruction xref reached its result limit",
             Some("Keep start/end and pass next_address as resume_from."),
@@ -409,7 +409,7 @@ fn instruction_references(
         scanned_bytes: JsInt::try_from(i64::try_from(report.decoded_end - start)?)?,
         uncaptured_bytes: None,
         next_address: report.next_address.map(VAddr),
-        warnings: warnings.iter().map(Into::into).collect(),
+        warnings,
     })
 }
 

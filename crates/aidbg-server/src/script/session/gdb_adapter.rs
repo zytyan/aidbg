@@ -1,15 +1,6 @@
 use super::*;
 fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
-    if let Some(d) = e.downcast_ref::<aidbg_model::ModelError>() {
-        return d.clone().into();
-    }
-    if let Some(d) = e.downcast_ref::<crate::Diagnostic>() {
-        let mut err = aidbg_model::ModelError::new(aidbg_model::ErrorKind::Backend, d.to_string());
-        err.code = Some(d.code.into());
-        err.hint = d.hint.map(String::from);
-        return err.into();
-    }
-    g::Error::Backend(e.to_string())
+    crate::into_model_error(e).into()
 }
 impl GdbHost for SessionGdbAdapter<'_> {
     fn selected_frame(&self) -> usize {
@@ -157,7 +148,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
     fn interrupt(&mut self) -> g::Result<()> {
         self.view()?
             .control()
-            .ok_or_else(|| g::Error::Backend("NotSupport: core target".into()))?
+            .ok_or_else(|| aidbg_model::ModelError::not_support("core target"))?
             .pause_all()?;
         self.shared.locked = false;
         Ok(())

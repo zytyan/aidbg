@@ -28,7 +28,7 @@ pub struct Window {
     truncated_after: bool,
     instructions: Vec<Instruction>,
     byte_source: &'static str,
-    pub(crate) warnings: Vec<crate::Diagnostic>,
+    pub(crate) warnings: Vec<aidbg_model::DiagnosticInfo>,
 }
 
 fn serialize_address<S: serde::Serializer>(
@@ -352,7 +352,7 @@ pub(crate) fn decode_window(
         architecture,
         byte_source,
         warnings: if byte_source == "executable" {
-            vec![crate::Diagnostic::new(
+            vec![aidbg_model::DiagnosticInfo::new(
                 "CORE_BYTES_UNAVAILABLE",
                 "Instructions are from the verified executable because the core lacks these bytes",
                 None,

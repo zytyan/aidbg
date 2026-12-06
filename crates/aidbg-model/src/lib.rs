@@ -159,3 +159,5 @@ impl<'de> Deserialize<'de> for Bytes {
         d.deserialize_byte_buf(Owned)
     }
 }
+
+pub use session::DiagnosticInfo;

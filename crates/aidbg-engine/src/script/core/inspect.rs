@@ -1,7 +1,7 @@
 use super::*;
 impl Target {
-    pub(super) fn missing_memory(&self, address: u64) -> Diagnostic {
-        Diagnostic::new(
+    pub(super) fn missing_memory(&self, address: u64) -> aidbg_model::ModelError {
+        aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
             "CORE_MEMORY_MISSING",
             format!("Core has no bytes at {}", hex(address)),
             None,

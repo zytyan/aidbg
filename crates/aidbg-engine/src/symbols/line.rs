@@ -134,7 +134,7 @@ pub(crate) fn breakpoint_line(
     base: Option<u64>,
 ) -> Result<BreakpointSite> {
     let unavailable = |message| -> Box<dyn std::error::Error + Send + Sync> {
-        Diagnostic::new(
+        aidbg_model::ModelError::coded(aidbg_model::ErrorKind::SourceUnavailable,
             "LINE_UNAVAILABLE",
             message,
             Some("Use an executable source line, a fuller path, or select a module instance."),

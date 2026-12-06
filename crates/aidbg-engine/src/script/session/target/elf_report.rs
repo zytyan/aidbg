@@ -141,15 +141,7 @@ pub struct Address {
     pub state: String,
 }
 
-impl From<&crate::Diagnostic> for DiagnosticInfo {
-    fn from(d: &crate::Diagnostic) -> Self {
-        Self {
-            code: d.code.into(),
-            message: d.message.clone(),
-            hint: d.hint.map(Into::into),
-        }
-    }
-}
+
 impl ElfReport {
     pub fn set_path(&mut self, path: Option<String>) {
         match self {

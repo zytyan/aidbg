@@ -7,7 +7,7 @@ use super::{
     session::dwarf::{AttachedDwarf, unique_bias},
 };
 use crate::{
-    Diagnostic, Result,
+    Result,
     coredump::{Coverage, ExecutableMetadata, Missing},
     elf_file::{ElfBudget, ElfFile, ElfObject},
     error, hex,
@@ -46,7 +46,7 @@ pub struct CoreInfo {
     pub dwarf_available: bool,
     executable: Option<ExecutableMetadata>,
     missing_range_details: Vec<Missing>,
-    pub warnings: Vec<Diagnostic>,
+    pub warnings: Vec<aidbg_model::DiagnosticInfo>,
     elf: Value,
 }
 
@@ -106,7 +106,7 @@ pub struct Target {
     entry: Option<u64>,
     use_recorded_symbols: bool,
     shared_images: Mutex<images::SharedImages>,
-    pub warnings: Vec<Diagnostic>,
+    pub warnings: Vec<aidbg_model::DiagnosticInfo>,
     pub(crate) elf: Inspection,
     pub elf_summary: super::session::target::elf_report::Summary,
 }
@@ -225,7 +225,7 @@ impl DebugImage {
     }
 
     fn mismatch() -> Box<dyn std::error::Error + Send + Sync> {
-        Diagnostic::new(
+        aidbg_model::ModelError::coded(aidbg_model::ErrorKind::InvalidInput,
             "SYMBOL_ID_MISMATCH",
             "The debug symbol file does not match the executable build ID or debuglink checksum",
             None,

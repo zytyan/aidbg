@@ -47,7 +47,7 @@ fn symbol_at_public_contract() {
         native_value::install(&ctx, &api).unwrap();
         let inspect = rquickjs::Object::new(ctx.clone()).unwrap();
         super::super::inspection::bind_symbol_at(&inspect, |addr| {
-            if addr.0 == 2 { return Err(crate::error("NotSupport: fixture unavailable")); }
+            if addr.0 == 2 { return Err(crate::unsupported("fixture unavailable")); }
             Ok(lookup(addr))
         }).unwrap();
         api.get::<_, Function>("installInspection").unwrap().call::<_, ()>((inspect,)).unwrap();
