@@ -1,0 +1,736 @@
+use super::*;
+impl Live {
+    pub fn pause(&mut self, tid: Option<i32>) -> Result<Vec<i32>> {
+        self.verify()?;
+        match tid {
+            Some(tid) => self.trace.stop_thread(tid, Instant::now() + DEADLINE)?,
+            None => self.trace.freeze(Instant::now() + DEADLINE)?,
+        }
+        let tids = self.original_tids(tid);
+        self.paused.extend(tids.iter().copied());
+        Ok(tids)
+    }
+
+    pub(super) fn slots(&self, tid: i32) -> Vec<(u32, Point)> {
+        let Some(thread) = self.trace.threads.get(&tid) else {
+            return vec![];
+        };
+        let identity = thread.identity;
+        self.points
+            .iter()
+            .filter(|(_, point)| {
+                point.active
+                    && !point.software_watch
+                    && point.kind != Kind::Software
+                    && point.thread.is_none_or(|thread| thread == (tid, identity))
+            })
+            .map(|(&id, &point)| (id, point))
+            .collect()
+    }
+
+    pub fn program(&mut self, tid: i32) -> Result<()> {
+        let slots: Vec<_> = self
+            .slots(tid)
+            .into_iter()
+            .map(|(_, point)| Some((point.address, point.kind)))
+            .collect();
+        breakpoint::session_program(tid, &slots)?;
+        self.programmed.insert(tid, self.identity(tid)?);
+        Ok(())
+    }
+
+    pub fn track_stop(&mut self, tid: i32, sequence: u64) {
+        if self.paused.contains(&tid) {
+            self.stop_sequences.entry(tid).or_default().insert(sequence);
+        }
+    }
+
+    pub fn holds_stop(&self, tid: i32, sequence: u64) -> bool {
+        self.paused.contains(&tid)
+            && self
+                .stop_sequences
+                .get(&tid)
+                .is_some_and(|stops| stops.contains(&sequence))
+    }
+
+    pub(super) fn pending_signal(&self, tid: i32) -> bool {
+        matches!(
+            self.trace.threads.get(&tid).and_then(|thread| thread.stop),
+            Some(Stop::Delivery(_) | Stop::UnnamedDelivery(_))
+        )
+    }
+
+    pub fn pass_signal(&mut self, tid: i32, sequence: Option<u64>, pass: bool) -> Result<()> {
+        if !self.paused.contains(&tid)
+            || self.callbacks.contains(&tid)
+            || !self.pending_signal(tid)
+            || sequence.is_some_and(|sequence| !self.holds_stop(tid, sequence))
+        {
+            return Err(error("this signal stop is no longer pending"));
+        }
+        if pass {
+            self.resume(tid)?;
+            self.paused.remove(&tid);
+        } else {
+            self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume(&mut self, tid: i32) -> Result<()> {
+        if self.temporary.is_some_and(|p| {
+            matches!(p.trap, ReturnTrap::Software)
+                || (p.tid == tid && matches!(p.trap, ReturnTrap::Scratch))
+        }) {
+            return Err(error(
+                "temporary return breakpoint cleanup is still pending",
+            ));
+        }
+        self.initial_attach.remove(&tid);
+        let Some(thread) = self.trace.threads.get(&tid) else {
+            return Err(error("thread no longer exists"));
+        };
+        self.stop_sequences.remove(&tid);
+        let Some(stop) = thread.stop else {
+            return Ok(());
+        };
+        if self.programmed.get(&tid) != Some(&thread.identity)
+            && self
+                .points
+                .values()
+                .any(|p| p.kind != Kind::Software && !p.software_watch)
+        {
+            self.program(tid)?;
+        }
+        match stop {
+            Stop::Software { address, .. } => {
+                self.with_frozen(|live| {
+                    live.trace
+                        .step_software(tid, address, Instant::now() + DEADLINE)?;
+                    Ok(())
+                })?;
+                if !matches!(
+                    self.trace.threads.get(&tid).and_then(|thread| thread.stop),
+                    Some(Stop::Step | Stop::Interrupt)
+                ) {
+                    self.handled_stops.remove(&tid);
+                    return Ok(());
+                }
+            }
+            Stop::Breakpoint { .. } => {
+                if cfg!(target_arch = "aarch64") {
+                    breakpoint::disarm(tid)?;
+                    let stepped = self.trace.step_one(tid, Instant::now() + DEADLINE);
+                    if self
+                        .trace
+                        .threads
+                        .get(&tid)
+                        .is_some_and(|thread| thread.stop.is_some())
+                    {
+                        self.program(tid)?;
+                    }
+                    if !matches!(stepped?, Some(Stop::Step | Stop::Interrupt)) {
+                        self.handled_stops.remove(&tid);
+                        return Ok(());
+                    }
+                } else {
+                    let pc = regs::read(tid)?.stack.get(regs::PC)?;
+                    breakpoint::session_prepare_resume(
+                        tid,
+                        self.slots(tid)
+                            .iter()
+                            .any(|(_, p)| p.kind == Kind::Hardware && p.address == pc),
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        self.handled_stops.remove(&tid);
+        self.trace.resume(tid)
+    }
+
+    pub fn continue_threads(&mut self, tid: Option<i32>) -> Result<()> {
+        if let Some(tid) = tid {
+            self.identity(tid)?;
+        }
+        for tid in self.original_tids(tid) {
+            if !self.paused.contains(&tid)
+                || self.callbacks.contains(&tid)
+                || self.pending_signal(tid)
+            {
+                continue;
+            }
+            if self.traced(tid) {
+                self.trace.stop_thread(tid, Instant::now() + DEADLINE)?;
+            } else {
+                self.resume(tid)?;
+            }
+            self.paused.remove(&tid);
+            self.initial_attach.remove(&tid);
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_point(&mut self, id: u32, point: Option<Point>) -> Result<()> {
+        self.with_frozen(|live| {
+            let previous = live.points.remove(&id);
+            if let Some(point) = point { live.points.insert(id, point); }
+            let affected = previous.or(point).ok_or_else(|| error("breakpoint no longer exists"))?;
+            let update = if affected.software_watch {
+                Ok(())
+            } else if affected.kind == Kind::Software {
+                let old = previous.is_some_and(|p| p.active);
+                let new = point.is_some_and(|p| p.active);
+                if old == new { Ok(()) } else if new {
+                    live.trace.patch(affected.address)
+                } else {
+                    live.trace.rewind_software_stops().and_then(|()|live.trace.unpatch(affected.address)).map(|()| {
+                    for thread in live.trace.threads.values_mut() {
+                        if matches!(thread.stop, Some(Stop::Software { address, .. }) if address == affected.address) {
+                            thread.stop = Some(Stop::Interrupt);
+                        }
+                    }
+                    })
+                }
+            } else {
+                live.tids().into_iter().try_for_each(|tid| live.program(tid))
+            };
+            if let Err(err) = update {
+                live.points.remove(&id);
+                if let Some(previous) = previous { live.points.insert(id, previous); }
+                if affected.kind != Kind::Software && !affected.software_watch {
+                    for tid in live.tids() { let _ = live.program(tid); }
+                }
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn refresh_pending_points(&mut self) -> Result<()> {
+        for id in self.pending_points.keys().copied().collect::<Vec<_>>() {
+            self.refresh_pending_point(id)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_pending_point(&mut self, id: u32) -> Result<()> {
+        let pending = &self.pending_points[&id];
+        if !pending.enabled {
+            return Ok(());
+        }
+        if let Some(site) = &pending.site {
+            if site.still_mapped(&self.root)? {
+                return Ok(());
+            }
+            self.update_point(id, None)?;
+            self.pending_points.get_mut(&id).unwrap().site = None;
+        }
+        let pending = &self.pending_points[&id];
+        let resolved = symbols::unique_breakpoint_location(
+            self.pid,
+            &self.root,
+            pending.module.as_deref(),
+            &pending.name,
+            None,
+            0,
+            true,
+            &[],
+        );
+        let (address, Some(site)) = (match resolved {
+            Ok(location) => location,
+            Err(issue)
+                if issue
+                    .downcast_ref::<crate::Diagnostic>()
+                    .is_some_and(|d| matches!(d.code, "SYMBOL_NOT_FOUND" | "AMBIGUOUS_SYMBOL")) =>
+            {
+                return Ok(());
+            }
+            Err(issue) => return Err(error(format!("resolve symbol in loaded mappings: {issue}"))),
+        }) else {
+            return Ok(());
+        };
+        if self.loader_hook != Some(address)
+            && !self.points.values().any(|point| {
+                point.active && point.kind == Kind::Software && point.address == address
+            })
+        {
+            self.add_point(
+                id,
+                "software_breakpoint",
+                address,
+                &api::AddPointArgs::default(),
+            )
+            .map_err(|issue| error(format!("patch symbol at {}: {issue}", hex(address))))?;
+            self.pending_points.get_mut(&id).unwrap().site = Some(site);
+        }
+        Ok(())
+    }
+
+    pub(super) fn register_pending_point(
+        &mut self,
+        id: u32,
+        name: &str,
+        module: Option<String>,
+    ) -> Result<()> {
+        let had_loader_hook = self.loader_hook.is_some();
+        let symbol = module.as_ref().map_or_else(
+            || format!("{name:?}"),
+            |module| format!("{module:?}!{name:?}"),
+        );
+        let mut operation = "stop target threads";
+        let mut rollback = Ok(());
+        let result = self.with_frozen(|live| {
+            live.pending_points.insert(
+                id,
+                PendingPoint {
+                    hits: 0,
+                    name: name.to_owned(),
+                    module,
+                    site: None,
+                    enabled: true,
+                },
+            );
+            operation = "install loader hook";
+            let result = live.install_loader_hook().and_then(|()| {
+                operation = "bind pending breakpoint";
+                live.refresh_pending_point(id)?;
+                operation = "verify target after binding";
+                live.trace.poll()?;
+                live.verify()
+            });
+            if result.is_err() {
+                rollback = live.rollback_pending_point(id, had_loader_hook);
+            } else {
+                operation = "restore target threads";
+            }
+            result
+        });
+        if let Err(issue) = result {
+            let state = if self.verify().is_err() {
+                self.pending_points.remove(&id);
+                self.points.remove(&id);
+                if self.trace.threads.is_empty() || self.trace.exit.is_some() {
+                    "target exited"
+                } else {
+                    "target process no longer exists"
+                }
+            } else {
+                if self.pending_points.contains_key(&id) && rollback.is_ok() {
+                    rollback =
+                        self.with_frozen(|live| live.rollback_pending_point(id, had_loader_hook));
+                }
+                self.execution_state()
+            };
+            let mut message = format!(
+                "pendingBreakpoint PID {} symbol {symbol}: {operation} failed ({state}): {issue}",
+                self.pid
+            );
+            if let Err(cleanup) = rollback {
+                message.push_str(&format!("; rollback failed: {cleanup}"));
+            }
+            return Err(error(message));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback_pending_point(&mut self, id: u32, had_loader_hook: bool) -> Result<()> {
+        if self.points.contains_key(&id) {
+            self.update_point(id, None)?;
+        }
+        self.pending_points.remove(&id);
+        if !had_loader_hook && let Some(address) = self.loader_hook {
+            self.trace.rewind_software_stops()?;
+            self.trace.unpatch(address)?;
+            for thread in self.trace.threads.values_mut() {
+                if matches!(thread.stop, Some(Stop::Software { address: stopped_at, .. }) if stopped_at == address)
+                {
+                    thread.stop = Some(Stop::Interrupt);
+                }
+            }
+            self.loader_hook = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_loader_hook(&mut self) -> Result<()> {
+        if self.loader_hook.is_some() || self.pending_points.is_empty() {
+            return Ok(());
+        }
+        // The GNU loader also exposes its hook before DT_DEBUG is populated.
+        let address = self.loader_rendezvous().map(|(addr, _)| addr).or_else(|| {
+            symbols::unique_breakpoint_location(
+                self.pid,
+                &self.root,
+                None,
+                "_dl_debug_state",
+                None,
+                0,
+                true,
+                &[],
+            )
+            .ok()
+            .map(|(addr, _)| addr)
+        });
+        let Some(address) = address else {
+            return Ok(());
+        };
+        self.with_frozen(|live| {
+            live.trace.patch(address)?;
+            live.loader_hook = Some(address);
+            Ok(())
+        })
+    }
+
+    pub(super) fn loader_rendezvous(&self) -> Option<(u64, u32)> {
+        coredump::loader::rendezvous(&self.root, |at, bytes| self.trace.read_memory(at, bytes))
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn add_point(
+        &mut self,
+        id: u32,
+        kind: &str,
+        address: u64,
+        args: &api::AddPointArgs,
+    ) -> Result<()> {
+        let software_watch = kind == "software_watchpoint";
+        let kind = match kind {
+            "software_breakpoint" => Kind::Software,
+            "hardware_breakpoint" => Kind::Hardware,
+            "hardware_watchpoint" | "software_watchpoint" => {
+                let length = args.length.ok_or_else(|| error("missing length"))? as usize;
+                if !matches!(length, 1 | 2 | 4 | 8) || !address.is_multiple_of(length as u64) {
+                    return Err(error(
+                        "watchpoint length must be 1, 2, 4 or 8 and address aligned to it",
+                    ));
+                }
+                let access = match args.access.as_deref() {
+                    Some("write") => WatchAccess::Write,
+                    Some("read") if software_watch || cfg!(target_arch = "aarch64") => {
+                        WatchAccess::Read
+                    }
+                    Some("read") => {
+                        return Err(error("NotSupport: x86 hardware cannot watch reads alone"));
+                    }
+                    Some("read_write") => WatchAccess::ReadWrite,
+                    _ => return Err(error("invalid watchpoint access")),
+                };
+                Kind::Watch { length, access }
+            }
+            _ => return Err(error("unknown breakpoint type")),
+        };
+        if kind == Kind::Software
+            && self
+                .points
+                .values()
+                .any(|p| p.active && p.address == address && p.kind == kind)
+        {
+            return Err(error(
+                "software breakpoint is already installed at this address",
+            ));
+        }
+        let thread = args
+            .tid
+            .map(|tid| -> Result<_> { Ok((tid, self.identity(tid)?)) })
+            .transpose()?;
+        let point = Point {
+            temporary: args.temporary,
+            kind,
+            address,
+            thread,
+            active: true,
+            software_watch,
+            hits: 0,
+        };
+        self.update_point(id, Some(point))?;
+        if let Kind::Watch { length, .. } = kind
+            && let Ok(value) = self.trace.read_word(address, length)
+        {
+            self.watch_values.insert(id, value);
+        }
+        Ok(())
+    }
+
+    pub fn drain_io(&mut self) -> Result<()> {
+        if let Some(stdio) = &mut self.trace.stdio {
+            stdio.drain()?;
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self, signals: &BTreeSet<i32>, locked: bool) -> Result<Vec<Event>> {
+        self.trace.poll()?;
+        // An uninterruptible system call can outlast timeout recovery.
+        // Keep siblings frozen until any shared instruction has been restored.
+        if let Some(point) = self.temporary
+            && self
+                .trace
+                .threads
+                .get(&point.tid)
+                .is_none_or(|t| t.stop.is_some())
+        {
+            self.clear_return_point(point)?;
+        }
+        if matches!(self.temporary.map(|p| p.trap), Some(ReturnTrap::Software)) {
+            return Ok(Vec::new());
+        }
+        if self.trace.awaiting_fork() {
+            if let Some((pid, start, root, trace)) = self.trace.take_fork_child()? {
+                let parent = self.pid;
+                let old_threads = self.tids();
+                let mut child = Self::new(pid, root, start, trace, false);
+                child.paused.insert(pid);
+                if let Some(io) = self.trace.take_output()? {
+                    child.trace.watch_output(io)?;
+                }
+                child.dwarf = std::mem::take(&mut self.dwarf);
+                if let Some(catch) = self.syscall_catches.get(&None).copied() {
+                    child.syscall_catches.insert(None, catch);
+                    child.trace.syscall_all = true;
+                }
+                child.pending_points = std::mem::take(&mut self.pending_points);
+                for point in child.pending_points.values_mut() {
+                    point.site = None;
+                }
+                self.close()?;
+                *self = child;
+                self.install_loader_hook()?;
+                self.refresh_pending_points()?;
+                return Ok(vec![Event::Fork {
+                    parent,
+                    old_threads,
+                    tid: pid,
+                }]);
+            }
+            return Ok(Vec::new());
+        }
+        let mut events = Vec::new();
+        // A successful exec invalidates breakpoints and the scratch mapping.
+        if self.trace.exec_observed() {
+            self.trace.clear_patches();
+            self.points.clear();
+            self.loader_hook = None;
+            for pending in self.pending_points.values_mut() {
+                pending.site = None;
+            }
+            self.programmed.clear();
+            self.watch_values.clear();
+            self.branch_record.clear();
+            self.linked.clear();
+            self.dwarf.clear();
+            self.raw_snapshot = None;
+            self.scratch = None;
+            self.trace.return_sites = Default::default();
+            self.paused
+                .retain(|tid| self.trace.threads.contains_key(tid));
+            for (&tid, thread) in &mut self.trace.threads {
+                if matches!(thread.stop, Some(Stop::Event(libc::PTRACE_EVENT_EXEC))) {
+                    thread.stop = Some(Stop::ExecBoundary);
+                    self.paused.insert(tid);
+                    self.handled_stops.remove(&tid);
+                    self.stop_sequences.remove(&tid);
+                    events.push(Event::Exec {
+                        tid,
+                        executable: fs::read_link(self.root.join("exe")).ok(),
+                    });
+                }
+            }
+            self.install_loader_hook()?;
+            self.refresh_pending_points()?;
+        }
+        self.trace.detach_foreign_children()?;
+        if self.trace.foreign_software {
+            return Err(error(
+                "software breakpoints invalidated by a shared-address-space fork; detach and reattach",
+            ));
+        }
+        if locked {
+            self.paused.extend(
+                self.trace
+                    .threads
+                    .iter()
+                    .filter_map(|(&tid, t)| t.newborn.then_some(tid)),
+            );
+        }
+        self.syscall_entries
+            .retain(|tid, _| self.trace.threads.contains_key(tid));
+        self.syscall_catches
+            .retain(|tid, _| tid.is_none_or(|tid| self.trace.threads.contains_key(&tid)));
+        self.trace
+            .syscall_threads
+            .retain(|tid| self.trace.threads.contains_key(tid));
+        self.paused
+            .retain(|tid| self.trace.threads.contains_key(tid));
+        self.callbacks
+            .retain(|tid| self.trace.threads.contains_key(tid));
+        self.suppress.retain(|tid| self.callbacks.contains(tid));
+        self.handled_stops
+            .retain(|tid| self.trace.threads.contains_key(tid));
+        self.branch_record.retain(|tid, (identity, _)| {
+            self.trace
+                .threads
+                .get(tid)
+                .is_some_and(|thread| thread.identity == *identity)
+        });
+        let retired = self
+            .trace
+            .retired
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for (tid, result) in retired {
+            self.stop_sequences.remove(&tid);
+            if tid != self.pid || !self.trace.threads.is_empty() {
+                events.push(Event::Exit {
+                    tid,
+                    process: false,
+                    result,
+                });
+            }
+        }
+        if self.trace.threads.is_empty() && !self.exit_reported {
+            self.exit_reported = true;
+            events.push(Event::Exit {
+                tid: self.pid,
+                process: true,
+                result: self.trace.exit,
+            });
+        }
+        for tid in self.tids() {
+            if self.callbacks.contains(&tid) {
+                continue;
+            }
+            let Some(stop) = self.trace.threads.get(&tid).and_then(|thread| thread.stop) else {
+                continue;
+            };
+            if matches!(stop, Stop::Delivery(Signal::SIGCHLD))
+                && !signals.contains(&(Signal::SIGCHLD as i32))
+                && !self.paused.contains(&tid)
+            {
+                self.resume(tid)?;
+                continue;
+            }
+            if matches!(stop, Stop::Software { address, .. } if Some(address) == self.loader_hook) {
+                if self.loader_rendezvous().is_none_or(|(_, state)| state == 0) {
+                    self.with_frozen(|live| live.refresh_pending_points())?;
+                }
+                self.resume(tid)?;
+                continue;
+            }
+            if !self.handled_stops.contains(&tid) {
+                let identity = self.identity(tid)?;
+                let mut handled = true;
+                let new_events: Vec<_> = match stop {
+                    Stop::Software { address, .. } => self
+                        .points
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.active
+                                && p.kind == Kind::Software
+                                && p.address == address
+                                && p.thread.is_none_or(|thread| thread == (tid, identity))
+                        })
+                        .map(|(&id, _)| Event::Breakpoint {
+                            tid,
+                            id,
+                            address,
+                            watch: None,
+                        })
+                        .collect(),
+                    Stop::Breakpoint { slots, address, .. } => {
+                        let (hits, stepped) = self.hardware_hits(tid, slots, address)?;
+                        // A real signal or breakpoint can interrupt the ARM watch step.
+                        handled = !stepped
+                            || matches!(
+                                self.trace.threads.get(&tid).and_then(|thread| thread.stop),
+                                Some(Stop::Step)
+                            );
+                        hits
+                    }
+                    Stop::Syscall => {
+                        let catches = [
+                            self.syscall_catches.get(&Some(tid)),
+                            self.syscall_catches.get(&None),
+                        ];
+                        crate::script::session::syscalls::read_stop(
+                            tid,
+                            &mut self.syscall_entries,
+                            catches,
+                        )?
+                        .into_iter()
+                        .map(|row| Event::Syscall {
+                            tid,
+                            row: Box::new(row),
+                        })
+                        .collect()
+                    }
+                    Stop::Delivery(signal) => {
+                        let fault = matches!(
+                            signal,
+                            Signal::SIGSEGV | Signal::SIGILL | Signal::SIGBUS | Signal::SIGFPE
+                        )
+                        .then(|| {
+                            ptrace::getsiginfo(Pid::from_raw(tid))
+                                .ok()
+                                .filter(|info| info.si_code > 0)
+                                .map(|info| unsafe { info.si_addr() } as u64)
+                        })
+                        .flatten();
+                        vec![Event::Signal {
+                            tid,
+                            number: signal as i32,
+                            fault,
+                            callback: signals.contains(&(signal as i32)),
+                        }]
+                    }
+                    Stop::UnnamedDelivery(number) => {
+                        vec![Event::Signal {
+                            tid,
+                            number,
+                            fault: None,
+                            callback: signals.contains(&number),
+                        }]
+                    }
+                    _ => Vec::new(),
+                };
+                if handled {
+                    self.handled_stops.insert(tid);
+                }
+                if !new_events.is_empty() {
+                    if matches!(stop, Stop::Software { .. }) {
+                        self.trace.rewind_software_stops()?;
+                    }
+                    let callbacks = new_events.iter().any(|event| {
+                        !matches!(
+                            event,
+                            Event::Signal {
+                                callback: false,
+                                ..
+                            }
+                        )
+                    });
+                    events.extend(new_events);
+                    if callbacks {
+                        self.callbacks.insert(tid);
+                    } else {
+                        self.paused.insert(tid);
+                    }
+                    continue;
+                }
+            }
+            if !self.paused.contains(&tid) && !self.traced(tid) {
+                self.resume(tid)?;
+            }
+        }
+        if let Some(tid) = self.next_software_thread() {
+            let new_events = self.observe_instruction(tid)?;
+            if !new_events.is_empty() {
+                self.callbacks.insert(tid);
+                events.extend(new_events);
+            }
+        }
+        Ok(events)
+    }
+}

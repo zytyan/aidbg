@@ -805,7 +805,6 @@ export interface Debugger {
      * Otherwise return up to count instructions. Count is 1–1024 and defaults to 16.
      */
     disassemble(at: bigint | string, count?: number): Instruction[];
-    assemble(at: bigint | string, src: string): Uint8Array;
 
     /**
      * 生成 coredump（默认 zstd level 1 压缩；可用双核时采用采集+压缩双线程）。
@@ -1153,7 +1152,7 @@ export interface Format {
     symbols(options: { pattern: string; all: boolean; limit?: number; functionsOnly?: boolean }): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
-    /** Run help to list commands and operands. Example: await fmt.gdb("x/80i main"). */
+    /** Shares native GDB state. c/continue/resume return immediately. Place execution control last and await dbg.waitStops() separately. */
     gdb(command: string): Promise<void>;
 }
 
@@ -1533,7 +1532,6 @@ export interface TypeSystem {
      * Missing DWARF, no match, and exhausted lookups return undefined. An
      * exhausted lookup also emits a diagnostic to the debugger output.
      */
-    typeOfVar<const S extends string>(name: S & LiteralString<S>): Type.Base<unknown> | undefined;
     typeOfVar(name: string): Type.Base<unknown> | undefined;
 }
 

@@ -2,6 +2,10 @@
 
 aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请求，通过明文 gRPC 访问服务端。服务端支持 Linux x86-64 和 AArch64，调试与服务端架构一致的 64 位目标。客户端也支持 Windows x64。
 
+工作区分为 model、protocol、gdb、engine、ts、client 和 server 七个 crate。根目录的 `cargo build --bins` 构建客户端和服务端。Windows 只需构建 `aidbg-client`。客户端与服务端请使用同一版本，本次 gRPC 变更不兼容旧版。
+
+脚本输出分批返回。结构化回复中的 `session.moreOutput` 为真时，可以继续用 `script_wait` 收取脚本输出。`status` 只查询状态。客户端暂存的余页属于当前连接，超过 16 MiB 或 65536 行会丢弃最旧的行并报告 `output_dropped`。
+
 ## 下载
 
 GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 的两种包分别标记为 `plain-ptrs`（非压缩指针）和 `compressed-ptrs`（压缩指针）。用户态虚拟地址范围较小的 AArch64 系统应选用 `plain-ptrs`。
@@ -107,6 +111,8 @@ dbg.resumeAll();
 软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 
 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
+
+MCP 的 `gdb` 与脚本的 `fmt.gdb` 共用原生命令层。`c`、`continue` 和 `resume` 恢复成功即返回。把恢复和步进命令放在最后，通过 `status` 查看状态或用 `dbg.waitStops()` 等待停点。
 
 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
 

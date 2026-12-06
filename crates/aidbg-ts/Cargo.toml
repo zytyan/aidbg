@@ -1,0 +1,21 @@
+[package]
+name="aidbg-ts"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aidbg-model={path="../aidbg-model"}
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
+regex = "1"
+tsrs_api = "=7.1.0-beta.tsrs4"
+tsrs_ast = "=7.1.0-beta.tsrs4"
+tsrs_core = "=7.1.0-beta.tsrs4"
+tsrs_project = "=7.1.0-beta.tsrs4"
+tsrs_scanner = "=7.1.0-beta.tsrs4"
+tsrs_vfs = "=7.1.0-beta.tsrs4"
+[features]
+plain-ptrs=["tsrs_core/plain-ptrs"]
+
+[lints]
+workspace = true

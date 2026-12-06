@@ -1,0 +1,231 @@
+use crate::{JsInt, Result, VAddr};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetKind {
+    Live,
+    Core,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetInfo {
+    pub kind: TargetKind,
+    pub pid: i32,
+    pub arch: Arch,
+    pub executable: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Module {
+    pub name: String,
+    pub path: String,
+    pub base: VAddr,
+    pub size: JsInt,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModulePath {
+    pub path: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolMatch {
+    pub name: String,
+    pub address: VAddr,
+    pub offset: Option<VAddr>,
+    pub demangled_name: Option<String>,
+    pub module: Option<ModulePath>,
+    pub kind: Option<String>,
+    pub size: Option<JsInt>,
+    pub section: Option<String>,
+    pub r#match: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VarValue {
+    Text(String),
+    Bool(bool),
+    Number(f64),
+    Signed(i64),
+    Unsigned(u64),
+    Pointer(VAddr),
+    Unavailable,
+}
+impl std::fmt::Display for VarValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(t) => f.write_str(t),
+            Self::Bool(b) => b.fmt(f),
+            Self::Number(n) => n.fmt(f),
+            Self::Signed(n) => n.fmt(f),
+            Self::Unsigned(n) => n.fmt(f),
+            Self::Pointer(n) => write!(f, "0x{:x}", n.0),
+            Self::Unavailable => f.write_str("null"),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Variable {
+    pub name: String,
+    pub r#type: Option<String>,
+    pub address: Option<VAddr>,
+    pub value: VarValue,
+    pub availability: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineFrame {
+    pub symbol: String,
+    #[serde(serialize_with = "nullable")]
+    pub call_file: Option<String>,
+    #[serde(serialize_with = "nullable")]
+    pub call_line: Option<JsInt>,
+}
+pub type Variables = BTreeMap<String, Variable>;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(Default)]
+pub struct Frame {
+    pub pc: VAddr,
+    pub lookup_pc: VAddr,
+    pub sp: Option<VAddr>,
+    pub fp: Option<VAddr>,
+    pub symbol: Option<String>,
+    pub symbol_match: Option<SymbolMatch>,
+    pub module: Option<Module>,
+    pub demangled_name: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<JsInt>,
+    pub offset: Option<JsInt>,
+    pub missing_debug_sections: Option<Vec<String>>,
+    pub unwind_method: Option<String>,
+    #[serde(default)]
+    pub inline_frames: Vec<InlineFrame>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locals: Option<Variables>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Variables>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_locals: Option<Variables>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_parameters: Option<Variables>,
+}
+pub trait Addressable {
+    fn vaddr(&self) -> VAddr;
+}
+impl Addressable for VAddr {
+    fn vaddr(&self) -> VAddr {
+        *self
+    }
+}
+impl Addressable for Frame {
+    fn vaddr(&self) -> VAddr {
+        self.pc
+    }
+}
+impl Addressable for SymbolMatch {
+    fn vaddr(&self) -> VAddr {
+        self.address
+    }
+}
+pub trait MemoryView {
+    fn read_into(&mut self, addr: VAddr, dst: &mut [u8]) -> Result<()>;
+    fn read_prefix(&mut self, addr: VAddr, max: usize) -> Result<Vec<u8>>;
+}
+pub trait ModuleView {
+    fn source_at(&mut self, at: VAddr) -> Result<Option<SourceLine>>;
+    fn lookup_symbol(&mut self, at: VAddr) -> Result<Option<SymbolRow>>;
+    fn search_symbols(&mut self, pattern: &str, data: bool, limit: usize)
+    -> Result<Vec<SymbolRow>>;
+    fn resolve_symbol(&mut self, name: &str) -> Result<VAddr>;
+}
+pub trait ThreadView {
+    fn target_info(&self) -> TargetInfo;
+    fn threads(&mut self) -> Result<Vec<i32>>;
+    fn frames(&mut self, tid: i32, limit: usize) -> Result<Vec<Frame>>;
+}
+pub trait InspectView: MemoryView + ModuleView + ThreadView {}
+pub trait ExecControl {
+    fn pause_all(&mut self) -> Result<()>;
+    fn write_memory(&mut self, addr: VAddr, bytes: &[u8]) -> Result<()>;
+}
+pub trait DebugTarget: InspectView {
+    fn control(&mut self) -> Option<&mut dyn ExecControl>;
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceLine {
+    pub file: String,
+    #[serde(serialize_with = "safe_line")]
+    pub line: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceText {
+    pub line: u64,
+    pub text: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceListing {
+    pub file: String,
+    pub lines: Vec<SourceText>,
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Mapping {
+    pub start: VAddr,
+    pub end: VAddr,
+    pub offset: VAddr,
+    pub prot: String,
+    pub name: Option<String>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolRow {
+    pub address: VAddr,
+    pub name: String,
+    pub demangled_name: Option<String>,
+    pub kind: Option<String>,
+}
+pub struct EvalValue {
+    pub text: String,
+    pub int_value: Option<u64>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Step,
+    Next,
+    Until,
+    Finish,
+}
+pub struct StepRequest {
+    pub tid: i32,
+    pub kind: StepKind,
+    pub count: usize,
+    pub source: bool,
+    pub locked: bool,
+    pub scratchpad: bool,
+    pub at: Option<VAddr>,
+    pub sp: Option<VAddr>,
+}
+pub enum StepOutcome {
+    Complete,
+    Advanced(VAddr),
+    Interrupted(i32, &'static str),
+}
+
+pub fn nullable<S: serde::Serializer, T: Serialize>(
+    value: &Option<T>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    match value {
+        Some(v) => v.serialize(serializer),
+        None => serializer.serialize_unit(),
+    }
+}
+
+fn safe_line<S: serde::Serializer>(n: &u64, s: S) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::Error;
+    JsInt::try_from(i64::try_from(*n).map_err(S::Error::custom)?)
+        .map_err(S::Error::custom)?
+        .serialize(s)
+}

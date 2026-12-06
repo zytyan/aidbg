@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler",
+    "allowJs": true, "strictNullChecks": true, "noEmit": true, "types": [],
+    "paths": {
+      "aidbg:runtime/*": ["../../crates/aidbg-server/src/script/session/runtime/*.js"],
+      "aidbg:contract": ["../../docs/debugger.d.ts"]
+    }
+  },
+  "include": ["../../docs/debugger.d.ts", "../../crates/aidbg-server/src/script/session/runtime/*.js"]
+}

@@ -18,44 +18,116 @@ dependencies = [
 ]
 
 [[package]]
-name = "aidbg"
+name = "aidbg-client"
 version = "0.14.1"
 dependencies = [
+ "aidbg-model",
+ "aidbg-protocol",
+ "clap",
+ "getrandom",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "aidbg-engine"
+version = "0.14.1"
+dependencies = [
+ "aidbg-model",
  "capstone",
  "cc",
- "clap",
  "cpp_demangle",
  "crc32fast",
  "gimli",
  "glob",
  "memchr",
  "nix",
- "num-bigint",
  "object",
- "prost",
- "prost-build",
- "protoc-bin-vendored",
  "regex",
- "rmcp",
- "rquickjs",
- "schemars",
  "serde",
  "serde_json",
  "sha2",
  "signal-hook-registry",
  "tempfile",
+ "zstd",
+]
+
+[[package]]
+name = "aidbg-gdb"
+version = "0.14.1"
+dependencies = [
+ "aidbg-model",
+]
+
+[[package]]
+name = "aidbg-model"
+version = "0.14.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "aidbg-protocol"
+version = "0.14.1"
+dependencies = [
+ "aidbg-model",
+ "hyper-util",
+ "libc",
+ "prost",
+ "prost-build",
+ "protoc-bin-vendored",
+ "serde",
+ "serde_json",
  "tokio",
- "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
+]
+
+[[package]]
+name = "aidbg-server"
+version = "0.14.1"
+dependencies = [
+ "aidbg-engine",
+ "aidbg-gdb",
+ "aidbg-model",
+ "aidbg-protocol",
+ "aidbg-ts",
+ "clap",
+ "nix",
+ "num-bigint",
+ "regex",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "zstd",
+]
+
+[[package]]
+name = "aidbg-ts"
+version = "0.14.1"
+dependencies = [
+ "aidbg-model",
+ "regex",
+ "serde",
+ "serde_json",
  "tsrs_api",
  "tsrs_ast",
  "tsrs_core",
  "tsrs_project",
  "tsrs_scanner",
  "tsrs_vfs",
- "zstd",
 ]
 
 [[package]]

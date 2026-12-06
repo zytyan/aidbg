@@ -1,0 +1,25 @@
+[package]
+name="aidbg-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aidbg-model={path="../aidbg-model"}
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
+prost = "0.14"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+tower="0.5"
+hyper-util={version="0.1",features=["tokio"]}
+[build-dependencies]
+prost-build="0.14"
+protoc-bin-vendored="3"
+tonic-prost-build="0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc="0.2"
+
+[lints]
+workspace = true

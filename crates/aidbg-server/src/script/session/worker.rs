@@ -1,0 +1,433 @@
+use super::*;
+pub(super) fn run(
+    state_dir: PathBuf,
+    session_id: String,
+    commands: CommandReceiver,
+    cancelled: Arc<AtomicBool>,
+    wake: Arc<Wake>,
+    running: Arc<Mutex<BTreeSet<u64>>>,
+) -> Result<()> {
+    let mut poll = SessionPoll::default();
+    let execution = Rc::new(Execution::new());
+    let flag = cancelled.clone();
+    let runtime = Runtime::new()?;
+    files::install(&runtime);
+    runtime.set_memory_limit(heap::DEFAULT_LIMIT);
+    runtime.set_max_stack_size(512 * 1024);
+    let context = Context::full(&runtime)?;
+    let _interrupt = InterruptGuard(&runtime);
+    let watchdog = execution.clone();
+    let raw_context = context.as_raw();
+    // This session runs JavaScript only in this context, which outlives all
+    // evaluations and pending job dispatches that can invoke the watchdog.
+    runtime.set_interrupt_handler(Some(Box::new(move || unsafe {
+        watchdog.interrupted(&flag, raw_context.as_ptr())
+    })));
+    let state = Rc::new(RefCell::new(State {
+        shared: Default::default(),
+        gdb: Default::default(),
+        session_id,
+        wake: wake.clone(),
+        target: None,
+        released_output: VecDeque::new(),
+        follow_fork: false,
+        generation: 0,
+        lookup_generation: 0,
+        target_change_script: None,
+        state_dir,
+        cancelled: cancelled.clone(),
+        waiting: BTreeMap::new(),
+        next_handler: 0,
+        output: VecDeque::new(),
+        output_size: 0,
+        output_dropped: false,
+        script_outcomes: BTreeMap::new(),
+        running,
+        script_waiting: BTreeSet::new(),
+        active_scripts: BTreeSet::new(),
+        target_error: None,
+        signals: BTreeSet::new(),
+        events: events::Queue::default(),
+        dispatches: BTreeMap::new(),
+        reported_signals: VecDeque::new(),
+        dropped_signals: 0,
+        started: Instant::now(),
+        source_maps: BTreeMap::new(),
+        timers: BTreeMap::new(),
+        next_timer: 0,
+    }));
+    let declarations = format!(
+        "{}\n{}",
+        script_types::declarations(),
+        script_types::NODE_DECLARATIONS
+    );
+    let checker = check::Checker::new(declarations, wake.clone())?;
+    let mut checking: Option<check::Checking> = None;
+    context.with(|ctx| {
+        let _jobs = JobsGuard(ctx.clone());
+        ctx.store_userdata(files::Jobs::new(wake.clone())).map_err(|_| error("cannot initialize filesystem jobs"))?;
+        let mut pending = Vec::new();
+        let mut exports = Exports::default();
+        let mut next_script = 0;
+        let mut opening: Option<core_open::Opening> = None;
+        let mut script_waits = BTreeMap::<u64, ScriptWait>::new();
+        ctx.store_userdata(heap::Heap::default())
+            .map_err(|_| error("could not register the script heap quota"))?;
+        let host = state.clone();
+        let metering = execution.clone();
+        let operation = Function::new(ctx.clone(), move |ctx: Ctx<'_>, request:serde_qjs::Js<host::Request>| {
+            let result=crate::snapshot_timing::measure("debugger_api", || host.borrow_mut().dispatch_host(request.0));
+            match result {
+                Ok(value)=>{metering.read(value.bytes_read());Ok(serde_qjs::Js(value))},
+                Err(err) => host::throw(&ctx, err),
+            }
+        })?;
+        let api: Object = runtime::install(&ctx).catch(&ctx).map_err(|err| error(err.to_string()))?;
+        let initialize: Function = api.get("initialize")?;
+        let generation_state = state.clone();
+        let generation = Function::new(ctx.clone(), move || generation_state.borrow().generation)?;
+        let address_state = state.clone();
+        let address_generation = Function::new(ctx.clone(), move || address_state.borrow().lookup_generation)?;
+        let background = snapshot_worker(&ctx,state.clone())?;
+        let lookup = lookup_worker(&ctx, state.clone())?;
+        let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
+        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search, lookup, address_generation))?;
+        inspection::install(&ctx, &api, &state)?;
+        disassembly_view::install(&ctx, &api, &state)?;
+        memory::install(&ctx, &api, &state, &execution)?;
+        native_value::install(&ctx, &api)?;
+        let dispatch: Function = api.get("dispatch")?;
+        let event_result: Function = api.get("eventResult")?;
+        let poll_output: Function = api.get("pollOutput")?;
+        let fire_timer: Function = api.get("fireTimer")?;
+        let input: Function = api.get("input")?;
+        let publish: Function = api.get("publish")?;
+        let reset: Function = api.get("reset")?;
+        let mut current_generation = 0;
+        while !cancelled.load(Ordering::Relaxed) {
+            wake.clear()?;
+            execution.begin(false, "callback");
+            tick(&state, &dispatch, &input, &ctx)?;
+            poll_output.call::<_, ()>(())?;
+            fire_timers(&state,&fire_timer)?;
+            files::poll(&ctx)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            resolve_events(&state,&event_result)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
+            let removed = std::mem::take(&mut state.borrow_mut().shared.removed_points);
+            if !removed.is_empty() {
+                api.get::<_, Function>("forgetPoints")?.call::<_, ()>((removed,))?;
+            }
+            let mut state_ref = state.borrow_mut();
+            let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
+                let awaiting_input = state_ref.waiting.values().any(|input| input.script_id == Some(*id));
+                let status = state_ref.script_outcomes.get(id).copied()
+                    .or_else(|| (awaiting_input || Instant::now() >= wait.until).then_some("wait_timeout"));
+                if let Some(status) = status {
+                    wait.response["status"] = serde_json::Value::from(status);
+                }
+                wait.reply.is_closed() || status.is_some()
+            }).collect();
+            for (id, wait) in ready_waits {
+                state_ref.script_waiting.remove(&id);
+                state_ref.send_reply(wait.reply, Ok(wait.response), &pending);
+            }
+            drop(state_ref);
+            let mut checked = None;
+            let message = if let Some(result) = checking.as_mut().and_then(check::Checking::poll) {
+                let message = checking.take().unwrap().message;
+                match result {
+                    Ok(value) => checked = Some(value),
+                    Err(err) => {
+                        state.borrow_mut().send_reply(message.reply, Err(err), &pending);
+                        continue;
+                    }
+                }
+                Some(message)
+            } else if let Some(result) = opening.as_mut().and_then(core_open::Opening::poll) {
+                let job = opening.take().unwrap();
+                let Some(message) = job.commit(result, &mut state.borrow_mut()) else { continue };
+                Some(message)
+            } else {
+                commands.pop(opening.is_some(), checking.is_some())
+            };
+            let Some(Message { cancel, mut command, reply, mut submitted }) = message else {
+                if !cancelled.load(Ordering::Relaxed) {
+                    state.borrow().wait_for_activity(&mut poll, &script_waits)?;
+                }
+                continue;
+            };
+            if cancelled.load(Ordering::Relaxed) || reply.is_closed() { continue; }
+            if matches!(command, Command::Status) {
+                let _timing = crate::snapshot_timing::begin("status", None);
+                let mut state = state.borrow_mut();
+                let mut text = crate::snapshot_timing::measure("status", || state.status());
+                if opening.is_some() { text.push_str("\nOpening core"); }
+                let mut response = state.tool_reply(Ok(serde_json::Value::from(text)), &pending, false).0;
+                if let Some(Target::Core(core)) = &state.target {
+                    response.elf_summary_json = serde_json::to_vec(&core.elf_summary).unwrap();
+                }
+                let _ = reply.send(response);
+                continue;
+            }
+            if let Command::Core(args) = command {
+
+                match core_open::start(args, cancel.clone(), cancelled.clone(), wake.clone()) {
+                    Ok(result) => opening = Some(core_open::Opening::new(result, reply,cancel, state.borrow().generation)),
+                    Err(err) => state.borrow_mut().send_reply(reply, Err(err), &pending),
+                }
+                continue;
+            }
+            execution.begin(false, "callback");
+            let wait_ms = match &command {
+                Command::Script(request) => request.wait_ms,
+                Command::ScriptWait(_,ms) => *ms,
+                _ => 0,
+            };
+            let snapshot_output=|snapshot:target::api::Snapshot|->Result<Value>{Ok(serde_json::to_value(snapshot)?)};
+            let (operation,script_id) = match &command {
+                Command::Run(_) => ("run",None), Command::Attach(..) => ("attach",None),
+                Command::ElfInfo(_) => ("elf_info",None),
+                Command::Core(_) => ("core_open",None), Command::Snapshot(..) => ("snapshot",None), Command::SnapshotSymbols(_) => ("snapshot_symbols",None),
+                Command::Gdb(_) => ("gdb",None),
+                Command::Script(..) => ("script_run",Some(next_script)),
+                Command::ScriptWait(id,_) => ("script_wait",Some(*id)),
+                Command::Input(..) => ("input",None), Command::Processes(_) => ("ps",None),
+                Command::SyscallTable(..) => ("syscall_table",None), Command::SetForkPolicy(_) => ("set_fork_policy",None),
+                Command::Status => ("status",None), Command::Result(_) => ("result",None),
+            };
+            let mut _timing = match &mut checked {
+                Some(job) => {
+                    let mut timing = job.script.timing.take();
+                    if let Some(t) = &mut timing { t.resume(); }
+                    timing
+                }
+                None => crate::snapshot_timing::begin(operation,script_id),
+            };
+            if let Command::Script(request) = &mut command
+                && checked.is_none() && wait_ms <= 300_000
+            {
+                let job = (|| {
+                    let run = request.run.take();
+                    let src = match request.source.take() {
+                        Some(run_script_request::Source::Server(path)) => script_source::read(Path::new(&path))
+                            .map_err(|err| error(format!("cannot read server script {path:?}: {err}")))?,
+                        Some(run_script_request::Source::Src(src)) => src,
+                        _ => return Err(error("supply exactly one of src or server")),
+                    };
+                    if src.len() > MAX_SOURCE_BYTES { return Err(error("script source exceeds 64 KiB")); }
+                    if run.is_none() && pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }
+                    let mut response = serde_json::Value::Object(Default::default());
+                    if let Some(run) = run {
+                        response["run"] = state.borrow_mut().launch(run)?;
+                        sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
+                        pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+                    }
+                    let generation = current_generation;
+                    let id = next_script;
+                    next_script += 1;
+                    let current = state.borrow();
+                    checker.submit(check::Submission {
+                        id, src, response, generation, lookup_generation:current.lookup_generation,
+                        globals:exports.declarations(), timing:_timing.take(),
+                    }, &current)
+                })();
+                match job {
+                    Ok(result) => checking = Some(check::Checking {
+                        message: Message {cancel,command,reply,submitted}, result,
+                    }),
+                    Err(err) => state.borrow_mut().send_reply(reply, Err(err), &pending),
+                }
+                continue;
+            }
+            let result = (|| -> Result<Value> {
+                if wait_ms > 300_000 { return Err(error("wait_ms must be in 0..=300000")); }
+                match command {
+                    Command::Gdb(command) => state.borrow_mut().execute_gdb(&command, 0, None),
+                    Command::Run(args) => state.borrow_mut().launch(args),
+                    Command::Status => unreachable!(),
+                    Command::Attach(pid, pause) => {
+                        let existing = matches!(&state.borrow().target, Some(Target::Live(live)) if live.pid == pid && live.verify().is_ok());
+                        if !existing {
+                            let mut target = crate::snapshot_timing::measure("attach", || Live::attach(pid))?;
+                            let scratchpad = crate::snapshot_timing::measure("scratchpad", || target.prepare_scratch(None));
+                            if !pause { target.resume_initial()?; }
+                            let current = target.execution_state();
+                            let released = state.borrow_mut().replace(Some(Target::Live(target)));
+                            return Ok(serde_json::to_value(AttachStatus{pid,state:current,attached:true,reason:pause.then_some("attach"),released,scratchpad:scratchpad.is_ok(),scratchpad_error:scratchpad.err().map(|err|err.to_string())}).expect("serializable AttachStatus"));
+                        }
+                        let mut state = state.borrow_mut();
+                        let Some(Target::Live(live)) = &mut state.target else { unreachable!() };
+                        if pause { live.pause(None)?; } else { live.resume_attach_stops()?; }
+                        Ok(serde_json::to_value(Attached{pid,state:(live.execution_state()),attached:true,released:[]}).expect("serializable Attached"))
+                    }
+                    Command::ElfInfo(args) => Target::elf_info(state.borrow().target.as_ref(), &args.into(),&cancel).and_then(|r|Ok(serde_json::to_value(r)?)),
+                    Command::Core(_) => unreachable!(),
+                    Command::SnapshotSymbols(id) => state.borrow_mut().target.as_mut().ok_or_else(no_target)?.snapshot_symbols(&id).and_then(snapshot_output),
+                    Command::Snapshot(request) => {
+                        let mut state = state.borrow_mut();
+                        state.target.as_mut().ok_or_else(no_target)?.snapshot(request.into()).and_then(snapshot_output)
+                    }
+                    Command::Input(handler, result) => {
+                        let wait = state.borrow_mut().waiting.remove(&handler).ok_or_else(||error("input handler is not waiting"))?;
+                        if let Some(mut timing) = wait.timing {timing.finish(if result.is_ok() {"input"} else {"interrupted"});}
+                        deliver(&input, &handler, result)?;
+                        Ok(serde_json::to_value(InputId{handler}).expect("serializable InputId"))
+                    }
+                    Command::Script(_) => {
+                        let checked = checked.expect("script check completed");
+                        let check::Submission {id, src, mut response, generation, lookup_generation, globals, ..} = checked.script;
+                        if generation != current_generation || lookup_generation != state.borrow().lookup_generation {
+                            return Err(error("target changed while checking script"));
+                        }
+                        if globals != exports.declarations() {
+                            return Err(error("script exports changed while checking script; retry with current declarations"));
+                        }
+                        let (mut diagnostics, compiled) = checked.compiled?;
+                        let Some((js,declarations,map)) = compiled else {
+                            state.borrow_mut().record_script_outcome(id, "check_failed");
+                            response["script_id"] = serde_json::Value::from(id);
+                            response["status"] = serde_json::Value::from("check_failed");
+                            for row in &mut diagnostics {
+                                if let Some(hint) = script_hint(&row.message) {
+                                    row.message.push_str(hint);
+                                }
+                            }
+                            let diagnostics = diagnostics.into_iter().map(|row| {
+                                let source_line = row.range.as_ref()
+                                    .filter(|_| row.file.as_deref() == Some("/aidbg/script.ts"))
+                                    .and_then(|range| source_map::source_line(&src, u64::from(range.line)));
+                                let mut diagnostic = serde_json::to_value(&row).expect("serializable report");
+                                if let Some(line) = source_line {
+                                    diagnostic["source_line"] = serde_json::Value::from(&line[..line.floor_char_boundary(512)]);
+                                }
+                                diagnostic
+                            }).collect::<Vec<_>>();
+                            response["diagnostics"] = serde_json::to_value(&diagnostics).expect("serializable report");
+                            return Ok(response);
+                        };
+                        let mut current = state.borrow_mut();
+                        if current.source_maps.len()>=512 {current.source_maps.pop_first();}
+                        current.source_maps.insert(id,source_map::SourceMap::parse(&map,src,_timing.as_ref().and_then(|t|t.request_id()))?);
+                        drop(current);
+                        let js = format!("const [console, fmt] = globalThis.__aidbgOutput({id}, {generation});\n{js}");
+                        response["script_id"] = serde_json::Value::from(id);
+                        response["status"] = serde_json::Value::from("accepted");
+                        let core = {
+                            let mut state = state.borrow_mut();
+                            state.active_scripts.insert(id);
+                            state.running.lock().unwrap().insert(id);
+                            matches!(state.target, Some(Target::Core(_)))
+                        };
+                        if let Some(submitted) = submitted.take() {
+                            let _ = submitted.send(response.clone());
+                        }
+                        execution.begin(core, "top_level");
+                        let evaluated = crate::snapshot_timing::measure("script_execute", || Module::declare(ctx.clone(), format!("script-{id}.js"), js)
+                            .and_then(|module| module.eval()).catch(&ctx));
+                        if let Some(failure) = execution.failure() {
+                            clear_exception(&ctx);
+                            let mut state = state.borrow_mut();
+                            state.active_scripts.remove(&id);
+                            state.report_script_error(
+                                Some(id), "script_error", "interrupted".into(), None,
+                                Some(failure.diagnostic()),
+                            );
+                        } else {
+                            match evaluated {
+                                Ok((module, promise)) => {
+                                    pending.push(Pending { id, generation, module, promise, declarations });
+                                }
+                                Err(err) => {
+                                    let stack = exception_stack(&err);
+                                    let message = exception_text(&ctx, err);
+                                    let failure = heap::failure(&ctx, &message);
+                                    let mut state = state.borrow_mut();
+                                    state.active_scripts.remove(&id);
+                                    state.report_script_error(Some(id), "script_error", message, stack, failure);
+                                }
+                            }
+                        }
+                        Ok(response)
+                    }
+                    Command::ScriptWait(id, _) => {
+                        let state = state.borrow();
+                        if state.script_waiting.contains(&id) {
+                            return Err(error("script already has a completion waiter"));
+                        }
+                        let status = if let Some(status) = state.script_outcomes.get(&id) {
+                            *status
+                        } else if pending.iter().any(|script| script.id == id) {
+                            if wait_ms == 0 { "wait_timeout" } else { "accepted" }
+                        } else {
+                            return Err(error("unknown or expired script ID"));
+                        };
+                        Ok(serde_json::to_value(ScriptStatus{script_id:id,status}).expect("serializable ScriptStatus"))
+                    }
+                    Command::Processes(args) => {
+
+                        processes(args)
+                    },
+                    Command::SyscallTable(id, name) => serde_json::to_value(syscalls::query(id, name.as_deref())).map_err(Into::into),
+                    Command::SetForkPolicy(mode) => state.borrow_mut().host_set_fork_policy(host::SetForkPolicyArgs{mode}).map(|()|Value::Null),
+                    Command::Result(result) => result,
+                }
+            })();
+            drop(submitted);
+            sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
+            execution.begin(false, "callback");
+            tick(&state, &dispatch, &input, &ctx)?;
+            poll_output.call::<_, ()>(())?;
+            fire_timers(&state,&fire_timer)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            resolve_events(&state,&event_result)?;
+            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
+            match result {
+                Ok(response) if !reply.is_closed() && wait_ms > 0 && response["status"] == "accepted" => {
+                    let id = response["script_id"].as_u64().unwrap();
+                    state.borrow_mut().script_waiting.insert(id);
+                    script_waits.insert(id, ScriptWait {
+                        until: Instant::now() + Duration::from_millis(u64::from(wait_ms)),
+                        response,
+                        reply,
+                    });
+                }
+                result => state.borrow_mut().send_reply(reply, result, &pending),
+            }
+        }
+        state.borrow_mut().replace(None);
+        Ok(())
+    })
+}
+
+#[derive(serde::Serialize)]
+struct AttachStatus<'a> {
+    pid: i32,
+    state: &'a str,
+    attached: bool,
+    reason: Option<&'static str>,
+    released: Vec<i32>,
+    scratchpad: bool,
+    scratchpad_error: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct Attached<'a> {
+    pid: i32,
+    state: &'a str,
+    attached: bool,
+    released: [i32; 0],
+}
+
+#[derive(serde::Serialize)]
+struct InputId {
+    handler: String,
+}
+
+#[derive(serde::Serialize)]
+struct ScriptStatus<'a> {
+    script_id: u64,
+    status: &'a str,
+}

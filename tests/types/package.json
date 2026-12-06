@@ -2,7 +2,18 @@
   "name": "aidbg-type-tests",
   "private": true,
   "types": "../../docs/debugger.d.ts",
-  "scripts": { "test": "tsd" },
-  "devDependencies": { "tsd": "^0.33.0" },
-  "tsd": { "directory": ".", "compilerOptions": { "target": "es2020" } }
+  "scripts": {
+    "test": "tsd && npm run check:runtime",
+    "check:runtime": "node node_modules/@tsd/typescript/typescript/bin/tsc -p tsconfig.runtime.json"
+  },
+  "devDependencies": {
+    "@tsd/typescript": "5.9.3",
+    "tsd": "^0.33.0"
+  },
+  "tsd": {
+    "directory": ".",
+    "compilerOptions": {
+      "target": "es2020"
+    }
+  }
 }

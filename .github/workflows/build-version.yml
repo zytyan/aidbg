@@ -35,7 +35,7 @@ jobs:
       - name: Install static build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build python3-pip clang
+          sudo apt-get install -y python3-pip clang
           python3 -m pip --disable-pip-version-check install --target "$RUNNER_TEMP/zig" ziglang==0.15.2
           echo "$RUNNER_TEMP/zig/ziglang" >> "$GITHUB_PATH"
       - name: Build release binaries
@@ -92,7 +92,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $target = 'x86_64-pc-windows-msvc'
           rustup target add $target
-          cargo build --locked --release --bin aidbg --target $target
+          cargo build --locked --release -p aidbg-client --bin aidbg --target $target
           $client = "target/$target/release/aidbg.exe"
           & $client help mcp
           Compress-Archive -LiteralPath $client -DestinationPath "aidbg-client-${env:GITHUB_REF_NAME}-windows-x86_64.zip"

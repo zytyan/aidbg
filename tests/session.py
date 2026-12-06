@@ -135,6 +135,16 @@ def await_state(client, predicate):
     raise AssertionError(("condition timed out", output))
 
 
+def collect_pages(client, page):
+    output = list(page["output"])
+    while page["session"]["moreOutput"]:
+        page = client.tool("syscall_table", name="read")
+        assert page["output"], page
+        output.extend(page["output"])
+        assert len(output) < 2048
+    return output
+
+
 def validate_tool_diagnostics(client, fixture, owned):
     def call(name, **kwargs):
         return client.rpc("tools/call", name=name,
@@ -228,7 +238,10 @@ def validate_live_elf(client, fixture, owned):
 
 
 def validate_types_and_input(client):
-    assert {tool["name"] for tool in client.rpc("tools/list")["tools"]} == TOOLS
+    tools = {tool["name"]: tool for tool in client.rpc("tools/list")["tools"]}
+    assert set(tools) == TOOLS
+    assert set(tools["gdb"]["inputSchema"]["properties"]) == {"command", "output_format"}
+    assert "return immediately" in tools["gdb"]["description"]
     api = client.rpc("resources/read", uri="aidbg://debugger.d.ts")
     assert "interface TypeSystem" in api["contents"][0]["text"]
     assert logs(client.script("export const triple = (n: number) => n * 3; console.log(triple(7));")) == [[21]]
@@ -467,7 +480,8 @@ def validate_text_output(client, fixture, owned):
     remainder = tool("syscall_table", name="read")
     assert "é" in remainder and "dropped" not in remainder, remainder[-200:]
     assert "SIGSEGV" in tool("status")
-    assert script("await dbg.kill();") == f"Killed process {pid}."
+    killed = script("await dbg.kill();")
+    assert killed == f"Killed process {pid}.", killed
     owned.remove(pid)
 
     running = tool("run", path=fixture, arg=["events"], pause=True)
@@ -530,6 +544,42 @@ def validate_quick_start(client, fixture, owned):
     owned.remove(pid)
 
 
+def validate_native_gdb(client, fixture, owned):
+    def output(reply):
+        return [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
+
+    def gdb(cmd):
+        return output(client.tool("gdb", command=cmd))
+
+    pid = client.tool("run", pause=True, path=fixture, arg=["frame-fields"])["result"]["pid"]
+    owned.add(pid)
+    for alias in ("c", "n"):
+        client.tool("gdb", command=f"b fixture_stop; {alias}; bt", error=True)
+    start = int(gdb("x/xb packet")[0].split(":")[0], 16)
+    reverse = gdb(f"x/-2xb {start + 2}; x")
+    assert all(int(line.split(":")[0], 16) == start for line in reverse), reverse
+    gdb("x/s packet")
+    client.tool("gdb", command="x/-2s packet", error=True)
+    # The little-endian length field begins with 03 00.
+    assert int(gdb("x/xb")[0].split(":")[0], 16) == start + 2
+    # A duplicate software breakpoint would fail if preflight installed one.
+    point = int(gdb("b fixture_stop")[0].split("#")[1])
+    gdb(f"disable {point}; set sch on")
+    state = output(client.script('await fmt.gdb("show sch; info breakpoints");'))
+    assert '"on"' in state[0] and "disabled" in state[1].lower(), state
+    client.script(f'await fmt.gdb("enable {point}; delete {point}");')
+    temporary = int(gdb("tbreak fixture_stop; c")[0].split("#")[1])
+    await_state(client, lambda r: pid in r["paused_threads"])
+    client.tool("gdb", command=f"enable {temporary}", error=True)
+    rows = gdb("frame 1; p &local; p $pc == 0")
+    assert rows[1].startswith("0x") and rows[2] == "false", rows
+    frame = output(client.script('fmt.frame(); await fmt.gdb("p local.length");'))
+    assert "#1" in frame[0] and frame[1] == "17", frame
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+    assert '"replay"' in gdb("show sch")[0]
+
+
 def validate_presentation(client, fixture, owned):
     result = client.tool("run", path="/bin/sleep", arg=["30"])
     pid = result["result"]["pid"]
@@ -543,7 +593,12 @@ def validate_presentation(client, fixture, owned):
     assert not snapshot["paused_threads"] and snapshot["result"]["threads"], snapshot
     interrupted = client.tool("gdb", command="interrupt")
     assert interrupted["result"]["status"] == "completed" and interrupted["paused_threads"] == [pid], interrupted
-    resumed = client.tool("gdb", command="resume")
+    for control in ("c", "n"):
+        client.tool("gdb", command=f"b main; {control}; bt", error=True)
+    resumed = client.tool("gdb", command="c")
+    assert not client.tool("status")["paused_threads"]
+    assert client.tool("gdb", command="interrupt")["paused_threads"] == [pid]
+    client.tool("gdb", command="resume")
     assert resumed["result"]["status"] == "completed" and not resumed["paused_threads"], resumed
     client.script('await dbg.kill(15); fmt.print("released"); console.log("released");')
     owned.remove(pid)
@@ -1279,6 +1334,8 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', wait_ms=15000)
     assert saved["result"]["status"] == "completed" and Path(dump).is_file(), saved
     reply = client.tool("core_open", path=dump, executable=fixture)
+    client.tool("gdb", command="info threads; bt 2; x/i $pc")
+    assert "NotSupport" in client.tool("gdb", command="c", error=True)["error"]
     assert not reply["paused_threads"] and reply["result"]["dwarf_available"], reply
     raw_core = client.tool("snapshot")["result"]
     assert_raw_snapshot(raw_core)
@@ -1750,15 +1807,17 @@ def validate_stepping(client, fixture, owned):
         await fmt.gdb("set scheduler-locking on");
         const entry = dbg.softwareBreakpoint("step_schedule");
         await fmt.gdb("continue");
+        await dbg.waitStops(1,3000); await dbg.pauseAll();
         const addr = (await dbg.getSymbol("step_started"))!.address;
         if (dbg.threads().length !== 2 || dbg.memory.readUint32(addr)) throw Error("new thread ran");
         entry.remove();
         dbg.hardwareBreakpoint("step_reply");
         await fmt.gdb("set scheduler-locking step; continue");
+        await dbg.waitStops(1,3000); await dbg.pauseAll();
         if (!dbg.memory.readUint32(addr)) throw Error("continue was locked in step mode");
         await fmt.gdb("set scheduler-locking replay");
     """, all_stop=True)
-    for command in ("nexti", "set scheduler-locking off; next; set scheduler-locking replay"):
+    for command in ("nexti", "set scheduler-locking off; next"):
         check("step-schedule", start + f"""
             await dbg.pauseAll();
             await fmt.gdb("{command}");
@@ -2243,7 +2302,8 @@ def validate_known_issues(client, fixture, owned, directory):
         fmt.disassemble(at, 1024);
     """)
     assert logs(large) == [[1024, True, True]], large
-    formatted = "\n".join(row["value"]["text"] for row in large["output"] if row["value"]["kind"] == "fmt")
+    output = collect_pages(client, large)
+    formatted = "\n".join(row["value"]["text"] for row in output if row["value"]["kind"] == "fmt")
     assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
     whole = client.tool("script_run", wait_ms=5000, src="""
         const symbol = (await dbg.getSymbol("fixture_disassembly"))!;
@@ -2257,16 +2317,17 @@ def validate_known_issues(client, fixture, owned, directory):
     assert whole["result"]["status"] == "completed", whole
     [[whole_count, exact_start, exact_end, address_count]] = logs(whole)
     assert whole_count > 1024 and exact_start and exact_end and address_count == 16, whole
-    formatted = "\n".join(row["value"]["text"] for row in whole["output"] if row["value"]["kind"] == "fmt")
+    formatted = "\n".join(row["value"]["text"] for row in collect_pages(client, whole) if row["value"]["kind"] == "fmt")
     assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == whole_count, whole
     for command, count in (("disassemble fixture_disassembly", whole_count),
                            ("x/1024i fixture_disassembly", 1024)):
         large = client.tool("gdb", command=command)
-        formatted = "\n".join(row["value"]["text"] for row in large["output"] if row["value"]["kind"] == "fmt")
+        output = collect_pages(client, large)
+        formatted = "\n".join(row["value"]["text"] for row in output if row["value"]["kind"] == "fmt")
         assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == count, large
     with_source = client.tool("gdb", command="disassemble /m fixture_disassembly")
     assert with_source["result"]["status"] == "completed", with_source
-    formatted = "\n".join(row["value"]["text"] for row in with_source["output"] if row["value"]["kind"] == "fmt")
+    formatted = "\n".join(row["value"]["text"] for row in collect_pages(client, with_source) if row["value"]["kind"] == "fmt")
     source_lines = re.findall(r"(?m)^.+session_fixture\.c:\d+$", formatted)
     assert 0 < len(source_lines) < 20 and len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == whole_count, with_source
     for name, limit in (("fixture_dense_disassembly", "2048 instruction limit"),
@@ -2430,7 +2491,15 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
                 await fmt.symbols({pattern:"duplicate_global", all:true});
             }
             if (i === 1 && verifyFrameValues) {
-                if (m.typeOfVar("input")?.$size !== 4 || m.typeOfVar("global_context")?.$size !== 16) {
+                // Cross-module scans can exhaust the foreground budget while
+                // separate debug files are still being indexed in the background.
+                let globalType = m.typeOfVar("global_context");
+                const indexDeadline = Date.now() + 2000;
+                while (globalType === undefined && Date.now() < indexDeadline) {
+                    await sleep(50);
+                    globalType = m.typeOfVar("global_context");
+                }
+                if (m.typeOfVar("input")?.$size !== 4 || globalType?.$size !== 16) {
                     throw Error("incorrect lookup in the shared-library frame");
                 }
                 let ambiguous = false;
@@ -2598,6 +2667,13 @@ def validate_debug_cases(client, fixtures, owned):
         // be reused, but the value must reflect the changed stack slot.
         const slot = caller.locals?.bytes?.address;
         if (slot === undefined || slot === null) throw new Error("missing caller local address");
+        if (typeof caller.pc !== "bigint" || typeof caller.line !== "number")
+            throw Error("wrong frame projection");
+        const buffer = new Uint8Array(6);
+        const middle = buffer.subarray(1, 5);
+        dbg.memory.readBytesInto(middle, BigInt(slot));
+        dbg.memory.writeBytes(BigInt(slot), middle);
+        if (buffer[0] || buffer[5]) throw Error("subarray boundary");
         dbg.memory.writeUint32(BigInt(slot), 70001);
         const updated = dbg.thread(stop.tid).backtrace(2)[1].locals?.bytes?.value;
         dbg.memory.writeUint32(BigInt(slot), 70000);
@@ -2618,6 +2694,8 @@ def validate_debug_cases(client, fixtures, owned):
 def validate_stdlib(client, fixture, owned, other_fixture=None):
     pid = client.tool("run", pause=True, path=fixture, arg=[])["result"]["pid"]
     owned.add(pid)
+    disas = client.tool("gdb", command="disassemble gdb_signature(int, int), +4")
+    assert any("0x" in row["value"].get("text", "") for row in disas["output"]), disas
     reply = client.tool("script_run", wait_ms=15000, src="""
         import type { Value } from "aidbg";
         dbg.softwareBreakpoint("main");
@@ -2769,14 +2847,23 @@ def main():
         parser.error("--known-issues requires --library")
     with tempfile.TemporaryDirectory(prefix="aidbg-session-") as tmp:
         directory = Path(tmp)
-        socket = str(directory / "server.sock")
-        with subprocess.Popen([server_exe, "--socket", socket, "--state-dir", tmp], stderr=subprocess.PIPE) as server:
+        socket = str(directory / "server #?.sock")
+        with subprocess.Popen([server_exe, "--socket", socket, "--listen", "127.0.0.1:0", "--state-dir", tmp], stderr=subprocess.PIPE) as server:
             owned = set()
             client = None
             try:
                 wait_for_socket(server, socket)
                 token = "integration-session-" + os.urandom(16).hex()
                 client = Client(client_exe, socket, token)
+                address = server.stderr.readline().decode().strip().removeprefix("Listening on ")
+                tcp = Client.__new__(Client)
+                tcp.initialize(client_exe, socket)
+                try:
+                    connected = tcp.rpc("tools/call", name="connect", arguments=dict(endpoint="http://" + address, session=token, new_session=False, output_format="structured"))["structuredContent"]
+                    assert connected["resumed"] and connected["session"] == token
+                    assert tcp.tool("status")["server_version"] == client.tool("status")["server_version"]
+                finally:
+                    tcp.close()
                 if args.known_issues:
                     validate_known_issues(client, fixtures[0], owned, directory)
                     validate_process_lifecycle(client, fixtures[0], os.path.abspath(args.library), owned,
@@ -2802,6 +2889,7 @@ def main():
                 validate_live_elf(client, fixtures[0], owned)
                 validate_types_and_input(client)
                 validate_quick_start(client, fixtures[0], owned)
+                validate_native_gdb(client, fixtures[0], owned)
                 validate_presentation(client, fixtures[0], owned)
                 validate_deferred_snapshot(client, fixtures[0], owned)
                 validate_session_extensions(client, fixtures[0], owned)

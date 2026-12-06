@@ -6,7 +6,7 @@ import re
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLES = ROOT / "src/script/session"
+TABLES = ROOT / "crates/aidbg-engine/src/script/session"
 
 
 def signature(declaration):

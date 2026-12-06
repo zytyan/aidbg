@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+int gdb_signature(int a, int b) { return a + b; }
 namespace app {
 struct Primary { virtual ~Primary() = default; };
 struct Secondary { virtual ~Secondary() = default; };

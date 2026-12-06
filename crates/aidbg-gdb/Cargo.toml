@@ -1,0 +1,10 @@
+[package]
+name = "aidbg-gdb"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aidbg-model = {path="../aidbg-model"}
+
+[lints]
+workspace = true

@@ -183,6 +183,17 @@ def validate_core_scripts(client, directory, core):
         console.log(dbg.attachBtf({json.dumps(str(elf))}).type_count);
     """)
     assert probe_values(attach) == [[64 * 1024 * 1024], [3]], attach
+    replacement = directory / "replacement.btf"
+    changed = bytearray(raw.read_bytes())
+    struct.pack_into("<I", changed, 24 + 16 + 12 + 8, 24)
+    replacement.write_bytes(changed)
+    swapped = client.script(f"""
+        dbg.attachBtf({json.dumps(str(replacement))});
+        const layout = m.fromBtf("node");
+        console.log(layout.$size);
+        dbg.attachBtf({json.dumps(str(elf))});
+    """)
+    assert probe_values(swapped) == [[24]], swapped
     bad = directory / "malformed.btf"
     bad.write_bytes(raw.read_bytes()[:-1])
     failed_attach = client.script(f"""

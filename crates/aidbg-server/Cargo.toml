@@ -1,0 +1,39 @@
+[package]
+name = "aidbg-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+
+[features]
+# Some AArch64 Linux kernels expose a smaller userspace virtual address range
+# than the fixed address required by tsrs pointer compression.
+plain-ptrs = ["aidbg-ts/plain-ptrs"]
+
+[dependencies]
+aidbg-engine={path="../aidbg-engine"}
+aidbg-ts={path="../aidbg-ts"}
+aidbg-protocol={path="../aidbg-protocol"}
+aidbg-model = {path="../aidbg-model"}
+aidbg-gdb = { path = "../aidbg-gdb" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
+sha2 = "=0.11.1"
+
+clap = { version = "4.5", features = ["derive"] }
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "=0.31.2", features = ["event", "fs", "ptrace", "sched", "signal", "uio"] }
+num-bigint = "=0.5.1"
+regex = "1"
+rquickjs = { version = "=0.12.2", features = ["loader"] }
+
+[dev-dependencies]
+zstd = {version="0.13.3",default-features=false}
+
+[lints]
+workspace = true

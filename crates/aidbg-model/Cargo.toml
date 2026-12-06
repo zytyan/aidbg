@@ -1,0 +1,10 @@
+[package]
+name = "aidbg-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true

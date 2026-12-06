@@ -92,8 +92,9 @@ Share declarations using `export const Loop = ...` and read `$.Loop` in later
 scripts on the same target. After `await dbg.kill()` or `await dbg.detach()`,
 the target is released. Use `status` before issuing another target operation.
 
-Use `c` to continue and wait for a stop, `resume` to continue immediately,
-`interrupt` to pause all threads, and `detach` to detach from the target.
+Use `c`, `continue` or `resume` to resume immediately. Check `status` or await
+`dbg.waitStops()` for a stop. Place resume and stepping commands last, e.g.
+`b main; c`. Use `interrupt` to pause all threads and `detach` to release the target.
 
 ## Inspect typed memory
 

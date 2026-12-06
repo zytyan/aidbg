@@ -1,0 +1,105 @@
+use super::*;
+pub(super) fn version_warning(client: &str, server: Option<&str>) -> Option<&'static str> {
+    match server {
+        Some(server) if server != client => Some("The aidbg client and server builds differ."),
+        None => {
+            Some("The server did not report its version. Verified session recovery is unavailable.")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn report_versions(data: &mut Value, version: Option<&str>) {
+    data["client_version"] = serde_json::Value::from(aidbg::BUILD_VERSION);
+    data["server_version"] = serde_json::Value::from(version);
+    if let Some(warning) = version_warning(aidbg::BUILD_VERSION, version) {
+        data["version_warning"] = serde_json::Value::from(warning);
+    }
+}
+
+pub(super) async fn heartbeat(
+    client: &Client,
+    session: &AsciiMetadataValue,
+    create_session: bool,
+) -> std::result::Result<Option<String>, Status> {
+    let mut request = Request::new(HeartbeatRequest {
+        create_session: Some(create_session),
+    });
+    request
+        .metadata_mut()
+        .insert("aidbg-session", session.clone());
+    let timeout = Duration::from_secs(2);
+    request.set_timeout(timeout);
+    let response = tokio::time::timeout(timeout, client.clone().heartbeat(request))
+        .await
+        .map_err(|_| Status::deadline_exceeded("Debugger heartbeat timed out"))??;
+    Ok(response.into_inner().server_version)
+}
+
+impl Connection {
+    pub(super) fn request<T>(&self, value: T) -> Request<T> {
+        let mut request = Request::new(value);
+        request
+            .metadata_mut()
+            .insert("aidbg-session", self.session.clone());
+
+        request
+    }
+
+    pub(super) async fn verify(&self, periodic: bool) -> std::result::Result<(), Status> {
+        let mut health = self.health.lock().await;
+        if *health == LinkHealth::Lost {
+            return Err(Status::not_found(SESSION_LOST));
+        }
+        if *health == LinkHealth::Ready && !periodic {
+            return Ok(());
+        }
+        if *health == LinkHealth::Verify && self.server_version.is_none() {
+            *health = LinkHealth::Lost;
+            return Err(Status::not_found(SESSION_LOST));
+        }
+        // tonic reconnects the underlying channel when the transport fails.
+        // Probe with the same token before dispatching any further commands.
+        let previous = *health;
+        drop(health);
+        let probe = heartbeat(&self.client, &self.session, false).await;
+        let mut health = self.health.lock().await;
+        if *health == LinkHealth::Lost {
+            return Err(Status::not_found(SESSION_LOST));
+        }
+        if *health != previous && probe.is_ok() && *health == LinkHealth::Verify {
+            return Err(Status::unavailable("session needs verification"));
+        }
+        match probe {
+            Ok(Some(_)) => {
+                *health = LinkHealth::Ready;
+                Ok(())
+            }
+            Ok(None) if self.server_version.is_none() => Ok(()),
+            Ok(None) => {
+                *health = LinkHealth::Lost;
+                Err(Status::not_found(SESSION_LOST))
+            }
+            Err(issue) => {
+                *health = if issue.code() == Code::NotFound {
+                    LinkHealth::Lost
+                } else {
+                    LinkHealth::Verify
+                };
+                Err(issue)
+            }
+        }
+    }
+
+    pub(super) async fn observe(&self, result: &Value) {
+        let next = match result["error_code"].as_str() {
+            Some("SESSION_LOST") => LinkHealth::Lost,
+            Some("TRANSPORT_ERROR") => LinkHealth::Verify,
+            _ => return,
+        };
+        let mut health = self.health.lock().await;
+        if *health != LinkHealth::Lost {
+            *health = next;
+        }
+    }
+}
