@@ -516,7 +516,7 @@ function create_m() {
         storageAt(address) {
             const rule = annotationAt(address);
             if (rule) return rule.type.at(address);
-            const typed = host.dataAt({address:checkedWord(address)});
+            const typed = host.dataAt(checkedWord(address));
             const symbol = dbg.symbolAt(address);
             if (typed && symbol?.address === address) return dwarfType(typed).at(address);
         },
@@ -524,7 +524,7 @@ function create_m() {
             if (annotations.size) {
                 const local = host.typeOfVar({name,tid:jsState.callbackTid ?? selection().tid,frame:jsState.callbackTid === undefined ? selection().index : 0,localOnly:true});
                 if (local) return dwarfType({graph:local});
-                const globals = host.exactSymbols({name}).filter(row => row.name === name && row.kind === "data");
+                const globals = host.exactSymbols(name).filter(row => row.name === name && row.kind === "data");
                 const addresses = new Set(globals.map(row => row.address));
                 if (addresses.size === 1) {
                     const rule = annotationAt(globals[0].address);
@@ -535,9 +535,9 @@ function create_m() {
                 frame:jsState.callbackTid === undefined ? selection().index : 0});
             return graph == null ? undefined : dwarfType({graph});
         },
-        fromBtf(name) { return dwarfType({graph:host.fromBtf({name})}); },
+        fromBtf(name) { return dwarfType({graph:host.fromBtf(name)}); },
         fromDwarf(name) {
-            return dwarfType({graph:host.fromDwarf({name})});
+            return dwarfType({graph:host.fromDwarf(name)});
         },
         setPrettyPrinter(type, printer) {
             typeInfo(type);

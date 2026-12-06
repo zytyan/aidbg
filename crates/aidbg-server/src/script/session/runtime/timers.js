@@ -8,14 +8,14 @@ function reportError(error, kind = "callback_error") {
 function setTimeout(callback, ms = 0) {
     if (typeof callback !== "function") throw new TypeError("expected a timer callback");
     if (!Number.isFinite(ms) || ms < 0 || ms > 86400000) throw new RangeError("invalid timer duration");
-    const id = host.setTimer({ms:Math.ceil(ms)});
+    const id = host.setTimer(Math.ceil(ms));
     timers.set(id,{callback});
     return id;
 }
 
 function clearTimeout(id) {
     timers.delete(id);
-    host.clearTimer({id});
+    host.clearTimer(id);
 }
 
 function queueMicrotask(callback) {

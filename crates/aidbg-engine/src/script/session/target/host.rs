@@ -3,11 +3,10 @@ use super::api::*;
 use super::*;
 use aidbg_model::{Bytes, VAddr};
 impl Target {
-    pub fn inspect_identity(&mut self, args: IdentityArgs) -> Result<String> {
+    pub fn inspect_identity(&mut self, tid: i32) -> Result<String> {
         match self {
-            Self::Live(live) => Ok(live.identity(args.tid)?.to_string()),
+            Self::Live(live) => Ok(live.identity(tid)?.to_string()),
             Self::Core(core) => {
-                let tid = args.tid;
                 if core.has_thread(tid) {
                     Ok("core".into())
                 } else {
@@ -53,15 +52,15 @@ impl Target {
         }
         Ok(VAddr(address))
     }
-    pub fn inspect_resource_pressure(&mut self, args: ResourcePressureArgs) -> Result<Pressure> {
+    pub fn inspect_resource_pressure(&mut self, tid: i32) -> Result<Pressure> {
         let live = self.live()?;
         live.verify()?;
         Ok(crate::script::session::resources::pressure(
-            &live.root, args.tid,
+            &live.root, tid,
         ))
     }
-    pub fn inspect_rtti_type_name(&mut self, args: RttiTypeNameArgs) -> Result<Option<String>> {
-        let name = args.encoded.as_str();
+    pub fn inspect_rtti_type_name(&mut self, encoded: &str) -> Result<Option<String>> {
+        let name = encoded;
         if name.is_empty()
             || name.len() > 1024
             || !name
@@ -81,11 +80,11 @@ impl Target {
         live.verify()?;
         Ok(crate::script::session::resources::ipc(&live.root))
     }
-    pub fn inspect_resource_locks(&mut self, args: ResourceLocksArgs) -> Result<Locks> {
+    pub fn inspect_resource_locks(&mut self, fd: u32) -> Result<Locks> {
         let live = self.live()?;
         live.verify()?;
         Ok(crate::script::session::resources::locks(
-            &live.root, args.fd,
+            &live.root, fd,
         ))
     }
     pub fn inspect_resource_context(
@@ -94,23 +93,23 @@ impl Target {
         live.verify()?;
         Ok(crate::script::session::resources::context(&live.root))
     }
-    pub fn inspect_resource_thread(&mut self, args: ResourceThreadArgs) -> Result<ThreadReport> {
+    pub fn inspect_resource_thread(&mut self, tid: i32) -> Result<ThreadReport> {
         let live = self.live()?;
         live.verify()?;
-        crate::script::session::resources::thread(&live.root, args.tid)
+        crate::script::session::resources::thread(&live.root, tid)
     }
     pub fn inspect_resource_mapping(
         &mut self,
-        args: ResourceMappingArgs,
+        address: VAddr, pages: bool,
     ) -> Result<Option<ResourceMap>> {
         let live = self.live()?;
         live.verify()?;
-        crate::script::session::resources::mapping(&live.root, args.address.0, args.pages)
+        crate::script::session::resources::mapping(&live.root, address.0, pages)
     }
-    pub fn inspect_resource_fds(&mut self, args: ResourceFdsArgs) -> Result<Descriptors> {
+    pub fn inspect_resource_fds(&mut self, fd: Option<u32>) -> Result<Descriptors> {
         let live = self.live()?;
         live.verify()?;
-        crate::script::session::resources::descriptors(&live.root, args.fd)
+        crate::script::session::resources::descriptors(&live.root, fd)
     }
     pub fn inspect_mappings(&mut self) -> Result<Vec<Mapping>> {
         match self {
@@ -118,8 +117,8 @@ impl Target {
             Self::Core(core) => Ok(core.session_mappings()),
         }
     }
-    pub fn inspect_data_at(&mut self, args: DataAtArgs) -> Result<Option<Data>> {
-        let address = args.address.0;
+    pub fn inspect_data_at(&mut self, address: VAddr) -> Result<Option<Data>> {
+        let address = address.0;
         let deadline = Instant::now() + Duration::from_millis(200);
         match self {
             Self::Core(c) => Ok(c.data_at(address, deadline)),
@@ -196,23 +195,22 @@ impl Target {
             Self::Core(core) => core.search_memory(&request),
         }
     }
-    pub fn inspect_registers(&mut self, args: RegistersArgs) -> Result<Registers> {
+    pub fn inspect_registers(&mut self, tid: i32, full: bool) -> Result<Registers> {
         match self {
             Self::Live(live) => {
-                live.with_stopped(args.tid, |_| regs::api_read(args.tid, args.full))
+                live.with_stopped(tid, |_| regs::api_read(tid, full))
             }
-            Self::Core(core) => core.session_registers(args.tid, args.full),
+            Self::Core(core) => core.session_registers(tid, full),
         }
     }
-    pub fn inspect_write_registers(&mut self, args: WriteRegistersArgs) -> Result<()> {
+    pub fn inspect_write_registers(&mut self, tid: i32, values: Registers) -> Result<()> {
         self.live()?
-            .with_stopped(args.tid, |_| regs::api_write(args.tid, &args.values))?;
+            .with_stopped(tid, |_| regs::api_write(tid, &values))?;
         Ok(())
     }
-    pub fn inspect_locals(&mut self, args: LocalsArgs) -> Result<Vec<aidbg_model::Variable>> {
+    pub fn inspect_locals(&mut self, tid: i32) -> Result<Vec<aidbg_model::Variable>> {
         match self {
             Self::Live(live) => {
-                let tid = args.tid;
                 live.with_stopped(tid, |live| {
                     let values =
                         live.frame_values(regs::read(tid)?.stack, Instant::now() + DEADLINE)?;
@@ -220,7 +218,7 @@ impl Target {
                 })
             }
             Self::Core(core) => Ok(core
-                .session_top_values(args.tid, Instant::now() + DEADLINE)?
+                .session_top_values(tid, Instant::now() + DEADLINE)?
                 .visible()),
         }
     }
@@ -292,11 +290,11 @@ impl Target {
             Err(err) => Err(err),
         }
     }
-    pub fn inspect_pause(&mut self, args: PauseArgs) -> Result<Vec<i32>> {
-        self.live()?.pause(args.tid.id())
+    pub fn inspect_pause(&mut self, tid: Selector) -> Result<Vec<i32>> {
+        self.live()?.pause(tid.id())
     }
-    pub fn inspect_continue(&mut self, args: ContinueArgs) -> Result<()> {
-        self.live()?.continue_threads(args.tid.id())?;
+    pub fn inspect_continue(&mut self, tid: Selector) -> Result<()> {
+        self.live()?.continue_threads(tid.id())?;
         Ok(())
     }
     pub fn inspect_catch_syscall(&mut self, args: CatchSyscallArgs) -> Result<()> {
@@ -396,9 +394,8 @@ impl Target {
         }
         Ok(())
     }
-    pub fn inspect_line_to_addr(&mut self, args: LineToAddrArgs) -> Result<Option<VAddr>> {
-        let file = Path::new(args.file.as_str());
-        let line = args.line;
+    pub fn inspect_line_to_addr(&mut self, file: &str, line: u64) -> Result<Option<VAddr>> {
+        let file = Path::new(file);
         if file.as_os_str().is_empty() || file.as_os_str().len() > 4096 || line == 0 {
             return Err(error("expected a source path and a positive line number"));
         }
@@ -442,11 +439,11 @@ impl Target {
             &args.source_paths,
         )
     }
-    pub fn inspect_address(&mut self, args: AddressArgs) -> Result<VAddr> {
-        Ok(VAddr(self.resolve_at(&args.at)?))
+    pub fn inspect_address(&mut self, at: At) -> Result<VAddr> {
+        Ok(VAddr(self.resolve_at(&at)?))
     }
-    pub fn inspect_symbol_page(&mut self, args: SymbolPageArgs) -> Result<SymbolPage> {
-        let cursor = args.cursor.unwrap_or_default();
+    pub fn inspect_symbol_page(&mut self, cursor: Option<Cursor>) -> Result<SymbolPage> {
+        let cursor = cursor.unwrap_or_default();
         let (items, next) = match self {
             Self::Live(l) => {
                 l.verify()?;
@@ -468,14 +465,14 @@ impl Target {
             Self::Core(_) => Ok(vec![]),
         }
     }
-    pub fn inspect_exact_symbols(&mut self, args: ExactSymbolsArgs) -> Result<Vec<SymbolInfo>> {
-        self.symbols(&args.name, SymbolMatch::Exact, 2)
+    pub fn inspect_exact_symbols(&mut self, name: &str) -> Result<Vec<SymbolInfo>> {
+        self.symbols(name, SymbolMatch::Exact, 2)
     }
     pub fn inspect_same_name_symbols(
         &mut self,
-        args: SameNameSymbolsArgs,
+        name: &str, limit: u32,
     ) -> Result<Vec<SymbolInfo>> {
-        self.with_symbol_lookup(|l| l.all_named(&args.name, args.limit))
+        self.with_symbol_lookup(|l| l.all_named(name, limit))
     }
     pub fn inspect_add_point(&mut self, args: AddPointArgs) -> Result<VAddr> {
         let address = self.resolve_at(&args.at)?;
@@ -542,18 +539,18 @@ impl Target {
     }
     pub fn inspect_pending_point_address(
         &mut self,
-        args: PendingPointAddressArgs,
+        id: u32,
     ) -> Result<Option<VAddr>> {
         Ok(self
             .live()?
             .pending_points
-            .get(&args.id)
+            .get(&id)
             .and_then(|p| p.site.as_ref())
             .map(|s| VAddr(s.address)))
     }
-    pub fn inspect_step_pc(&mut self, args: StepPcArgs) -> Result<VAddr> {
+    pub fn inspect_step_pc(&mut self, tid: i32) -> Result<VAddr> {
         self.live()?
-            .with_stopped(args.tid, |l| Ok(VAddr(l.step_position(args.tid)?.0)))
+            .with_stopped(tid, |l| Ok(VAddr(l.step_position(tid)?.0)))
     }
     pub fn inspect_step(&mut self, args: StepArgs) -> Result<StepResult> {
         let live = self.live()?;
@@ -561,27 +558,25 @@ impl Target {
         live.stop_sequences.remove(&tid);
         live.step(tid, &args)
     }
-    pub fn inspect_record_branch(&mut self, args: RecordBranchArgs) -> Result<()> {
-        let tid = args.tid;
+    pub fn inspect_record_branch(&mut self, tid: i32, all_reg: bool) -> Result<()> {
         let live = self.live()?;
         let identity = live.identity(tid)?;
-        live.branch_record.insert(tid, (identity, args.all_reg));
+        live.branch_record.insert(tid, (identity, all_reg));
         Ok(())
     }
-    pub fn inspect_prevent_other_stops(&mut self, args: PreventOtherStopsArgs) -> Result<()> {
-        let tid = args.tid;
+    pub fn inspect_prevent_other_stops(&mut self, tid: i32) -> Result<()> {
         let live = self.live()?;
         if live.callbacks.contains(&tid) {
             live.suppress.insert(tid);
         }
         Ok(())
     }
-    pub fn inspect_link_obj_at(&mut self, args: LinkObjAtArgs) -> Result<()> {
+    pub fn inspect_link_obj_at(&mut self, path: &str, address: VAddr) -> Result<()> {
         if let Self::Core(_) = self {
             return Err(error("NotSupport: linking requires a live target"));
         }
-        let path = Path::new(args.path.as_str());
-        let base = args.address.0;
+        let path = Path::new(path);
+        let base = address.0;
         let (image, symbols) = crate::script::session::link::relocate(path, base, |name| {
             let rows = self.symbols(name, SymbolMatch::Exact, 2)?;
             match rows.as_slice() {
@@ -619,26 +614,23 @@ impl Target {
             .coredump(path, args.kind.as_str(), state_dir, cancelled)?;
         Ok(())
     }
-    pub fn inspect_attach_btf(&mut self, args: AttachBtfArgs) -> Result<BtfInfo> {
-        let file = args.file.as_str();
+    pub fn inspect_attach_btf(&mut self, file: &str) -> Result<BtfInfo> {
         match self {
             Self::Core(core) => core.attach_btf(Path::new(file)),
             Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
         }
     }
-    pub fn inspect_btf_type_by_id(&mut self, args: BtfTypeByIdArgs) -> Result<Graph> {
-        let id = args.id;
-        let source = args.source.as_str();
+    pub fn inspect_btf_type_by_id(&mut self, id: u32, source: &str) -> Result<Graph> {
         match self {
             Self::Core(core) => core.btf_type_by_id(id, source),
             Self::Live(_) => Err(error("NotSupport: BTF requires a core target")),
         }
     }
-    pub fn inspect_from_btf(&mut self, args: FromBtfArgs) -> Result<Graph> {
-        self.type_source().resolve_btf_type(&args.name)
+    pub fn inspect_from_btf(&mut self, name: &str) -> Result<Graph> {
+        self.type_source().resolve_btf_type(name)
     }
-    pub fn inspect_attach_dwarf(&mut self, args: AttachDwarfArgs) -> Result<()> {
-        let file = Some(args.file.as_str())
+    pub fn inspect_attach_dwarf(&mut self, file: &str, position: Option<Position>) -> Result<()> {
+        let file = Some(file)
             .filter(|file| !file.is_empty())
             .ok_or_else(|| error("expected DWARF file path"))?;
         let path = fs::canonicalize(file)?;
@@ -648,7 +640,7 @@ impl Target {
 
                 crate::script::session::dwarf::AttachedDwarf::load(
                     path.clone(),
-                    args.position.as_ref(),
+                    position.as_ref(),
                     |object, path| {
                         crate::script::session::dwarf::infer_bias(
                             &live.root,
@@ -661,7 +653,7 @@ impl Target {
             }
             Self::Core(core) => crate::script::session::dwarf::AttachedDwarf::load(
                 path.clone(),
-                args.position.as_ref(),
+                position.as_ref(),
                 |object, path| core.infer_dwarf_bias(object, path),
             )?,
         };
@@ -683,8 +675,8 @@ impl Target {
         files.push(dwarf);
         Ok(())
     }
-    pub fn inspect_from_dwarf(&mut self, args: FromDwarfArgs) -> Result<Graph> {
-        self.type_source().resolve_dwarf_type(&args.name)
+    pub fn inspect_from_dwarf(&mut self, name: &str) -> Result<Graph> {
+        self.type_source().resolve_dwarf_type(name)
     }
     pub fn inspect_types(&mut self, args: TypesArgs) -> Result<Types> {
         let offset = args.offset.unwrap_or(0) as usize;

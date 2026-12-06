@@ -423,3 +423,24 @@ fn typed_host_contract() {
         }
     });
 }
+
+#[test]
+fn positional_unions_keep_existing_precedence() {
+    use super::{host::Signal, target::api::{At, Selector}};
+    let rt = rquickjs::Runtime::new().unwrap();
+    let cx = rquickjs::Context::full(&rt).unwrap();
+    cx.with(|ctx| {
+        for address in ["42n", "'42'", "'0x2a'"] {
+            assert!(matches!(ctx.eval::<Js<At>, _>(address).unwrap().0, At::Address(a) if a.0 == 42));
+        }
+        assert!(matches!(ctx.eval::<Js<At>, _>("'fixture_stop'").unwrap().0, At::Name(s) if s == "fixture_stop"));
+        assert!(matches!(ctx.eval::<Js<Signal>, _>("9").unwrap().0, Signal::Number(9)));
+        assert!(matches!(ctx.eval::<Js<Signal>, _>("'SIGTERM'").unwrap().0, Signal::Name(s) if s == "SIGTERM"));
+        assert!(matches!(ctx.eval::<Js<Selector>, _>("42").unwrap().0, Selector::Thread(42)));
+        assert!(matches!(ctx.eval::<Js<Selector>, _>("'all'").unwrap().0, Selector::All(_)));
+        for bad in ["'42'", "true", "1.5", "2**31", "null"] {
+            assert!(ctx.eval::<Js<Selector>, _>(bad).is_err(), "{bad}");
+            ctx.catch();
+        }
+    });
+}

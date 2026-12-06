@@ -67,7 +67,7 @@ function dwarfType(row) {
             break;
         case "incomplete": type = descriptor({kind:"void",name:info.name,align:1}); break;
         case "btf_reference":
-            type = dwarfType({graph:host.btfTypeById({id:info.id, source:info.source})});
+            type = dwarfType({graph:host.btfTypeById(info.id, info.source)});
             break;
         case "opaque":
             type = descriptor({kind:"opaque",name:info.name,size:info.size,align:info.align});

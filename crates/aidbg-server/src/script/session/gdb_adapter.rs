@@ -46,7 +46,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
         let tid = self.tid()?;
         let regs = self
             .target()
-            .and_then(|t| t.inspect_registers(RegistersArgs { tid, full: false }))
+            .and_then(|t| t.inspect_registers(tid, false))
             .map_err(backend)?;
         Ok(regs.into_iter().map(|(k, v)| (k, v.to_string())).collect())
     }
@@ -59,12 +59,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
     }
     fn source_address(&mut self, file: &str, line: u64) -> g::Result<u64> {
         self.target()
-            .and_then(|t| {
-                t.inspect_line_to_addr(LineToAddrArgs {
-                    file: file.into(),
-                    line,
-                })
-            })
+            .and_then(|t| t.inspect_line_to_addr(file, line))
             .map_err(backend)?
             .map(|v| v.0)
             .ok_or_else(|| g::Error::Backend("source address unavailable".into()))
@@ -96,7 +91,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
     fn data_type(&mut self, at: u64) -> g::Result<Option<String>> {
         Ok(self
             .target()
-            .and_then(|t| t.inspect_data_at(DataAtArgs { address: VAddr(at) }))
+            .and_then(|t| t.inspect_data_at(VAddr(at)))
             .map_err(backend)?
             .and_then(|d| d.r#type))
     }
@@ -177,7 +172,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
     }
     fn step_pc(&mut self, tid: i32) -> g::Result<u64> {
         self.target()
-            .and_then(|t| t.inspect_step_pc(StepPcArgs { tid }))
+            .and_then(|t| t.inspect_step_pc(tid))
             .map(|v| v.0)
             .map_err(backend)
     }

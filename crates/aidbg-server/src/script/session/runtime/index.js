@@ -44,8 +44,8 @@ function markHostError(error) {
 
 let host;
 function guarded(fn) {
-    return input => {
-        try { return fn(input); }
+    return (...args) => {
+        try { return fn(...args); }
         catch (error) { throw markHostError(error); }
     };
 }

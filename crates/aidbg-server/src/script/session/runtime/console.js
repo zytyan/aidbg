@@ -86,7 +86,7 @@ function makeConsole(id, generation) {
             const text = boundedText(consoleText(values));
             const raw = jsonText(values);
             const value = raw.length > 240000 ? {kind:"console",text,values:[text],truncated:true} : {kind:"console",text,values:parse(raw)};
-            host.log({id,value});
+            host.log(id,value);
         },
 
     });

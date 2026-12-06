@@ -362,7 +362,7 @@ pub(super) fn run(
                         processes(args)
                     },
                     Command::SyscallTable(id, name) => serde_json::to_value(syscalls::query(id, name.as_deref())).map_err(Into::into),
-                    Command::SetForkPolicy(mode) => state.borrow_mut().host_set_fork_policy(host::SetForkPolicyArgs{mode}).map(|()|Value::Null),
+                    Command::SetForkPolicy(mode) => state.borrow_mut().host_set_fork_policy(&mode).map(|()|Value::Null),
                     Command::Result(result) => result,
                 }
             })();

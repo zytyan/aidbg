@@ -53,7 +53,7 @@ function checkedFallback(mode) {
 function makeFormat(id, generation) {
     const write = (kind,text) => {
         if (generation !== jsState.targetGeneration() && !host.ownsReleasedOutput({id,generation})) throw new Error("debugger target changed");
-        host.log({id, value:{kind,text:boundedText(text)}});
+        host.log(id, {kind,text:boundedText(text)});
     };
     const print = (...items) => {
         const parts = [];
@@ -70,7 +70,7 @@ function makeFormat(id, generation) {
         write("fmt",parts.join(" "));
     };
     const resolveAddress = at => typeof at === "bigint" ? at : /^\d+$/.test(at) ? BigInt(at) :
-        host.address({at:typeof at==="string"?at:checkedWord(at)});
+        host.address(typeof at==="string"?at:checkedWord(at));
     const currentTid = () => jsState.callbackTid ?? selection().tid ?? dbg.pid;
     const trace = tid => jsState.inspect.frames(tid, 25).map(frame);
     const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
@@ -135,7 +135,7 @@ function makeFormat(id, generation) {
                 ...variables("Arguments:",parametersOf(row)), ...variables("Locals:",localsOf(row))].join("\n"));
         },
         registers() {
-            const raw = host.registers({tid:currentTid()});
+            const raw = host.registers(currentTid(),false);
             const maps = dbg.mappings();
             print(Object.entries(raw).map(([name, value]) => {
                 if (typeof value !== "bigint") return name + "  " + display(value);
@@ -150,7 +150,7 @@ function makeFormat(id, generation) {
             const line = await dbg.addrToLine(address);
             const row = dbg.symbolAt(address);
             const typed = row?.kind === "data" && row.match !== "nearest"
-                ? host.dataAt({address:checkedWord(address)}) : null;
+                ? host.dataAt(checkedWord(address)) : null;
             const rule = annotationAt(address);
             const data = rule ? ["Annotation: " + jsonText(rule.location),
                 "Type: " + rule.type.layout(), ...(typed ? ["DWARF type: " + typed.type] : []),
@@ -184,7 +184,7 @@ function makeFormat(id, generation) {
                 if (typeof pattern !== "string" || !pattern) throw new TypeError("all requires a symbol name as pattern");
                 limit = integer(limit ?? 4095, "invalid symbol limit");
                 if (limit > 4095) throw new RangeError("symbol limit exceeds 4095");
-                const matches = host.sameNameSymbols({name:pattern, limit:4096});
+                const matches = host.sameNameSymbols(pattern, 4096);
                 const rows = matches.filter(row => (!functionsOnly || row.kind === "text") && (!dataOnly || row.kind === "data"));
                 for (let offset = 0; offset < Math.min(limit, rows.length); offset += 16) {
                     print(rows.slice(offset, Math.min(offset + 16, limit)).map(row =>

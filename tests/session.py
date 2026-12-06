@@ -1422,7 +1422,7 @@ def validate_event_queue(client, fixture, owned):
         const roundtrip = dbg.lineToAddr(line.file,line.line);
         if (typeof roundtrip !== "bigint") throw Error("missing source address");
         if (dbg.lineToAddr("__aidbg_missing_source__.c",1) !== null) throw Error("missing line must return null");
-        for (const invalid of [0,-1]) {
+        for (const invalid of [0,-1,1.5,2**53,NaN,Infinity]) {
             let rejected = false;
             try { dbg.lineToAddr(line.file,invalid); } catch { rejected = true; }
             if (!rejected) throw Error("accepted invalid line");

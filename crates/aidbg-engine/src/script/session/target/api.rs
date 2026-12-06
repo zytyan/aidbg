@@ -1,46 +1,12 @@
 pub use crate::symbols::inspect::type_graph::{Graph, Node};
 use aidbg_model::{Bytes, JsInt, VAddr};
 #[derive(serde::Deserialize)]
-pub struct IdentityArgs {
-    pub tid: i32,
-}
-#[derive(serde::Deserialize)]
 pub struct ResolveStorageArgs {
     #[serde(rename = "buildId")]
     pub build_id: String,
     pub symbol: Option<String>,
     pub offset: VAddr,
     pub instance: Option<VAddr>,
-}
-#[derive(serde::Deserialize)]
-pub struct ResourcePressureArgs {
-    pub tid: i32,
-}
-#[derive(serde::Deserialize)]
-pub struct RttiTypeNameArgs {
-    pub encoded: String,
-}
-#[derive(serde::Deserialize)]
-pub struct ResourceLocksArgs {
-    pub fd: u32,
-}
-#[derive(serde::Deserialize)]
-pub struct ResourceThreadArgs {
-    pub tid: i32,
-}
-#[derive(serde::Deserialize)]
-pub struct ResourceMappingArgs {
-    pub address: VAddr,
-    #[serde(default)]
-    pub pages: bool,
-}
-#[derive(serde::Deserialize)]
-pub struct ResourceFdsArgs {
-    pub fd: Option<u32>,
-}
-#[derive(serde::Deserialize)]
-pub struct DataAtArgs {
-    pub address: VAddr,
 }
 #[derive(serde::Deserialize)]
 pub struct ReadArgs {
@@ -65,21 +31,6 @@ pub struct XrefArgs {
     pub max_scan_bytes: Option<u32>,
 }
 #[derive(serde::Deserialize)]
-pub struct RegistersArgs {
-    pub tid: i32,
-    #[serde(default)]
-    pub full: bool,
-}
-#[derive(serde::Deserialize)]
-pub struct WriteRegistersArgs {
-    pub tid: i32,
-    pub values: Registers,
-}
-#[derive(serde::Deserialize)]
-pub struct LocalsArgs {
-    pub tid: i32,
-}
-#[derive(serde::Deserialize)]
 pub struct EvalArgs {
     pub tid: i32,
     pub expr: String,
@@ -94,14 +45,6 @@ pub struct TypeOfVarArgs {
     #[serde(default)]
     #[serde(rename = "localOnly")]
     pub local_only: bool,
-}
-#[derive(serde::Deserialize)]
-pub struct PauseArgs {
-    pub tid: Selector,
-}
-#[derive(serde::Deserialize)]
-pub struct ContinueArgs {
-    pub tid: Selector,
 }
 #[derive(serde::Deserialize)]
 pub struct CatchSyscallArgs {
@@ -151,34 +94,12 @@ pub struct CallArgs {
     pub variadic: bool,
 }
 #[derive(serde::Deserialize)]
-pub struct LineToAddrArgs {
-    pub file: String,
-    pub line: u64,
-}
-#[derive(serde::Deserialize)]
 pub struct ListSourceArgs {
     pub address: VAddr,
     pub radius: Option<u32>,
     #[serde(default)]
     #[serde(rename = "sourcePaths")]
     pub source_paths: Vec<SourcePath>,
-}
-#[derive(serde::Deserialize)]
-pub struct AddressArgs {
-    pub at: At,
-}
-#[derive(serde::Deserialize)]
-pub struct SymbolPageArgs {
-    pub cursor: Option<Cursor>,
-}
-#[derive(serde::Deserialize)]
-pub struct ExactSymbolsArgs {
-    pub name: String,
-}
-#[derive(serde::Deserialize)]
-pub struct SameNameSymbolsArgs {
-    pub name: String,
-    pub limit: u32,
 }
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct AddPointArgs {
@@ -205,14 +126,6 @@ pub struct AddPendingPointArgs {
     pub name: String,
     pub module: Option<String>,
 }
-#[derive(serde::Deserialize)]
-pub struct PendingPointAddressArgs {
-    pub id: u32,
-}
-#[derive(serde::Deserialize)]
-pub struct StepPcArgs {
-    pub tid: i32,
-}
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct StepArgs {
     pub tid: i32,
@@ -233,47 +146,9 @@ pub struct StepArgs {
     pub return_pc: bool,
 }
 #[derive(serde::Deserialize)]
-pub struct RecordBranchArgs {
-    pub tid: i32,
-    #[serde(default)]
-    #[serde(rename = "allReg")]
-    pub all_reg: bool,
-}
-#[derive(serde::Deserialize)]
-pub struct PreventOtherStopsArgs {
-    pub tid: i32,
-}
-#[derive(serde::Deserialize)]
-pub struct LinkObjAtArgs {
-    pub path: String,
-    pub address: VAddr,
-}
-#[derive(serde::Deserialize)]
 pub struct CoredumpArgs {
     pub path: String,
     pub kind: String,
-}
-#[derive(serde::Deserialize)]
-pub struct AttachBtfArgs {
-    pub file: String,
-}
-#[derive(serde::Deserialize)]
-pub struct BtfTypeByIdArgs {
-    pub id: u32,
-    pub source: String,
-}
-#[derive(serde::Deserialize)]
-pub struct FromBtfArgs {
-    pub name: String,
-}
-#[derive(serde::Deserialize)]
-pub struct AttachDwarfArgs {
-    pub file: String,
-    pub position: Option<Position>,
-}
-#[derive(serde::Deserialize)]
-pub struct FromDwarfArgs {
-    pub name: String,
 }
 #[derive(serde::Deserialize)]
 pub struct TypesArgs {
@@ -311,6 +186,7 @@ impl Selector {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum At {
+    // VAddr accepts decimal and hex strings. Try it before treating text as a symbol.
     Address(VAddr),
     Name(String),
 }
