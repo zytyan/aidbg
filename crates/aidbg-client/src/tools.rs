@@ -1,76 +1,28 @@
 use super::*;
-pub(super) fn reply(
-    response: std::result::Result<tonic::Response<ToolReply>, tonic::Status>,
-) -> CallToolResult {
-    let result = match response {
-        Ok(response) => response.into_inner(),
-        Err(error) => return rpc_error(error, true),
-    };
-    let inputs: Vec<_> = result
-        .waiting_inputs
-        .iter()
-        .map(|input| {
-            let mut row = json!({"handler":input.handler,"tid":input.tid});
-            if let Ok(payload) = serde_json::from_slice::<Value>(&input.payload_json) {
-                row["payload"] = payload;
-            }
-            row
-        })
-        .collect();
-    let output: Vec<_> = result.script_output.iter().map(|entry| {
-        json!({"script_id":entry.script_id, "value":serde_json::from_slice::<Value>(&entry.json).unwrap_or(Value::Null)})
-    }).collect();
-    let mut prompts = Vec::new();
-    if !result.paused_threads.is_empty() {
-        prompts.push(
-            "Target threads are paused by the debugger. Use dbg.resumeThread(tid) to resume, or dbg.thread(tid).passToTarget(...) to handle a pending signal.",
-        );
-    }
-    if !inputs.is_empty() {
-        prompts.push("Scripts are waiting for input. Use send_input or interrupt_input with the listed handler.");
-    }
-    if !result.running_scripts.is_empty() {
-        prompts.push("Scripts are still running. Each tool call reports their current state and any new output.");
-    }
-    if result.output_dropped {
-        prompts.push("Older script output was dropped after the 1 MiB buffer filled.");
-    }
-    let decoded = match aidbg_protocol::reply::SessionReply::decode(&result) {
-        Ok(v) => v,
-        Err(e) => return mcp_text::document_error(crate::error_document(&(e.to_string()))),
-    };
-    if result.event_queue_full {
-        prompts.push(
-            "The target event queue is full. Use dbg.waitStops() to consume retained events.",
-        );
-    }
-    let mut document = json!({
-        "session":decoded.session,"diagnostic":decoded.diagnostic,
-        "result":serde_json::from_slice::<Value>(&result.result_json).unwrap_or(Value::Null),
-        "error":result.error,
-        "paused_threads":result.paused_threads,
-        "paused_stops":decoded.paused_stops,
-        "waiting_inputs":inputs,
-        "running_scripts":result.running_scripts,
-        "waiting_events":decoded.waiting_events,
-        "signals":decoded.signals,
-        "process_output":decoded.process_output,
-        "pending_events":result.pending_events,
-        "event_queue_full":result.event_queue_full,
-        "dropped_events":result.dropped_events,
-        "dropped_signals":result.dropped_signals,
-        "output":output,
-        "output_dropped":result.output_dropped,
-        "target_error":result.target_error,
-        "prompts":prompts,
-    });
-    if let Some(summary) = decoded.elf {
-        document["elf"] = serde_json::to_value(&summary).expect("serializable report");
-    }
-    if result.error.is_some() {
-        mcp_text::document_error(document)
-    } else {
-        mcp_text::document(document)
+use aidbg_protocol::reply::SessionReply;
+
+tokio::task_local! {
+    pub(super) static REQUEST: (String, Option<String>, bool);
+}
+
+fn local_error(message: &str) -> CallToolResult {
+    REQUEST.with(|(_,_,structured)| if *structured {
+        mcp_text::document_error(crate::error_document(message))
+    } else { mcp_text::error(message) })
+}
+
+impl Connection {
+    async fn finish_reply(&self, response: std::result::Result<tonic::Response<ToolReply>, Status>) -> CallToolResult {
+        let (tool,path,structured) = REQUEST.with(Clone::clone);
+        let wire = match response {
+            Ok(r) => r.into_inner(),
+            Err(e) => return self.transport_error(e,true,&tool,structured).await,
+        };
+        let reply = match SessionReply::decode(wire) {
+            Ok(r) => r,
+            Err(e) => return local_error(&e.to_string()),
+        };
+        self.presentation.lock().await.render(reply,&tool,path.as_deref(),structured,self.server_version.as_deref())
     }
 }
 
@@ -80,7 +32,7 @@ impl Connection {
         description = "List native Linux syscall IDs and six ordered parameter slots. Optionally filter by ID or name."
     )]
     async fn syscall_table(&self, Parameters(args): Parameters<SyscallArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .syscall_table(self.request(SyscallTableRequest {
@@ -88,14 +40,14 @@ impl Connection {
                     name: args.name,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "Launch a program under the debugger. Set pause to true to stop at exec. Use a shell tool for shell commands."
     )]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .run(self.request(RunProcessRequest {
@@ -104,26 +56,26 @@ impl Connection {
                     pause: args.pause,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(description = "Read the current debugger session and target state without pausing it.")]
     async fn status(&self) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .status(self.request(HeartbeatRequest {
                     create_session: None,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "Attach the debugger to an existing Linux process. By default fork tracing follows the parent."
     )]
     async fn attach(&self, Parameters(args): Parameters<AttachArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .attach(self.request(AttachRequest {
@@ -131,7 +83,7 @@ impl Connection {
                     pause: args.pause,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
@@ -144,18 +96,18 @@ impl Connection {
             .any(|ch| !ch.is_whitespace() && ch != ';')
             || args.command.len() > 4096
         {
-            return mcp_text::document_error(crate::error_document(
+            return local_error(
                 "GDB command must include a nonempty command and be at most 4096 bytes",
-            ));
+            );
         }
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .gdb(self.request(GdbRequest {
                     command: args.command,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
@@ -174,16 +126,16 @@ impl Connection {
                 .unwrap_or_else(|err| Err(err.to_string()))
                 {
                     Ok(src) => (Some(src), None),
-                    Err(err) => return mcp_text::document_error(crate::error_document(&err)),
+                    Err(err) => return local_error(&err),
                 }
             }
             _ => {
-                return mcp_text::document_error(crate::error_document(
+                return local_error(
                     "supply exactly one of src, client, or server",
-                ));
+                );
             }
         };
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .script_run(
@@ -200,14 +152,14 @@ impl Connection {
                     }),
                 )
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "Wait for a submitted script by ID and collect its current output. A wait timeout leaves the script running."
     )]
     async fn script_wait(&self, Parameters(args): Parameters<ScriptWaitArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .script_wait(self.request(WaitScriptRequest {
@@ -215,14 +167,14 @@ impl Connection {
                     wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "Inspect the current core, an absolute server path, or a live module. Views: summary, segments, sections, notes, address. Use type and name to filter, limit and offset to page. Use an instance base for a module loaded multiple times. The address view accepts a hexadecimal address; add runtime=true to look up a live module runtime address."
     )]
     async fn elf_info(&self, Parameters(args): Parameters<ElfInfoArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .elf_info(self.request(ElfInfoRequest {
@@ -238,14 +190,14 @@ impl Connection {
                     runtime: args.runtime,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "Open an ELF core (plain or zstd). Optionally load matching DWARF or BTF from server paths."
     )]
     async fn core_open(&self, Parameters(args): Parameters<CoreArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .core_open(self.request(OpenCoreRequest {
@@ -255,12 +207,12 @@ impl Connection {
                     btf: args.btf,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(description = "Deliver data to a handler waiting for an ask response.")]
     async fn send_input(&self, Parameters(args): Parameters<InputArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .send_input(self.request(SendInputRequest {
@@ -268,12 +220,12 @@ impl Connection {
                     data: args.data,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(description = "Reject a handler's ask promise with a message.")]
     async fn interrupt_input(&self, Parameters(args): Parameters<InterruptArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .interrupt_input(self.request(InterruptInputRequest {
@@ -281,14 +233,14 @@ impl Connection {
                     msg: args.msg,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "Capture registers and raw stack frames. Use snapshot_symbols with the returned ID for later symbol lookup, or sync_symbols for synchronized symbols, locals and mappings."
     )]
     async fn snapshot(&self, Parameters(args): Parameters<SnapshotArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .snapshot(self.request(SessionSnapshotRequest {
@@ -300,7 +252,7 @@ impl Connection {
                     context: args.context,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
@@ -310,14 +262,14 @@ impl Connection {
         &self,
         Parameters(args): Parameters<SnapshotSymbolsArgs>,
     ) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .snapshot_symbols(self.request(SessionSnapshotSymbolsRequest {
                     snapshot_id: args.snapshot_id,
                 }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(description = "Sample a process. Select exactly one of hotspot or stack.")]
@@ -330,7 +282,7 @@ impl Connection {
             frequency_hz: args.frequency_hz,
             tid: args.tid,
         };
-        reply(self.client.clone().perf(self.request(request)).await)
+        self.finish_reply(self.client.clone().perf(self.request(request)).await).await
     }
 
     #[tool(description = "Set the active target's fork policy.")]
@@ -342,19 +294,19 @@ impl Connection {
             ForkPolicy::Parent => "parent",
             ForkPolicy::Child => "child",
         };
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .set_fork_policy(self.request(ForkPolicyRequest { mode: mode.into() }))
                 .await,
-        )
+        ).await
     }
 
     #[tool(
         description = "List processes. Use threads for individual TIDs and fields to include argv0 or command-line arguments."
     )]
     async fn ps(&self, Parameters(args): Parameters<PsArgs>) -> CallToolResult {
-        reply(
+        self.finish_reply(
             self.client
                 .clone()
                 .ps(self.request(ProcessListRequest {
@@ -365,6 +317,6 @@ impl Connection {
                     fields: args.fields,
                 }))
                 .await,
-        )
+        ).await
     }
 }

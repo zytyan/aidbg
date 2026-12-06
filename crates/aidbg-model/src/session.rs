@@ -85,7 +85,7 @@ pub struct SignalReport {
     pub signal_name: String,
     pub fault_address: Option<VAddr>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PausedStop {
     pub tid: i32,
@@ -101,7 +101,7 @@ pub struct WaitingEvent {
     pub tid: Option<i32>,
     pub script_id: Option<u64>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTarget {
     pub pid: Option<i32>,

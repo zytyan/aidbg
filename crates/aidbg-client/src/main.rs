@@ -310,27 +310,33 @@ fn add_argument_keys(data: &mut Value, keys: &[String]) {
     data["argument_keys"] = serde_json::to_value(keys).expect("serializable report");
 }
 
-fn rpc_error(issue: Status, dispatched: bool) -> CallToolResult {
-    let mut result = crate::error_document(issue.message());
-    match issue.code() {
-        Code::NotFound => result["error_code"] = serde_json::Value::from("SESSION_LOST"),
-        Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
-            result["error_code"] = serde_json::Value::from("TRANSPORT_ERROR");
-            result["error"] = if dispatched {
-                serde_json::Value::from(format!(
-                    "Debugger transport failed: {}. The command may have executed. Check status before retrying.",
-                    issue.message()
-                ))
-            } else {
-                serde_json::Value::from(format!(
-                    "Debugger server is temporarily unreachable: {}. Retry status to check the connection.",
-                    issue.message()
-                ))
-            };
-        }
-        _ => {}
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all="SCREAMING_SNAKE_CASE")]
+enum ClientErrorCode { SessionLost, TransportError }
+
+#[derive(serde::Serialize)]
+struct ClientError {
+    #[serde(rename="error_code",skip_serializing_if="Option::is_none")]
+    code: Option<ClientErrorCode>,
+    error: String,
+}
+impl ClientError {
+    fn rpc(issue: Status, dispatched: bool) -> Self {
+        let mut error = issue.message().to_owned();
+        let code = match issue.code() {
+            Code::NotFound => Some(ClientErrorCode::SessionLost),
+            Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled | Code::Unknown => {
+                error = if dispatched {
+                    format!("Debugger transport failed: {error}. The command may have executed. Check status before retrying.")
+                } else {
+                    format!("Debugger server is temporarily unreachable: {error}. Retry status to check the connection.")
+                };
+                Some(ClientErrorCode::TransportError)
+            }
+            _ => None,
+        };
+        Self {code,error}
     }
-    mcp_text::document_error(result)
 }
 
 impl rmcp::ServerHandler for Mcp {
@@ -426,8 +432,7 @@ impl rmcp::ServerHandler for Mcp {
                 if let Some(keys) = &connect_keys {
                     let mut data = crate::error_document(text);
                     add_argument_keys(&mut data, keys);
-                    return Ok(mcp_text::Presentation::default()
-                        .render(mcp_text::document_error(data), "connect", None, false)
+                    return Ok(mcp_text::local(mcp_text::document_error(data), "connect", false)
                         .into());
                 }
                 return Ok(mcp_text::error(text).into());
@@ -479,14 +484,11 @@ impl rmcp::ServerHandler for Mcp {
                 Err(error) => return Err(error),
             }
         } else if let Some(connection) = &connection {
-            match connection.verify(false).await {
-                Ok(()) => {
-                    Connection::router()
-                        .call(ToolCallContext::new(connection, request, context))
-                        .await?
-                }
-                Err(issue) => rpc_error(issue, false).into(),
-            }
+            return match connection.verify(false).await {
+                Ok(()) => tools::REQUEST.scope((name.to_string(), path, structured),
+                    Connection::router().call(ToolCallContext::new(connection, request, context))).await,
+                Err(issue) => Ok(connection.transport_error(issue,false,&name,structured).await.into()),
+            };
         } else {
             mcp_text::document_error(crate::error_document(
                 "Call connect with a server socket or endpoint first.",
@@ -509,26 +511,7 @@ impl rmcp::ServerHandler for Mcp {
             });
             add_argument_keys(data, &keys);
         }
-        if let Some(data) = &mut result.structured_content
-            && let Some(connection) = &connection
-            && !local
-        {
-            connection.observe(data).await;
-            if name == "status" {
-                report_versions(data, connection.server_version.as_deref());
-            }
-        }
-        let rendered = if let Some(connection) = &connection
-            && !local
-        {
-            connection
-                .presentation
-                .lock()
-                .await
-                .render(result, &name, path.as_deref(), structured)
-        } else {
-            mcp_text::Presentation::default().render(result, &name, path.as_deref(), structured)
-        };
+        let rendered = mcp_text::local(result,&name,structured);
         Ok(rendered.into())
     }
 }
@@ -597,7 +580,7 @@ impl Mcp {
         match self.open_connection(args).await {
             Ok(result) => mcp_text::document(result),
             Err(error) => match error.downcast::<Status>() {
-                Ok(status) => rpc_error(*status, false),
+                Ok(status) => mcp_text::document_error(serde_json::to_value(ClientError::rpc(*status,false)).unwrap()),
                 Err(error) => mcp_text::document_error(crate::error_document(&(error.to_string()))),
             },
         }

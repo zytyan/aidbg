@@ -91,11 +91,19 @@ impl Connection {
         }
     }
 
-    pub(super) async fn observe(&self, result: &Value) {
-        let next = match result["error_code"].as_str() {
-            Some("SESSION_LOST") => LinkHealth::Lost,
-            Some("TRANSPORT_ERROR") => LinkHealth::Verify,
-            _ => return,
+    pub(super) async fn transport_error(&self, issue: Status, dispatched: bool, tool: &str, structured: bool) -> CallToolResult {
+        let failure = ClientError::rpc(issue, dispatched);
+        self.observe(failure.code).await;
+        let mut data = serde_json::to_value(failure).expect("serializable error");
+        if tool == "status" { report_versions(&mut data,self.server_version.as_deref()); }
+        mcp_text::local(mcp_text::document_error(data), tool, structured)
+    }
+
+    async fn observe(&self, code: Option<ClientErrorCode>) {
+        let next = match code {
+            Some(ClientErrorCode::SessionLost) => LinkHealth::Lost,
+            Some(ClientErrorCode::TransportError) => LinkHealth::Verify,
+            None => return,
         };
         let mut health = self.health.lock().await;
         if *health != LinkHealth::Lost {
