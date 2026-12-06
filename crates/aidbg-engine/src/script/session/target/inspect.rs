@@ -99,7 +99,7 @@ impl Target {
         }
     }
 
-    pub(super) fn storage_location(&self, address: u64) -> Result<Option<api::Location>> {
+    pub fn storage_location(&self, address: u64) -> Result<Option<api::Location>> {
         match self {
             Self::Live(live) => {
                 live.verify()?;

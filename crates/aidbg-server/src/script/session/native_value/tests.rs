@@ -7,10 +7,17 @@ fn initialize<'js>(ctx: &Ctx<'js>, api: &Object<'js>, operation: Function<'js>) 
     super::super::inspection::bind_symbol_at(&inspect, |_| Ok(None)).unwrap();
     api.get::<_, Function>("installInspection").unwrap().call::<_, ()>((inspect,)).unwrap();
     let generation = Function::new(ctx.clone(), || 1).unwrap();
-    let adapter: Function = ctx
-        .eval("host => ({method:name,args}) => { const row=JSON.parse(host(name, JSON.stringify(args, (_,v)=> typeof v==='bigint' ? '0x'+v.toString(16) : v))); return Array.isArray(row) && name.startsWith('read') ? Uint8Array.from(row) : row; }")
-        .unwrap();
-    let wrapped: Function = adapter.call((operation.clone(),)).unwrap();
+    let adapter: Function = ctx.eval(r#"
+        host => {
+            const read = name => args => {
+                const input = {...args, address:'0x'+args.address.toString(16)};
+                const row = JSON.parse(host(name, JSON.stringify(input)));
+                return Array.isArray(row) ? Uint8Array.from(row) : row;
+            };
+            return {read:read("read"), readPrefix:read("readPrefix")};
+        }
+    "#).unwrap();
+    let wrapped: Object = adapter.call((operation.clone(),)).unwrap();
     api.get::<_, Function>("initialize")
         .unwrap()
         .call::<_, ()>((wrapped, crate::regs::ARCH, generation))

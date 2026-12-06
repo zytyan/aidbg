@@ -73,15 +73,7 @@ pub(super) fn run(
         let mut script_waits = BTreeMap::<u64, ScriptWait>::new();
         ctx.store_userdata(heap::Heap::default())
             .map_err(|_| error("could not register the script heap quota"))?;
-        let host = state.clone();
-        let metering = execution.clone();
-        let operation = Function::new(ctx.clone(), move |ctx: Ctx<'_>, request:serde_qjs::Js<host::Request>| {
-            let result=crate::snapshot_timing::measure("debugger_api", || host.borrow_mut().dispatch_host(request.0));
-            match result {
-                Ok(value)=>{metering.read(value.bytes_read());Ok(serde_qjs::Js(value))},
-                Err(err) => host::throw(&ctx, err),
-            }
-        })?;
+        let bindings = host::bindings(&ctx, &state, &execution)?;
         let api: Object = runtime::install(&ctx).catch(&ctx).map_err(|err| error(err.to_string()))?;
         let initialize: Function = api.get("initialize")?;
         let generation_state = state.clone();
@@ -91,7 +83,7 @@ pub(super) fn run(
         let background = snapshot_worker(&ctx,state.clone())?;
         let lookup = lookup_worker(&ctx, state.clone())?;
         let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
-        initialize.call::<_, ()>((operation, regs::ARCH, generation, background, search, lookup, address_generation))?;
+        initialize.call::<_, ()>((bindings, regs::ARCH, generation, background, search, lookup, address_generation))?;
         inspection::install(&ctx, &api, &state)?;
         disassembly_view::install(&ctx, &api, &state)?;
         memory::install(&ctx, &api, &state, &execution)?;

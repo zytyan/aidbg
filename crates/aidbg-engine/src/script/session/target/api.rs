@@ -1,14 +1,8 @@
 pub use crate::symbols::inspect::type_graph::{Graph, Node};
 use aidbg_model::{Bytes, JsInt, VAddr};
 #[derive(serde::Deserialize)]
-pub struct PidArgs {}
-#[derive(serde::Deserialize)]
 pub struct IdentityArgs {
     pub tid: i32,
-}
-#[derive(serde::Deserialize)]
-pub struct StorageLocationArgs {
-    pub address: VAddr,
 }
 #[derive(serde::Deserialize)]
 pub struct ResolveStorageArgs {
@@ -27,13 +21,9 @@ pub struct RttiTypeNameArgs {
     pub encoded: String,
 }
 #[derive(serde::Deserialize)]
-pub struct ResourceIpcArgs {}
-#[derive(serde::Deserialize)]
 pub struct ResourceLocksArgs {
     pub fd: u32,
 }
-#[derive(serde::Deserialize)]
-pub struct ResourceContextArgs {}
 #[derive(serde::Deserialize)]
 pub struct ResourceThreadArgs {
     pub tid: i32,
@@ -49,15 +39,8 @@ pub struct ResourceFdsArgs {
     pub fd: Option<u32>,
 }
 #[derive(serde::Deserialize)]
-pub struct MappingsArgs {}
-#[derive(serde::Deserialize)]
 pub struct DataAtArgs {
     pub address: VAddr,
-}
-#[derive(serde::Deserialize)]
-pub struct SnapshotSymbolsArgs {
-    #[serde(rename = "snapshotId")]
-    pub snapshot_id: String,
 }
 #[derive(serde::Deserialize)]
 pub struct ReadArgs {
@@ -80,11 +63,6 @@ pub struct XrefArgs {
     pub limit: Option<u32>,
     #[serde(rename = "maxScanBytes")]
     pub max_scan_bytes: Option<u32>,
-}
-#[derive(serde::Deserialize)]
-pub struct WriteArgs {
-    pub address: VAddr,
-    pub bytes: Bytes,
 }
 #[derive(serde::Deserialize)]
 pub struct RegistersArgs {
@@ -144,8 +122,6 @@ pub struct StdioArgs {
     pub data: Option<String>,
 }
 #[derive(serde::Deserialize)]
-pub struct PrepareScratchPadArgs {}
-#[derive(serde::Deserialize)]
 pub struct AllocateArgs {
     pub tid: i32,
     pub size: u64,
@@ -175,8 +151,6 @@ pub struct CallArgs {
     pub variadic: bool,
 }
 #[derive(serde::Deserialize)]
-pub struct PrepareArgs {}
-#[derive(serde::Deserialize)]
 pub struct LineToAddrArgs {
     pub file: String,
     pub line: u64,
@@ -197,8 +171,6 @@ pub struct AddressArgs {
 pub struct SymbolPageArgs {
     pub cursor: Option<Cursor>,
 }
-#[derive(serde::Deserialize)]
-pub struct LinkedSymbolsArgs {}
 #[derive(serde::Deserialize)]
 pub struct ExactSymbolsArgs {
     pub name: String,

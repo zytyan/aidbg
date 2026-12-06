@@ -320,13 +320,13 @@ npm --prefix tests/types test
 
 在已受检查的 [dbg.js](../crates/aidbg-server/src/script/session/runtime/dbg.js) 中，给 `create_dbg()` 添加 `/** @returns {import("aidbg:contract").Debugger} */`。若 `Object.freeze` 影响方法参数的类型推断，先用 `@type` 声明局部变量并用对象字面量初始化，再冻结并返回。让 `index.js` 的 `const dbg = create_dbg()` 继承返回类型。只标注调用方无法检查工厂实现。
 
-已开启检查的文件禁止用 `@ts-ignore`、`@ts-nocheck`、`any` 或整体类型断言消除诊断。对外部值未经验证的类型假设只允许放在 `rpc(...)` 或原生 `jsState.*` 的返回处，范围限于单次调用，并由 QuickJS 测试核对。业务函数可以引用公开类型标注参数和返回值，赋值与返回表达式仍须通过检查。
+已开启检查的文件禁止用 `@ts-ignore`、`@ts-nocheck`、`any` 或整体类型断言消除诊断。对外部值未经验证的类型假设只允许放在 `host.*` 或原生 `jsState.*` 的返回处，范围限于单次调用，并由 QuickJS 测试核对。业务函数可以引用公开类型标注参数和返回值，赋值与返回表达式仍须通过检查。
 
 例如 `symbolAt` 直接调用原生 `jsState.inspect.symbolAt(address)`，查无结果时返回 `undefined`。局部标注须保留这种可能，公开方法再将其转换为 `null`。给符号格式化函数的参数标注相应类型，避免跨函数传递时丢失检查。
 
 ### 7.3 QuickJS 绑定与验证边界
 
-沿用 rquickjs 和 `serde_qjs` 的强类型转换。新增或调整简单操作时，可以直接注册调用引擎方法的函数，复用异常处理和计时。已有分发按需调整，不要求批量迁移。
+沿用 rquickjs 和 `serde_qjs` 的强类型转换。同步宿主操作直接注册为 QuickJS 函数，复用异常处理和计时。多个字段可用参数结构体传入，无需维护统一的请求和响应枚举。
 
 | 问题 | 处理方式 |
 |---|---|

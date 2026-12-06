@@ -1,11 +1,11 @@
-import { dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, m, refinements, rpc, scalar, standardPreviews, stringify, typeInfo, unsignedBits, voidType } from "aidbg:runtime/index";
+import { dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, m, refinements, host, scalar, standardPreviews, stringify, typeInfo, unsignedBits, voidType } from "aidbg:runtime/index";
 import { addMember, descriptor, promoteMembers } from "aidbg:runtime/types";
 import { standardPreview } from "aidbg:runtime/stl_previews";
 
 function *dwarfRows(pattern, exact = false, typesOnly = false, module) {
     let offset = 0;
     do {
-        const page = rpc("types", {pattern,exact,typesOnly,offset,module});
+        const page = host.types({pattern,exact,typesOnly,offset,module});
         for (const row of page.items) yield row;
         offset = page.next_offset;
     } while (offset != null);
@@ -67,7 +67,7 @@ function dwarfType(row) {
             break;
         case "incomplete": type = descriptor({kind:"void",name:info.name,align:1}); break;
         case "btf_reference":
-            type = dwarfType({graph:rpc("btfTypeById", {id:info.id, source:info.source})});
+            type = dwarfType({graph:host.btfTypeById({id:info.id, source:info.source})});
             break;
         case "opaque":
             type = descriptor({kind:"opaque",name:info.name,size:info.size,align:info.align});

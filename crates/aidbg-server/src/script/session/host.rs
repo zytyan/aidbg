@@ -1,7 +1,8 @@
 use super::target::api::Read;
 use super::target::{api::*, elf_report::ElfReport};
 use super::*;
-use aidbg_model::{Bytes, JsInt, VAddr};
+use aidbg_model::{JsInt, VAddr};
+use super::serde_qjs::Js;
 use gdb::Selection;
 
 pub(super) fn throw<T>(ctx: &Ctx<'_>, err: impl std::fmt::Display) -> rquickjs::Result<T> {
@@ -41,20 +42,10 @@ pub(super) struct GdbArgs {
     pub tid: Option<i32>,
 }
 #[derive(serde::Deserialize)]
-pub(super) struct SelectionArgs {}
-#[derive(serde::Deserialize)]
-pub(super) struct PointIdArgs {}
-#[derive(serde::Deserialize)]
-pub(super) struct SourcePathsArgs {}
-#[derive(serde::Deserialize)]
 pub(super) struct SubstitutePathArgs {
     pub from: String,
     pub to: String,
 }
-#[derive(serde::Deserialize)]
-pub(super) struct ClockArgs {}
-#[derive(serde::Deserialize)]
-pub(super) struct MonotonicArgs {}
 #[derive(serde::Deserialize)]
 pub(super) struct ReportErrorArgs {
     pub kind: Option<String>,
@@ -134,367 +125,156 @@ pub(super) struct KillArgs {
     #[serde(rename = "scriptStack")]
     pub script_stack: Option<String>,
 }
-#[derive(serde::Deserialize)]
-#[serde(tag = "method", content = "args", rename_all = "camelCase")]
-pub(super) enum Request {
-    Pid(PidArgs),
-    Identity(IdentityArgs),
-    StorageLocation(StorageLocationArgs),
-    ResolveStorage(ResolveStorageArgs),
-    ResourcePressure(ResourcePressureArgs),
-    RttiTypeName(RttiTypeNameArgs),
-    ResourceIpc(ResourceIpcArgs),
-    ResourceLocks(ResourceLocksArgs),
-    ResourceContext(ResourceContextArgs),
-    ResourceThread(ResourceThreadArgs),
-    ResourceMapping(ResourceMappingArgs),
-    ResourceFds(ResourceFdsArgs),
-    Mappings(MappingsArgs),
-    DataAt(DataAtArgs),
-    Snapshot(aidbg_model::native::SessionSnapshotRequest),
-    SnapshotSymbols(SnapshotSymbolsArgs),
-    Read(ReadArgs),
-    ReadPrefix(ReadArgs),
-    Xref(XrefArgs),
-    Write(WriteArgs),
-    Registers(RegistersArgs),
-    WriteRegisters(WriteRegistersArgs),
-    Locals(LocalsArgs),
-    Eval(EvalArgs),
-    TypeOfVar(TypeOfVarArgs),
-    Pause(PauseArgs),
-    Continue(ContinueArgs),
-    CatchSyscall(CatchSyscallArgs),
-    Detach(DetachArgs),
-    Syscall(SyscallArgs),
-    Stdio(StdioArgs),
-    PrepareScratchPad(PrepareScratchPadArgs),
-    Allocate(AllocateArgs),
-    Free(FreeArgs),
-    Protect(ProtectArgs),
-    Call(CallArgs),
-    Prepare(PrepareArgs),
-    LineToAddr(LineToAddrArgs),
-    ListSource(ListSourceArgs),
-    Address(AddressArgs),
-    SymbolPage(SymbolPageArgs),
-    LinkedSymbols(LinkedSymbolsArgs),
-    ExactSymbols(ExactSymbolsArgs),
-    SameNameSymbols(SameNameSymbolsArgs),
-    AddPoint(AddPointArgs),
-    Point(PointArgs),
-    AddPendingPoint(AddPendingPointArgs),
-    PendingPointAddress(PendingPointAddressArgs),
-    StepPc(StepPcArgs),
-    Step(StepArgs),
-    RecordBranch(RecordBranchArgs),
-    PreventOtherStops(PreventOtherStopsArgs),
-    LinkObjAt(LinkObjAtArgs),
-    Coredump(CoredumpArgs),
-    AttachBtf(AttachBtfArgs),
-    BtfTypeById(BtfTypeByIdArgs),
-    FromBtf(FromBtfArgs),
-    AttachDwarf(AttachDwarfArgs),
-    FromDwarf(FromDwarfArgs),
-    Types(TypesArgs),
-    Gdb(GdbArgs),
-    Selection(SelectionArgs),
-    PointId(PointIdArgs),
-    SourcePaths(SourcePathsArgs),
-    SubstitutePath(SubstitutePathArgs),
-    ElfInfo(aidbg_model::native::ElfInfoRequest),
-    Clock(ClockArgs),
-    Monotonic(MonotonicArgs),
-    ReportError(ReportErrorArgs),
-    SetTimer(SetTimerArgs),
-    ClearTimer(ClearTimerArgs),
-    EventWait(events::Request),
-    WaitOutput(WaitOutputArgs),
-    Ask(AskArgs),
-    Signal(SignalArgs),
-    OwnsReleasedOutput(OwnsReleasedOutputArgs),
-    CallbackDone(CallbackDoneArgs),
-    PassSignal(PassSignalArgs),
-    Log(LogArgs),
-    SetForkPolicy(SetForkPolicyArgs),
-    Kill(KillArgs),
-}
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-pub(super) enum Reply {
-    ThreadId(i32),
-    Text(String),
-    StorageLocation(Option<Location>),
-    Address(VAddr),
-    ResourcePressure(Pressure),
-    OptionalText(Option<String>),
-    ResourceIpc(Ipc),
-    ResourceLocks(Locks),
-    ResourceContext(ContextReport),
-    ResourceThread(ThreadReport),
-    ResourceMapping(Option<ResourceMap>),
-    ResourceFds(Descriptors),
-    Mappings(Vec<Mapping>),
-    DataAt(Option<Data>),
-    Snapshot(Snapshot),
-    Read(Read),
-    Xref(Xref),
-    Unit(()),
-    Registers(Registers),
-    Locals(Vec<aidbg_model::Variable>),
-    Eval(Evaluation),
-    OptionalGraph(Option<Graph>),
-    ThreadIds(Vec<i32>),
-    Syscall(Vec<i64>),
-    Stdio(Stdio),
-    Bytes(Bytes),
-    OptionalAddress(Option<VAddr>),
-    ListSource(Option<Listing>),
-    SymbolPage(SymbolPage),
-    LinkedSymbols(Vec<SymbolInfo>),
-    Step(StepResult),
-    AttachBtf(BtfInfo),
-    Graph(Graph),
-    Types(Types),
-    Selection(Selection),
-    Id(u32),
-    SourcePaths(Vec<SourcePath>),
-    ElfInfo(ElfReport),
-    Clock(JsInt),
-    Monotonic(f64),
-    WaitOutput(Output),
-    Flag(bool),
-}
-impl Reply {
-    pub(super) fn bytes_read(&self) -> u64 {
-        match self {
-            Self::Read(Read::Bytes(v)) => v.0.len() as u64,
-            Self::Xref(x) => x.scanned_bytes.get() as u64,
-            _ => 0,
-        }
+
+pub(super) fn measured<T>(ctx: &Ctx<'_>, call: impl FnOnce() -> Result<T>) -> rquickjs::Result<Js<T>> {
+    match crate::snapshot_timing::measure("debugger_api", call) {
+        Ok(value) => Ok(Js(value)),
+        Err(err) => throw(ctx, err),
     }
 }
+
+fn bind<'js, A: serde::de::DeserializeOwned + 'js, T: serde::Serialize + 'js>(
+    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &str,
+    call: impl Fn(&mut State, A) -> Result<T> + 'js,
+) -> rquickjs::Result<()> {
+    let state = state.clone();
+    api.set(name, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<A>| {
+        measured(&ctx, || call(&mut state.borrow_mut(), args))
+    })?)
+}
+
+fn bind0<'js, T: serde::Serialize + 'js>(
+    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &str,
+    call: fn(&mut State) -> Result<T>,
+) -> rquickjs::Result<()> {
+    let state = state.clone();
+    api.set(name, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>| {
+        measured(&ctx, || call(&mut state.borrow_mut()))
+    })?)
+}
+
+pub(super) fn bindings<'js>(
+    ctx: &Ctx<'js>, state: &Rc<RefCell<State>>, meter: &Rc<execution::Execution>,
+) -> rquickjs::Result<Object<'js>> {
+    let api = Object::new(ctx.clone())?;
+    bind0(&api, state, "pid", |s| Ok(s.target_mut()?.pid()))?;
+    bind(&api, state, "identity", |s, a| s.target_mut()?.inspect_identity(a))?;
+    bind(&api, state, "storageLocation", |s, addr: VAddr| s.target_mut()?.storage_location(addr.0))?;
+    bind(&api, state, "resolveStorage", |s, a| s.target_mut()?.inspect_resolve_storage(a))?;
+    bind(&api, state, "resourcePressure", |s, a| s.target_mut()?.inspect_resource_pressure(a))?;
+    bind(&api, state, "rttiTypeName", |s, a| s.target_mut()?.inspect_rtti_type_name(a))?;
+    bind0(&api, state, "resourceIpc", |s| s.target_mut()?.inspect_resource_ipc())?;
+    bind(&api, state, "resourceLocks", |s, a| s.target_mut()?.inspect_resource_locks(a))?;
+    bind0(&api, state, "resourceContext", |s| s.target_mut()?.inspect_resource_context())?;
+    bind(&api, state, "resourceThread", |s, a| s.target_mut()?.inspect_resource_thread(a))?;
+    bind(&api, state, "resourceMapping", |s, a| s.target_mut()?.inspect_resource_mapping(a))?;
+    bind(&api, state, "resourceFds", |s, a| s.target_mut()?.inspect_resource_fds(a))?;
+    bind0(&api, state, "mappings", |s| s.target_mut()?.inspect_mappings())?;
+    bind(&api, state, "dataAt", |s, a| s.target_mut()?.inspect_data_at(a))?;
+    bind(&api, state, "snapshot", |s, a| s.target_mut()?.inspect_snapshot(a))?;
+    bind(&api, state, "snapshotSymbols", |s, id: String| s.target_mut()?.snapshot_symbols(&id))?;
+    for (name, prefix) in [("read", false), ("readPrefix", true)] {
+        let meter = meter.clone();
+        bind(&api, state, name, move |s, args| {
+            let result = s.target_mut()?.inspect_read(args, prefix)?;
+            if let Read::Bytes(bytes) = &result {
+                meter.read(bytes.0.len() as u64);
+            }
+            Ok(result)
+        })?;
+    }
+    let meter = meter.clone();
+    bind(&api, state, "xref", move |s, args| {
+        let result = s.target_mut()?.inspect_xref(args)?;
+        meter.read(result.scanned_bytes.get() as u64);
+        Ok(result)
+    })?;
+    bind(&api, state, "registers", |s, a| s.target_mut()?.inspect_registers(a))?;
+    bind(&api, state, "writeRegisters", |s, a| s.target_mut()?.inspect_write_registers(a))?;
+    bind(&api, state, "locals", |s, a| s.target_mut()?.inspect_locals(a))?;
+    bind(&api, state, "eval", |s, a| s.target_mut()?.inspect_eval(a))?;
+    bind(&api, state, "typeOfVar", State::host_type_of_var)?;
+    bind(&api, state, "pause", |s, a| s.target_mut()?.inspect_pause(a))?;
+    bind(&api, state, "continue", |s, args| {
+        s.shared.locked = false;
+        s.target_mut()?.inspect_continue(args)
+    })?;
+    bind(&api, state, "catchSyscall", |s, a| s.target_mut()?.inspect_catch_syscall(a))?;
+    bind(&api, state, "detach", State::host_detach)?;
+    bind(&api, state, "syscall", |s, a| s.target_mut()?.inspect_syscall(a))?;
+    bind(&api, state, "stdio", |s, a| s.target_mut()?.inspect_stdio(a))?;
+    bind0(&api, state, "prepareScratchPad", |s| s.target_mut()?.inspect_prepare_scratch_pad())?;
+    bind(&api, state, "allocate", |s, a| s.target_mut()?.inspect_allocate(a))?;
+    bind(&api, state, "free", |s, a| s.target_mut()?.inspect_free(a))?;
+    bind(&api, state, "protect", |s, a| s.target_mut()?.inspect_protect(a))?;
+    bind(&api, state, "call", |s, a| s.target_mut()?.inspect_call(a))?;
+    bind0(&api, state, "prepare", |s| s.target_mut()?.inspect_prepare())?;
+    bind(&api, state, "lineToAddr", |s, a| s.target_mut()?.inspect_line_to_addr(a))?;
+    bind(&api, state, "listSource", |s, a| s.target_mut()?.inspect_list_source(a))?;
+    bind(&api, state, "address", |s, a| s.target_mut()?.inspect_address(a))?;
+    bind(&api, state, "symbolPage", |s, a| s.target_mut()?.inspect_symbol_page(a))?;
+    bind0(&api, state, "linkedSymbols", |s| s.target_mut()?.inspect_linked_symbols())?;
+    bind(&api, state, "exactSymbols", |s, a| s.target_mut()?.inspect_exact_symbols(a))?;
+    bind(&api, state, "sameNameSymbols", |s, a| s.target_mut()?.inspect_same_name_symbols(a))?;
+    bind(&api, state, "addPoint", |s, a| s.target_mut()?.inspect_add_point(a))?;
+    bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
+    bind(&api, state, "addPendingPoint", |s, a| s.target_mut()?.inspect_add_pending_point(a))?;
+    bind(&api, state, "pendingPointAddress", |s, a| s.target_mut()?.inspect_pending_point_address(a))?;
+    bind(&api, state, "step", |s, a| s.target_mut()?.inspect_step(a))?;
+    bind(&api, state, "recordBranch", |s, a| s.target_mut()?.inspect_record_branch(a))?;
+    bind(&api, state, "preventOtherStops", |s, a| s.target_mut()?.inspect_prevent_other_stops(a))?;
+    bind(&api, state, "linkObjAt", |s, a| s.target_mut()?.inspect_link_obj_at(a))?;
+    bind(&api, state, "coredump", |s, args| {
+        s.target.as_mut().ok_or_else(no_target)?.inspect_coredump(args, &s.state_dir, &s.cancelled)
+    })?;
+    bind(&api, state, "attachBtf", |s, a| s.target_mut()?.inspect_attach_btf(a))?;
+    bind(&api, state, "btfTypeById", |s, a| s.target_mut()?.inspect_btf_type_by_id(a))?;
+    bind(&api, state, "fromBtf", |s, a| s.target_mut()?.inspect_from_btf(a))?;
+    bind(&api, state, "attachDwarf", |s, a| s.target_mut()?.inspect_attach_dwarf(a))?;
+    bind(&api, state, "fromDwarf", |s, a| s.target_mut()?.inspect_from_dwarf(a))?;
+    bind(&api, state, "types", |s, a| s.target_mut()?.inspect_types(a))?;
+    bind(&api, state, "gdb", State::host_gdb)?;
+    bind0(&api, state, "selection", State::host_selection)?;
+    bind0(&api, state, "pointId", State::host_point_id)?;
+    bind0(&api, state, "sourcePaths", State::host_source_paths)?;
+    bind(&api, state, "substitutePath", State::host_substitute_path)?;
+    bind(&api, state, "elfInfo", State::host_elf_info)?;
+    bind0(&api, state, "clock", State::host_clock)?;
+    bind0(&api, state, "monotonic", State::host_monotonic)?;
+    bind(&api, state, "reportError", State::host_report_error)?;
+    bind(&api, state, "setTimer", State::host_set_timer)?;
+    bind(&api, state, "clearTimer", State::host_clear_timer)?;
+    bind(&api, state, "eventWait", State::host_event_wait)?;
+    bind(&api, state, "waitOutput", State::host_wait_output)?;
+    bind(&api, state, "ask", State::host_ask)?;
+    bind(&api, state, "signal", State::host_signal)?;
+    bind(&api, state, "ownsReleasedOutput", State::host_owns_released_output)?;
+    bind(&api, state, "callbackDone", State::host_callback_done)?;
+    bind(&api, state, "passSignal", State::host_pass_signal)?;
+    bind(&api, state, "log", State::host_log)?;
+    bind(&api, state, "setForkPolicy", State::host_set_fork_policy)?;
+    bind(&api, state, "kill", State::host_kill)?;
+    Ok(api)
+}
+
 impl State {
     fn target_mut(&mut self) -> Result<&mut Target> {
         self.target.as_mut().ok_or_else(no_target)
     }
-    pub(super) fn dispatch_host(&mut self, request: Request) -> Result<Reply> {
-        match request {
-            Request::Pid(args) => self.target_mut()?.inspect_pid(args).map(Reply::ThreadId),
-            Request::Identity(args) => self.target_mut()?.inspect_identity(args).map(Reply::Text),
-            Request::StorageLocation(args) => self
-                .target_mut()?
-                .inspect_storage_location(args)
-                .map(Reply::StorageLocation),
-            Request::ResolveStorage(args) => self
-                .target_mut()?
-                .inspect_resolve_storage(args)
-                .map(Reply::Address),
-            Request::ResourcePressure(args) => self
-                .target_mut()?
-                .inspect_resource_pressure(args)
-                .map(Reply::ResourcePressure),
-            Request::RttiTypeName(args) => self
-                .target_mut()?
-                .inspect_rtti_type_name(args)
-                .map(Reply::OptionalText),
-            Request::ResourceIpc(args) => self
-                .target_mut()?
-                .inspect_resource_ipc(args)
-                .map(Reply::ResourceIpc),
-            Request::ResourceLocks(args) => self
-                .target_mut()?
-                .inspect_resource_locks(args)
-                .map(Reply::ResourceLocks),
-            Request::ResourceContext(args) => self
-                .target_mut()?
-                .inspect_resource_context(args)
-                .map(Reply::ResourceContext),
-            Request::ResourceThread(args) => self
-                .target_mut()?
-                .inspect_resource_thread(args)
-                .map(Reply::ResourceThread),
-            Request::ResourceMapping(args) => self
-                .target_mut()?
-                .inspect_resource_mapping(args)
-                .map(Reply::ResourceMapping),
-            Request::ResourceFds(args) => self
-                .target_mut()?
-                .inspect_resource_fds(args)
-                .map(Reply::ResourceFds),
-            Request::Mappings(args) => self
-                .target_mut()?
-                .inspect_mappings(args)
-                .map(Reply::Mappings),
-            Request::DataAt(args) => self.target_mut()?.inspect_data_at(args).map(Reply::DataAt),
-            Request::Snapshot(args) => self
-                .target_mut()?
-                .inspect_snapshot(args)
-                .map(Reply::Snapshot),
-            Request::SnapshotSymbols(args) => self
-                .target_mut()?
-                .inspect_snapshot_symbols(args)
-                .map(Reply::Snapshot),
-            Request::Read(args) => self
-                .target_mut()?
-                .inspect_read(args, false)
-                .map(Reply::Read),
-            Request::ReadPrefix(args) => {
-                self.target_mut()?.inspect_read(args, true).map(Reply::Read)
-            }
-            Request::Xref(args) => self.target_mut()?.inspect_xref(args).map(Reply::Xref),
-            Request::Write(args) => self.target_mut()?.inspect_write(args).map(Reply::Unit),
-            Request::Registers(args) => self
-                .target_mut()?
-                .inspect_registers(args)
-                .map(Reply::Registers),
-            Request::WriteRegisters(args) => self
-                .target_mut()?
-                .inspect_write_registers(args)
-                .map(Reply::Unit),
-            Request::Locals(args) => self.target_mut()?.inspect_locals(args).map(Reply::Locals),
-            Request::Eval(args) => self.target_mut()?.inspect_eval(args).map(Reply::Eval),
-            Request::TypeOfVar(args) => {
-                let result = self.target_mut()?.inspect_type_of_var(args)?;
-                if let Some(text) = result.diagnostic {
-                    self.log(
-                        0,
-                        serde_json::to_value(LookupWarning {
-                            kind: "diagnostic",
-                            code: "DWARF_LOOKUP_LIMIT",
-                            text: &text,
-                        })
-                        .expect("serializable LookupWarning"),
-                    );
-                }
-                Ok(result.graph)
-            }
-            .map(Reply::OptionalGraph),
-            Request::Pause(args) => self.target_mut()?.inspect_pause(args).map(Reply::ThreadIds),
-            Request::Continue(args) => {
-                self.shared.locked = false;
-                self.target_mut()?.inspect_continue(args)
-            }
-            .map(Reply::Unit),
-            Request::CatchSyscall(args) => self
-                .target_mut()?
-                .inspect_catch_syscall(args)
-                .map(Reply::Unit),
-            Request::Detach(args) => self.host_detach(args).map(Reply::Unit),
-            Request::Syscall(args) => self.target_mut()?.inspect_syscall(args).map(Reply::Syscall),
-            Request::Stdio(args) => self.target_mut()?.inspect_stdio(args).map(Reply::Stdio),
-            Request::PrepareScratchPad(args) => self
-                .target_mut()?
-                .inspect_prepare_scratch_pad(args)
-                .map(Reply::Unit),
-            Request::Allocate(args) => self
-                .target_mut()?
-                .inspect_allocate(args)
-                .map(Reply::Address),
-            Request::Free(args) => self.target_mut()?.inspect_free(args).map(Reply::Unit),
-            Request::Protect(args) => self.target_mut()?.inspect_protect(args).map(Reply::Unit),
-            Request::Call(args) => self.target_mut()?.inspect_call(args).map(Reply::Bytes),
-            Request::Prepare(args) => self.target_mut()?.inspect_prepare(args).map(Reply::Unit),
-            Request::LineToAddr(args) => self
-                .target_mut()?
-                .inspect_line_to_addr(args)
-                .map(Reply::OptionalAddress),
-            Request::ListSource(args) => self
-                .target_mut()?
-                .inspect_list_source(args)
-                .map(Reply::ListSource),
-            Request::Address(args) => self.target_mut()?.inspect_address(args).map(Reply::Address),
-            Request::SymbolPage(args) => self
-                .target_mut()?
-                .inspect_symbol_page(args)
-                .map(Reply::SymbolPage),
-            Request::LinkedSymbols(args) => self
-                .target_mut()?
-                .inspect_linked_symbols(args)
-                .map(Reply::LinkedSymbols),
-            Request::ExactSymbols(args) => self
-                .target_mut()?
-                .inspect_exact_symbols(args)
-                .map(Reply::LinkedSymbols),
-            Request::SameNameSymbols(args) => self
-                .target_mut()?
-                .inspect_same_name_symbols(args)
-                .map(Reply::LinkedSymbols),
-            Request::AddPoint(args) => self
-                .target_mut()?
-                .inspect_add_point(args)
-                .map(Reply::Address),
-            Request::Point(args) => self.target_mut()?.inspect_point(args).map(Reply::Unit),
-            Request::AddPendingPoint(args) => self
-                .target_mut()?
-                .inspect_add_pending_point(args)
-                .map(Reply::Unit),
-            Request::PendingPointAddress(args) => self
-                .target_mut()?
-                .inspect_pending_point_address(args)
-                .map(Reply::OptionalAddress),
-            Request::StepPc(args) => self.target_mut()?.inspect_step_pc(args).map(Reply::Address),
-            Request::Step(args) => self.target_mut()?.inspect_step(args).map(Reply::Step),
-            Request::RecordBranch(args) => self
-                .target_mut()?
-                .inspect_record_branch(args)
-                .map(Reply::Unit),
-            Request::PreventOtherStops(args) => self
-                .target_mut()?
-                .inspect_prevent_other_stops(args)
-                .map(Reply::Unit),
-            Request::LinkObjAt(args) => self
-                .target_mut()?
-                .inspect_link_obj_at(args)
-                .map(Reply::Unit),
-            Request::Coredump(args) => self
-                .target
-                .as_mut()
-                .ok_or_else(no_target)?
-                .inspect_coredump(args, &self.state_dir, &self.cancelled)
-                .map(Reply::Unit),
-            Request::AttachBtf(args) => self
-                .target_mut()?
-                .inspect_attach_btf(args)
-                .map(Reply::AttachBtf),
-            Request::BtfTypeById(args) => self
-                .target_mut()?
-                .inspect_btf_type_by_id(args)
-                .map(Reply::Graph),
-            Request::FromBtf(args) => self.target_mut()?.inspect_from_btf(args).map(Reply::Graph),
-            Request::AttachDwarf(args) => self
-                .target_mut()?
-                .inspect_attach_dwarf(args)
-                .map(Reply::Unit),
-            Request::FromDwarf(args) => self
-                .target_mut()?
-                .inspect_from_dwarf(args)
-                .map(Reply::Graph),
-            Request::Types(args) => self.target_mut()?.inspect_types(args).map(Reply::Types),
-            Request::Gdb(args) => self.host_gdb(args).map(Reply::Unit),
-            Request::Selection(args) => self.host_selection(args).map(Reply::Selection),
-            Request::PointId(args) => self.host_point_id(args).map(Reply::Id),
-            Request::SourcePaths(args) => self.host_source_paths(args).map(Reply::SourcePaths),
-            Request::SubstitutePath(args) => self.host_substitute_path(args).map(Reply::Unit),
-            Request::ElfInfo(args) => self.host_elf_info(args).map(Reply::ElfInfo),
-            Request::Clock(args) => self.host_clock(args).map(Reply::Clock),
-            Request::Monotonic(args) => self.host_monotonic(args).map(Reply::Monotonic),
-            Request::ReportError(args) => self.host_report_error(args).map(Reply::Unit),
-            Request::SetTimer(args) => self.host_set_timer(args).map(Reply::Clock),
-            Request::ClearTimer(args) => self.host_clear_timer(args).map(Reply::Unit),
-            Request::EventWait(args) => self.host_event_wait(args).map(Reply::Clock),
-            Request::WaitOutput(args) => self.host_wait_output(args).map(Reply::WaitOutput),
-            Request::Ask(args) => self.host_ask(args).map(Reply::Text),
-            Request::Signal(args) => self.host_signal(args).map(Reply::ThreadId),
-            Request::OwnsReleasedOutput(args) => {
-                self.host_owns_released_output(args).map(Reply::Flag)
-            }
-            Request::CallbackDone(args) => self.host_callback_done(args).map(Reply::Unit),
-            Request::PassSignal(args) => self.host_pass_signal(args).map(Reply::Unit),
-            Request::Log(args) => self.host_log(args).map(Reply::Unit),
-            Request::SetForkPolicy(args) => self.host_set_fork_policy(args).map(Reply::Unit),
-            Request::Kill(args) => self.host_kill(args).map(Reply::Unit),
+
+    fn host_type_of_var(&mut self, args: TypeOfVarArgs) -> Result<Option<Graph>> {
+        let result = self.target_mut()?.inspect_type_of_var(args)?;
+        if let Some(text) = result.diagnostic {
+            self.log(
+                0,
+                serde_json::to_value(LookupWarning {
+                    kind: "diagnostic",
+                    code: "DWARF_LOOKUP_LIMIT",
+                    text: &text,
+                }).expect("serializable LookupWarning"),
+            );
         }
+        Ok(result.graph)
     }
     pub(super) fn host_gdb(&mut self, args: GdbArgs) -> Result<()> {
         if args.generation != self.generation {
@@ -503,13 +283,13 @@ impl State {
         self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid)?;
         Ok(())
     }
-    pub(super) fn host_selection(&mut self, _args: SelectionArgs) -> Result<Selection> {
+    pub(super) fn host_selection(&mut self) -> Result<Selection> {
         Ok(self.shared.selection())
     }
-    pub(super) fn host_point_id(&mut self, _args: PointIdArgs) -> Result<u32> {
+    pub(super) fn host_point_id(&mut self) -> Result<u32> {
         self.shared.point_id()
     }
-    pub(super) fn host_source_paths(&mut self, _args: SourcePathsArgs) -> Result<Vec<SourcePath>> {
+    pub(super) fn host_source_paths(&mut self) -> Result<Vec<SourcePath>> {
         Ok(self.shared.paths.clone())
     }
     pub(super) fn host_substitute_path(&mut self, args: SubstitutePathArgs) -> Result<()> {
@@ -522,12 +302,12 @@ impl State {
     ) -> Result<ElfReport> {
         Target::elf_info(self.target.as_ref(), &args, &self.cancelled)
     }
-    pub(super) fn host_clock(&mut self, _args: ClockArgs) -> Result<JsInt> {
+    pub(super) fn host_clock(&mut self) -> Result<JsInt> {
         Ok(JsInt::try_from(i64::try_from(
             self.started.elapsed().as_millis(),
         )?)?)
     }
-    pub(super) fn host_monotonic(&mut self, _args: MonotonicArgs) -> Result<f64> {
+    pub(super) fn host_monotonic(&mut self) -> Result<f64> {
         Ok(self.started.elapsed().as_secs_f64() * 1000.0)
     }
     pub(super) fn host_report_error(&mut self, args: ReportErrorArgs) -> Result<()> {

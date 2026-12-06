@@ -1,21 +1,21 @@
-import { abortSignals, rpc, timers } from "aidbg:runtime/index";
+import { abortSignals, host, timers } from "aidbg:runtime/index";
 
 function reportError(error, kind = "callback_error") {
-    rpc("reportError", {kind, message:error instanceof Error && error.name === "Error" ? error.message : String(error),
+    host.reportError({kind, message:error instanceof Error && error.name === "Error" ? error.message : String(error),
         stack:typeof error?.stack === "string" ? error.stack : undefined});
 }
 
 function setTimeout(callback, ms = 0) {
     if (typeof callback !== "function") throw new TypeError("expected a timer callback");
     if (!Number.isFinite(ms) || ms < 0 || ms > 86400000) throw new RangeError("invalid timer duration");
-    const id = rpc("setTimer",{ms:Math.ceil(ms)});
+    const id = host.setTimer({ms:Math.ceil(ms)});
     timers.set(id,{callback});
     return id;
 }
 
 function clearTimeout(id) {
     timers.delete(id);
-    rpc("clearTimer",{id});
+    host.clearTimer({id});
 }
 
 function queueMicrotask(callback) {

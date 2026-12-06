@@ -1,6 +1,6 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
-import { checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, rpc, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
+import { checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
@@ -59,10 +59,10 @@ async function queryInBackground(operation, input) {
 
 function captureSnapshot(options) {
     const request = typeof options === "object" ? options : {tid:options};
-    const raw = rpc("snapshot", request);
+    const raw = host.snapshot(request);
     // Rust restores only temporary stops before this first RPC returns.
     return snapshot(raw.symbolStatus === "deferred"
-        ? rpc("snapshotSymbols", {snapshotId:raw.snapshotId}) : raw);
+        ? host.snapshotSymbols(raw.snapshotId) : raw);
 }
 
 function snapshot(raw) {
@@ -88,7 +88,7 @@ function stopEvent(row) {
     if (row.kind === "signal") {
         const {tid, sequence} = row, generation = jsState.targetGeneration();
         Object.defineProperty(row, "passToTarget", {
-            value(pass) { rpc("passSignal", {tid, sequence, generation, pass}); },
+            value(pass) { host.passSignal({tid, sequence, generation, pass}); },
         });
     }
 
@@ -114,7 +114,7 @@ function waitEvent(options, callback) {
         args = {...options, handoff:callback.token, handoffTid:callback.tid,
             pass:callback.pass};
     }
-    const id = rpc("eventWait", {...args, scriptStack: new Error().stack});
+    const id = host.eventWait({...args, scriptStack: new Error().stack});
     if (callback?.active) callback.active = false;
     return new Promise((resolve, reject) => eventWaiters.set(id, {resolve, reject}));
 }
@@ -124,7 +124,7 @@ function ask(payload, timeoutMs, tid) {
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000)) {
         throw new RangeError("invalid timeoutMs");
     }
-    const handler = rpc("ask", {payload:parse(jsonText(payload)), timeoutMs, tid, scriptStack: new Error().stack});
+    const handler = host.ask({payload:parse(jsonText(payload)), timeoutMs, tid, scriptStack: new Error().stack});
     return new Promise((resolve, reject) => inputs.set(handler,{resolve,reject}));
 }
 
@@ -140,16 +140,16 @@ async function continueForStop(tid = "all", options = {}) {
     if (predicate !== undefined && typeof predicate !== "function") throw new TypeError("expected a stop predicate");
     scope(tid);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000) throw new RangeError("invalid timeoutMs");
-    const deadline = rpc("clock") + timeoutMs;
+    const deadline = host.clock() + timeoutMs;
     while (true) {
         const event = await waitEvent({kind:"stop", tid:scope(tid), resume:true, pausedOnly:options.pausedOnly,
-            timeoutMs:Math.max(0,deadline-rpc("clock"))}, jsState.callbackContext);
+            timeoutMs:Math.max(0,deadline-host.clock())}, jsState.callbackContext);
         if (["exit","ended","timeout"].includes(event.kind)) return event;
         if (predicate === undefined) return event;
         if (event.kind === "signal" && event.paused) return event;
         if (event.paused && predicate?.(event) === true) return event;
-        if (event.paused) rpc("continue", {tid:event.tid});
-        if (rpc("clock") >= deadline) return Object.freeze({kind:"timeout"});
+        if (event.paused) host.continue({tid:event.tid});
+        if (host.clock() >= deadline) return Object.freeze({kind:"timeout"});
     }
 }
 
@@ -166,25 +166,25 @@ async function continueForStop(tid = "all", options = {}) {
 function makeThread(tid, controlled = false, callback) {
     const generation = jsState.targetGeneration();
     let identity;
-    try { identity = rpc("identity", {tid}); } catch (_) {}
+    try { identity = host.identity({tid}); } catch (_) {}
     const exists = () => {
         if (generation !== jsState.targetGeneration() || identity === undefined) return false;
-        try { return rpc("identity", {tid}) === identity && jsState.inspect.threadStatus(tid) !== "Unexists"; }
+        try { return host.identity({tid}) === identity && jsState.inspect.threadStatus(tid) !== "Unexists"; }
         catch (_) { return false; }
     };
     const check = () => { if (!exists()) throw new Error("thread no longer exists"); };
-    const access = (name, fields = {}) => { check(); return rpc(name, {...fields, tid}); };
-    const control = (name, fields = {}) => {
+    const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
+    const control = (fn, fields = {}) => {
         if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
-        if (name === "step") fields.locked = locksScheduler(fields.mode);
-        return access(name,fields);
+        if (fn === host.step) fields.locked = locksScheduler(fields.mode);
+        return access(fn, fields);
     };
     const proxy = full => new Proxy(Object.create(null), {
-        get(_, name) { return access("registers", {full})[name]; },
-        set(_, name, value) { access("writeRegisters", {values:{[name]:encodeRegister(value)}}); return true; },
-        ownKeys() { return Object.keys(access("registers", {full})); },
+        get(_, name) { return access(host.registers, {full})[name]; },
+        set(_, name, value) { access(host.writeRegisters, {values:{[name]:encodeRegister(value)}}); return true; },
+        ownKeys() { return Object.keys(access(host.registers, {full})); },
         getOwnPropertyDescriptor(_, name) {
-            const value = access("registers", {full})[name];
+            const value = access(host.registers, {full})[name];
             return value === undefined ? undefined : {enumerable:true, configurable:true, writable:true, value};
         },
     });
@@ -192,11 +192,11 @@ function makeThread(tid, controlled = false, callback) {
         get tid() { check(); return tid; },
         get status() { return exists() ? jsState.inspect.threadStatus(tid) : "Unexists"; },
         get registers() { check(); return proxy(false); },
-        set registers(values) { access("writeRegisters", {values:Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))}); },
+        set registers(values) { access(host.writeRegisters, {values:Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))}); },
         get fullRegisters() { check(); return proxy(true); },
         set fullRegisters(values) { this.registers = values; },
         eval(expr, {frame = 0} = {}) {
-            const result = access("eval", {expr, frame:integer(frame, "invalid frame index")});
+            const result = access(host.eval, {expr, frame:integer(frame, "invalid frame index")});
             return result;
         },
         backtrace(limit) {
@@ -204,7 +204,7 @@ function makeThread(tid, controlled = false, callback) {
             const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;
             return Object.freeze(jsState.inspect.frames(tid, count).map(frame));
         },
-        locals() { return access("locals").map(variable); },
+        locals() { return access(host.locals).map(variable); },
         async waitThreadStop(timeoutMs) {
             return waitEvent({kind:"stop",tid,timeoutMs}, callback?.active ? callback : jsState.callbackContext);
         },
@@ -213,13 +213,13 @@ function makeThread(tid, controlled = false, callback) {
         },
         passToTarget(pass) {
             check();
-            rpc("passSignal", {tid, generation, pass});
+            host.passSignal({tid, generation, pass});
         },
         async ask(payload, timeoutMs) {
             check();
             return ask(payload,timeoutMs,tid);
         },
-        injectSyscall(id, ...args) { return access("syscall", {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))}); },
+        injectSyscall(id, ...args) { return access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))}); },
     };
     if (!controlled) return Object.freeze(thread);
     /** @type {ControlledThread} */
@@ -228,18 +228,18 @@ function makeThread(tid, controlled = false, callback) {
             check();
             return waitEvent({kind:"hit",tid,timeoutMs,resume:true,fresh:true},callback);
         },
-        async step(count) { control("step", {mode:"step", count}); },
+        async step(count) { control(host.step, {mode:"step", count}); },
         async next(count, fallback = selection().fallback) {
-            control("step", {mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
+            control(host.step, {mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
         },
-        async nextBranch(count) { control("step", {mode:"branch", count}); },
-        async nextCall(count, follow) { control("step", {mode:"call", count, follow}); },
-        async finish() { control("step", {mode:"finish"}); },
-        async until(at) { control("step", {mode:"until", at:checkedWord(at)}); },
-        recordBranch(allReg) { control("recordBranch", {allReg}); },
-        async allocate(size, prot = "rw") { return control("allocate", {size, prot:protection(prot)}); },
-        async free(address, size) { control("free", {address:checkedWord(address), size}); },
-        async protect(address, size, prot) { control("protect", {address:checkedWord(address), size, prot:protection(prot)}); },
+        async nextBranch(count) { control(host.step, {mode:"branch", count}); },
+        async nextCall(count, follow) { control(host.step, {mode:"call", count, follow}); },
+        async finish() { control(host.step, {mode:"finish"}); },
+        async until(at) { control(host.step, {mode:"until", at:checkedWord(at)}); },
+        recordBranch(allReg) { control(host.recordBranch, {allReg}); },
+        async allocate(size, prot = "rw") { return control(host.allocate, {size, prot:protection(prot)}); },
+        async free(address, size) { control(host.free, {address:checkedWord(address), size}); },
+        async protect(address, size, prot) { control(host.protect, {address:checkedWord(address), size, prot:protection(prot)}); },
     });
     return Object.freeze(active);
 }
@@ -250,14 +250,14 @@ function install(type, at, callback, options = {}) {
     const {condition, ...targetOptions} = options ?? {};
     if (condition !== undefined && typeof condition !== "function") throw new TypeError("expected breakpoint condition");
     const generation = jsState.targetGeneration();
-    const id = rpc("pointId",{});
+    const id = host.pointId();
     const pending = type === "pending";
     const address = pending
-        ? rpc("addPendingPoint", {id, name:at, ...targetOptions})
-        : rpc("addPoint", {id, kind:type, at:typeof at==="string"?at:checkedWord(at), ...targetOptions});
+        ? host.addPendingPoint({id, name:at, ...targetOptions})
+        : host.addPoint({id, kind:type, at:typeof at==="string"?at:checkedWord(at), ...targetOptions});
     const change = (remove,enable = false) => {
         if (generation !== jsState.targetGeneration()) throw new Error("breakpoint no longer exists");
-        rpc("point", {id, remove, enable});
+        host.point({id, remove, enable});
         if (remove) pointCallbacks.delete(id);
     };
     const point = Object.freeze({
@@ -265,7 +265,7 @@ function install(type, at, callback, options = {}) {
         get address() {
             if (!pending) return address;
             if (generation !== jsState.targetGeneration()) return null;
-            const bound = rpc("pendingPointAddress", {id});
+            const bound = host.pendingPointAddress({id});
             return bound ?? null;
         },
         get tid() {
@@ -286,13 +286,13 @@ function install(type, at, callback, options = {}) {
 }
 
 function storageAddress(rule) {
-    return rpc("resolveStorage",{buildId:rule.buildId,offset:checkedWord(rule.offset ?? 0n),symbol:rule.symbol,
+    return host.resolveStorage({buildId:rule.buildId,offset:checkedWord(rule.offset ?? 0n),symbol:rule.symbol,
         instance:rule.instance === undefined ? undefined : checkedWord(rule.instance)});
 }
 
 function annotationAt(address) {
     if (!annotations.size) return;
-    const loc = rpc("storageLocation",{address:checkedWord(address)});
+    const loc = host.storageLocation(checkedWord(address));
     if (!loc) return;
     const matches = annotations.get(loc.buildId + ":" + loc.offset);
     if (!matches) return;
@@ -303,12 +303,12 @@ function annotationAt(address) {
 function create_processIo() {
     return Object.freeze({
         stdin:Object.freeze({
-            write:data => rpc("stdio",{operation:"write",data}),
-            close:() => {rpc("stdio",{operation:"close"});},
+            write:data => host.stdio({operation:"write",data}),
+            close:() => {host.stdio({operation:"close"});},
         }),
-        stdout:Object.freeze({read:() => rpc("stdio",{operation:"stdout"})}),
-        stderr:Object.freeze({read:() => rpc("stdio",{operation:"stderr"})}),
-        combinedOutErr:Object.freeze({read:() => rpc("stdio",{operation:"combined"})}),
+        stdout:Object.freeze({read:() => host.stdio({operation:"stdout"})}),
+        stderr:Object.freeze({read:() => host.stdio({operation:"stderr"})}),
+        combinedOutErr:Object.freeze({read:() => host.stdio({operation:"combined"})}),
     });
 }
 
@@ -318,7 +318,7 @@ function create_dbg() {
     const api = {
         elfInfo(options = {}) {
             const {address, instance, ...query} = options;
-            return rpc("elfInfo", {
+            return host.elfInfo({
                 ...query,
                 address: address === undefined ? undefined : checkedAddress(address),
                 instance: instance === undefined ? undefined : checkedAddress(instance),
@@ -326,10 +326,10 @@ function create_dbg() {
         },
         get arch() { return jsState.arch; },
         endian:"le",
-        get pid() { return rpc("pid"); },
+        get pid() { return host.pid(); },
         process:processIo,
         selection:() => ({tid:jsState.callbackTid ?? selection().tid ?? dbg.pid,index:jsState.callbackTid === undefined ? selection().index : 0}),
-        monotonicMs:() => rpc("monotonic"),
+        monotonicMs:() => host.monotonic(),
         /** @template T
          * @overload
          * @param {() => PromiseLike<T>} operation
@@ -347,9 +347,9 @@ function create_dbg() {
             return typeof result?.then === "function" ? Promise.resolve(result).then(finish) : finish(result);
         },
         resources:Object.freeze({
-            context:() => rpc("resourceContext"),
+            context:() => host.resourceContext(),
             pressure(tid = dbg.pid, previous) {
-                const sample = rpc("resourcePressure",{tid:integer(tid,"invalid tid")});
+                const sample = host.resourcePressure({tid:integer(tid,"invalid tid")});
                 if (previous !== undefined) {
                     if (!sample.startTicks || previous.startTicks !== sample.startTicks || previous.tid !== tid)
                         throw new Error("delay samples must identify the same thread instance");
@@ -363,13 +363,13 @@ function create_dbg() {
                 }
                 return sample;
             },
-            ipc:() => rpc("resourceIpc"),
-            locks:fd => rpc("resourceLocks",{fd:integer(fd,"invalid fd")}),
-            fds:() => rpc("resourceFds"),
-            thread:tid => rpc("resourceThread",{tid:integer(tid,"invalid tid")}),
-            mapping:(address, {pages = false} = {}) => rpc("resourceMapping",{address:checkedWord(address),pages}),
+            ipc:() => host.resourceIpc(),
+            locks:fd => host.resourceLocks({fd:integer(fd,"invalid fd")}),
+            fds:() => host.resourceFds({}),
+            thread:tid => host.resourceThread({tid:integer(tid,"invalid tid")}),
+            mapping:(address, {pages = false} = {}) => host.resourceMapping({address:checkedWord(address),pages}) ?? null,
             fd(fd) {
-                const {items,issues} = rpc("resourceFds", {fd:integer(fd,"invalid fd")});
+                const {items,issues} = host.resourceFds({fd:integer(fd,"invalid fd")});
                 const item = items[0];
                 if (issues.length) item.issues = [...(item.issues ?? []),...issues];
                 return item;
@@ -378,7 +378,7 @@ function create_dbg() {
         memory,
         thread:tid => makeThread(tid),
         threads:() => Object.freeze(jsState.inspect.threads().map(tid => makeThread(tid))),
-        mappings:() => Object.freeze(rpc("mappings").map(mapping)),
+        mappings:() => Object.freeze(host.mappings().map(mapping)),
         snapshotSync:captureSnapshot,
         async snapshot(options) {
             const request = typeof options === "object" ? options : {tid:options};
@@ -386,7 +386,7 @@ function create_dbg() {
             // Give the caller its Promise before entering the bounded stop operation.
             await Promise.resolve();
             if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
-            const raw = rpc("snapshot", request);
+            const raw = host.snapshot(request);
             if (raw.symbolStatus !== "deferred") return snapshot(raw);
             return resolveInBackground(raw.snapshotId);
         },
@@ -431,7 +431,7 @@ function create_dbg() {
                 const check = (expired = false) => {
                     if (!outputWaiters.has(check)) return;
                     try {
-                        const result = rpc("waitOutput", {tid});
+                        const result = host.waitOutput({tid});
                         const ready = result.stdout || result.stderr || result.truncated || result.released ||
                             result.ended || result.exitCode !== undefined || result.exitSignal !== undefined;
                         if (!ready && !expired) return;
@@ -450,25 +450,25 @@ function create_dbg() {
         },
         async pauseThread(tid) {
             if (scope(tid) === undefined) throw new TypeError("pauseThread requires a numeric thread ID");
-            return makeThread(rpc("pause", {tid})[0], true);
+            return makeThread(host.pause({tid})[0], true);
         },
         async pauseAll() {
-            return rpc("pause", {tid:"all"}).map(tid => makeThread(tid, true));
+            return host.pause({tid:"all"}).map(tid => makeThread(tid, true));
         },
         resumeThread(tid) {
             if (scope(tid) === undefined) throw new TypeError("resumeThread requires a numeric thread ID");
-            rpc("continue", {tid});
+            host.continue({tid});
         },
-        resumeAll() { rpc("continue", {tid:"all"}); },
+        resumeAll() { host.continue({tid:"all"}); },
         continueForStop,
         async waitExit(timeoutMs) { return waitEvent({kind:"process_exit",timeoutMs},jsState.callbackContext); },
         async waitStops(limit, timeoutMs) { return waitEvent({kind:"batch",limit,timeoutMs},jsState.callbackContext); },
         async ask(payload, timeoutMs) { return ask(payload,timeoutMs,jsState.callbackTid); },
-        async detach() { rpc("detach", {scriptStack: new Error().stack}); },
-        setForkPolicy(mode) { rpc("setForkPolicy", {mode}); },
+        async detach() { host.detach({scriptStack: new Error().stack}); },
+        setForkPolicy(mode) { host.setForkPolicy({mode}); },
         scriptHeap() { return jsState.heapInfo(); },
         setScriptHeapLimit(bytes) { return jsState.heapInfo(integer(bytes, "invalid script heap limit")); },
-        attachBtf(file) { return rpc("attachBtf", {file}); },
+        attachBtf(file) { return host.attachBtf({file}); },
         attachDwarf(file, position) {
             if (position !== undefined && typeof position !== "bigint" &&
                 (!position || typeof position !== "object" || Array.isArray(position))) {
@@ -476,27 +476,28 @@ function create_dbg() {
             }
             const encoded = position === undefined ? undefined : typeof position === "bigint" ? checkedWord(position) :
                 Object.fromEntries(Object.entries(position).map(([section,address]) => [section,checkedWord(address)]));
-            rpc("attachDwarf", {file,position:encoded});
+            host.attachDwarf({file,position:encoded});
         },
         catchSyscall(tid, phase, callback) {
             const key = scope(tid) ?? "all";
             if (callback != null && typeof callback !== "function") throw new TypeError("expected a syscall callback");
             const catchId = jsState.nextSyscallCatch++;
-            rpc("catchSyscall", {tid:key, phase:phase ?? undefined, catchId});
+            host.catchSyscall({tid:key, phase:phase ?? undefined, catchId});
             if (phase == null) syscallCatches.delete(key);
             else syscallCatches.set(key, {id:catchId, callback});
         },
-        async kill(signal) { rpc("kill", {signal, scriptStack: new Error().stack}); },
-        async prepare() { rpc("prepare"); },
-        async prepareScratchPad() { rpc("prepareScratchPad"); },
+        async kill(signal) { host.kill({signal, scriptStack: new Error().stack}); },
+        async prepare() { host.prepare(); },
+        async prepareScratchPad() { host.prepareScratchPad(); },
         onSignal(signal, callback) {
             if (callback != null && typeof callback !== "function") throw new TypeError("expected signal callback");
-            const n = rpc("signal", {signal, remove:callback == null});
+            const n = host.signal({signal, remove:callback == null});
             if (callback == null) signals.delete(n);
             else signals.set(n, callback);
         },
         lineToAddr(file,line) {
-            const result = rpc("lineToAddr",{file,line});
+            /** @type {bigint | undefined} */
+            const result = host.lineToAddr({file,line});
             return result ?? null;
         },
         /** @overload
@@ -548,12 +549,12 @@ function create_dbg() {
                     m.start <= namePtr && namePtr < m.end);
                 if (!nameMap) return null;
                 const size = Number(nameMap.end-namePtr > 1024n ? 1024n : nameMap.end-namePtr);
-                const bytes = rpc("readPrefix",{address:checkedWord(namePtr),length:size});
+                const bytes = host.readPrefix({address:checkedWord(namePtr),length:size});
                 const end = bytes.indexOf(0);
                 if (end < 1) return null;
                 // libstdc++ may prefix a non-unique type name with '*'.
                 const encoded = fromUtf8(bytes.slice(0,end)).replace(/^\*/,"");
-                const typeName = rpc("rttiTypeName",{encoded});
+                const typeName = host.rttiTypeName({encoded});
                 if (!typeName) return null;
                 return {object,offsetToTop,vptr,vtable:null,typeInfo,typeSymbol:"_ZTI"+encoded,typeName};
             } catch {
@@ -578,13 +579,13 @@ function create_dbg() {
             if (typeof from !== "string" || typeof to !== "string" || !from || !to) {
                 throw new TypeError("expected source path prefixes");
             }
-            rpc("substitutePath",{from,to});
+            host.substitutePath({from,to});
         },
         async addrToLine(address) { return queryInBackground("source", checkedWord(address)); },
         stringify(value) { return jsonText(value); },
         list(at, radius = 5, sourcePaths = []) {
-            return rpc("listSource", {address:checkedWord(typeof at === "bigint" ? at : at.lookupPc),
-                radius:integer(radius,"invalid source context"), sourcePaths:[...sourcePaths, ...rpc("sourcePaths",{})]});
+            return host.listSource({address:checkedWord(typeof at === "bigint" ? at : at.lookupPc),
+                radius:integer(radius,"invalid source context"), sourcePaths:[...sourcePaths, ...host.sourcePaths()]});
         },
         async getSymbol(name) {
             if (typeof name !== "string") throw new TypeError("expected a symbol name");
@@ -612,11 +613,11 @@ function create_dbg() {
             }
             let cursor;
             do {
-                const page = rpc("symbolPage", {cursor});
+                const page = host.symbolPage({cursor});
                 yield* matches(page.items);
                 cursor = page.next;
             } while (cursor != null);
-            yield* matches(rpc("linkedSymbols"));
+            yield* matches(host.linkedSymbols());
         },
         hardwareBreakpoint(at, callback, options) {
             return install("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options);
@@ -630,8 +631,8 @@ function create_dbg() {
         disassemble(at, count) {
             return nativeDisassembly("read", checkedAddress(at), instructionCount(count));
         },
-        async linkObjAt(path, address) { rpc("linkObjAt", {path, address:checkedWord(address)}); },
-        coredump(path, kind) { rpc("coredump", {path, kind}); },
+        async linkObjAt(path, address) { host.linkObjAt({path, address:checkedWord(address)}); },
+        coredump(path, kind) { host.coredump({path, kind}); },
         async *iterDwarfTypes(pattern) {
             if (!(pattern instanceof RegExp)) throw new TypeError("expected a regular expression");
             for (const row of dwarfRows("*")) {
@@ -680,7 +681,7 @@ async function dispatch(tid, token, events) {
                         thread, breakpoint:installed.point, hitCount:event.hitCount,
                         pause() { check(); context.pause = true; },
                         continue() { check(); context.pause = false; },
-                        preventOtherBreakpointOnThisThread() { check(); rpc("preventOtherStops", {tid}); },
+                        preventOtherBreakpointOnThisThread() { check(); host.preventOtherStops({tid}); },
                     };
                     if (event.length != null) {
                         hit.length = event.length;
@@ -726,7 +727,7 @@ async function dispatch(tid, token, events) {
         if (context.active) {
             context.active = false;
             if (skippedPoint && !matchedPoint && !context.signal) context.pause ??= false;
-            rpc("callbackDone", {generation,tid,token,pause:context.pause ?? undefined,pass:context.pass});
+            host.callbackDone({generation,tid,token,pause:context.pause ?? undefined,pass:context.pass});
         }
     }
 }

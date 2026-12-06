@@ -1,8 +1,7 @@
 use super::super::{
-    host::{Reply, Request},
     native_value,
     serde_qjs::Js,
-    target::api::{AddressMatch, Location, ModuleOnly},
+    target::api::{AddressMatch, Location, ModuleOnly, ResolveStorageArgs},
 };
 use aidbg_model::{JsInt, ModulePath, SymbolMatch, VAddr};
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
@@ -52,15 +51,13 @@ fn symbol_at_public_contract() {
             Ok(lookup(addr))
         }).unwrap();
         api.get::<_, Function>("installInspection").unwrap().call::<_, ()>((inspect,)).unwrap();
-        let host = Function::new(ctx.clone(), |Js(req): Js<Request>| {
-            Js(match req {
-                Request::StorageLocation(args) => Reply::StorageLocation(Some(Location {
-                    build_id: "abcd".into(), offset: Some(args.address), symbol: None, instance: None,
-                })),
-                Request::ResolveStorage(args) => Reply::Address(args.offset),
-                _ => panic!("unexpected host operation"),
-            })
-        }).unwrap();
+        let host = rquickjs::Object::new(ctx.clone()).unwrap();
+        host.set("storageLocation", Function::new(ctx.clone(), |Js(addr): Js<VAddr>| {
+            Js(Location {build_id: "abcd".into(), offset: Some(addr), symbol: None, instance: None})
+        }).unwrap()).unwrap();
+        host.set("resolveStorage", Function::new(ctx.clone(), |Js(args): Js<ResolveStorageArgs>| {
+            Js(args.offset)
+        }).unwrap()).unwrap();
         let generation = Function::new(ctx.clone(), || 1).unwrap();
         api.get::<_, Function>("initialize").unwrap()
             .call::<_, ()>((host, crate::regs::ARCH, generation)).unwrap();

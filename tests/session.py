@@ -819,6 +819,7 @@ def validate_spec03(client, fixture, owned):
         if (!resources.fds().items.some(item => item.fd === 1) || !resources.fd(1).target ||
             !resources.fd(2147483647).issues?.length) throw Error("fd resources");
         const map = resources.mapping(address,{pages:true});
+        if (resources.mapping(0n) !== null) throw Error("missing mapping must return null");
         if (!map?.permissions.includes("w") || !map.pages?.Rss) throw Error("mapping sample");
         const sample = resources.pressure();
         const delta = resources.pressure(dbg.pid,sample).delta;
@@ -1419,7 +1420,14 @@ def validate_event_queue(client, fixture, owned):
         const addr = (await dbg.getSymbol("fixture_stop"))!.address;
         const line = (await dbg.addrToLine(addr))!;
         const roundtrip = dbg.lineToAddr(line.file,line.line);
-        if (typeof roundtrip === "bigint") console.log((await dbg.addrToLine(roundtrip))?.line === line.line);
+        if (typeof roundtrip !== "bigint") throw Error("missing source address");
+        if (dbg.lineToAddr("__aidbg_missing_source__.c",1) !== null) throw Error("missing line must return null");
+        for (const invalid of [0,-1]) {
+            let rejected = false;
+            try { dbg.lineToAddr(line.file,invalid); } catch { rejected = true; }
+            if (!rejected) throw Error("accepted invalid line");
+        }
+        console.log((await dbg.addrToLine(roundtrip))?.line === line.line);
         dbg.softwareBreakpoint(addr);
         dbg.resumeAll();
         console.log("resumed");

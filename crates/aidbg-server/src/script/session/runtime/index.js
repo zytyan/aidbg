@@ -42,10 +42,13 @@ function markHostError(error) {
     return error;
 }
 
-const rpc = (name, args = {}) => {
-    try { return jsState.host({method:name, args}); }
-    catch (error) { throw markHostError(error); }
-};
+let host;
+function guarded(fn) {
+    return input => {
+        try { return fn(input); }
+        catch (error) { throw markHostError(error); }
+    };
+}
 
 export function lookupSymbol(address) {
     checkedWord(address);
@@ -108,7 +111,7 @@ class AbortController {
     }
 }
 
-const selection = () => rpc("selection", {});
+const selection = () => host.selection();
 
 const locksScheduler = mode => {
     const locking = selection().locking;
@@ -290,11 +293,12 @@ export default {
         jsState.nativeReadInto = readInto;
         jsState.heapInfo = heap;
     },
-    initialize(operation, architecture, generation, resolveSymbols, search, lookup, addressSpace = generation) {
+    initialize(bindings, architecture, generation, resolveSymbols, search, lookup, addressSpace = generation) {
         jsState.coreSearch = search;
         jsState.backgroundSymbols = resolveSymbols;
         jsState.backgroundLookup = lookup;
-        jsState.host = operation; jsState.arch = architecture; jsState.targetGeneration = generation; jsState.addressGeneration = addressSpace;
+        host = Object.fromEntries(Object.entries(bindings).map(([key, fn]) => [key, guarded(fn)]));
+        jsState.arch = architecture; jsState.targetGeneration = generation; jsState.addressGeneration = addressSpace;
         const scope = new Proxy(exports,{
             get(target,key) { return target[key]?.[key]; },
             set() { return false; },
@@ -354,4 +358,4 @@ export default {
     },
 };
 
-export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, anonymousFields, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, locksScheduler, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, repackFromMembers, rounded, rpc, scalar, scalarSpec, selection, selfType, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };
+export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, anonymousFields, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, locksScheduler, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };

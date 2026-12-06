@@ -1,4 +1,4 @@
-import { checkedWord, addr, alignment, annotations, anonymousFields, dbg, dwarfIdentities, hostErrors, integer, jsState, lookupOnlyMember, m, maxAddress, memberOffset, memberStride, memberType, refinements, repackFromMembers, rounded, rpc, scalar, scalarSpec, selection, selfType, typeInfo, typeMethods, typeProperties, types, valueKeys, valueStore, view, voidType, word } from "aidbg:runtime/index";
+import { checkedWord, addr, alignment, annotations, anonymousFields, dbg, dwarfIdentities, hostErrors, integer, jsState, lookupOnlyMember, m, maxAddress, memberOffset, memberStride, memberType, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, typeInfo, typeMethods, typeProperties, types, valueKeys, valueStore, view, voidType, word } from "aidbg:runtime/index";
 import { makeValue } from "aidbg:runtime/value";
 import { readBytes, writeBytes } from "aidbg:runtime/memory";
 import { annotationAt, storageAddress } from "aidbg:runtime/dbg";
@@ -253,7 +253,7 @@ function terminatedBytes(base, element, limit) {
     let offset = 0;
     while (offset < total) {
         const length = Math.min(total - offset,4096);
-        const chunk = rpc("readPrefix", {address:checkedWord(addr(base,offset)), length});
+        const chunk = host.readPrefix({address:checkedWord(addr(base,offset)), length});
         if (element.char) {
             const end = chunk.indexOf(0);
             if (end !== -1) {
@@ -497,7 +497,7 @@ function create_m() {
             return refined;
         },
         storageLocation(address) {
-            const loc = rpc("storageLocation",{address:checkedWord(address)});
+            const loc = host.storageLocation(checkedWord(address));
             if (!loc) throw new Error("address has no verified ELF build ID");
             return Object.freeze({buildId:loc.buildId,offset:loc.offset});
         },
@@ -505,7 +505,7 @@ function create_m() {
             typeInfo(type);
             const rule = Object.freeze({...location});
             const address = storageAddress(rule);
-            const loc = rpc("storageLocation",{address:checkedWord(address)});
+            const loc = host.storageLocation(checkedWord(address));
             if (!loc || loc.buildId !== rule.buildId.toLowerCase()) throw new Error("storage module changed during query");
             const key = loc.buildId + ":" + loc.offset;
             const matches = annotations.get(key) ?? new Map();
@@ -516,28 +516,28 @@ function create_m() {
         storageAt(address) {
             const rule = annotationAt(address);
             if (rule) return rule.type.at(address);
-            const typed = rpc("dataAt",{address:checkedWord(address)});
+            const typed = host.dataAt({address:checkedWord(address)});
             const symbol = dbg.symbolAt(address);
             if (typed && symbol?.address === address) return dwarfType(typed).at(address);
         },
         typeOfVar(name) {
             if (annotations.size) {
-                const local = rpc("typeOfVar",{name,tid:jsState.callbackTid ?? selection().tid,frame:jsState.callbackTid === undefined ? selection().index : 0,localOnly:true});
+                const local = host.typeOfVar({name,tid:jsState.callbackTid ?? selection().tid,frame:jsState.callbackTid === undefined ? selection().index : 0,localOnly:true});
                 if (local) return dwarfType({graph:local});
-                const globals = rpc("exactSymbols",{name}).filter(row => row.name === name && row.kind === "data");
+                const globals = host.exactSymbols({name}).filter(row => row.name === name && row.kind === "data");
                 const addresses = new Set(globals.map(row => row.address));
                 if (addresses.size === 1) {
                     const rule = annotationAt(globals[0].address);
                     if (rule) return rule.type;
                 }
             }
-            const graph = rpc("typeOfVar", {name, tid:jsState.callbackTid ?? selection().tid,
+            const graph = host.typeOfVar({name, tid:jsState.callbackTid ?? selection().tid,
                 frame:jsState.callbackTid === undefined ? selection().index : 0});
             return graph == null ? undefined : dwarfType({graph});
         },
-        fromBtf(name) { return dwarfType({graph:rpc("fromBtf", {name})}); },
+        fromBtf(name) { return dwarfType({graph:host.fromBtf({name})}); },
         fromDwarf(name) {
-            return dwarfType({graph:rpc("fromDwarf", {name})});
+            return dwarfType({graph:host.fromDwarf({name})});
         },
         setPrettyPrinter(type, printer) {
             typeInfo(type);

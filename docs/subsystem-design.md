@@ -101,7 +101,7 @@
 | InstructionRef / ImportReference / ImportBinding | address、kind、slot、requested、plt、resolved、resolvedAddress、resolvedModule、resolvedOffset | 地址、槽位和偏移为 bigint。只有识别导入或解析绑定时才有对应的附加字段 |
 | 断点 | address | 尚未绑定时为 null，绑定后为 bigint |
 
-[宿主入口](../crates/aidbg-server/src/script/session/host.rs) 用 `method` 和 `args` 解码 `Js<Request>`，调用[引擎方法](../crates/aidbg-engine/src/script/session/target/host.rs)，再用 `Js<Reply>` 返回结果。异步符号查询和快照也直接编码各自的报告。[GDB 适配器](../crates/aidbg-server/src/script/session/gdb_adapter.rs) 直接调用引擎并读取类型图。日志和交互输入中的用户载荷可以是任意 JSON 值。
+[宿主入口](../crates/aidbg-server/src/script/session/host.rs) 为每个操作注册 QuickJS 函数，通过 `Js<A>` 解码具体参数类型，调用[引擎方法](../crates/aidbg-engine/src/script/session/target/host.rs)，再用 `Js<T>` 编码具体返回类型。无参函数跳过参数解码，计时与异常转换共用同一实现。异步符号查询和快照也直接编码各自的报告。[GDB 适配器](../crates/aidbg-server/src/script/session/gdb_adapter.rs) 直接调用引擎并读取类型图。日志和交互输入中的用户载荷可以是任意 JSON 值。
 
 通用 Bytes 转换复制视图内的字节。同步内存读写可在本次原生调用内借用 Uint8Array 的有效范围，返回后不保存指针。需要独立拥有数据或异步保存时使用副本。VAddr 在 JSON 中是十六进制字符串，在脚本中与 u64、i64 一样是 bigint。JsInt 的有效范围是 ±(2⁵³−1)。可选值缺失时编码为 undefined，声明允许且要求保留 null 的字段单独序列化。ELF 报告中声明为字符串的地址保持原格式。
 

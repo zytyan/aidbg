@@ -1,6 +1,6 @@
 import { checkedWord } from "aidbg:runtime/index";
 import { bound, dynamicLength, encodeValue, resolve, scalarBytes, terminatedBytes } from "aidbg:runtime/types";
-import { UnreadableValue, activePrinters, addr, arrayIndex, derefPointer, integer, isIndexed, jsState, maxAddress, memberOffset, memberType, missingValueProperty, rpc, scalarSpec, summarizeValue, typeInfo, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, word } from "aidbg:runtime/index";
+import { UnreadableValue, activePrinters, addr, arrayIndex, derefPointer, integer, isIndexed, jsState, maxAddress, memberOffset, memberType, missingValueProperty, host, scalarSpec, summarizeValue, typeInfo, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, word } from "aidbg:runtime/index";
 import { readBytes, writeBytes } from "aidbg:runtime/memory";
 import { fromUtf8, utf8 } from "aidbg:runtime/bridge";
 import { formatValue, presentValue } from "aidbg:runtime/value_format";
@@ -365,7 +365,7 @@ function invoke(info, store, args) {
     });
     const ret = typeInfo(resolve(info.returns));
     return Promise.resolve().then(() => {
-        const bytes = rpc("call", {tid,address:checkedWord(store[valueKeys.address]),args:encoded,returns:ret.scalar ?? ret.kind,fixed:info.args.length,variadic:info.variadic});
+        const bytes = host.call({tid,address:checkedWord(store[valueKeys.address]),args:encoded,returns:ret.scalar ?? ret.kind,fixed:info.args.length,variadic:info.variadic});
         return ret.kind === "void" ? undefined : makeValue(info.returns, {[valueKeys.bytes]:bytes});
     });
 }

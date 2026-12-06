@@ -3,9 +3,6 @@ use super::api::*;
 use super::*;
 use aidbg_model::{Bytes, VAddr};
 impl Target {
-    pub fn inspect_pid(&mut self, _args: PidArgs) -> Result<i32> {
-        Ok(self.pid())
-    }
     pub fn inspect_identity(&mut self, args: IdentityArgs) -> Result<String> {
         match self {
             Self::Live(live) => Ok(live.identity(args.tid)?.to_string()),
@@ -18,12 +15,6 @@ impl Target {
                 }
             }
         }
-    }
-    pub fn inspect_storage_location(
-        &mut self,
-        args: StorageLocationArgs,
-    ) -> Result<Option<Location>> {
-        self.storage_location(args.address.0)
     }
     pub fn inspect_resolve_storage(&mut self, args: ResolveStorageArgs) -> Result<VAddr> {
         let id = Some(args.build_id.as_str())
@@ -85,7 +76,7 @@ impl Target {
             .and_then(|s| s.strip_prefix("typeinfo for "))
             .map(String::from))
     }
-    pub fn inspect_resource_ipc(&mut self, _args: ResourceIpcArgs) -> Result<Ipc> {
+    pub fn inspect_resource_ipc(&mut self) -> Result<Ipc> {
         let live = self.live()?;
         live.verify()?;
         Ok(crate::script::session::resources::ipc(&live.root))
@@ -98,9 +89,7 @@ impl Target {
         ))
     }
     pub fn inspect_resource_context(
-        &mut self,
-        _args: ResourceContextArgs,
-    ) -> Result<ContextReport> {
+        &mut self) -> Result<ContextReport> {
         let live = self.live()?;
         live.verify()?;
         Ok(crate::script::session::resources::context(&live.root))
@@ -123,7 +112,7 @@ impl Target {
         live.verify()?;
         crate::script::session::resources::descriptors(&live.root, args.fd)
     }
-    pub fn inspect_mappings(&mut self, _args: MappingsArgs) -> Result<Vec<Mapping>> {
+    pub fn inspect_mappings(&mut self) -> Result<Vec<Mapping>> {
         match self {
             Self::Live(live) => live.mappings(),
             Self::Core(core) => Ok(core.session_mappings()),
@@ -150,9 +139,6 @@ impl Target {
         args: aidbg_model::native::SessionSnapshotRequest,
     ) -> Result<Snapshot> {
         self.snapshot(args)
-    }
-    pub fn inspect_snapshot_symbols(&mut self, args: SnapshotSymbolsArgs) -> Result<Snapshot> {
-        self.snapshot_symbols(args.snapshot_id.as_str())
     }
     pub fn inspect_read(&mut self, args: ReadArgs, prefix: bool) -> Result<Read> {
         let length = usize::try_from(args.length)?;
@@ -209,14 +195,6 @@ impl Target {
             }
             Self::Core(core) => core.search_memory(&request),
         }
-    }
-    pub fn inspect_write(&mut self, args: WriteArgs) -> Result<()> {
-        let bytes = args.bytes.0;
-        if bytes.len() > MAX_MEMORY {
-            return Err(error("memory write exceeds the maximum range"));
-        }
-        self.write(args.address.0, &bytes)?;
-        Ok(())
     }
     pub fn inspect_registers(&mut self, args: RegistersArgs) -> Result<Registers> {
         match self {
@@ -387,7 +365,7 @@ impl Target {
             _ => return Err(error("unknown process I/O operation")),
         })
     }
-    pub fn inspect_prepare_scratch_pad(&mut self, _args: PrepareScratchPadArgs) -> Result<()> {
+    pub fn inspect_prepare_scratch_pad(&mut self) -> Result<()> {
         self.live()?.prepare_scratch(None)?;
         Ok(())
     }
@@ -410,7 +388,7 @@ impl Target {
     pub fn inspect_call(&mut self, args: CallArgs) -> Result<Bytes> {
         self.live()?.call(args.tid, &args)
     }
-    pub fn inspect_prepare(&mut self, _args: PrepareArgs) -> Result<()> {
+    pub fn inspect_prepare(&mut self) -> Result<()> {
         if let Self::Live(live) = self {
             live.verify()?;
             symbols::inspect::warm_dwarf(live.pid);
@@ -478,7 +456,7 @@ impl Target {
         };
         Ok(SymbolPage { items, next })
     }
-    pub fn inspect_linked_symbols(&mut self, _: LinkedSymbolsArgs) -> Result<Vec<SymbolInfo>> {
+    pub fn inspect_linked_symbols(&mut self) -> Result<Vec<SymbolInfo>> {
         match self {
             Self::Live(l) => {
                 l.verify()?;

@@ -1,4 +1,4 @@
-import { jsState, maxFormatBytes, parse, rpc, stringify, valueStore } from "aidbg:runtime/index";
+import { jsState, maxFormatBytes, parse, host, stringify, valueStore } from "aidbg:runtime/index";
 import { jsonText } from "aidbg:runtime/bridge";
 
 function boundedText(text) {
@@ -78,7 +78,7 @@ function consoleText(values) {
 
 function makeConsole(id, generation) {
     const check = () => {
-        if (generation !== jsState.targetGeneration() && !rpc("ownsReleasedOutput",{id,generation})) throw new Error("debugger target changed");
+        if (generation !== jsState.targetGeneration() && !host.ownsReleasedOutput({id,generation})) throw new Error("debugger target changed");
     };
     return Object.freeze({
         log(...values) {
@@ -86,7 +86,7 @@ function makeConsole(id, generation) {
             const text = boundedText(consoleText(values));
             const raw = jsonText(values);
             const value = raw.length > 240000 ? {kind:"console",text,values:[text],truncated:true} : {kind:"console",text,values:parse(raw)};
-            rpc("log",{id,value});
+            host.log({id,value});
         },
 
     });

@@ -394,24 +394,16 @@ fn bytes_copy_only_the_view() {
 
 #[test]
 fn typed_host_contract() {
-    use super::host::{Reply, Request};
+    use super::target::api::{ReadArgs, Argument};
     let rt = rquickjs::Runtime::new().unwrap();
     let cx = rquickjs::Context::full(&rt).unwrap();
     cx.with(|ctx| {
-        let input = ctx
-            .eval("({method:'write',args:{address:0xffffffffffffffffn,bytes:Uint8Array.of(3,4)}})")
-            .unwrap();
-        let Js(Request::Write(args)) = Js::<Request>::from_js(&ctx, input).unwrap() else {
-            panic!("wrong request")
-        };
+        let input = ctx.eval("({address:0xffffffffffffffffn,length:2})").unwrap();
+        let Js(args) = Js::<ReadArgs>::from_js(&ctx, input).unwrap();
         assert_eq!(args.address.0, u64::MAX);
-        assert_eq!(args.bytes.0, [3, 4]);
-        assert!(
-            Js(Reply::OptionalAddress(None))
-                .into_js(&ctx)
-                .unwrap()
-                .is_undefined()
-        );
+        let input = ctx.eval("({kind:'i16',bytes:Uint8Array.of(3,4)})").unwrap();
+        assert_eq!(Js::<Argument>::from_js(&ctx, input).unwrap().0.bytes.0, [3, 4]);
+        assert!(Js(None::<aidbg_model::VAddr>).into_js(&ctx).unwrap().is_undefined());
         assert!(
             Js(aidbg_model::VarValue::Unavailable)
                 .into_js(&ctx)
@@ -422,11 +414,11 @@ fn typed_host_contract() {
         assert!(signed.as_big_int().is_some());
         assert_eq!(Js::<i64>::from_js(&ctx, signed).unwrap().0, i64::MIN);
         for bad in [
-            "({method:'unknown',args:{}})",
-            "({method:'read',args:{address:1n,length:-1}})",
-            "({method:'read',args:{address:1n<<64n,length:1}})",
+            "({length:2})",
+            "({address:1n,length:-1})",
+            "({address:1n<<64n,length:1})",
         ] {
-            assert!(Js::<Request>::from_js(&ctx, ctx.eval(bad).unwrap()).is_err());
+            assert!(Js::<ReadArgs>::from_js(&ctx, ctx.eval(bad).unwrap()).is_err());
             ctx.catch();
         }
     });

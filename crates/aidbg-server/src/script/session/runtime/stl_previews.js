@@ -1,3 +1,4 @@
+import { host } from "aidbg:runtime/index";
 import { valueOffset } from "aidbg:runtime/value";
 import { presentationRead } from "aidbg:runtime/value_format";
 import { fromUtf8 } from "aidbg:runtime/bridge";
@@ -59,7 +60,7 @@ function standardPreview(name, nodes, root, typeAt) {
         function readText(start,length,maxLength) {
             if (!start && length) return;
             const count = Number(length < BigInt(maxLength) ? length : BigInt(maxLength));
-            const bytes = count ? presentationRead("read", start, count*width) : [];
+            const bytes = count ? presentationRead(host.read, start, count*width) : [];
             const truncated = BigInt(count) < length;
             let text = "";
             if (width === 1) text = fromUtf8(bytes);
@@ -97,7 +98,7 @@ function standardPreview(name, nodes, root, typeAt) {
             shortData?.info.kind !== "array" || !character(shortData.info.element) ||
             !charPointer(longData) || !sizeSlot(longSize)) return;
         return (base, options) => {
-            const byte = presentationRead("read", valueOffset(base,shortFlag.at), 1)[0];
+            const byte = presentationRead(host.read, valueOffset(base,shortFlag.at), 1)[0];
             if ((byte >> shortFlag.bit[0]) & 1) {
                 return readText(read(longData,base), read(longSize,base), options.maxStringLength);
             }

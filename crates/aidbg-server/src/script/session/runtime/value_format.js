@@ -1,4 +1,4 @@
-import { checkedWord, lookupSymbol, UnreadableValue, activePrinters, addr, hostErrors, jsState, m, maxAddress, memberOffset, memberType, rpc, scalarSpec, standardPreviews, symbolLabel, typeInfo, valueKeys, valueStore, view, word } from "aidbg:runtime/index";
+import { checkedWord, lookupSymbol, UnreadableValue, activePrinters, addr, hostErrors, jsState, m, maxAddress, memberOffset, memberType, host, scalarSpec, standardPreviews, symbolLabel, typeInfo, valueKeys, valueStore, view, word } from "aidbg:runtime/index";
 import { elementAt, readBitfield, readScalar, valueAddress, valueFormatOptions, valueOffset } from "aidbg:runtime/value";
 import { bound, dynamicLength, resolve, terminatedBytes } from "aidbg:runtime/types";
 import { fromUtf8 } from "aidbg:runtime/bridge";
@@ -8,7 +8,7 @@ function presentationRead(operation, address, length) {
     if (jsState.activeFormat && address + BigInt(length) > maxAddress) {
         throw new UnreadableValue(address, "address range overflow");
     }
-    const result = rpc(operation, {address:checkedWord(address), length, format:jsState.activeFormat !== undefined});
+    const result = operation({address:checkedWord(address), length, format:jsState.activeFormat !== undefined});
     if (result?.unreadable !== undefined) throw new UnreadableValue(address,result.unreadable);
     return result;
 }
@@ -92,7 +92,7 @@ function formatValue(store, requestedOptions) {
                 if (depth >= options.maxDepth) return annotate() + " <max depth>";
                 const limit = info.terminated ?? 4096;
                 const count = Math.min(limit, options.maxStringLength + 1);
-                const data = presentationRead("readPrefix",base,count);
+                const data = presentationRead(host.readPrefix,base,count);
                 const end = data.indexOf(0);
                 const text = JSON.stringify(fromUtf8(data.slice(0,end < 0 ? options.maxStringLength : end)));
                 if (end >= 0) return text;
@@ -126,7 +126,7 @@ function formatValue(store, requestedOptions) {
             if (length === 0) return '""';
             const count = Math.min(length, options.maxStringLength);
             if (count === 0) return '"" … (truncated)';
-            const data = presentationRead("readPrefix", base, count);
+            const data = presentationRead(host.readPrefix, base, count);
             const end = data.indexOf(0);
             const text = JSON.stringify(fromUtf8(end < 0 ? data : data.slice(0, end)));
             if (end >= 0) return text;
@@ -146,7 +146,7 @@ function formatValue(store, requestedOptions) {
                 const preview = standardPreviews.get(type)?.(base, options, (element, start, count) =>
                     descend(() => m.array(element, count).at(start)), (start, length) => {
                         const count = Math.min(length, options.maxElements, remaining);
-                        const data = count ? presentationRead("read", start, Math.ceil(count / 8)) : [];
+                        const data = count ? presentationRead(host.read, start, Math.ceil(count / 8)) : [];
                         const values = Array.from({length:count}, (_, i) => String(Boolean(data[i >> 3] & (1 << (i & 7)))));
                         if (count < Math.min(length, options.maxElements)) exhausted = true;
                         remaining -= count;

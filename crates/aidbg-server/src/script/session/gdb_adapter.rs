@@ -103,7 +103,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
     fn mappings(&mut self, pattern: Option<&str>) -> g::Result<Vec<aidbg_model::Mapping>> {
         let mut rows = self
             .target()
-            .and_then(|t| t.inspect_mappings(MappingsArgs {}))
+            .and_then(|t| t.inspect_mappings())
             .map_err(backend)?;
         if let Some(pattern) = pattern {
             let re = regex::Regex::new(pattern).map_err(|e| backend(e.into()))?;

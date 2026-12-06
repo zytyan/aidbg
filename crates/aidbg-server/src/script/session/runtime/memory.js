@@ -1,11 +1,11 @@
 /** @import { InstructionXrefOptions, InstructionXrefResult, MemoryView, PointerXrefOptions, PointerXrefResult } from "aidbg:contract" */
-import { checkedWord, apply, arrayBufferLength, dbg, integer, jsState, rpc, typedArrayBuffer } from "aidbg:runtime/index";
+import { checkedWord, apply, arrayBufferLength, dbg, integer, jsState, host, typedArrayBuffer } from "aidbg:runtime/index";
 import { presentationRead } from "aidbg:runtime/value_format";
 import { fromUtf8, utf8 } from "aidbg:runtime/bridge";
 
 function readBytes(address, length) {
     length = integer(length, "invalid read length");
-    if (jsState.activeFormat) return presentationRead("read", address, length);
+    if (jsState.activeFormat) return presentationRead(host.read, address, length);
     return jsState.nativeReadBytes(checkedWord(address), length);
 }
 
@@ -26,7 +26,7 @@ function create_memory() {
         readBytes, readBytesInto, writeBytes,
         readCString(address, maxLen = 4096) {
             const length = integer(maxLen, "invalid string length");
-            const bytes = rpc("readPrefix", {address:checkedWord(address), length});
+            const bytes = host.readPrefix({address:checkedWord(address), length});
             let end = bytes.indexOf(0);
             if (end === -1) {
                 if (bytes.length < length) throw new Error("C string crosses unavailable memory");
@@ -52,7 +52,7 @@ function create_memory() {
          */
         xref(address, options = {}) {
             const {start, end, instructionReferences, limit, maxScanBytes, alignment, resumeFrom} = options;
-            const row = rpc("xref", {address:checkedWord(address), instructionReferences, limit, maxScanBytes, alignment,
+            const row = host.xref({address:checkedWord(address), instructionReferences, limit, maxScanBytes, alignment,
                 start:start === undefined ? undefined : checkedWord(start), end:end === undefined ? undefined : checkedWord(end),
                 resumeFrom:resumeFrom === undefined ? undefined : checkedWord(resumeFrom)});
             const result = {kind:row.kind, scannedBytes:row.scanned_bytes,
@@ -80,7 +80,7 @@ function create_memory() {
                     const stop = start + chunk < end ? start + chunk : end;
                     const extended = stop + BigInt(needle.length - 1);
                     const limit = extended < endRange ? extended : endRange;
-                    const bytes = rpc("readPrefix", {address:checkedWord(start), length:Number(limit - start)});
+                    const bytes = host.readPrefix({address:checkedWord(start), length:Number(limit - start)});
                     for (let i = 0; i + needle.length <= bytes.length && BigInt(i) < stop - start; i++) {
                         if (needle.every((byte, offset) => byte === bytes[i + offset])) {
                             if (matches.length === 65536) throw new RangeError("memory search produced too many matches");

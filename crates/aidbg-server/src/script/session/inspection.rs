@@ -8,10 +8,7 @@ pub(super) fn bind_symbol_at<'js>(
     lookup: impl Fn(VAddr) -> crate::Result<Option<AddressMatch>> + 'js,
 ) -> rquickjs::Result<()> {
     inspect.set("symbolAt", Function::new(inspect.ctx().clone(), move |ctx: Ctx<'js>, Js(addr): Js<VAddr>| {
-        match crate::snapshot_timing::measure("debugger_api", || lookup(addr)) {
-            Ok(hit) => Ok(Js(hit)),
-            Err(err) => host::throw(&ctx, err),
-        }
+        host::measured(&ctx, || lookup(addr))
     })?)
 }
 
