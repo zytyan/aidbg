@@ -15,14 +15,15 @@ use crate::process_io;
 mod disassembly_view;
 use aidbg_engine::script::session::syscalls;
 use aidbg_engine::script::session::target;
-use aidbg_ts::source_map;
+mod source_map;
+pub use check::Exchange;
 
 use self::{
     execution::Execution,
     target::{Event, Live, Lookup, Target},
 };
 use crate::script_source::{self, MAX_SOURCE_BYTES};
-use crate::{Result, error, procfs, regs, rpc::*, script_types};
+use crate::{Result, error, procfs, regs, rpc::*};
 use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Module, Object, Promise, Runtime,
     Value as JsValue,
@@ -79,7 +80,7 @@ pub enum Command {
     Status,
     Core(OpenCoreRequest),
     ElfInfo(crate::rpc::ElfInfoRequest),
-    Script(RunScriptRequest),
+    Script(RunScriptRequest, Option<Exchange>),
     ScriptWait(u64, u32),
     Input(String, std::result::Result<String, String>),
     Snapshot(crate::rpc::SessionSnapshotRequest),
@@ -225,7 +226,7 @@ impl Worker {
         let cancel = Arc::new(AtomicBool::new(false));
         let (reply, receive) = oneshot::channel();
         let (submitted, submission, running_wait, wait_ms) = match &command {
-            Command::Script(request) if request.wait_ms <= 300_000 => {
+            Command::Script(request, _) if request.wait_ms <= 300_000 => {
                 let (send, receive) = oneshot::channel();
                 (Some(send), Some(receive), None, request.wait_ms)
             }

@@ -106,6 +106,15 @@ impl Service {
     }
 
     async fn command<T>(&self, request: Request<T>, command: impl FnOnce(T) -> Command) -> Reply {
+        let receiver = self.enqueue(request, command)?;
+        let reply = receiver.receive().await.map_err(internal)?;
+        Ok(Response::new(reply))
+    }
+    fn enqueue<T>(
+        &self,
+        request: Request<T>,
+        command: impl FnOnce(T) -> Command,
+    ) -> std::result::Result<aidbg::script::session::Request, Status> {
         let receiver = {
             let mut sessions = self.sessions.lock().map_err(internal)?;
             let lease = Self::command_lease(&request, &mut sessions)?;
@@ -119,8 +128,7 @@ impl Service {
                 .request(command(request.into_inner()))
                 .map_err(internal)?
         };
-        let reply = receiver.receive().await.map_err(internal)?;
-        Ok(Response::new(reply))
+        Ok(receiver)
     }
 }
 
@@ -159,8 +167,48 @@ impl Debugger for Service {
         self.command(request, |args| Command::Gdb(args.command))
             .await
     }
-    async fn script_run(&self, request: Request<RunScriptRequest>) -> Reply {
-        self.command(request, Command::Script).await
+    type ScriptCompileStream =
+        tokio_stream::wrappers::ReceiverStream<std::result::Result<ScriptServer, Status>>;
+    async fn script_compile(
+        &self,
+        mut request: Request<tonic::Streaming<ScriptClient>>,
+    ) -> std::result::Result<Response<Self::ScriptCompileStream>, Status> {
+        let first = tokio::time::timeout(Duration::from_secs(30), request.get_mut().message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("missing script request"))??;
+        let Some(script_client::Body::Start(args)) = first.and_then(|f| f.body) else {
+            return Err(Status::invalid_argument("expected script request"));
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let sender = tx.clone();
+        let rt = tokio::runtime::Handle::current();
+        let pending=self.enqueue(request,|mut stream|{
+            let mut deadline=None;
+            Command::Script(args,Some(Box::new(move |body|{
+                let until=*deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(60));
+                rt.block_on(async {
+                    tokio::time::timeout_at(until,async {
+                        sender.send(Ok(ScriptServer{body:Some(body)})).await.map_err(|_|aidbg::error("compiler disconnected"))?;
+                        tokio::select! {
+                            _=sender.closed()=>Err(aidbg::error("compiler disconnected")),
+                            frame=stream.message()=>frame?.and_then(|f|f.body).ok_or_else(||aidbg::error("compiler disconnected")),
+                        }
+                    }).await.map_err(|_|aidbg::error("client compilation timed out"))?
+                })
+            })))
+        })?;
+        tokio::spawn(async move {
+            tokio::select! {
+                _=tx.closed()=>(),
+                r=pending.receive()=>{
+                    let frame=r.map(|reply|ScriptServer{body:Some(script_server::Body::Reply(Box::new(reply)))}).map_err(internal);
+                    let _=tx.send(frame).await;
+                }
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
     }
     async fn script_wait(&self, request: Request<WaitScriptRequest>) -> Reply {
         self.command(request, |args| {
@@ -218,7 +266,8 @@ impl Debugger for Service {
                 || !(1..=1000).contains(&frequency)
                 || req.tid.is_some_and(|tid| tid <= 0)
             {
-                Err(aidbg_model::ModelError::new(aidbg_model::ErrorKind::InvalidInput,
+                Err(aidbg_model::ModelError::new(
+                    aidbg_model::ErrorKind::InvalidInput,
                     "expected duration 10–10000 ms, frequency 1–1000 Hz and a positive TID",
                 )
                 .into())
@@ -233,13 +282,18 @@ impl Debugger for Service {
                 .await
                 .map_err(internal)?
             } else {
-                Err(aidbg_model::ModelError::new(aidbg_model::ErrorKind::Unavailable, "a perf collection is already running").into())
+                Err(aidbg_model::ModelError::new(
+                    aidbg_model::ErrorKind::Unavailable,
+                    "a perf collection is already running",
+                )
+                .into())
             }
         } else {
-            Err(
-                aidbg_model::ModelError::new(aidbg_model::ErrorKind::InvalidInput, "select exactly one of hotspot or stack and a positive PID")
-                    .into(),
+            Err(aidbg_model::ModelError::new(
+                aidbg_model::ErrorKind::InvalidInput,
+                "select exactly one of hotspot or stack and a positive PID",
             )
+            .into())
         };
         if let Err(e) = result {
             return Ok(Response::new(ToolReply {

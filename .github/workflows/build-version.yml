@@ -17,18 +17,9 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             arch: x86_64
-            package_arch: x86_64
-            features: ''
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
             arch: aarch64
-            package_arch: aarch64-plain-ptrs
-            features: plain-ptrs
-            runner: ubuntu-24.04-arm
-          - target: aarch64-unknown-linux-musl
-            arch: aarch64
-            package_arch: aarch64-compressed-ptrs
-            features: ''
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -42,11 +33,10 @@ jobs:
         id: build
         env:
           TARGET: ${{ matrix.target }}
-          FEATURES: ${{ matrix.features }}
         run: |
           set -euo pipefail
           rustup target add "$TARGET"
-          cargo build --locked --release --bins --target "$TARGET" --features "$FEATURES"
+          cargo build --locked --release --bins --target "$TARGET"
       - name: Verify the MCP session
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
@@ -57,7 +47,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
-          PACKAGE_ARCH: ${{ matrix.package_arch }}
         run: |
           set -euo pipefail
           cd "target/$TARGET/release"
@@ -74,12 +63,12 @@ jobs:
               aarch64) readelf -hW "$bin" | grep 'AArch64' ;;
               *) exit 1 ;;
             esac
-            tar -czf "$GITHUB_WORKSPACE/aidbg-$role-$GITHUB_REF_NAME-linux-$PACKAGE_ARCH.tar.gz" "$bin"
+            tar -czf "$GITHUB_WORKSPACE/aidbg-$role-$GITHUB_REF_NAME-linux-$ARCH.tar.gz" "$bin"
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: aidbg-${{ github.ref_name }}-linux-${{ matrix.package_arch }}
-          path: aidbg-*-${{ github.ref_name }}-linux-${{ matrix.package_arch }}.tar.gz
+          name: aidbg-${{ github.ref_name }}-linux-${{ matrix.arch }}
+          path: aidbg-*-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   windows:
@@ -120,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           assets=("dist/aidbg-client-$GITHUB_REF_NAME-windows-x86_64.zip")
-          for arch in x86_64 aarch64-plain-ptrs aarch64-compressed-ptrs; do
+          for arch in x86_64 aarch64; do
             for role in client server; do
               assets+=("dist/aidbg-$role-$GITHUB_REF_NAME-linux-$arch.tar.gz")
             done

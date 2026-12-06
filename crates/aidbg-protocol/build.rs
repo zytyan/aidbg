@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/aidbg.proto");
 
     let mut cfg = prost_build::Config::new();
+    cfg.boxed(".aidbg.ScriptServer.body.reply");
     cfg.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
     cfg.type_attribute(".aidbg.ElfInfoRequest", "#[derive(serde::Deserialize)]");
     cfg.type_attribute(

@@ -9,7 +9,7 @@ service Debugger {
   rpc Status (HeartbeatRequest) returns (ToolReply);
   rpc Attach (AttachRequest) returns (ToolReply);
   rpc Gdb (GdbRequest) returns (ToolReply);
-  rpc ScriptRun (RunScriptRequest) returns (ToolReply);
+  rpc ScriptCompile (stream ScriptClient) returns (stream ScriptServer);
   rpc ScriptWait (WaitScriptRequest) returns (ToolReply);
   rpc CoreOpen (OpenCoreRequest) returns (ToolReply);
   rpc ElfInfo (ElfInfoRequest) returns (ToolReply);
@@ -139,3 +139,27 @@ message SessionState {
  bool has_more_output = 6;
  bool output_dropped = 7;
 }
+
+// One stream binds the compilation and its type queries to one session snapshot.
+message ScriptClient {
+  oneof body {
+    RunScriptRequest start = 1;
+    TypeQueries lookup = 2;
+    Compilation compiled = 3;
+    string failure = 4;
+  }
+}
+message ScriptServer {
+  oneof body {
+    CompileContext context = 1;
+    TypeAnswers types = 2;
+    ToolReply reply = 3;
+  }
+}
+message CompileContext { uint64 id = 1; string globals = 2; optional string source = 3; }
+message TypeQueries { repeated TypeQuery items = 1; }
+message TypeQuery { bool btf = 1; string name = 2; string prefix = 3; }
+message TypeAnswers { repeated TypeAnswer items = 1; }
+message TypeAnswer { string ty = 1; string definitions = 2; optional string error = 3; }
+message Compilation { bytes diagnostics = 1; optional ScriptModule module = 2; }
+message ScriptModule { string js = 1; string declarations = 2; string map = 3; }

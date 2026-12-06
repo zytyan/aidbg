@@ -8,19 +8,19 @@ aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请�
 
 ## 下载
 
-GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 的两种包分别标记为 `plain-ptrs`（非压缩指针）和 `compressed-ptrs`（压缩指针）。用户态虚拟地址范围较小的 AArch64 系统应选用 `plain-ptrs`。
+GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 统一使用 `linux-aarch64` 包。服务端不依赖 TypeScript 编译器，客户端需支持 tsrs 默认的压缩指针地址空间。
 
 ## 启动
 
 在 Linux 调试主机上构建并启动服务端。
 
 ```sh
-cargo build --release --locked --bins
+cargo build --release --locked -p aidbg-server
 state_dir="$(mktemp -d)"
 target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.sock"
 ```
 
-在需要非压缩指针的 AArch64 系统上，从源码构建时加上 `--features plain-ptrs`。
+客户端检查和编译 TypeScript，服务端执行 JavaScript。`script_run(server=...)` 会将指定文件的源码传给客户端。请仅允许可信客户端访问调试服务。
 
 在 MCP 客户端配置中，将 `command` 设为 `aidbg` 可执行文件的绝对路径，`args` 设为 `["mcp"]`。启动后调用 MCP 工具 `connect`，传入 `{"socket": "/absolute/path/to/aidbg.sock"}`。跨主机或从 Windows 连接时，在服务端使用 `--listen HOST:PORT`，再向 `connect` 传入 `{"endpoint": "http://HOST:PORT"}`。明文服务应仅绑定可信网络或通过 SSH 转发访问。`aidbg help mcp` 提供两种服务端启动方式。
 

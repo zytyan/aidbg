@@ -11,6 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang libc++-dev libc++abi-dev
+      - name: Keep the TypeScript compiler out of the server
+        run: |
+          cargo tree --locked -p aidbg-server -e normal > server-deps.txt
+          ! grep -E 'aidbg-ts |tsrs_' server-deps.txt
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: bash tests/run.sh --lease
@@ -19,4 +23,4 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked -p aidbg-model -p aidbg-protocol -p aidbg-client
+      - run: cargo test --locked -p aidbg-model -p aidbg-protocol -p aidbg-ts -p aidbg-client

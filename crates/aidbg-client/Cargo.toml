@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aidbg-ts={path="../aidbg-ts"}
+tokio-stream="0.1"
 aidbg-model={path="../aidbg-model"}
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }

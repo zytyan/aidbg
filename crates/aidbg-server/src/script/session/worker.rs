@@ -56,12 +56,7 @@ pub(super) fn run(
         timers: BTreeMap::new(),
         next_timer: 0,
     }));
-    let declarations = format!(
-        "{}\n{}",
-        script_types::declarations(),
-        script_types::NODE_DECLARATIONS
-    );
-    let checker = check::Checker::new(declarations, wake.clone())?;
+    let checker = check::Checker::new(wake.clone())?;
     let mut checking: Option<check::Checking> = None;
     context.with(|ctx| {
         let _jobs = JobsGuard(ctx.clone());
@@ -173,7 +168,7 @@ pub(super) fn run(
             }
             execution.begin(false, "callback");
             let wait_ms = match &command {
-                Command::Script(request) => request.wait_ms,
+                Command::Script(request, _) => request.wait_ms,
                 Command::ScriptWait(_,ms) => *ms,
                 _ => 0,
             };
@@ -197,11 +192,12 @@ pub(super) fn run(
                 }
                 None => crate::snapshot_timing::begin(operation,script_id),
             };
-            if let Command::Script(request) = &mut command
+            if let Command::Script(request, exchange) = &mut command
                 && checked.is_none() && wait_ms <= 300_000
             {
                 let job = (|| {
                     let run = request.run.take();
+                    let remote = matches!(request.source,Some(run_script_request::Source::Server(_)));
                     let src = match request.source.take() {
                         Some(run_script_request::Source::Server(path)) => script_source::read(Path::new(&path))
                             .map_err(|err| error(format!("cannot read server script {path:?}: {err}")))?,
@@ -223,7 +219,7 @@ pub(super) fn run(
                     checker.submit(check::Submission {
                         id, src, response, generation, lookup_generation:current.lookup_generation,
                         globals:exports.declarations(), timing:_timing.take(),
-                    }, &current)
+                    }, &current, remote, exchange.take().ok_or_else(||error("missing compiler stream"))?)
                 })();
                 match job {
                     Ok(result) => checking = Some(check::Checking {
@@ -267,7 +263,7 @@ pub(super) fn run(
                         deliver(&input, &handler, result)?;
                         Ok(serde_json::to_value(InputId{handler}).expect("serializable InputId"))
                     }
-                    Command::Script(_) => {
+                    Command::Script(..) => {
                         let checked = checked.expect("script check completed");
                         let check::Submission {id, src, mut response, generation, lookup_generation, globals, ..} = checked.script;
                         if generation != current_generation || lookup_generation != state.borrow().lookup_generation {

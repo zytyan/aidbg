@@ -23,6 +23,7 @@ version = "0.17.1"
 dependencies = [
  "aidbg-model",
  "aidbg-protocol",
+ "aidbg-ts",
  "clap",
  "getrandom",
  "rmcp",
@@ -31,6 +32,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-stream",
  "tonic",
 ]
 
@@ -99,10 +101,8 @@ dependencies = [
  "aidbg-gdb",
  "aidbg-model",
  "aidbg-protocol",
- "aidbg-ts",
  "clap",
  "nix",
- "num-bigint",
  "regex",
  "rquickjs",
  "serde",

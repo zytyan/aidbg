@@ -89,6 +89,9 @@ fn vlq(input: &mut std::str::Bytes<'_>) -> Result<i64> {
         bits |= u64::from(digit & 31) << shift;
         if digit & 32 == 0 {
             let value = (bits >> 1) as i64;
+            if value > i32::MAX as i64 {
+                return Err(error("source map delta overflow"));
+            }
             return Ok(if bits & 1 != 0 { -value } else { value });
         }
     }

@@ -452,7 +452,7 @@ impl Compiler {
         source: &str,
         globals: &str,
         id: u64,
-        lookup: impl Fn(TypeOrigin, &str, &str) -> aidbg_model::Result<TypeTsDef>,
+        lookup: impl FnOnce(&[(TypeOrigin, String, String)]) -> Result<Vec<Option<TypeTsDef>>>,
     ) -> Result<CompileOutput> {
         let base = Source::new(source);
         let input = base.edit(vec![Edit {
@@ -490,7 +490,7 @@ impl Compiler {
         source: &str,
         globals: &str,
         id: u64,
-        lookup: impl Fn(TypeOrigin, &str, &str) -> aidbg_model::Result<TypeTsDef>,
+        lookup: impl FnOnce(&[(TypeOrigin, String, String)]) -> Result<Vec<Option<TypeTsDef>>>,
     ) -> Result<(Vec<Edit>, Vec<Diagnostic>)> {
         let snapshot_id = self.load(source, globals)?;
         let snapshot = self.session.snapshot_data(snapshot_id)?;
@@ -527,7 +527,9 @@ impl Compiler {
                 layouts.symbols.insert(node.addr(), symbol.addr());
             }
         }
-        let mut graphs = BTreeMap::<(&str, &str), Option<String>>::new();
+        let mut graphs = BTreeMap::new();
+        let mut queries = Vec::new();
+        let mut sites = Vec::new();
         for &node in &nodes {
             let Some((name, _)) = method(node) else {
                 continue;
@@ -572,32 +574,19 @@ impl Compiler {
             let Some(name) = name else {
                 continue;
             };
-            if let std::collections::btree_map::Entry::Vacant(e) = graphs.entry((method, name)) {
-                match lookup(
-                    if method == "fromBtf" {
-                        TypeOrigin::Btf
-                    } else {
-                        TypeOrigin::Dwarf
-                    },
-                    name,
-                    &format!("__AidbgDwarf{id}_{}", span.0),
-                ) {
-                    Ok(graph) => {
-                        let TypeTsDef {
-                            ty,
-                            definitions: defs,
-                        } = graph;
-                        aliases.push_str(&defs);
-                        e.insert(Some(ty));
-                    }
-                    Err(_) => {
-                        e.insert(None);
-                    }
-                }
-            }
-            let Some(ty) = &graphs[&(method, name)] else {
-                continue;
-            };
+            let index=*graphs.entry((method,name)).or_insert_with(|| {
+                let origin=if method=="fromBtf"{TypeOrigin::Btf}else{TypeOrigin::Dwarf};
+                queries.push((origin,name.to_owned(),format!("__AidbgDwarf{id}_{}", span.0)));
+                queries.len()-1
+            });
+            sites.push((span,index));
+        }
+        let answers=if queries.is_empty(){Vec::new()}else{lookup(&queries)?};
+        if answers.len()!=queries.len(){return Err(error("invalid type answer count"))}
+        for graph in answers.iter().flatten(){aliases.push_str(&graph.definitions);}
+        for (span,index) in sites {
+            let Some(graph)=&answers[index] else {continue};
+            let ty=&graph.ty;
             layouts.dwarf.insert(span, ty.clone());
             insert(&mut edits, span.0, "(");
             insert(&mut edits, span.1, format!(" as {ty})"));
@@ -940,6 +929,7 @@ fn type_queries_cache_by_origin_and_skip_dynamic_sources() {
             definitions: format!("type {prefix} = number;"),
         })
     };
+    let lookup=|batch:&[(TypeOrigin,String,String)]| Ok(batch.iter().map(|(origin,name,prefix)|lookup(*origin,name,prefix).ok()).collect());
     let (_,errors)=c.context_edits("m.fromDwarf('T');m.fromBtf('T');m.fromDwarf('T');try {m.fromDwarf('missing');m.fromDwarf('missing')} catch {}", "",1,lookup).unwrap();
     assert!(errors.is_empty());
     assert_eq!(seen.borrow().len(), 3);

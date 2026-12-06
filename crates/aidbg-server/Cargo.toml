@@ -5,14 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 
-[features]
-# Some AArch64 Linux kernels expose a smaller userspace virtual address range
-# than the fixed address required by tsrs pointer compression.
-plain-ptrs = ["aidbg-ts/plain-ptrs"]
-
 [dependencies]
 aidbg-engine={path="../aidbg-engine"}
-aidbg-ts={path="../aidbg-ts"}
 aidbg-protocol={path="../aidbg-protocol"}
 aidbg-model = {path="../aidbg-model"}
 aidbg-gdb = { path = "../aidbg-gdb" }
@@ -28,7 +22,6 @@ tonic = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "=0.31.2", features = ["event", "fs", "ptrace", "sched", "signal", "uio"] }
-num-bigint = "=0.5.1"
 regex = "1"
 rquickjs = { version = "=0.12.2", features = ["loader"] }
 

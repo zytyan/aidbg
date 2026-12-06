@@ -152,22 +152,18 @@ impl Connection {
             }
         };
         self.finish_reply(
-            self.client
-                .clone()
-                .script_run(
-                    self.request(RunScriptRequest {
-                        source: src
-                            .map(run_script_request::Source::Src)
-                            .or_else(|| server.map(run_script_request::Source::Server)),
-                        wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
-                        run: args.run.map(|run| RunProcessRequest {
-                            path: run.path,
-                            arg: run.arg,
-                            pause: run.pause,
-                        }),
-                    }),
-                )
-                .await,
+            self.compile_script(RunScriptRequest {
+                source: src
+                    .map(run_script_request::Source::Src)
+                    .or_else(|| server.map(run_script_request::Source::Server)),
+                wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
+                run: args.run.map(|run| RunProcessRequest {
+                    path: run.path,
+                    arg: run.arg,
+                    pause: run.pause,
+                }),
+            })
+            .await,
         )
         .await
     }

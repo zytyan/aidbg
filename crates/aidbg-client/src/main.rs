@@ -110,7 +110,7 @@ struct ScriptArgs {
     src: Option<String>,
     /// Path to a UTF-8 .ts file on the MCP client. Relative paths use the client's working directory.
     client: Option<PathBuf>,
-    /// Path to a UTF-8 .ts file on the debugger server. Relative paths use the server's working directory.
+    /// Path to a UTF-8 .ts file on the debugger server. Its source is sent to the client for compilation. Relative paths use the server's working directory.
     server: Option<String>,
     /// Wait after checking and submitting the script, from 0 to 300000 ms. Defaults to 90000. A timeout leaves it running.
     wait_ms: Option<u32>,
@@ -289,6 +289,7 @@ enum LinkHealth {
 
 #[derive(Clone)]
 struct Connection {
+    compiler: Arc<compile::CompilerThread>,
     client: Client,
     server: ServerAddress,
     session: AsciiMetadataValue,
@@ -639,6 +640,7 @@ impl Mcp {
             .filter(|current| current.session == session)
             .map_or_else(Arc::default, |current| current.presentation.clone());
         *active = Some(Connection {
+            compiler: Default::default(),
             client,
             server,
             session,
@@ -651,6 +653,7 @@ impl Mcp {
 }
 
 mod tools;
+mod compile;
 #[tokio::main]
 async fn main() -> Result<()> {
     match Args::parse().command {
