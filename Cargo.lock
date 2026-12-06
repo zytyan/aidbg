@@ -62,6 +62,7 @@ name = "aidbg-gdb"
 version = "0.17.0"
 dependencies = [
  "aidbg-model",
+ "regex",
 ]
 
 [[package]]

@@ -131,10 +131,20 @@ impl Addressable for SymbolMatch {
     }
 }
 pub trait MemoryView {
+    fn mappings(&mut self) -> Result<Vec<Mapping>>;
     fn read_into(&mut self, addr: VAddr, dst: &mut [u8]) -> Result<()>;
     fn read_prefix(&mut self, addr: VAddr, max: usize) -> Result<Vec<u8>>;
 }
 pub trait ModuleView {
+    fn line_to_addr(&mut self, file: &str, line: u64) -> Result<Option<VAddr>>;
+    fn data_type(&mut self, at: VAddr) -> Result<Option<String>>;
+    fn label(&self, at: VAddr) -> Result<Option<crate::disassembly::Label>>;
+    fn source_lines(&mut self, addresses: &[VAddr]) -> Result<Vec<Option<SourceLine>>>;
+    fn list_source(
+        &mut self,
+        at: VAddr,
+        paths: &[(String, String)],
+    ) -> Result<Option<SourceListing>>;
     fn source_at(&mut self, at: VAddr) -> Result<Option<SourceLine>>;
     fn lookup_symbol(&mut self, at: VAddr) -> Result<Option<SymbolRow>>;
     fn search_symbols(&mut self, pattern: &str, data: bool, limit: usize)
@@ -142,12 +152,25 @@ pub trait ModuleView {
     fn resolve_symbol(&mut self, name: &str) -> Result<VAddr>;
 }
 pub trait ThreadView {
+    fn registers(&mut self, tid: i32) -> Result<std::collections::BTreeMap<String, String>>;
+    fn eval(&mut self, tid: i32, frame: u32, expr: &str) -> Result<EvalValue>;
+    fn step_pc(&mut self, tid: i32) -> Result<VAddr>;
+    fn disassemble(
+        &mut self,
+        r: crate::disassembly::DisasRequest,
+    ) -> Result<crate::disassembly::DisasWindow>;
     fn target_info(&self) -> TargetInfo;
     fn threads(&mut self) -> Result<Vec<i32>>;
     fn frames(&mut self, tid: i32, limit: usize) -> Result<Vec<Frame>>;
 }
 pub trait InspectView: MemoryView + ModuleView + ThreadView {}
 pub trait ExecControl {
+    fn continue_threads(&mut self, locked: Option<i32>) -> Result<()>;
+    fn detach(&mut self) -> Result<i32>;
+    fn breakpoint_status(&mut self) -> Result<String>;
+    fn add_breakpoint(&mut self, r: BreakpointAdd) -> Result<u32>;
+    fn manage_breakpoints(&mut self, ids: &[u32], action: PointAction) -> Result<()>;
+    fn step(&mut self, r: &StepRequest) -> Result<StepOutcome>;
     fn pause_all(&mut self) -> Result<()>;
     fn write_memory(&mut self, addr: VAddr, bytes: &[u8]) -> Result<()>;
 }
@@ -210,7 +233,7 @@ pub struct StepRequest {
 pub enum StepOutcome {
     Complete,
     Advanced(VAddr),
-    Interrupted(i32, &'static str),
+    Interrupted(i32, StopReason),
 }
 
 pub fn nullable<S: serde::Serializer, T: Serialize>(
@@ -228,4 +251,35 @@ fn safe_line<S: serde::Serializer>(n: &u64, s: S) -> std::result::Result<S::Ok, 
     JsInt::try_from(i64::try_from(*n).map_err(S::Error::custom)?)
         .map_err(S::Error::custom)?
         .serialize(s)
+}
+
+pub enum StopReason {
+    Breakpoint,
+    Syscall,
+    Signal,
+}
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Breakpoint => "breakpoint",
+            Self::Syscall => "syscall",
+            Self::Signal => "signal",
+        })
+    }
+}
+pub struct BreakpointAdd {
+    pub id: u32,
+    pub at: VAddr,
+    pub tid: Option<i32>,
+    pub kind: PointKind,
+}
+pub enum PointKind {
+    Software,
+    Hardware,
+    Temporary,
+}
+pub enum PointAction {
+    Enable,
+    Disable,
+    Delete,
 }

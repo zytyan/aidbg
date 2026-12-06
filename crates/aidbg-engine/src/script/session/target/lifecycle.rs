@@ -150,7 +150,7 @@ impl Live {
         let mut stubs = BTreeMap::new();
         let mut requested_slots = BTreeMap::new();
         let references = instructions.iter_mut().flat_map(|row| {
-            let pc = row.address;
+            let pc = row.address.0;
             row.references
                 .iter_mut()
                 .map(move |reference| (pc, reference))
@@ -159,7 +159,7 @@ impl Live {
             if Instant::now() >= deadline {
                 break;
             }
-            let target = reference.address;
+            let target = reference.address.0;
             let (slot, plt) = match reference.kind {
                 "indirect_slot" => (target, imports.is_plt(pc)),
                 "pc_relative" | "read" => (target, false),
@@ -201,7 +201,7 @@ impl Live {
                         }
                         let symbol = imports.bound_symbol(address).ok()??;
                         Some(Arc::new(disassembly::ImportBinding {
-                            address,
+                            address:aidbg_model::VAddr(address),
                             name: symbol.name,
                             module: symbol.module,
                             offset: parse_address_text(&symbol.module_offset).ok()?,
@@ -212,7 +212,7 @@ impl Live {
                 None
             };
             reference.import = Some(disassembly::ImportReference {
-                slot,
+                slot:aidbg_model::VAddr(slot),
                 requested: requested.to_owned(),
                 plt,
                 binding,

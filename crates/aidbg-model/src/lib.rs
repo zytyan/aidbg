@@ -161,3 +161,7 @@ impl<'de> Deserialize<'de> for Bytes {
 }
 
 pub use session::DiagnosticInfo;
+
+impl fmt::LowerHex for VAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::LowerHex::fmt(&self.0,f) }
+}

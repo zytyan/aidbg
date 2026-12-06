@@ -97,10 +97,11 @@ mod format;
 /// Notice: zero dependency on `rquickjs`, `tonic`, `tsrs`, or `ptrace`.
 mod host;
 pub use host::GdbHost;
+use host::HostTools;
 /// Pure GDB-private state (resets when the target changes).
 #[derive(Debug, Clone, Copy)]
 pub struct ExamineState {
-    pub next_addr: Option<u64>,
+    pub next_addr: Option<aidbg_model::VAddr>,
     pub format: char,
     pub unit: char,
 }
@@ -399,12 +400,18 @@ mod tests {
     #[derive(Default)]
     struct FakeBackend {
         steps: u64,
+        core: bool,
         stack: Vec<m::Frame>,
         output: Vec<String>,
     }
 
     use aidbg_model as m;
     impl m::MemoryView for FakeBackend {
+        #[allow(unused_variables)]
+        fn mappings(&mut self) -> m::Result<Vec<m::Mapping>> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
         fn read_into(&mut self, at: m::VAddr, dst: &mut [u8]) -> m::Result<()> {
             for (i, v) in dst.iter_mut().enumerate() {
                 *v = at.0.wrapping_add(i as u64) as u8;
@@ -416,6 +423,38 @@ mod tests {
         }
     }
     impl m::ModuleView for FakeBackend {
+        #[allow(unused_variables)]
+        fn list_source(
+            &mut self,
+            at: m::VAddr,
+            paths: &[(String, String)],
+        ) -> m::Result<Option<m::SourceListing>> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn source_lines(
+            &mut self,
+            addresses: &[m::VAddr],
+        ) -> m::Result<Vec<Option<m::SourceLine>>> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn label(&self, at: m::VAddr) -> m::Result<Option<m::disassembly::Label>> {
+            Ok(None)
+        }
+
+        #[allow(unused_variables)]
+        fn data_type(&mut self, at: m::VAddr) -> m::Result<Option<String>> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn line_to_addr(&mut self, file: &str, line: u64) -> m::Result<Option<m::VAddr>> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
         fn source_at(&mut self, _: m::VAddr) -> m::Result<Option<m::SourceLine>> {
             Ok(Some(m::SourceLine {
                 file: "a.c".into(),
@@ -433,9 +472,48 @@ mod tests {
         }
     }
     impl m::ThreadView for FakeBackend {
+        #[allow(unused_variables)]
+        fn disassemble(
+            &mut self,
+            r: m::disassembly::DisasRequest,
+        ) -> m::Result<m::disassembly::DisasWindow> {
+            Ok(m::disassembly::DisasWindow {
+                instructions: vec![m::disassembly::Instruction {
+                    address: r.start,
+                    bytes: vec![0x90],
+                    mnemonic: "nop".into(),
+                    op_str: String::new(),
+                    byte_source: "memory",
+                    references: vec![],
+                }],
+                next_addr: r.start.checked_add(1).unwrap(),
+                end: None,
+                whole: false,
+            })
+        }
+
+        #[allow(unused_variables)]
+        fn step_pc(&mut self, tid: i32) -> m::Result<m::VAddr> {
+            Ok(m::VAddr(self.steps))
+        }
+
+        #[allow(unused_variables)]
+        fn eval(&mut self, tid: i32, frame: u32, expr: &str) -> m::Result<m::EvalValue> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn registers(&mut self, tid: i32) -> m::Result<std::collections::BTreeMap<String, String>> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
         fn target_info(&self) -> m::TargetInfo {
             m::TargetInfo {
-                kind: m::TargetKind::Core,
+                kind: if self.core {
+                    m::TargetKind::Core
+                } else {
+                    m::TargetKind::Live
+                },
                 arch: m::Arch::X86_64,
                 pid: 1001,
                 executable: None,
@@ -455,20 +533,83 @@ mod tests {
             }
         }
     }
+    impl m::ExecControl for FakeBackend {
+        #[allow(unused_variables)]
+        fn step(&mut self, r: &m::StepRequest) -> m::Result<m::StepOutcome> {
+            self.steps += 1;
+            Ok(m::StepOutcome::Advanced(m::VAddr(self.steps)))
+        }
+
+        #[allow(unused_variables)]
+        fn manage_breakpoints(&mut self, ids: &[u32], action: m::PointAction) -> m::Result<()> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn add_breakpoint(&mut self, r: m::BreakpointAdd) -> m::Result<u32> {
+            Ok(r.id)
+        }
+
+        #[allow(unused_variables)]
+        fn breakpoint_status(&mut self) -> m::Result<String> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn detach(&mut self) -> m::Result<i32> {
+            Err(m::ModelError::not_support("fixture unavailable"))
+        }
+
+        #[allow(unused_variables)]
+        fn continue_threads(&mut self, locked: Option<i32>) -> m::Result<()> {
+            Ok(())
+        }
+
+        fn pause_all(&mut self) -> m::Result<()> {
+            Ok(())
+        }
+        fn write_memory(&mut self, _: m::VAddr, _: &[u8]) -> m::Result<()> {
+            Ok(())
+        }
+    }
     impl m::InspectView for FakeBackend {}
     impl m::DebugTarget for FakeBackend {
         fn control(&mut self) -> Option<&mut dyn m::ExecControl> {
-            None
+            if self.core { None } else { Some(self) }
+        }
+    }
+    #[test]
+    fn live_and_core_disassembly() {
+        for core in [false, true] {
+            let mut h = FakeBackend {
+                core,
+                ..Default::default()
+            };
+            let mut g = GdbFrontend::default();
+            g.execute(&mut h, "disassemble main").unwrap();
+            assert!(h.output.last().unwrap().contains("nop"));
+            let (text, next) = examine::examine(&mut h, m::VAddr(0x5000), 1, 'i', 'b').unwrap();
+            assert!(text.contains("nop"));
+            assert_eq!(next, m::VAddr(0x5001));
+            if core {
+                for command in ["continue", "stepi", "interrupt", "detach", "break main"] {
+                    let result = g.execute(&mut h, command);
+                    assert!(
+                        matches!(&result,Err(Error::Target(e)) if e.kind==m::ErrorKind::NotSupport),
+                        "{command} {result:?}"
+                    );
+                }
+            }
         }
     }
     #[test]
     fn reverse_bytes() {
         let mut h = FakeBackend::default();
         assert_eq!(
-            examine::examine(&mut h, 0x5000, -2, 'x', 'b').unwrap(),
-            ("0x4ffe: 0xfe\n0x4fff: 0xff".into(), 0x4ffe)
+            examine::examine(&mut h, m::VAddr(0x5000), -2, 'x', 'b').unwrap(),
+            ("0x4ffe: 0xfe\n0x4fff: 0xff".into(), m::VAddr(0x4ffe))
         );
-        assert!(examine::examine(&mut h, 0x5000, -2, 'i', 'b').is_err());
+        assert!(examine::examine(&mut h, m::VAddr(0x5000), -2, 'i', 'b').is_err());
         assert_eq!(integer("-0X2").unwrap(), u64::MAX - 1);
     }
     #[test]
@@ -512,89 +653,30 @@ mod tests {
         #[allow(unused_variables)]
         fn paths(&mut self, from: &str, to: &str) {}
         #[allow(unused_variables)]
-        fn registers(&mut self) -> Result<std::collections::BTreeMap<String, String>> {
-            Err(Error::Backend("unavailable".into()))
+        fn source_paths(&self) -> Vec<(String, String)> {
+            vec![]
         }
-        #[allow(unused_variables)]
-        fn evaluate(&mut self, expr: &str) -> Result<aidbg_model::EvalValue> {
-            Err(Error::Backend("unavailable".into()))
+        fn next_point_id(&mut self) -> Result<u32> {
+            Ok(1)
         }
-        #[allow(unused_variables)]
-        fn source_address(&mut self, file: &str, line: u64) -> Result<u64> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn listing(&mut self, addr: u64) -> Result<Option<aidbg_model::SourceListing>> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn data_type(&mut self, addr: u64) -> Result<Option<String>> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn mappings(&mut self, pattern: Option<&str>) -> Result<Vec<aidbg_model::Mapping>> {
-            Err(Error::Backend("unavailable".into()))
-        }
+        fn removed(&mut self, _: &[u32]) {}
+        fn locked(&mut self, _: bool) {}
+        fn detached(&mut self) {}
         #[allow(unused_variables)]
         fn type_layout(&mut self, expr: &str, layout: bool) -> Result<String> {
             Err(Error::Backend("unavailable".into()))
         }
         #[allow(unused_variables)]
-        fn disassemble(
-            &mut self,
-            start: u64,
-            count: Option<u32>,
-            end: Option<u64>,
-            style: Option<DisasMode>,
-        ) -> Result<(String, u64)> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn point_status(&mut self) -> Result<String> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn add_point(&mut self, at: u64, tid: Option<i32>, kind: PointKind) -> Result<u32> {
-            Ok(1)
-        }
-        #[allow(unused_variables)]
-        fn manage_points(&mut self, ids: Vec<u32>, action: PointAction) -> Result<()> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn resume(&mut self, locked: Option<i32>) -> Result<()> {
-            Ok(())
-        }
-        #[allow(unused_variables)]
-        fn interrupt(&mut self) -> Result<()> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn detach(&mut self) -> Result<i32> {
-            Err(Error::Backend("unavailable".into()))
-        }
-        #[allow(unused_variables)]
-        fn step_pc(&mut self, tid: i32) -> Result<u64> {
-            Ok(self.steps)
-        }
-        #[allow(unused_variables)]
-        fn advance(&mut self, req: &aidbg_model::StepRequest) -> Result<aidbg_model::StepOutcome> {
-            self.steps += 1;
-            Ok(m::StepOutcome::Advanced(m::VAddr(self.steps)))
-        }
         fn selected_tid(&self) -> Option<i32> {
             Some(1001)
         }
-        fn threads(&mut self) -> Result<Vec<i32>> {
-            Ok(vec![1001, 1002])
-        }
-        fn resolve_address(&mut self, expr: &str) -> Result<u64> {
+        fn resolve_address(&mut self, expr: &str) -> Result<m::VAddr> {
             match expr {
-                "main" => Ok(0x401000),
-                "0x5000" => Ok(0x5000),
+                "main" => Ok(m::VAddr(0x401000)),
+                "0x5000" => Ok(m::VAddr(0x5000)),
                 "bad" => Err(syntax("bad address")),
-                "$sp" => Ok(0x7fff_0000),
-                _ => Ok(0x1234),
+                "$sp" => Ok(m::VAddr(0x7fff_0000)),
+                _ => Ok(m::VAddr(0x1234)),
             }
         }
         fn eval_print(&mut self, expr: &str, fmt: Option<PrintFmt>) -> Result<String> {
@@ -602,13 +684,13 @@ mod tests {
         }
         fn examine_memory(
             &mut self,
-            addr: u64,
+            addr: m::VAddr,
             count: i32,
             format: char,
             unit: char,
-        ) -> Result<(String, u64)> {
+        ) -> Result<(String, m::VAddr)> {
             Ok((
-                format!("X(addr=0x{addr:x}, count={count}, fmt={format}, unit={unit})"),
+                format!("X(addr={addr}, count={count}, fmt={format}, unit={unit})"),
                 addr.checked_add_signed(
                     i64::from(count)
                         * match format {
@@ -620,8 +702,8 @@ mod tests {
                 .unwrap(),
             ))
         }
-        fn describe_symbol(&mut self, addr: u64) -> Result<String> {
-            Ok(format!("sym@0x{addr:x}"))
+        fn describe_symbol(&mut self, addr: m::VAddr) -> Result<String> {
+            Ok(format!("sym@{addr}"))
         }
         fn emit(&mut self, text: &str) {
             self.output.push(text.to_owned());
@@ -692,7 +774,7 @@ mod tests {
             }
         );
         gdb.execute(&mut backend, "info sys").unwrap();
-        assert_eq!(backend.output.last().unwrap(), "Core PID 1001 X86_64");
+        assert_eq!(backend.output.last().unwrap(), "Live PID 1001 X86_64");
     }
 
     #[test]
@@ -839,13 +921,13 @@ mod tests {
             ("x/s", 0x5009),
         ] {
             g.execute(&mut b, cmd).unwrap();
-            assert_eq!(g.examine.next_addr, Some(next))
+            assert_eq!(g.examine.next_addr, Some(m::VAddr(next)))
         }
         for cmd in ["x/-4i main", "x/-2s $sp", "x/-1", "x/gx bad"] {
             assert!(g.execute(&mut b, cmd).is_err());
             assert_eq!(
                 (g.examine.next_addr, g.examine.format, g.examine.unit),
-                (Some(0x5009), 's', 'b')
+                (Some(m::VAddr(0x5009)), 's', 'b')
             )
         }
         g.reset();

@@ -1,25 +1,13 @@
+use aidbg_model::VAddr;
 use aidbg_model::disassembly::{
     DisasWindow as Window, InstructionRef as SessionReference, MAX_INSTRUCTIONS,
 };
+pub use aidbg_model::disassembly::{Label, Mode};
 use std::{collections::BTreeMap, fmt::Write};
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Script,
-    Gdb,
-    Bytes,
-    Mixed,
-    Examine,
-}
-
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub struct Label {
-    pub name: String,
-    pub offset: u64,
-    pub module: bool,
-}
 fn symbol_label(text: &mut String, symbol: Option<&Label>) {
     let Some(label) = symbol else { return };
     let name = if label.module {
@@ -35,8 +23,8 @@ fn symbol_label(text: &mut String, symbol: Option<&Label>) {
 }
 fn format_reference<E>(
     text: &mut String,
-    target: &impl Fn(u64) -> Result<Option<Label>, E>,
-    symbols: &mut BTreeMap<u64, String>,
+    target: &impl Fn(VAddr) -> Result<Option<Label>, E>,
+    symbols: &mut BTreeMap<VAddr, String>,
     reference: &SessionReference,
 ) -> Result<(), E> {
     let import = reference.import.as_ref();
@@ -78,11 +66,11 @@ fn format_reference<E>(
 
 pub struct Listing {
     pub text: String,
-    pub source_rows: Vec<(u64, usize)>,
+    pub source_rows: Vec<(VAddr, usize)>,
 }
 
 pub fn listing<E>(
-    target: &impl Fn(u64) -> Result<Option<Label>, E>,
+    target: &impl Fn(VAddr) -> Result<Option<Label>, E>,
     window: &Window,
     mode: Mode,
 ) -> Result<Listing, E> {
@@ -152,4 +140,61 @@ pub fn listing<E>(
         }
     }
     Ok(Listing { text, source_rows })
+}
+fn mix_source(
+    listing: Listing,
+    sources: Vec<Option<aidbg_model::SourceLine>>,
+) -> crate::Result<String> {
+    if sources.len() != listing.source_rows.len() {
+        return Err(crate::Error::Backend(
+            "invalid disassembly source rows".into(),
+        ));
+    }
+    let mut text = String::with_capacity(listing.text.len());
+    let mut previous = None;
+    let mut start = 0;
+    for ((_, offset), source) in listing.source_rows.into_iter().zip(&sources) {
+        let site = source.as_ref().map(|l| (&l.file, l.line));
+        if site != previous
+            && let Some((file, line)) = site
+        {
+            text.push_str(&listing.text[start..offset]);
+            writeln!(text, "{file}:{line}").unwrap();
+            start = offset;
+        }
+        previous = site;
+    }
+    text.push_str(&listing.text[start..]);
+    Ok(text)
+}
+
+pub(crate) fn render(
+    target: &mut dyn aidbg_model::DebugTarget,
+    start: VAddr,
+    count: Option<u32>,
+    end: Option<VAddr>,
+    style: Option<crate::DisasMode>,
+) -> crate::Result<(String, VAddr)> {
+    let mode = match style {
+        Some(crate::DisasMode::Bytes) => Mode::Bytes,
+        Some(crate::DisasMode::Mixed) => Mode::Mixed,
+        None if count.is_some() => Mode::Examine,
+        None => Mode::Gdb,
+    };
+
+    let window = target.disassemble(aidbg_model::disassembly::DisasRequest {
+        start,
+        count,
+        end,
+        mode,
+    })?;
+    let rows = listing(&|at| target.label(at), &window, mode)?;
+    let text = if mode == Mode::Mixed {
+        let sources =
+            target.source_lines(&rows.source_rows.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        mix_source(rows, sources)?
+    } else {
+        rows.text
+    };
+    Ok((text, window.next_addr))
 }

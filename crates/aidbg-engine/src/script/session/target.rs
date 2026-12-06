@@ -988,3 +988,5 @@ mod host;
 
 pub mod elf_report;
 mod stepping;
+
+pub mod window;

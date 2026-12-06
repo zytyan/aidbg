@@ -32,7 +32,7 @@ pub fn eval(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<aidbg_model::Eva
             {
                 reg.push(chars.next().unwrap())
             }
-            expr.push_str(&hex(h.resolve_address(&reg)?));
+            expr.push_str(&hex(h.resolve_address(&reg)?.0));
         } else {
             if matches!(ch, '"' | '\'') {
                 quote = Some(ch)
@@ -42,7 +42,7 @@ pub fn eval(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<aidbg_model::Eva
     }
     h.evaluate(&expr)
 }
-pub(crate) fn resolve(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<u64> {
+pub(crate) fn resolve(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<aidbg_model::VAddr> {
     let mut s = s.trim().trim_start_matches('*').trim();
     let mut offsets = vec![];
     while let Some(i) = s.rfind(['+', '-'])
@@ -70,7 +70,7 @@ pub(crate) fn resolve(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<u64> {
     } else if let Some((file, line)) = s.rsplit_once(':')
         && let Ok(line) = line.parse::<u64>()
     {
-        h.source_address(file, line)?
+        h.source_address(file, line)?.0
     } else if let Some(name) = s.strip_prefix('&') {
         match eval(h, s).and_then(|v| v.int_value.ok_or_else(overflow)) {
             Ok(n) => n,
@@ -87,7 +87,7 @@ pub(crate) fn resolve(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<u64> {
         }
         .ok_or_else(overflow)?
     }
-    Ok(at)
+    Ok(aidbg_model::VAddr(at))
 }
 pub(crate) fn print(
     h: &mut (impl GdbHost + ?Sized),
@@ -109,13 +109,13 @@ pub(crate) fn print(
     if s.strip_prefix('$')
         .is_some_and(|r| r.chars().all(|c| c.is_alphanumeric() || c == '_'))
     {
-        let n = h.resolve_address(s)?;
+        let n = h.resolve_address(s)?.0;
         return crate::examine::number(h, n, f, 8);
     }
     let v = match eval(h, s) {
         Ok(v) => v,
         Err(_) if s.starts_with('&') => {
-            let n = h.resolve_address(s[1..].trim())?;
+            let n = h.resolve_address(s[1..].trim())?.0;
             return crate::examine::number(h, n, f, 8);
         }
         Err(e) => return Err(e),

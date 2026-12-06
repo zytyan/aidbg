@@ -22,43 +22,41 @@ pub trait GdbHost {
     fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback;
     fn paths(&mut self, from: &str, to: &str);
     fn emit(&mut self, text: &str);
-    fn registers(&mut self) -> Result<BTreeMap<String, String>>;
-    fn evaluate(&mut self, expr: &str) -> Result<m::EvalValue>;
-    fn source(&mut self, addr: u64) -> Result<Option<m::SourceLine>> {
-        Ok(self.view()?.source_at(m::VAddr(addr))?)
-    }
-    fn source_address(&mut self, file: &str, line: u64) -> Result<u64>;
-    fn listing(&mut self, addr: u64) -> Result<Option<m::SourceListing>>;
-    fn symbol_at(&mut self, addr: u64) -> Result<Option<m::SymbolRow>> {
-        Ok(self.view()?.lookup_symbol(m::VAddr(addr))?)
-    }
-    fn data_type(&mut self, addr: u64) -> Result<Option<String>>;
-    fn mappings(&mut self, pattern: Option<&str>) -> Result<Vec<m::Mapping>>;
-    fn symbols(&mut self, pattern: &str, data: bool) -> Result<Vec<m::SymbolRow>> {
-        Ok(self.view()?.search_symbols(pattern, data, 512)?)
-    }
     fn type_layout(&mut self, expr: &str, layout: bool) -> Result<String>;
-    fn disassemble(
-        &mut self,
-        start: u64,
-        count: Option<u32>,
-        end: Option<u64>,
-        style: Option<DisasMode>,
-    ) -> Result<(String, u64)>;
-    fn point_status(&mut self) -> Result<String>;
-    fn add_point(&mut self, at: u64, tid: Option<i32>, kind: PointKind) -> Result<u32>;
-    fn manage_points(&mut self, ids: Vec<u32>, action: PointAction) -> Result<()>;
-    fn resume(&mut self, locked: Option<i32>) -> Result<()>;
-    fn interrupt(&mut self) -> Result<()>;
-    fn detach(&mut self) -> Result<i32>;
-    fn step_pc(&mut self, tid: i32) -> Result<u64>;
-    fn advance(&mut self, req: &StepRequest) -> Result<StepOutcome>;
-
-    fn threads(&mut self) -> Result<Vec<i32>> {
-        Ok(self.view()?.threads()?)
-    }
+    fn source_paths(&self) -> Vec<(String, String)>;
+    fn next_point_id(&mut self) -> Result<u32>;
+    fn removed(&mut self, ids: &[u32]);
+    fn locked(&mut self, locked: bool);
+    fn detached(&mut self);
     fn tid(&self) -> Result<i32> {
         self.selected_tid().ok_or_else(|| error("No target"))
+    }
+    fn resolve_address(&mut self, s: &str) -> Result<VAddr> {
+        crate::address::resolve(self, s)
+    }
+    fn describe_symbol(&mut self, at: VAddr) -> Result<String> {
+        let Some(row) = self.symbol_at(at)? else {
+            return Ok("No symbol".into());
+        };
+        let name = row.demangled_name.unwrap_or(row.name);
+        let offset = at.0.saturating_sub(row.address.0);
+        Ok(if offset == 0 {
+            name
+        } else {
+            format!("{name}+{offset:#x}")
+        })
+    }
+    fn eval_print(&mut self, s: &str, fmt: Option<PrintFmt>) -> Result<String> {
+        crate::address::print(self, s, fmt)
+    }
+    fn examine_memory(&mut self, at: VAddr, n: i32, f: char, u: char) -> Result<(String, VAddr)> {
+        crate::examine::examine(self, at, n, f, u)
+    }
+}
+impl<T: GdbHost + ?Sized> HostTools for T {}
+pub(crate) trait HostTools: GdbHost {
+    fn threads(&mut self) -> Result<Vec<i32>> {
+        Ok(self.view()?.threads()?)
     }
     fn frames(&mut self, tid: i32, n: usize) -> Result<Vec<Frame>> {
         Ok(self.view()?.frames(tid, n)?)
@@ -72,26 +70,49 @@ pub trait GdbHost {
             .nth(i)
             .ok_or_else(|| error("frame is unavailable"))
     }
-    fn resolve_address(&mut self, s: &str) -> Result<u64> {
-        crate::address::resolve(self, s)
+
+    fn control(&mut self) -> Result<&mut dyn m::ExecControl> {
+        self.view()?
+            .control()
+            .ok_or_else(|| m::ModelError::not_support("operation requires a live target").into())
     }
-    fn describe_symbol(&mut self, at: u64) -> Result<String> {
-        let Some(row) = self.symbol_at(at)? else {
-            return Ok("No symbol".into());
-        };
-        let name = row.demangled_name.unwrap_or(row.name);
-        let offset = at.saturating_sub(row.address.0);
-        Ok(if offset == 0 {
-            name
-        } else {
-            format!("{name}+{offset:#x}")
-        })
+    fn registers(&mut self) -> Result<BTreeMap<String, String>> {
+        let tid = self.tid()?;
+        Ok(self.view()?.registers(tid)?)
     }
-    fn eval_print(&mut self, s: &str, fmt: Option<PrintFmt>) -> Result<String> {
-        crate::address::print(self, s, fmt)
+    fn evaluate(&mut self, expr: &str) -> Result<m::EvalValue> {
+        let tid = self.tid()?;
+        let frame = self
+            .selected_frame()
+            .try_into()
+            .map_err(|_| error("invalid frame"))?;
+        Ok(self.view()?.eval(tid, frame, expr)?)
     }
-    fn examine_memory(&mut self, at: u64, n: i32, f: char, u: char) -> Result<(String, u64)> {
-        crate::examine::examine(self, at, n, f, u)
+    fn source(&mut self, at: VAddr) -> Result<Option<m::SourceLine>> {
+        Ok(self.view()?.source_at(at)?)
+    }
+    fn source_address(&mut self, file: &str, line: u64) -> Result<VAddr> {
+        self.view()?
+            .line_to_addr(file, line)?
+            .ok_or_else(|| error("source address unavailable"))
+    }
+    fn listing(&mut self, at: VAddr) -> Result<Option<m::SourceListing>> {
+        let paths = self.source_paths();
+        Ok(self.view()?.list_source(at, &paths)?)
+    }
+    fn symbol_at(&mut self, at: VAddr) -> Result<Option<m::SymbolRow>> {
+        Ok(self.view()?.lookup_symbol(at)?)
+    }
+    fn symbols(&mut self, pattern: &str, data: bool) -> Result<Vec<m::SymbolRow>> {
+        Ok(self.view()?.search_symbols(pattern, data, 512)?)
+    }
+    fn mappings(&mut self, pattern: Option<&str>) -> Result<Vec<m::Mapping>> {
+        let mut rows = self.view()?.mappings()?;
+        if let Some(p) = pattern {
+            let re = regex::Regex::new(p).map_err(|e| error(e.to_string()))?;
+            rows.retain(|r| r.name.as_ref().is_some_and(|s| re.is_match(s)));
+        }
+        Ok(rows)
     }
 }
 fn trace(h: &mut dyn GdbHost, tid: i32, full: bool, n: Option<isize>) -> Result<String> {
@@ -112,8 +133,9 @@ fn step(
     kind: StepKind,
     count: usize,
     source: bool,
-    at: Option<u64>,
+    at: Option<VAddr>,
 ) -> Result<String> {
+    h.control()?;
     if h.selected_frame() != 0 {
         return Err(error("select frame 0 before stepping"));
     }
@@ -133,7 +155,7 @@ fn step(
         source,
         locked,
         scratchpad: h.fallback(None) == NextFallback::Scratchpad,
-        at: at.map(VAddr),
+        at,
         sp: None,
     };
     if kind == StepKind::Finish {
@@ -143,7 +165,7 @@ fn step(
     }
     let deadline = Instant::now() + Duration::from_millis(750);
     let mut line = if source {
-        let pc = h.step_pc(tid)?;
+        let pc = h.view()?.step_pc(tid)?;
         Some(
             h.source(pc)?
                 .ok_or_else(|| error("No source at this PC; use stepi or nexti"))?,
@@ -156,14 +178,14 @@ fn step(
             if Instant::now() >= deadline {
                 return Err(error("source step deadline exceeded"));
             }
-            match h.advance(&req)? {
+            match h.control()?.step(&req)? {
                 StepOutcome::Interrupted(peer, kind) => {
                     h.select(peer, 0);
                     return Ok(format!("Stopped: {kind} in thread {peer}"));
                 }
                 StepOutcome::Complete => break,
                 StepOutcome::Advanced(pc) => {
-                    let next = h.source(pc.0)?;
+                    let next = h.source(pc)?;
                     if next.is_some() && next != line {
                         line = next;
                         break;
@@ -218,15 +240,21 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         Continue => {
             let tid = h.tid()?;
             let locked = h.locking(None) == SchedulerLocking::On;
-            h.resume(locked.then_some(tid))?;
+            h.control()?.continue_threads(locked.then_some(tid))?;
+            h.locked(locked);
             h.select(tid, 0);
             String::new()
         }
         Interrupt => {
-            h.interrupt()?;
+            h.control()?.pause_all()?;
+            h.locked(false);
             String::new()
         }
-        Detach => format!("Detached from PID {}.", h.detach()?),
+        Detach => format!("Detached from PID {}.", {
+            let pid = h.control()?.detach()?;
+            h.detached();
+            pid
+        }),
         StepInstruction {
             over,
             source,
@@ -241,13 +269,26 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         Finish => step(h, StepKind::Finish, 1, false, None)?,
         Until(at) => step(h, StepKind::Until, 1, false, Some(at))?,
         AddPoint { address, tid, kind } => {
-            format!("Breakpoint #{}", h.add_point(address, tid, kind)?)
+            format!("Breakpoint #{}", {
+                h.control()?;
+                let id = h.next_point_id()?;
+                h.control()?.add_breakpoint(m::BreakpointAdd {
+                    id,
+                    at: address,
+                    tid,
+                    kind,
+                })?
+            })
         }
         ManagePoints(ids, action) => {
-            h.manage_points(ids, action)?;
+            let remove = matches!(action, PointAction::Delete);
+            h.control()?.manage_breakpoints(&ids, action)?;
+            if remove {
+                h.removed(&ids);
+            }
             String::new()
         }
-        BreakpointStatus => h.point_status()?,
+        BreakpointStatus => h.control()?.breakpoint_status()?,
         SelectThread(tid) => {
             let row = h
                 .frames(tid, 1)?
@@ -275,11 +316,13 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
                 .collect::<Result<Vec<_>>>()?
                 .join("\n")
         }
-        Disassemble { start, end, style } => h.disassemble(start, None, end, style)?.0,
+        Disassemble { start, end, style } => {
+            crate::disassembly::render(h.view()?, start, None, end, style)?.0
+        }
         Line(loc) => {
             let at = match loc {
                 Some(v) => v,
-                None => h.frame(index)?.lookup_pc.0,
+                None => h.frame(index)?.lookup_pc,
             };
             h.source(at)?
                 .map(|l| format!("{}:{}", l.file, l.line))
@@ -288,7 +331,7 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         List(loc) => {
             let at = match loc {
                 Some(v) => v,
-                None => h.frame(index)?.lookup_pc.0,
+                None => h.frame(index)?.lookup_pc,
             };
             if let Some(row) = h.listing(at)? {
                 let mut lines = vec![row.file];
@@ -303,11 +346,11 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
             }
         }
         Address(at) => {
-            let mut s = format!("{at:#x} <{}>", h.describe_symbol(at)?);
+            let mut s = format!("{at} <{}>", h.describe_symbol(at)?);
             if let Some(l) = h.source(at)? {
                 s.push_str(&format!(" at {}:{}", l.file, l.line))
             }
-            if let Ok(Some(ty)) = h.data_type(at) {
+            if let Ok(Some(ty)) = h.view()?.data_type(at) {
                 s.push_str(&format!("\nType: {ty}"))
             }
             s

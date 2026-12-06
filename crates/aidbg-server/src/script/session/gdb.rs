@@ -1,8 +1,8 @@
 use super::target::api::*;
-use super::{State, Target, disassembly_view::gdb_listing, no_target};
+use super::{State, Target, no_target};
 use crate::{Result, error};
 use aidbg_gdb::{self as g, GdbHost, NextFallback, SchedulerLocking};
-use aidbg_model::VAddr;
+
 use serde_json::Value;
 
 #[derive(Default)]

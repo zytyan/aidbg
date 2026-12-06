@@ -13,7 +13,7 @@ pub(crate) fn cmd_threads(ctx: &mut GdbContext<'_>) -> Result<()> {
 pub(crate) fn cmd_symbol(ctx: &mut GdbContext<'_>, addr: Expr<'_>) -> Result<()> {
     let resolved = ctx.backend.resolve_address(addr.0)?;
     let desc = ctx.backend.describe_symbol(resolved)?;
-    ctx.backend.emit(&format!("0x{resolved:x}: {desc}"));
+    ctx.backend.emit(&format!("{resolved}: {desc}"));
     Ok(())
 }
 pub(crate) fn cmd_info_system(ctx: &mut GdbContext<'_>) -> Result<()> {

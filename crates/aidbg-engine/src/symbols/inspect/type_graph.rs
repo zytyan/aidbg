@@ -994,3 +994,42 @@ mod layout_int {
             .serialize(s)
     }
 }
+
+pub fn type_layout(graph: &Graph, layout: bool) -> String {
+    fn name(g: &Graph, id: usize, depth: usize) -> String {
+        if depth >= 8 {
+            return "…".into();
+        }
+        match g.nodes.get(id) {
+            Some(Node::Scalar { scalar, .. }) => scalar.clone(),
+            Some(
+                Node::Aggregate { name, .. }
+                | Node::Opaque { name, .. }
+                | Node::Incomplete { name },
+            ) => name.clone().unwrap_or_else(|| "<anonymous>".into()),
+            Some(Node::Pointer { element }) => format!("{} *", name(g, *element, depth + 1)),
+            Some(Node::Array {
+                element,
+                dimensions,
+            }) => format!("{}{:?}", name(g, *element, depth + 1), dimensions),
+            Some(Node::Function { .. }) => "function".into(),
+            Some(Node::BtfReference { id, .. }) => format!("BTF #{id}"),
+            Some(Node::Void) => "void".into(),
+            None => "<unknown>".into(),
+        }
+    }
+    let mut out = name(graph, graph.root, 0);
+    if layout && let Some(Node::Aggregate { fields, size, .. }) = graph.nodes.get(graph.root) {
+        out.push_str(&format!(" ({size} bytes) {{"));
+        for f in fields {
+            out.push_str(&format!(
+                "\n  +{}  {} {}",
+                f.offset,
+                name(graph, f.ty, 0),
+                f.name.as_deref().unwrap_or("<anonymous>")
+            ))
+        }
+        out.push_str("\n}");
+    }
+    out
+}

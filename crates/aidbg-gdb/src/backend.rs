@@ -1,14 +1,5 @@
 use crate::*;
-pub enum PointKind {
-    Software,
-    Hardware,
-    Temporary,
-}
-pub enum PointAction {
-    Enable,
-    Disable,
-    Delete,
-}
+pub use aidbg_model::{PointKind,PointAction};
 pub(crate) enum Command<'a> {
     Identity,
     FrameVariables {
@@ -23,20 +14,20 @@ pub(crate) enum Command<'a> {
         data: bool,
         pattern: &'a str,
     },
-    Line(Option<u64>),
+    Line(Option<aidbg_model::VAddr>),
     Registers(Vec<&'a str>),
-    Address(u64),
+    Address(aidbg_model::VAddr),
     Mappings,
     Type {
         expr: &'a str,
         layout: bool,
     },
     Disassemble {
-        start: u64,
-        end: Option<u64>,
+        start: aidbg_model::VAddr,
+        end: Option<aidbg_model::VAddr>,
         style: Option<DisasMode>,
     },
-    List(Option<u64>),
+    List(Option<aidbg_model::VAddr>),
     SelectThread(i32),
     Frames(i32, bool, Option<isize>),
     SelectFrame(usize),
@@ -46,7 +37,7 @@ pub(crate) enum Command<'a> {
         count: Option<usize>,
     },
     AddPoint {
-        address: u64,
+        address: aidbg_model::VAddr,
         tid: Option<i32>,
         kind: PointKind,
     },
@@ -55,7 +46,7 @@ pub(crate) enum Command<'a> {
     Finish,
     Interrupt,
     Detach,
-    Until(u64),
+    Until(aidbg_model::VAddr),
     SetSchedulerLocking(SchedulerLocking),
     SetNextFallback(NextFallback),
     ShowSchedulerLocking,

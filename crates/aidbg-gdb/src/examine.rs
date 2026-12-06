@@ -35,7 +35,7 @@ pub(crate) fn number(
         'o' => format!("0o{n:o}"),
         't' => format!("0b{n:b}"),
         'c' => format!("{:?}", char::from(n as u8).to_string()),
-        'a' => format!("{} <{}>", hex(n), h.describe_symbol(n)?),
+        'a' => format!("{} <{}>", hex(n), h.describe_symbol(VAddr(n))?),
         'f' if size == 4 => f32::from_bits(n as u32).to_string(),
         'f' if size == 8 => f64::from_bits(n).to_string(),
         'f' => return Err(error("float requires w or g")),
@@ -44,34 +44,34 @@ pub(crate) fn number(
 }
 pub(crate) fn examine(
     h: &mut (impl GdbHost + ?Sized),
-    at: u64,
+    at: VAddr,
     count: i32,
     f: char,
     u: char,
-) -> Result<(String, u64)> {
+) -> Result<(String, VAddr)> {
     let n = count.unsigned_abs();
     if n == 0 || n > 65536 || (count < 0 && matches!(f, 'i' | 's')) {
         return Err(error("invalid examine count"));
     }
     if f == 'i' {
-        return h.disassemble(at, Some(n), None, None);
+        return crate::disassembly::render(h.view()?,at, Some(n), None, None);
     }
     let mut lines = Vec::new();
     if f == 's' {
         let mut pos = at;
         for _ in 0..n {
-            let bytes = h.view()?.read_prefix(VAddr(pos), 4096)?;
+            let bytes = h.view()?.read_prefix(pos, 4096)?;
             let len = bytes
                 .iter()
                 .position(|b| *b == 0)
                 .ok_or_else(|| error("unterminated or unreadable string"))?;
             lines.push(format!(
                 "{}: {:?}",
-                hex(pos),
+                pos,
                 String::from_utf8_lossy(&bytes[..len])
             ));
             pos = pos.checked_add(len as u64 + 1).ok_or_else(overflow)?;
-            if pos - at > 65536 {
+            if pos.0 - at.0 > 65536 {
                 return Err(error("string display exceeds 64 KiB"));
             }
         }
@@ -89,13 +89,13 @@ pub(crate) fn examine(
         .ok_or_else(overflow)?;
     let start = at.min(next);
     let mut bytes = vec![0; len];
-    h.view()?.read_into(VAddr(start), &mut bytes)?;
+    h.view()?.read_into(start, &mut bytes)?;
     for (i, b) in bytes.chunks_exact(size).enumerate() {
         let mut buf = [0; 8];
         buf[..size].copy_from_slice(b);
         lines.push(format!(
             "{}: {}",
-            hex(start + (i * size) as u64),
+            hex(start.0 + (i * size) as u64),
             number(h, u64::from_le_bytes(buf), f, size)?
         ));
     }

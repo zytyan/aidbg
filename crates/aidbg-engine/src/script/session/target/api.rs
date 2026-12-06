@@ -1,4 +1,4 @@
-pub use crate::symbols::inspect::type_graph::{Graph, Node};
+pub use crate::symbols::inspect::type_graph::{Graph, Node,type_layout};
 use aidbg_model::{Bytes, JsInt, VAddr};
 #[derive(serde::Deserialize)]
 pub struct ResolveStorageArgs {

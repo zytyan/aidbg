@@ -73,7 +73,7 @@ pub(crate) fn session_instructions(
         .iter()
         .zip(references)
         .map(|(insn, row)| SessionInstruction {
-            address: row.pc,
+            address: aidbg_model::VAddr(row.pc),
             bytes: insn.bytes().to_vec(),
             mnemonic: if row.skipped {
                 String::new()
@@ -90,7 +90,7 @@ pub(crate) fn session_instructions(
                 .references
                 .into_iter()
                 .map(|(address, kind)| SessionReference {
-                    address,
+                    address:aidbg_model::VAddr(address),
                     kind,
                     import: None,
                 })
@@ -793,7 +793,7 @@ mod tests {
             buffer.copy_from_slice(&bytes[1..]);
             Ok((buffer.len(), "core"))
         })?;
-        assert_eq!(rows[0].references[0].address, 0x1005);
+        assert_eq!(rows[0].references[0].address.0, 0x1005);
         Ok(())
     }
 
@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(rows[0].bytes, bytes[..4]);
         assert!(rows[0].mnemonic.is_empty());
         assert_eq!(rows[1].mnemonic, "bl");
-        assert_eq!(rows[1].references[0].address, 0x1008);
+        assert_eq!(rows[1].references[0].address.0, 0x1008);
         Ok(())
     }
 }
