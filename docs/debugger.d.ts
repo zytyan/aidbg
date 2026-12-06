@@ -385,26 +385,29 @@ export interface ScriptHeap {
     server_available_bytes: number | null;
 }
 
+/** bigint 表示无符号 64 位地址。string 一律按符号名查找，包括 "42" 和 "0x2a"。地址请写 42n 或 0x2an。 */
+export type AddressOrSymbol = bigint | string;
+
 export interface Debugger {
     /** 按原始 ELF 符号持续绑定软件断点。映像或共享库尚未加载时 address 为 null。 */
     pendingBreakpoint(name: string, callback: BreakpointCallback | null, options?: { module?: string }): PendingBreakpoint;
     hardwareBreakpoint(
-        at: bigint | string,
+        at: AddressOrSymbol,
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
     softwareBreakpoint(
-        at: bigint | string,
+        at: AddressOrSymbol,
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
     hardwareWatchpoint(
-        at: bigint | string,
+        at: AddressOrSymbol,
         cb: WatchpointCallback | null,
         opt: WatchpointOptions
     ): Breakpoint;
     softwareWatchpoint(
-        at: bigint | string,
+        at: AddressOrSymbol,
         cb: WatchpointCallback | null,
         opt: WatchpointOptions
     ): Breakpoint;
@@ -779,7 +782,7 @@ export interface Debugger {
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
     /** 记录指定断点的命中并自动继续，直到退出、超时、达到命中上限或遇到其他暂停事件。 */
-    traceHits(at: bigint | string, options?: { tid?: number; timeoutMs?: number; limit?: number }): Promise<{
+    traceHits(at: AddressOrSymbol, options?: { tid?: number; timeoutMs?: number; limit?: number }): Promise<{
         readonly stop: WaitResult<StopEvent>;
         readonly hits: readonly { readonly tid: number; readonly hitCount: number }[];
         readonly limitReached: boolean;
@@ -804,7 +807,7 @@ export interface Debugger {
      * For functions larger than 16 KiB or 2048 instructions, pass count explicitly to read a window.
      * Otherwise return up to count instructions. Count is 1–1024 and defaults to 16.
      */
-    disassemble(at: bigint | string, count?: number): Instruction[];
+    disassemble(at: AddressOrSymbol, count?: number): Instruction[];
 
     /**
      * 生成 coredump（默认 zstd level 1 压缩；可用双核时采用采集+压缩双线程）。
@@ -1135,13 +1138,13 @@ export interface Format {
     args(): void;
     frame(): void;
     registers(): void;
-    address(at: bigint | string): Promise<void>;
-    memory(at: bigint | string, length: number): void;
+    address(at: AddressOrSymbol): Promise<void>;
+    memory(at: AddressOrSymbol, length: number): void;
     /**
      * Print instructions using the same range and count rules as dbg.disassemble.
      * Recognized imports use a name@plt label. A resolved binding prints as name@module+offset<address>.
      */
-    disassemble(at: bigint | string, count?: number): void;
+    disassemble(at: AddressOrSymbol, count?: number): void;
     modules(): void;
     /** A string pattern is interpreted as a JavaScript regular expression. */
     symbols(pattern: string): Promise<void>;

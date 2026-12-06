@@ -81,14 +81,6 @@ impl Target {
         })
     }
 
-    pub fn address_text(&self, at: &str) -> Result<u64> {
-        if at.starts_with("0x") {
-            parse_address_text(at)
-        } else {
-            Ok(self.named_symbol(at)?.address.0)
-        }
-    }
-
     pub fn symbol_at(&self, address: u64) -> Result<Option<api::AddressMatch>> {
         match self {
             Self::Live(live) => {

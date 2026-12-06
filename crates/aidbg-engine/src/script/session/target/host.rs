@@ -706,10 +706,10 @@ impl Target {
             .collect::<Result<Vec<_>>>()?;
         Ok(Types { items, next_offset })
     }
-    fn resolve_at(&self, at: &At) -> Result<u64> {
+    pub fn resolve_at(&self, at: &At) -> Result<u64> {
         match at {
-            At::Address(v) => Ok(v.0),
-            At::Name(s) => self.address_text(s),
+            At::Address(v) => Ok(*v),
+            At::Name(s) => Ok(self.named_symbol(s)?.address.0),
         }
     }
 }

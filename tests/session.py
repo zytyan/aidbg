@@ -1416,6 +1416,33 @@ def validate_event_queue(client, fixture, owned):
     pid = result["result"]["pid"]
     owned.add(pid)
     assert result["result"]["scratchpad"] and not result["signals"], result
+    numeric = client.script("""
+        const seen = new Set<bigint>();
+        for (const name of ["42", "0x2a"]) {
+            const symbol = await dbg.getSymbol(name);
+            if (!symbol || symbol.address === 42n || seen.has(symbol.address)) throw Error("missing distinct ELF symbol " + name);
+            const addr = symbol.address;
+            seen.add(addr);
+            if (dbg.disassemble(name)[0].address !== addr || dbg.disassemble(name,1)[0].address !== addr)
+                throw Error("disassembly used a numeric address for " + name);
+            for (const at of [name, addr]) {
+                await fmt.address(at);
+                fmt.memory(at,1);
+                fmt.disassemble(at,1);
+            }
+            const point = dbg.softwareBreakpoint(name);
+            if (point.address !== addr) throw Error("wrong breakpoint address for " + name);
+            const hit = await dbg.continueForStop(dbg.pid, {timeoutMs:3000});
+            if (hit.kind !== "breakpoint" || hit.breakpointId !== point.id || hit.address !== addr)
+                throw Error("missed numeric symbol " + name);
+            point.remove();
+        }
+        console.log("hit both numeric symbols");
+    """, wait_ms=10000)
+    assert logs(numeric)[-1:] == [["hit both numeric symbols"]], numeric
+    rendered = [row["value"]["text"] for row in numeric["output"] if row["value"]["kind"] == "fmt"]
+    assert len(rendered) == 12 and rendered[:3] == rendered[3:6] and rendered[6:9] == rendered[9:], numeric
+    print("Verified numeric ELF names in breakpoint hits, disassembly and fmt", flush=True)
     reply = client.script("""
         const addr = (await dbg.getSymbol("fixture_stop"))!.address;
         const line = (await dbg.addrToLine(addr))!;

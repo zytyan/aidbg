@@ -425,15 +425,16 @@ fn typed_host_contract() {
 }
 
 #[test]
-fn positional_unions_keep_existing_precedence() {
+fn positional_unions_preserve_input_kind() {
     use super::{host::Signal, target::api::{At, Selector}};
     let rt = rquickjs::Runtime::new().unwrap();
     let cx = rquickjs::Context::full(&rt).unwrap();
     cx.with(|ctx| {
-        for address in ["42n", "'42'", "'0x2a'"] {
-            assert!(matches!(ctx.eval::<Js<At>, _>(address).unwrap().0, At::Address(a) if a.0 == 42));
+        assert!(matches!(ctx.eval::<Js<At>, _>("42n").unwrap().0, At::Address(42)));
+        for name in ["42", "0x2a", "fixture_stop"] {
+            assert!(matches!(ctx.eval::<Js<At>, _>(format!("'{name}'")).unwrap().0, At::Name(s) if s == name));
         }
-        assert!(matches!(ctx.eval::<Js<At>, _>("'fixture_stop'").unwrap().0, At::Name(s) if s == "fixture_stop"));
+        assert_eq!(ctx.eval::<Js<aidbg_model::VAddr>, _>("'0x2a'").unwrap().0.0, 42);
         assert!(matches!(ctx.eval::<Js<Signal>, _>("9").unwrap().0, Signal::Number(9)));
         assert!(matches!(ctx.eval::<Js<Signal>, _>("'SIGTERM'").unwrap().0, Signal::Name(s) if s == "SIGTERM"));
         assert!(matches!(ctx.eval::<Js<Selector>, _>("42").unwrap().0, Selector::Thread(42)));

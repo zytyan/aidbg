@@ -419,7 +419,16 @@ __attribute__((noinline)) int step_fork(void) {
     return 23;
 }
 
+__attribute__((noinline)) void numeric_decimal(void) { __asm__ volatile("nop"); }
+__attribute__((noinline)) void numeric_hex(void) { __asm__ volatile("nop; nop"); }
+__asm__(".globl \"42\"\n.set \"42\", numeric_decimal\n"
+        ".globl \"0x2a\"\n.set \"0x2a\", numeric_hex\n");
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "events")) {
+        numeric_decimal();
+        numeric_hex();
+    }
     if (argc > 1 && !strcmp(argv[1], "step-tail")) return step_tail_call(0);
     if (argc > 1 && !strcmp(argv[1], "step-tail-jump")) return step_tail_call(1);
     if (argc > 1 && !strcmp(argv[1], "step-bare")) {

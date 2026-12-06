@@ -228,7 +228,7 @@ impl SessionGdbAdapter<'_> {
         let id = self.shared.point_id()?;
         self.target()?.inspect_add_point(AddPointArgs {
             id,
-            at: At::Address(VAddr(at)),
+            at: At::Address(at),
             tid,
             kind: if hardware {
                 "hardware_breakpoint"

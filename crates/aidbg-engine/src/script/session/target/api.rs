@@ -186,13 +186,13 @@ impl Selector {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 pub enum At {
-    // VAddr accepts decimal and hex strings. Try it before treating text as a symbol.
-    Address(VAddr),
+    // u64 and String are disjoint. VAddr would also accept numeric strings.
+    Address(u64),
     Name(String),
 }
 impl Default for At {
     fn default() -> Self {
-        Self::Address(VAddr(0))
+        Self::Address(0)
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]

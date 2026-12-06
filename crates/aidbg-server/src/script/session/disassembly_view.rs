@@ -75,7 +75,6 @@ fn read_window(
     let (mut start, mut end, mut whole) = if let At::Name(at) = at
         && mode == Mode::Script
         && count.is_none()
-        && !at.starts_with("0x")
     {
         let symbol = target.named_symbol(at)?;
         let start = symbol.address.0;
@@ -90,14 +89,7 @@ fn read_window(
             .transpose()?;
         (start, end, end.is_some())
     } else {
-        (
-            match at {
-                At::Address(a) => a.0,
-                At::Name(n) => target.address_text(n)?,
-            },
-            end,
-            false,
-        )
+        (target.resolve_at(at)?, end, false)
     };
     if matches!(mode, Mode::Gdb | Mode::Bytes | Mode::Mixed)
         && end.is_none()
@@ -396,7 +388,7 @@ pub(super) fn gdb_listing(
         None if count.is_some() => Mode::Examine,
         None => Mode::Gdb,
     };
-    let window = read_window(target, &At::Address(VAddr(start)), count, end, mode)?;
+    let window = read_window(target, &At::Address(start), count, end, mode)?;
     let rows = listing(target, &window, mode)?;
     let text = if mode == Mode::Mixed {
         let sources = target.lookup_in_background(Lookup::SourceLines(

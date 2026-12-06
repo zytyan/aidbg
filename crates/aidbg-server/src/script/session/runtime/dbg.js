@@ -259,7 +259,7 @@ function install(type, at, callback, options = {}) {
     const pending = type === "pending";
     const address = pending
         ? host.addPendingPoint({id, name:at, ...targetOptions})
-        : host.addPoint({id, kind:type, at:typeof at==="string"?at:checkedWord(at), ...targetOptions});
+        : host.addPoint({id, kind:type, ...targetOptions, at:checkedAddress(at)});
     const change = (remove,enable = false) => {
         if (generation !== jsState.targetGeneration()) throw new Error("breakpoint no longer exists");
         host.point({id, remove, enable});

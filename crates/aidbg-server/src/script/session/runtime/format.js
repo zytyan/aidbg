@@ -69,8 +69,7 @@ function makeFormat(id, generation) {
         }
         write("fmt",parts.join(" "));
     };
-    const resolveAddress = at => typeof at === "bigint" ? at : /^\d+$/.test(at) ? BigInt(at) :
-        host.address(typeof at==="string"?at:checkedWord(at));
+    const resolveAddress = at => typeof at === "string" ? host.address(at) : checkedWord(at);
     const currentTid = () => jsState.callbackTid ?? selection().tid ?? dbg.pid;
     const trace = tid => jsState.inspect.frames(tid, 25).map(frame);
     const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
