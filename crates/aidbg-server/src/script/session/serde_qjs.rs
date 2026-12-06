@@ -44,12 +44,12 @@ pub(super) struct Js<T>(pub T);
 impl<'js, T: Serialize> IntoJs<'js> for Js<T> {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         self.0
-            .serialize(Encoder(ctx.clone()))
+            .serialize(Encoder(ctx.clone(), false))
             .map_err(|e| e.throw(ctx))
     }
 }
 #[derive(Clone)]
-struct Encoder<'js>(Ctx<'js>);
+struct Encoder<'js>(Ctx<'js>, bool);
 struct Sequence<'js> {
     enc: Encoder<'js>,
     items: Array<'js>,
@@ -81,6 +81,7 @@ impl<'js> ser::Serializer for Encoder<'js> {
         self.serialize_str(v.encode_utf8(&mut [0; 4]))
     }
     fn serialize_i64(self, v: i64) -> Result<Self::Ok> {
+        if self.1 { return self.serialize_f64(v as f64); }
         Ok(BigInt::from_i64(self.0, v)?.into_value())
     }
     fn serialize_u64(self, v: u64) -> Result<Self::Ok> {
@@ -110,12 +111,7 @@ impl<'js> ser::Serializer for Encoder<'js> {
         v: &T,
     ) -> Result<Self::Ok> {
         if name == "aidbg::JsInt" {
-            let n = v
-                .serialize(self.clone())?
-                .into_big_int()
-                .ok_or_else(|| Error::Message("expected integer".into()))?
-                .to_i64()?;
-            return self.serialize_f64(n as f64);
+            return v.serialize(Encoder(self.0, true));
         }
         v.serialize(self)
     }
@@ -309,7 +305,14 @@ impl<'de> de::Deserializer<'de> for Decoder<'_> {
         if let Some(s) = x.as_string() {
             return v.visit_string(s.to_string()?);
         }
-        if x.as_big_int().is_some() {
+        if let Some(big) = x.as_big_int() {
+            // Only inline BigInts are guaranteed to fit i64. QuickJS truncates
+            // heap integers on conversion, so validate their full decimal range.
+            // SAFETY: x owns a live JSValue and this accessor only reads its tag.
+            if unsafe { rquickjs::qjs::JS_VALUE_GET_TAG(x.as_raw()) } == rquickjs::qjs::JS_TAG_SHORT_BIG_INT {
+                let n=big.clone().to_i64()?;
+                return if n<0 { v.visit_i64(n) } else { v.visit_u64(n as u64) };
+            }
             let s = rquickjs::Coerced::<String>::from_js(x.ctx(), x.clone())?.0;
             if let Ok(n) = s.parse::<u64>() {
                 return v.visit_u64(n);

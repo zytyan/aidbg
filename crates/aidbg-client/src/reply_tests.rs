@@ -139,3 +139,18 @@ fn diagnostic_in_both_formats() {
         }
     }
 }
+
+#[test]
+fn completion_stays_with_full_page() {
+    let mut reply = document(json!({"output":[
+        {"script_id":1,"value":{"kind":"console","text":"x".repeat(TEXT_BUDGET)}},
+        {"script_id":1,"value":{"kind":"script_complete"}},
+        {"script_id":2,"value":{"kind":"console","text":"rest"}}
+    ]}));
+    reply.output[1].control = true;
+    let mut p = Presentation::default();
+    p.page(&mut reply, "script_wait", false);
+    assert_eq!(reply.output.len(), 2);
+    assert!(reply.session.unwrap().more_output);
+    assert_eq!(p.remainder.len(), 1);
+}

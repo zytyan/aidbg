@@ -781,6 +781,7 @@ def validate_session_extensions(client, fixture, owned):
     assert len(filtered["items"]) == 1
     context = client.tool("snapshot", tid=pid, context=True)["result"]["context"]
     assert context["TracerPid"] > 0 and context["Threads"] == 1 and "0" in context["fd"]
+    assert client.tool("perf", pid=0, error=True)["diagnostic"]["kind"] == "InvalidInput"
     table = client.tool("syscall_table", name="mmap")["result"]
     assert table["syscalls"][0]["id"] == {"x86_64": 9, "aarch64": 222}[table["architecture"]]
     assert [p["name"] for p in table["syscalls"][0]["parameters"]] == ["addr", "length", "prot", "flags", "fd", "offset"]

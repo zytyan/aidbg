@@ -33,10 +33,9 @@ impl SymbolLookup<'_> {
             ),
             Self::Core(core) => core.symbols(&SearchSymbolsRequest {
                 pattern: pattern.into(),
-                match_mode: mode as i32,
+                match_mode: mode,
                 limit: Some(limit),
                 module: module.map(str::to_owned),
-                ..Default::default()
             }),
         }
     }

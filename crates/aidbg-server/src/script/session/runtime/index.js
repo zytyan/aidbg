@@ -1,3 +1,4 @@
+// @ts-check
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
 import { create_dbg, create_processIo, dispatch, stopEvent } from "aidbg:runtime/dbg";
@@ -11,11 +12,16 @@ const jsState = createJsState();
 
 "use strict";
 
-const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+function getter(proto, key) {
+    const get = Object.getOwnPropertyDescriptor(proto, key)?.get;
+    if (!get) throw new TypeError("missing intrinsic getter " + key);
+    return get;
+}
+const arrayBufferLength = getter(ArrayBuffer.prototype, "byteLength");
 
 const apply = Reflect.apply;
 
-const typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "buffer").get;
+const typedArrayBuffer = getter(Object.getPrototypeOf(Uint8Array.prototype), "buffer");
 
 jsState.lookupTail = Promise.resolve();
 
@@ -92,6 +98,7 @@ const timers = new Map();
 const abortSignals = new WeakMap();
 
 class AbortController {
+    signal;
     constructor() {
         const state = {aborted:false, reason:undefined, listeners:new Set()};
         const signal = Object.freeze({
@@ -99,7 +106,7 @@ class AbortController {
             get reason() { return state.reason; },
         });
         abortSignals.set(signal,state);
-        Object.defineProperty(this,"signal",{value:signal});
+        Object.defineProperty(this,"signal",{value:signal,writable:false,configurable:false,enumerable:false});
     }
     abort(reason = new Error("operation aborted")) {
         const state = abortSignals.get(this.signal);

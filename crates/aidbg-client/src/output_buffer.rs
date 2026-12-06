@@ -37,10 +37,11 @@ impl Presentation {
                 TEXT_BUDGET / 2
             };
             while let Some((row, bytes)) = self.remainder.front() {
-                let size = if matches!(
-                    row.value.kind(),
-                    Some(Kind::ScriptComplete | Kind::StopSummary)
-                ) {
+                let size = if row.control
+                    && matches!(
+                        row.value.kind(),
+                        Some(Kind::ScriptComplete | Kind::StopSummary)
+                    ) {
                     0
                 } else if structured {
                     *bytes

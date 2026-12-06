@@ -332,9 +332,9 @@ struct SessionPoll {
 }
 
 fn no_target() -> Box<dyn std::error::Error + Send + Sync> {
-    error(
+    aidbg_model::ModelError::new(aidbg_model::ErrorKind::NoTarget,
         "No active target. After kill or detach the session has released the process. Check status, or select a target with run, attach or core_open.",
-    )
+    ).into()
 }
 
 fn signal_number(signal: &host::Signal) -> Result<i32> {

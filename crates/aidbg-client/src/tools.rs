@@ -6,23 +6,36 @@ tokio::task_local! {
 }
 
 fn local_error(message: &str) -> CallToolResult {
-    REQUEST.with(|(_,_,structured)| if *structured {
-        mcp_text::document_error(crate::error_document(message))
-    } else { mcp_text::error(message) })
+    REQUEST.with(|(_, _, structured)| {
+        if *structured {
+            mcp_text::document_error(crate::error_document(message))
+        } else {
+            mcp_text::error(message)
+        }
+    })
 }
 
 impl Connection {
-    async fn finish_reply(&self, response: std::result::Result<tonic::Response<ToolReply>, Status>) -> CallToolResult {
-        let (tool,path,structured) = REQUEST.with(Clone::clone);
+    async fn finish_reply(
+        &self,
+        response: std::result::Result<tonic::Response<ToolReply>, Status>,
+    ) -> CallToolResult {
+        let (tool, path, structured) = REQUEST.with(Clone::clone);
         let wire = match response {
             Ok(r) => r.into_inner(),
-            Err(e) => return self.transport_error(e,true,&tool,structured).await,
+            Err(e) => return self.transport_error(e, true, &tool, structured).await,
         };
         let reply = match SessionReply::decode(wire) {
             Ok(r) => r,
             Err(e) => return local_error(&e.to_string()),
         };
-        self.presentation.lock().await.render(reply,&tool,path.as_deref(),structured,self.server_version.as_deref())
+        self.presentation.lock().await.render(
+            reply,
+            &tool,
+            path.as_deref(),
+            structured,
+            self.server_version.as_deref(),
+        )
     }
 }
 
@@ -40,7 +53,8 @@ impl Connection {
                     name: args.name,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -56,7 +70,8 @@ impl Connection {
                     pause: args.pause,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(description = "Read the current debugger session and target state without pausing it.")]
@@ -68,7 +83,8 @@ impl Connection {
                     create_session: None,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -83,7 +99,8 @@ impl Connection {
                     pause: args.pause,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -107,7 +124,8 @@ impl Connection {
                     command: args.command,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -130,9 +148,7 @@ impl Connection {
                 }
             }
             _ => {
-                return local_error(
-                    "supply exactly one of src, client, or server",
-                );
+                return local_error("supply exactly one of src, client, or server");
             }
         };
         self.finish_reply(
@@ -152,7 +168,8 @@ impl Connection {
                     }),
                 )
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -167,7 +184,8 @@ impl Connection {
                     wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -190,7 +208,8 @@ impl Connection {
                     runtime: args.runtime,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -207,7 +226,8 @@ impl Connection {
                     btf: args.btf,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(description = "Deliver data to a handler waiting for an ask response.")]
@@ -220,7 +240,8 @@ impl Connection {
                     data: args.data,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(description = "Reject a handler's ask promise with a message.")]
@@ -233,7 +254,8 @@ impl Connection {
                     msg: args.msg,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -252,7 +274,8 @@ impl Connection {
                     context: args.context,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -269,7 +292,8 @@ impl Connection {
                     snapshot_id: args.snapshot_id,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(description = "Sample a process. Select exactly one of hotspot or stack.")]
@@ -282,7 +306,8 @@ impl Connection {
             frequency_hz: args.frequency_hz,
             tid: args.tid,
         };
-        self.finish_reply(self.client.clone().perf(self.request(request)).await).await
+        self.finish_reply(self.client.clone().perf(self.request(request)).await)
+            .await
     }
 
     #[tool(description = "Set the active target's fork policy.")]
@@ -299,7 +324,8 @@ impl Connection {
                 .clone()
                 .set_fork_policy(self.request(ForkPolicyRequest { mode: mode.into() }))
                 .await,
-        ).await
+        )
+        .await
     }
 
     #[tool(
@@ -317,6 +343,7 @@ impl Connection {
                     fields: args.fields,
                 }))
                 .await,
-        ).await
+        )
+        .await
     }
 }

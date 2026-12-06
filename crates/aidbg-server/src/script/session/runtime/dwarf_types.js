@@ -1,3 +1,4 @@
+// @ts-check
 import { dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, m, refinements, host, scalar, standardPreviews, stringify, typeInfo, unsignedBits, voidType } from "aidbg:runtime/index";
 import { addMember, descriptor, promoteMembers } from "aidbg:runtime/types";
 import { standardPreview } from "aidbg:runtime/stl_previews";

@@ -1,3 +1,4 @@
+// @ts-check
 import { jsState, maxFormatBytes, parse, host, stringify, valueStore } from "aidbg:runtime/index";
 import { jsonText } from "aidbg:runtime/bridge";
 
@@ -48,7 +49,7 @@ function consoleText(values) {
         if (value === null || typeof value !== "object") { write(String(value)); return; }
         if (active.has(value)) { write("<circular>"); return; }
         if (depth >= 5) { write("<truncated at depth limit>"); return; }
-        const indexed = Array.isArray(value) || ArrayBuffer.isView(value) && Number.isSafeInteger(value.length);
+        const indexed = Array.isArray(value) || ArrayBuffer.isView(value) && "length" in value && Number.isSafeInteger(value.length);
         const keys = indexed ? undefined : Object.keys(value);
         const count = keys?.length ?? value.length;
         const limit = Math.min(count, 32);
@@ -56,7 +57,7 @@ function consoleText(values) {
         write(indexed ? "[" : "{");
         for (let i = 0; i < limit && !truncated; i++) {
             if (i) write(", ");
-            const key = indexed ? String(i) : keys[i];
+            const key = keys ? keys[i] : String(i);
             if (!indexed) write((/^[a-zA-Z_$][\w$]*$/.test(key) ? key : stringify(key)) + ": ");
             const property = Object.getOwnPropertyDescriptor(value, key);
             if (property && !("value" in property)) write("<accessor>");

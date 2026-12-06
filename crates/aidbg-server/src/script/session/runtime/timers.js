@@ -1,3 +1,4 @@
+// @ts-check
 import { abortSignals, host, timers } from "aidbg:runtime/index";
 
 function reportError(error, kind = "callback_error") {
@@ -29,7 +30,7 @@ function sleep(ms, signal) {
     return new Promise((resolve,reject) => {
         if (state?.aborted) { reject(state.reason); return; }
         const abort = () => { clearTimeout(id); reject(state.reason); };
-        const id = setTimeout(() => { state?.listeners.delete(abort); resolve(); },ms);
+        const id = setTimeout(() => { state?.listeners.delete(abort); resolve(undefined); },ms);
         timers.get(id).cancel=() => {state?.listeners.delete(abort); reject(new Error("target changed"));};
         state?.listeners.add(abort);
     });

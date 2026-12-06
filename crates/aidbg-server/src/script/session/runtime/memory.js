@@ -1,3 +1,4 @@
+// @ts-check
 /** @import { InstructionXrefOptions, InstructionXrefResult, MemoryView, PointerXrefOptions, PointerXrefResult } from "aidbg:contract" */
 import { checkedWord, apply, arrayBufferLength, dbg, integer, jsState, host, typedArrayBuffer } from "aidbg:runtime/index";
 import { presentationRead } from "aidbg:runtime/value_format";

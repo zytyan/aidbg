@@ -91,11 +91,35 @@ impl Connection {
         }
     }
 
-    pub(super) async fn transport_error(&self, issue: Status, dispatched: bool, tool: &str, structured: bool) -> CallToolResult {
+    pub(super) async fn transport_error(
+        &self,
+        issue: Status,
+        dispatched: bool,
+        tool: &str,
+        structured: bool,
+    ) -> CallToolResult {
         let failure = ClientError::rpc(issue, dispatched);
         self.observe(failure.code).await;
+        if !structured {
+            let mut text = failure.error;
+            if tool == "status" {
+                let server = self.server_version.as_deref();
+                text.push_str(&format!(
+                    "\naidbg client {}, server {}",
+                    aidbg::BUILD_VERSION,
+                    server.unwrap_or("unknown")
+                ));
+                if let Some(w) = version_warning(aidbg::BUILD_VERSION, server) {
+                    text.push('\n');
+                    text.push_str(w);
+                }
+            }
+            return mcp_text::error(&text);
+        }
         let mut data = serde_json::to_value(failure).expect("serializable error");
-        if tool == "status" { report_versions(&mut data,self.server_version.as_deref()); }
+        if tool == "status" {
+            report_versions(&mut data, self.server_version.as_deref());
+        }
         mcp_text::local(mcp_text::document_error(data), tool, structured)
     }
 

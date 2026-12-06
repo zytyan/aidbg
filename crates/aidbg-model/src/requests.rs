@@ -36,47 +36,15 @@ pub enum SymbolMatch {
     RegexText = 5,
     RegexData = 6,
 }
-impl TryFrom<i32> for SymbolMatch {
-    type Error = crate::ModelError;
-    fn try_from(n: i32) -> crate::Result<Self> {
-        match n {
-            0 => Ok(Self::Exact),
-            1 => Ok(Self::Glob),
-            2 => Ok(Self::Regex),
-            3 => Ok(Self::CppSignature),
-            4 => Ok(Self::CppName),
-            5 => Ok(Self::RegexText),
-            6 => Ok(Self::RegexData),
-            _ => Err(crate::ModelError::new(
-                crate::ErrorKind::InvalidInput,
-                "invalid SymbolMatch",
-            )),
-        }
-    }
-}
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct SearchSymbolsRequest {
-    pub pid: i32,
     pub pattern: String,
-    pub match_mode: i32,
+    pub match_mode: SymbolMatch,
     pub module: Option<String>,
     pub limit: Option<u32>,
-    pub target_id: Option<String>,
-    pub run_id: Option<String>,
-}
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub struct DisassembleRequest {
-    pub pid: i32,
-    pub address: u64,
-    pub before: Option<u32>,
-    pub after: Option<u32>,
-    pub start: Option<u64>,
-    pub target_id: Option<String>,
-    pub run_id: Option<String>,
 }
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct SearchMemoryRequest {
-    pub target_id: String,
     pub pattern: Vec<u8>,
     pub start: Option<u64>,
     pub end: Option<u64>,
@@ -85,23 +53,7 @@ pub struct SearchMemoryRequest {
     pub alignment: Option<u32>,
     pub pointer_value: Option<u64>,
     pub instruction_references: bool,
-    pub pid: Option<i32>,
-    pub run_id: Option<String>,
     pub resume_from: Option<u64>,
-}
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub struct InspectRequest {
-    pub pid: i32,
-    pub tid: Option<i32>,
-    pub expression: String,
-    pub module: Option<String>,
-    pub instance: Option<u64>,
-    pub run_id: Option<String>,
-    pub timeout_ms: Option<u32>,
-    pub expand: Option<InspectExpansion>,
-    pub target_id: Option<String>,
-    pub frame_index: Option<u32>,
-    pub expressions: Vec<String>,
 }
 #[derive(Default, Clone, Debug, PartialEq, Eq, Copy)]
 pub struct InspectExpansion {

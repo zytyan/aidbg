@@ -135,7 +135,7 @@ pub(crate) fn validate_search(request: &crate::rpc::SearchSymbolsRequest) -> Res
     if !(1..=MAX_RESULTS).contains(&request.limit.unwrap_or(256)) {
         return Err(error("symbol result limit must be in 1..=4096"));
     }
-    Matcher::new(SymbolMatch::try_from(request.match_mode)?, &request.pattern)?;
+    Matcher::new(request.match_mode, &request.pattern)?;
     Ok(())
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn search_core<'data, R: object::ReadRef<'data>>(
     request: &crate::rpc::SearchSymbolsRequest,
 ) -> Result<Search> {
     let limit = request.limit.unwrap_or(256);
-    let mode = SymbolMatch::try_from(request.match_mode)?;
+    let mode = request.match_mode;
     let matcher = Matcher::new(mode, &request.pattern)?;
     let mut result = Search {
         matches: Vec::new(),

@@ -95,7 +95,16 @@ impl State {
             Ok(value) => (value.to_string().into_bytes(), None, Vec::new()),
             Err(err) => {
                 let d = crate::into_model_error(err);
-                (Vec::new(), Some(d.to_string()), serde_json::to_vec(&d).expect("serializable error"))
+                let message = if d.kind == aidbg_model::ErrorKind::NotSupport {
+                    format!("{:?}: {}", d.kind, d.message)
+                } else {
+                    d.to_string()
+                };
+                (
+                    Vec::new(),
+                    Some(message),
+                    serde_json::to_vec(&d).expect("serializable error"),
+                )
             }
         };
         let (script_output, collected, more) = take_page(
@@ -112,11 +121,9 @@ impl State {
             };
             let events = self.events.pending().collect::<Vec<_>>();
             Some(SessionState {
-                pid, state: state.into(),
-                events: serde_json::to_value(&events)
-                    .expect("serializable report")
-                    .to_string()
-                    .into_bytes(),
+                pid,
+                state: state.into(),
+                events: serde_json::to_vec(&events).expect("serializable report"),
                 input_scripts: self
                     .waiting
                     .iter()
@@ -144,10 +151,9 @@ impl State {
                     _ => Vec::new(),
                 },
                 paused_stops_json: match &self.target {
-                    Some(Target::Live(live)) => serde_json::to_value(live.paused_stops())
-                        .expect("serializable report")
-                        .to_string()
-                        .into_bytes(),
+                    Some(Target::Live(live)) => {
+                        serde_json::to_vec(&live.paused_stops()).expect("serializable report")
+                    }
                     _ => Vec::new(),
                 },
                 waiting_inputs: self
@@ -163,15 +169,11 @@ impl State {
                 output_dropped: collect_output && std::mem::take(&mut self.output_dropped),
                 running_scripts: pending.iter().map(|script| script.id).collect(),
                 target_error: self.target_error.clone(),
-                waiting_events_json: serde_json::to_value(self.events.status())
-                    .expect("serializable report")
-                    .to_string()
-                    .into_bytes(),
+                waiting_events_json: serde_json::to_vec(&self.events.status())
+                    .expect("serializable report"),
                 signals_json: if collect_output {
-                    serde_json::to_value(self.reported_signals.drain(..).collect::<Vec<_>>())
+                    serde_json::to_vec(&self.reported_signals.drain(..).collect::<Vec<_>>())
                         .expect("serializable report")
-                        .to_string()
-                        .into_bytes()
                 } else {
                     Vec::new()
                 },
