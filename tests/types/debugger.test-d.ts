@@ -65,3 +65,9 @@ dbg.hardwareWatchpoint(1n, hit => {
     expectType<number | undefined>(hit.length);
 }, { access: "write", length: 1 });
 dbg.onSignal("SIGUSR1", null);
+
+dbg.elfInfo({module:"main", instance:42n, view:"address", address:"0x2a"});
+dbg.elfInfo({module:"main", instance:"0X2A", view:"address", address:42n});
+expectError(dbg.elfInfo({module:"main", instance:"42"}));
+expectError(dbg.elfInfo({view:"address", address:"42"}));
+expectError(dbg.elfInfo({view:"address", address:42}));

@@ -778,6 +778,7 @@ impl Inspection {
 pub(crate) fn address(text: &str) -> Result<u64> {
     text.strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
         .ok_or_else(|| error("expected a 0x-prefixed unsigned 64-bit ELF address"))
 }

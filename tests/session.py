@@ -217,6 +217,44 @@ def validate_live_elf(client, fixture, owned):
     try:
         summary = client.tool("elf_info", module="main")["result"]
         assert Path(summary["path"]).name == Path(fixture).name and summary["instance"]["base"], summary
+        checked = client.script("""
+            const reject = (fn: () => unknown) => {
+                try { fn(); } catch { return; }
+                throw Error("accepted an invalid register or ELF input");
+            };
+            const thread = dbg.thread(dbg.pid);
+            const key = dbg.arch === "x86_64" ? "rax" : "x0";
+            const saved = Reflect.get(thread.registers, key);
+            try {
+                Reflect.set(thread.registers, key, 42n);
+                const actual = Reflect.get(thread.registers, key);
+                if (actual !== 42n) throw Error("small bigint did not round-trip");
+                for (const bad of ["42", "0x2a", 42, -1n, 1n<<64n])
+                    reject(() => Reflect.set(thread.registers, key, bad));
+                reject(() => Reflect.set(thread, "registers", {[key]:"42"}));
+                console.log(key, typeof actual, String(actual));
+            } finally {
+                Reflect.set(thread.registers, key, saved);
+            }
+            if (Reflect.get(thread.registers, key) !== saved) throw Error("register restore failed");
+            const vec = dbg.arch === "x86_64" ? "xmm0" : "v0";
+            const bytes = Reflect.get(thread.fullRegisters, vec);
+            if (!(bytes instanceof Uint8Array)) throw Error("missing vector");
+            Reflect.set(thread.fullRegisters, vec, bytes);
+            reject(() => Reflect.set(thread.fullRegisters, vec, Array.from(bytes)));
+            const base = BigInt(dbg.elfInfo({module:"main"}).instance!.base);
+            const page = dbg.elfInfo({module:"main", instance:base, view:"address", address:42n});
+            const hex = dbg.elfInfo({module:"main", instance:`0x${base.toString(16)}`, view:"address", address:"0X2A"});
+            if (BigInt(page.virtual_address) !== 42n || hex.virtual_address !== page.virtual_address)
+                throw Error("ELF address mismatch");
+            for (const bad of ["42", "0x", "0x+2a", "0xGG", "0x10000000000000000", 42, -1n, 1n<<64n])
+                reject(() => Reflect.apply(dbg.elfInfo, dbg, [{module:"main", view:"address", address:bad}]));
+            reject(() => Reflect.apply(dbg.elfInfo, dbg, [{module:"main", instance:base.toString()}]));
+            console.log("restored and verified");
+        """, wait_ms=5000)
+        rows = logs(checked)
+        assert len(rows) == 2 and rows[0][1:] == ["bigint", "42"] and rows[1] == ["restored and verified"], checked
+        print(f"Verified live {rows[0][0]} = 42n, restored it and checked ELF inputs", flush=True)
         if shutil.which("readelf"):
             headers = subprocess.check_output(["readelf", "-W", "-l", "-S", "-n", fixture], text=True)
             assert summary["load_segments"] == len(re.findall(r"^\s*LOAD\s+0x", headers, re.MULTILINE)), headers

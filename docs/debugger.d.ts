@@ -494,9 +494,9 @@ export interface Thread {
     /** Evaluate a read-only expression in the selected frame index (default 0). Inferior calls require frame 0. */
     eval(expr: string, options?: { frame?: number }): EvalResult;
 
-    /** 通用寄存器 + SP + PC 的代理对象，跨 await 点可能发生变化 */
+    /** 通用寄存器 + SP + PC 的代理对象，写入须用无符号 64 位 bigint，拒绝字符串。跨 await 点可能发生变化 */
     registers: X86Registers | ARM64Registers;
-    /** 通用寄存器 + 浮点/向量寄存器的代理对象 */
+    /** 通用寄存器 + 浮点/向量寄存器的代理对象。通用寄存器用 bigint，FPCR/FPSR 用无符号 32 位 number，向量用 Uint8Array。拒绝字符串和普通数组。 */
     fullRegisters: FullX86Registers | FullARM64Registers;
 
     /** 注入系统调用；根据 scratchpad 状态决定是否需暂停其他线程 */
@@ -974,10 +974,12 @@ export interface Process {
 }
 
 // mcp help: elf | Inspect ELF headers, segments, sections and notes
+/** 无符号 64 位 ELF 地址。字符串须有 0x 或 0X 前缀，后接十六进制数字。 */
+export type ElfAddress = bigint | `0x${string}` | `0X${string}`;
 export type ElfQuerySource =
     | { path?: undefined; module?: undefined; instance?: undefined }
     | { path: string; module?: undefined; instance?: undefined }
-    | { module: string; path?: undefined; instance?: string | bigint };
+    | { module: string; path?: undefined; instance?: ElfAddress };
 
 export interface ElfQueryPage {
     readonly limit?: number;
@@ -1085,7 +1087,7 @@ export interface Debugger {
     elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "segments"; type?: string }): ElfPage<"segments", ElfSegment>;
     elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "sections"; type?: string; name?: string }): ElfPage<"sections", ElfSection>;
     elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "notes"; type?: string; name?: string }): ElfNotePage;
-    elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "address"; address: string | bigint; runtime?: boolean }): ElfAddressPage;
+    elfInfo(options: ElfQuerySource & ElfQueryPage & { view: "address"; address: ElfAddress; runtime?: boolean }): ElfAddressPage;
 }
 
 // mcp help: format | Console, formatting and value presentation

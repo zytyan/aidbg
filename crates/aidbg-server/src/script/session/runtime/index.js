@@ -153,7 +153,11 @@ const protection = prot => {
     return prot;
 };
 
-const encodeRegister = value => typeof value === "bigint" ? checkedWord(value) : value;
+const encodeRegister = value => {
+    if (typeof value === "bigint") return checkedWord(value);
+    if (typeof value === "number" || value instanceof Uint8Array) return value;
+    throw new TypeError("expected a bigint, number or Uint8Array register");
+};
 
 const annotations = new Map();
 

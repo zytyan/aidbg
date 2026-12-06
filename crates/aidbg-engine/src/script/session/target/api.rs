@@ -230,13 +230,45 @@ pub enum Stdio {
     Written(u32),
     Closed,
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, Clone)]
 #[serde(untagged)]
-#[derive(Clone)]
 pub enum Register {
     Word(VAddr),
     Number(u32),
     Vector(Bytes),
+}
+impl<'de> serde::Deserialize<'de> for Register {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // serde_qjs sends nonnegative BigInts as u64 and integral Numbers as i64.
+        struct Input { human: bool }
+        impl<'de> serde::de::Visitor<'de> for Input {
+            type Value = Register;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a bigint, unsigned 32-bit number or Uint8Array register")
+            }
+            fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<Register, E> {
+                Ok(Register::Word(VAddr(n)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, n: i64) -> Result<Register, E> {
+                u32::try_from(n).map(Register::Number).map_err(E::custom)
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Register, E> {
+                Ok(Register::Vector(Bytes(bytes)))
+            }
+            // JSON snapshots encode words as hex strings and vectors as arrays.
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Register, E> {
+                if !self.human { return Err(E::custom("unexpected register string")); }
+                VAddr::parse_hex_or_dec(s).map(Register::Word).map_err(E::custom)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Register, A::Error> {
+                if !self.human { return Err(serde::de::Error::custom("expected Uint8Array")); }
+                serde::Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(Register::Vector)
+            }
+        }
+        let human = d.is_human_readable();
+        d.deserialize_any(Input { human })
+    }
 }
 pub type Registers = std::collections::BTreeMap<String, Register>;
 impl std::fmt::Display for Register {

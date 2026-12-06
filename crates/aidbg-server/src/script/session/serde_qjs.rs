@@ -445,3 +445,19 @@ fn positional_unions_preserve_input_kind() {
         }
     });
 }
+
+#[test]
+fn register_input_distinguishes_small_bigints_numbers_and_bytes() {
+    use super::target::api::Register;
+    let rt = rquickjs::Runtime::new().unwrap();
+    let cx = rquickjs::Context::full(&rt).unwrap();
+    cx.with(|ctx| {
+        assert!(matches!(ctx.eval::<Js<Register>, _>("42n").unwrap().0, Register::Word(a) if a.0 == 42));
+        assert!(matches!(ctx.eval::<Js<Register>, _>("42").unwrap().0, Register::Number(42)));
+        assert!(matches!(ctx.eval::<Js<Register>, _>("Uint8Array.of(42)").unwrap().0, Register::Vector(v) if v.0 == [42]));
+        for bad in ["'42'", "'0x2a'", "[42]", "new Int8Array(16)", "-1", "-1n", "1.5", "2**32", "1n<<64n"] {
+            assert!(ctx.eval::<Js<Register>, _>(bad).is_err(), "{bad}");
+            ctx.catch();
+        }
+    });
+}

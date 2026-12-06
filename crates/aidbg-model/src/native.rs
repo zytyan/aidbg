@@ -48,11 +48,11 @@ fn elf_address<'de, D: serde::Deserializer<'de>>(
     #[serde(untagged)]
     enum Input {
         Text(String),
-        Address(crate::VAddr),
+        Address(u64),
     }
     let input: Option<Input> = serde::Deserialize::deserialize(d)?;
     Ok(input.map(|v| match v {
         Input::Text(s) => s,
-        Input::Address(a) => format!("0x{:x}", a.0),
+        Input::Address(a) => format!("0x{a:x}"),
     }))
 }
