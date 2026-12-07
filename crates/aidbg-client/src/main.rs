@@ -9,7 +9,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tonic::{Code, Request, Status, metadata::AsciiMetadataValue};
 
@@ -42,11 +42,53 @@ struct Args {
     command: Command,
 }
 
+const DEFAULT_WEB_ADDR: &str = "127.0.0.1:28765";
+
 #[derive(Subcommand)]
 enum Command {
-    /// Start the MCP stdio process.
+    /// Start the MCP stdio process, optionally exposing a Web GUI.
     #[command(after_help = START_SERVER)]
-    Mcp,
+    Mcp {
+        /// Expose the Web GUI on HOST:PORT (defaults to 127.0.0.1:28765 when passed without a value).
+        #[arg(long, num_args = 0..=1, default_missing_value = DEFAULT_WEB_ADDR, require_equals = false)]
+        web: Option<SocketAddr>,
+        /// Force the Web GUI into read-only observation mode.
+        #[arg(long, conflicts_with = "web_writable")]
+        web_readonly: bool,
+        /// Allow write operations from the Web GUI (default on loopback; required on non-loopback unless --web-token is set).
+        #[arg(long)]
+        web_writable: bool,
+        /// Require X-Aidbg-Token (or Bearer token) for Web GUI write operations.
+        #[arg(long)]
+        web_token: Option<String>,
+    },
+    /// Start a standalone Web GUI client without MCP stdio.
+    Web {
+        /// Listen address for the Web GUI.
+        #[arg(long, default_value = DEFAULT_WEB_ADDR)]
+        listen: SocketAddr,
+        /// Absolute path to the server Unix socket.
+        #[arg(long, conflicts_with = "endpoint")]
+        socket: Option<PathBuf>,
+        /// TCP endpoint in the form http://HOST:PORT.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Session token to reuse within the 30-second lease.
+        #[arg(long)]
+        session: Option<String>,
+        /// Explicitly start a fresh session on connect.
+        #[arg(long)]
+        new_session: bool,
+        /// Force the Web GUI into read-only observation mode.
+        #[arg(long, conflicts_with = "writable")]
+        readonly: bool,
+        /// Allow write operations from the Web GUI (default on loopback; required on non-loopback unless --token is set).
+        #[arg(long)]
+        writable: bool,
+        /// Require X-Aidbg-Token (or Bearer token) for Web GUI write operations.
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -221,6 +263,13 @@ struct PerfArgs {
 #[derive(Clone, Default)]
 struct Mcp {
     connection: Arc<Mutex<Option<Connection>>>,
+    web: Option<Arc<web::WebHub>>,
+}
+
+impl Mcp {
+    async fn current_connection(&self) -> Option<Connection> {
+        self.connection.lock().await.clone()
+    }
 }
 
 const SESSION_LOST: &str = "The debugger session is unavailable. Call connect with new_session=true, then select the target again.";
@@ -296,6 +345,7 @@ struct Connection {
     server_version: Option<String>,
     health: Arc<Mutex<LinkHealth>>,
     presentation: Arc<Mutex<mcp_text::Presentation>>,
+    web: Option<Arc<web::WebHub>>,
 }
 
 mod connection;
@@ -485,10 +535,34 @@ impl rmcp::ServerHandler for Mcp {
                 Err(error) => return Err(error),
             }
         } else if let Some(connection) = &connection {
+            let (summary, code) = summarize_mcp_call(&name, request.arguments.as_ref());
             return match connection.verify(false).await {
-                Ok(()) => tools::REQUEST.scope((name.to_string(), path, structured),
-                    Connection::router().call(ToolCallContext::new(connection, request, context))).await,
-                Err(issue) => Ok(connection.transport_error(issue,false,&name,structured).await.into()),
+                Ok(()) => tools::REQUEST.scope(
+                    tools::RequestMeta {
+                        tool: name.to_string(),
+                        path,
+                        structured,
+                        summary,
+                        code,
+                    },
+                    Connection::router().call(ToolCallContext::new(connection, request, context)),
+                )
+                .await,
+                Err(issue) => {
+                    if let Some(hub) = &connection.web {
+                        hub.observe_error(
+                            "mcp",
+                            &name,
+                            Some(summary),
+                            code,
+                            issue.message(),
+                        );
+                    }
+                    Ok(connection
+                        .transport_error(issue, false, &name, structured)
+                        .await
+                        .into())
+                }
             };
         } else {
             mcp_text::document_error(crate::error_document(
@@ -588,6 +662,10 @@ impl Mcp {
     }
 
     async fn open_connection(&self, args: ConnectArgs) -> Result<Value> {
+        self.open_connection_from("mcp", args).await
+    }
+
+    async fn open_connection_from(&self, source: &str, args: ConnectArgs) -> Result<Value> {
         let explicit_address = match (args.socket, args.endpoint) {
             (Some(_), Some(_)) => return Err("Supply either socket or endpoint.".into()),
             (Some(path), None) => Some(ServerAddress::Socket(path)),
@@ -639,6 +717,9 @@ impl Mcp {
         let presentation = existing
             .filter(|current| current.session == session)
             .map_or_else(Arc::default, |current| current.presentation.clone());
+        let session_str = session.to_str()?.to_owned();
+        let server_clone = server.clone();
+        let version_clone = server_version.clone();
         *active = Some(Connection {
             compiler: Default::default(),
             client,
@@ -647,39 +728,242 @@ impl Mcp {
             server_version,
             health: Arc::new(Mutex::new(LinkHealth::Ready)),
             presentation,
+            web: self.web.clone(),
         });
+        drop(active);
+        if let Some(hub) = &self.web {
+            hub.on_connected(
+                source,
+                &server_clone,
+                &session_str,
+                version_clone.as_deref(),
+                !create,
+            );
+        }
         Ok(result)
     }
 }
 
 mod tools;
 mod compile;
-#[tokio::main]
-async fn main() -> Result<()> {
-    match Args::parse().command {
-        Command::Mcp => serve_mcp().await,
+mod web;
+
+fn summarize_mcp_call(
+    name: &str,
+    args: Option<&serde_json::Map<String, Value>>,
+) -> (String, Option<String>) {
+    let Some(args) = args else {
+        return (name.to_owned(), None);
+    };
+    match name {
+        "gdb" => {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            (format!("gdb: {}", cmd.trim()), Some(cmd.to_owned()))
+        }
+        "script_run" => {
+            if let Some(src) = args.get("src").and_then(Value::as_str) {
+                let first = src
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("inline script")
+                    .trim();
+                (format!("script_run: {first}"), Some(src.to_owned()))
+            } else if let Some(path) = args.get("client").and_then(Value::as_str) {
+                (format!("script_run client:{path}"), None)
+            } else if let Some(path) = args.get("server").and_then(Value::as_str) {
+                (format!("script_run server:{path}"), None)
+            } else {
+                ("script_run".into(), None)
+            }
+        }
+        "run" => (
+            format!(
+                "run {}",
+                args.get("path").and_then(Value::as_str).unwrap_or("")
+            ),
+            None,
+        ),
+        "attach" => (
+            format!(
+                "attach pid {}",
+                args.get("pid").and_then(Value::as_i64).unwrap_or(0)
+            ),
+            None,
+        ),
+        "core_open" => (
+            format!(
+                "core_open {}",
+                args.get("path").and_then(Value::as_str).unwrap_or("")
+            ),
+            None,
+        ),
+        "send_input" => (
+            format!(
+                "send_input {} → {}",
+                args.get("handler").and_then(Value::as_str).unwrap_or(""),
+                args.get("data").and_then(Value::as_str).unwrap_or("")
+            ),
+            None,
+        ),
+        "interrupt_input" => (
+            format!(
+                "interrupt_input {}",
+                args.get("handler").and_then(Value::as_str).unwrap_or("")
+            ),
+            None,
+        ),
+        _ => (name.to_owned(), None),
     }
 }
 
-async fn serve_mcp() -> Result<()> {
-    let mcp = Mcp::default();
-    let heartbeat = mcp.clone();
-    let task = tokio::spawn(async move {
+fn resolve_writable(
+    listen: SocketAddr,
+    readonly: bool,
+    writable: bool,
+    token: &Option<String>,
+) -> bool {
+    if readonly {
+        false
+    } else if writable || token.is_some() {
+        true
+    } else {
+        listen.ip().is_loopback()
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Args::parse().command {
+        Command::Mcp {
+            web,
+            web_readonly,
+            web_writable,
+            web_token,
+        } => {
+            let web_cfg = web.map(|listen| web::WebConfig {
+                writable: resolve_writable(listen, web_readonly, web_writable, &web_token),
+                listen,
+                token: web_token,
+            });
+            serve_mcp(web_cfg).await
+        }
+        Command::Web {
+            listen,
+            socket,
+            endpoint,
+            session,
+            new_session,
+            readonly,
+            writable,
+            token,
+        } => {
+            let cfg = web::WebConfig {
+                writable: resolve_writable(listen, readonly, writable, &token),
+                listen,
+                token,
+            };
+            serve_web(
+                cfg,
+                ConnectArgs {
+                    socket,
+                    endpoint,
+                    session,
+                    new_session,
+                },
+            )
+            .await
+        }
+    }
+}
+
+fn spawn_heartbeat(mcp: Mcp) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
-            let active = heartbeat.connection.lock().await.clone();
+            let active = mcp.connection.lock().await.clone();
             if let Some(active) = active {
                 let _ = active.verify(true).await;
             }
         }
-    });
+    })
+}
+
+async fn serve_mcp(web_cfg: Option<web::WebConfig>) -> Result<()> {
+    let hub = web_cfg
+        .as_ref()
+        .map(|cfg| web::WebHub::new("mcp", cfg.writable, cfg.token.clone()));
+    let mcp = Mcp {
+        connection: Arc::new(Mutex::new(None)),
+        web: hub.clone(),
+    };
+    let running_web = match (web_cfg, hub) {
+        (Some(cfg), Some(hub)) => {
+            let started = web::start(mcp.clone(), hub, cfg.listen).await?;
+            let access = if !cfg.writable {
+                "read-only"
+            } else if cfg.token.is_some() {
+                "writable (token required)"
+            } else {
+                "writable"
+            };
+            eprintln!("aidbg Web UI listening on http://{} ({access})", started.addr);
+            Some(started)
+        }
+        _ => None,
+    };
+    let task = spawn_heartbeat(mcp.clone());
     let service = mcp.serve(rmcp::transport::stdio()).await?;
     tokio::select! {
         result = service.waiting() => { result?; }
         result = tokio::signal::ctrl_c() => { result?; }
     }
     task.abort();
+    if let Some(web) = running_web {
+        web.abort();
+    }
+    Ok(())
+}
+
+async fn serve_web(cfg: web::WebConfig, initial_connect: ConnectArgs) -> Result<()> {
+    let hub = web::WebHub::new("web", cfg.writable, cfg.token.clone());
+    let mcp = Mcp {
+        connection: Arc::new(Mutex::new(None)),
+        web: Some(hub.clone()),
+    };
+    let explicit = initial_connect.socket.is_some()
+        || initial_connect.endpoint.is_some()
+        || initial_connect.session.is_some();
+    if explicit {
+        mcp.open_connection_from("web", initial_connect).await?;
+    } else if ServerAddress::configured().is_ok() {
+        let _ = mcp.open_connection_from("web", initial_connect).await;
+    }
+    if let Some(conn) = mcp.current_connection().await
+        && let Ok(resp) = conn
+            .client
+            .clone()
+            .status(conn.request(HeartbeatRequest {
+                create_session: None,
+            }))
+            .await
+        && let Ok(reply) = aidbg_protocol::reply::SessionReply::decode(resp.into_inner())
+    {
+        hub.observe_passive_status(&reply);
+    }
+    let started = web::start(mcp.clone(), hub, cfg.listen).await?;
+    let access = if !cfg.writable {
+        "read-only"
+    } else if cfg.token.is_some() {
+        "writable (token required)"
+    } else {
+        "writable"
+    };
+    eprintln!("aidbg Web UI listening on http://{} ({access})", started.addr);
+    let task = spawn_heartbeat(mcp);
+    tokio::signal::ctrl_c().await?;
+    task.abort();
+    started.abort();
     Ok(())
 }
 

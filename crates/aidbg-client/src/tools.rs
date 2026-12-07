@@ -1,13 +1,22 @@
 use super::*;
 use aidbg_protocol::reply::SessionReply;
 
+#[derive(Clone)]
+pub(super) struct RequestMeta {
+    pub tool: String,
+    pub path: Option<String>,
+    pub structured: bool,
+    pub summary: String,
+    pub code: Option<String>,
+}
+
 tokio::task_local! {
-    pub(super) static REQUEST: (String, Option<String>, bool);
+    pub(super) static REQUEST: RequestMeta;
 }
 
 fn local_error(message: &str) -> CallToolResult {
-    REQUEST.with(|(_, _, structured)| {
-        if *structured {
+    REQUEST.with(|req| {
+        if req.structured {
             mcp_text::document_error(crate::error_document(message))
         } else {
             mcp_text::error(message)
@@ -20,20 +29,34 @@ impl Connection {
         &self,
         response: std::result::Result<tonic::Response<ToolReply>, Status>,
     ) -> CallToolResult {
-        let (tool, path, structured) = REQUEST.with(Clone::clone);
+        let req = REQUEST.with(Clone::clone);
         let wire = match response {
             Ok(r) => r.into_inner(),
-            Err(e) => return self.transport_error(e, true, &tool, structured).await,
+            Err(e) => {
+                if let Some(hub) = &self.web {
+                    hub.observe_error("mcp", &req.tool, Some(req.summary), req.code, e.message());
+                }
+                return self.transport_error(e, true, &req.tool, req.structured).await;
+            }
         };
         let reply = match SessionReply::decode(wire) {
             Ok(r) => r,
-            Err(e) => return local_error(&e.to_string()),
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some(hub) = &self.web {
+                    hub.observe_error("mcp", &req.tool, Some(req.summary), req.code, &msg);
+                }
+                return local_error(&msg);
+            }
         };
+        if let Some(hub) = &self.web {
+            hub.observe_reply("mcp", &req.tool, Some(req.summary), req.code, &reply);
+        }
         self.presentation.lock().await.render(
             reply,
-            &tool,
-            path.as_deref(),
-            structured,
+            &req.tool,
+            req.path.as_deref(),
+            req.structured,
             self.server_version.as_deref(),
         )
     }

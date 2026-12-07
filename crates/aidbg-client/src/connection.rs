@@ -70,7 +70,7 @@ impl Connection {
         if *health != previous && probe.is_ok() && *health == LinkHealth::Verify {
             return Err(Status::unavailable("session needs verification"));
         }
-        match probe {
+        let result = match probe {
             Ok(Some(_)) => {
                 *health = LinkHealth::Ready;
                 Ok(())
@@ -88,7 +88,13 @@ impl Connection {
                 };
                 Err(issue)
             }
+        };
+        let updated = *health;
+        drop(health);
+        if let Some(hub) = &self.web {
+            hub.on_health(updated);
         }
+        result
     }
 
     pub(super) async fn transport_error(
@@ -132,6 +138,11 @@ impl Connection {
         let mut health = self.health.lock().await;
         if *health != LinkHealth::Lost {
             *health = next;
+        }
+        let updated = *health;
+        drop(health);
+        if let Some(hub) = &self.web {
+            hub.on_health(updated);
         }
     }
 }

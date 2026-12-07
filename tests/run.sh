@@ -38,6 +38,7 @@ if command -v clang >/dev/null; then
 fi
 if [[ $# == 0 || ${1:-} == --lease ]]; then
   python3 tests/async_timing.py "$binaries" "$fixtures/gcc-fixture"
+  AIDBG_TEST_BIN_DIR="$binaries" python3 tests/web.py
 fi
 python3 tests/session.py "$binaries/aidbg" "$binaries/aidbg-server" \
   "${targets[@]}" "${cpp_targets[@]}" --object "$fixtures/link.o" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \

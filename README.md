@@ -24,6 +24,23 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 
 在 MCP 客户端配置中，将 `command` 设为 `aidbg` 可执行文件的绝对路径，`args` 设为 `["mcp"]`。启动后调用 MCP 工具 `connect`，传入 `{"socket": "/absolute/path/to/aidbg.sock"}`。跨主机或从 Windows 连接时，在服务端使用 `--listen HOST:PORT`，再向 `connect` 传入 `{"endpoint": "http://HOST:PORT"}`。明文服务应仅绑定可信网络或通过 SSH 转发访问。`aidbg help mcp` 提供两种服务端启动方式。
 
+### Web 界面（客户端侧）
+
+客户端内置轻量 Web 驾驶舱（HTTP + SSE），支持多人同时围观同一个客户端会话，并复用客户端的 `tsrs` TypeScript 编译器，默认监听高位端口 `127.0.0.1:28765`：
+
+```sh
+# 伴随 MCP 启动（不干扰 MCP stdio，自动捕获 AI 调试轨迹并支持 ask() 交互）
+aidbg mcp --web
+
+# 独立 Web 客户端（不启 MCP，直接连接调试服务端）
+aidbg web --socket "$state_dir/aidbg.sock"
+
+# 局域网多人围观：非回环地址默认只读；需要写入时显式启用 --writable 或 --token
+aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
+```
+
+回环地址默认可交互（可用 `--readonly` / `--web-readonly` 锁定为只读）；非回环地址默认只读（需显式传 `--writable` / `--web-writable` 或 `--token` / `--web-token` 允许写操作）。被动刷新只调用保留缓冲区的只读 `status`，不会截胡 MCP 的脚本输出或停点事件。
+
 每个调试会话拥有一个调试目标。连接地址按显式参数、当前连接地址、`AIDBG_SERVER` 的顺序选取。Unix 上还可使用已存在的 `~/.aidbg/aidbg.sock`。服务端需通过 `--socket` 或 `--listen` 监听对应地址。客户端通过心跳维持会话，短暂断线后自动恢复原目标。服务端在 30 秒内未收到客户端请求或心跳后释放目标。客户端重启后，可在租约内传回 `connect` 返回的 `session` 令牌来恢复会话。已过期的令牌会收到明确错误。需要新建会话时可传 `new_session: true`。显式指定新令牌时也需传该选项，并使用 24 至 128 个 ASCII 字母、数字、连字符或下划线组成的未使用令牌。调用响应在断线中丢失时，先用 `status` 核对结果。 `connect` 和 `status` 均显示 client/server 的构建版本。
 
 ## MCP 工具

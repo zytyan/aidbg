@@ -16,6 +16,8 @@ schemars = "1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = "0.14"
 aidbg-protocol={path="../aidbg-protocol"}
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = "0.3"
 getrandom="0.4"
 [[bin]]
 name="aidbg"
