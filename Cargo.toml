@@ -9,7 +9,7 @@ let_and_return = "allow"
 redundant_field_names = "allow"
 
 [workspace.package]
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.100"
 

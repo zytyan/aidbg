@@ -16,30 +16,13 @@ pub(super) fn runtime_error(heading: &str, value: &OutputFrame) -> String {
         write!(text, "\n{file}:{line}").unwrap();
         if let Some(column) = value.column {
             write!(text, ":{column}").unwrap();
-            append_source_excerpt(&mut text, excerpt, column, 1);
-        } else {
-            write!(text, "\n  {excerpt}").unwrap();
         }
+        write!(text, "\n  {excerpt}").unwrap();
     }
     if let Some(stack) = value.stack.as_deref().filter(|s| !s.is_empty()) {
         write!(text, "\n{stack}").unwrap();
     }
     text
-}
-
-pub(super) fn append_source_excerpt(text: &mut String, excerpt: &str, column: u64, width: u64) {
-    let mut remaining = column.saturating_sub(1);
-    let mut prefix = String::new();
-    for ch in excerpt.chars() {
-        if remaining == 0 {
-            break;
-        }
-        remaining = remaining.saturating_sub(ch.len_utf16() as u64);
-        prefix.push(if ch == '\t' { '\t' } else { ' ' });
-    }
-    let available = excerpt.chars().count().saturating_sub(prefix.len());
-    let width = width.min(available as u64).max(1) as usize;
-    write!(text, "\n  {excerpt}\n  {prefix}{}", "^".repeat(width)).unwrap();
 }
 
 pub(super) fn diagnostics(script: Option<u64>, rows: &[Value]) -> String {

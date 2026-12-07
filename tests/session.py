@@ -2465,8 +2465,8 @@ def validate_known_issues(client, fixture, owned, directory):
     output = failed["content"][0]["text"]
     assert failed["isError"] and "runtime evidence" in output, failed
     column = failing_line.index("Error") + 1
-    marker = "  \t" + " " * (column - 2) + "^"
-    assert f"script-{script_id}.ts:2:{column}\n  {failing_line}\n{marker}" in output, output
+    assert f"script-{script_id}.ts:2:{column}\n  {failing_line}\n" in output, output
+    assert "^" not in output and "at " in output, output
 
     launched = client.tool("run", pause=True, path=fixture, arg=["frame-fields"])
     pid = launched["result"]["pid"]
