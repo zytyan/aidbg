@@ -1,5 +1,13 @@
 use super::*;
 impl Target {
+    pub(crate) fn thread_name(&self, tid: i32) -> Option<&str> {
+        self.process_name.as_deref().filter(|_| self.pid == Some(tid))
+    }
+
+    pub(crate) fn thread_pc(&self, tid: i32) -> Result<u64> {
+        self.threads.get(&tid).ok_or_else(|| self.missing_thread())?.regs.get(regs::PC)
+    }
+
     pub(super) fn missing_thread(&self) -> Box<dyn std::error::Error + Send + Sync> {
         if self.threads.is_empty() {
             crate::unsupported("core has no captured thread registers")

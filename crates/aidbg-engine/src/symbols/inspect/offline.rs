@@ -71,6 +71,26 @@ impl DwarfImage {
         self.data.inline_frames(pc, deadline)
     }
 
+    pub(crate) fn source_files(&self, re: &regex::Regex, files: &mut BTreeSet<String>) -> Result<()> {
+        let dwarf = self.data.borrow();
+        let mut units = dwarf.units();
+        while files.len() < 513 && let Some(header) = units.next()? {
+            let unit = dwarf.unit(header)?;
+            if let Some(program) = &unit.line_program {
+                let header = program.header();
+                for file in header.file_names() {
+                    let path = super::super::line::source_path(&dwarf, &unit, header, file)?;
+                    let path = path.to_string_lossy();
+                    if re.is_match(&path) {
+                        files.insert(path.into_owned());
+                        if files.len() >= 513 { break; }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn line_addresses(&self, file: &std::path::Path, line: u64) -> Result<Vec<u64>> {
         let dwarf = self.data.borrow();
         let (statements, declarations) = super::super::dwarf_source_addresses(&dwarf, file, line)?;

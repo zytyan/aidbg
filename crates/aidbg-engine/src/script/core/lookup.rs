@@ -110,6 +110,35 @@ impl Target {
     ) -> Result<Vec<(String, crate::symbols::inspect::type_graph::Graph)>> {
         let mut result = Vec::new();
         let mut skip = offset;
+        let images = self.debug_images(module_filter)?;
+        for dwarf in images {
+            if module_filter
+                .is_some_and(|filter| !crate::symbols::matches_module_path(&dwarf.path, filter))
+            {
+                continue;
+            }
+            let (rows, matched) = dwarf.type_graphs(
+                pattern,
+                name_match,
+                include_functions,
+                skip,
+                limit.saturating_sub(result.len()),
+                deadline,
+            )?;
+            skip = skip.saturating_sub(matched);
+            for row in rows {
+                if !result.contains(&row) {
+                    result.push(row);
+                }
+            }
+            if result.len() >= limit {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn debug_images(&self, module_filter: Option<&str>) -> Result<Vec<crate::symbols::inspect::offline::DwarfImage>> {
         let main = self
             .entry
             .and_then(|entry| self.mapped_file(entry).map(|(module, _)| module));
@@ -136,31 +165,7 @@ impl Target {
                 images.push(dwarf);
             }
         }
-        for dwarf in images {
-            if module_filter
-                .is_some_and(|filter| !crate::symbols::matches_module_path(&dwarf.path, filter))
-            {
-                continue;
-            }
-            let (rows, matched) = dwarf.type_graphs(
-                pattern,
-                name_match,
-                include_functions,
-                skip,
-                limit.saturating_sub(result.len()),
-                deadline,
-            )?;
-            skip = skip.saturating_sub(matched);
-            for row in rows {
-                if !result.contains(&row) {
-                    result.push(row);
-                }
-            }
-            if result.len() >= limit {
-                break;
-            }
-        }
-        Ok(result)
+        Ok(images)
     }
 
     pub fn session_pid(&self) -> i32 {

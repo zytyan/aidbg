@@ -104,6 +104,7 @@ pub struct Member {
 pub(crate) enum TypeNameMatch {
     Exact,
     Glob,
+    Regex,
     StandardLibrary,
 }
 
@@ -256,7 +257,8 @@ impl offline::DwarfImage {
         let matcher = (name_match == TypeNameMatch::Glob)
             .then(|| glob::Pattern::new(pattern))
             .transpose()?;
-        let qualified = pattern
+        let regex = (name_match == TypeNameMatch::Regex).then(|| regex::Regex::new(pattern)).transpose()?;
+        let qualified = name_match == TypeNameMatch::Regex || pattern
             .split('<')
             .next()
             .is_some_and(|name| name.contains("::"));
@@ -323,6 +325,7 @@ impl offline::DwarfImage {
                     name = format!("{parent}::{name}");
                 }
                 let matches = match name_match {
+                    TypeNameMatch::Regex => regex.as_ref().is_some_and(|re| re.is_match(&name)),
                     TypeNameMatch::Exact => name == pattern,
                     TypeNameMatch::Glob => matcher.as_ref().is_some_and(|glob| glob.matches(&name)),
                     TypeNameMatch::StandardLibrary => standard_alias(&dwarf, &unit, entry, &name)?

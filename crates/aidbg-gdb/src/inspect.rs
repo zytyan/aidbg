@@ -11,11 +11,55 @@ pub(crate) fn cmd_whatis(ctx: &mut GdbContext<'_>, value: Expr<'_>) -> Result<()
         layout: false,
     })
 }
+pub(crate) struct SourcePage {
+    file: String,
+    first: u64,
+    last: u64,
+}
+
 pub(crate) fn cmd_list(ctx: &mut GdbContext<'_>, value: Option<Location<'_>>) -> Result<()> {
-    let at = value
-        .map(|v| ctx.backend.resolve_address(v.0))
-        .transpose()?;
-    ctx.perform(Command::List(at))
+    const CONTEXT: u64 = 5;
+    const PAGE_SIZE: u64 = 2 * CONTEXT + 1;
+    let arg = value.map(|v| v.0);
+    let (location, before, after) = match (arg, ctx.page.as_ref()) {
+        (None | Some("+"), Some(page)) => (
+            aidbg_model::SourceLine { file: page.file.clone(), line: page.last + 1 },
+            0, PAGE_SIZE - 1,
+        ),
+        (Some("-"), Some(page)) => {
+            if page.first == 1 {
+                ctx.backend.emit("Beginning of source file.");
+                return Ok(());
+            }
+            (aidbg_model::SourceLine { file: page.file.clone(), line: page.first - 1 }, PAGE_SIZE - 1, 0)
+        }
+        _ => {
+            let at = match arg {
+                None | Some("." | "+" | "-") => ctx.backend.frame(ctx.backend.selected_frame())?.lookup_pc,
+                Some(loc) => ctx.backend.resolve_address(loc)?,
+            };
+            let Some(location) = ctx.backend.source(at)? else {
+                ctx.backend.emit("Source unavailable");
+                return Ok(());
+            };
+            (location, CONTEXT, CONTEXT)
+        }
+    };
+    let file = location.file.clone();
+    let paths = ctx.backend.source_paths();
+    let Some(listing) = ctx.backend.view()?.list_source(location, before, after, &paths)? else {
+        ctx.backend.emit("Source unavailable");
+        return Ok(());
+    };
+    let (Some(first), Some(last)) = (listing.lines.first(), listing.lines.last()) else {
+        ctx.backend.emit("End of source file.");
+        return Ok(());
+    };
+    *ctx.page = Some(SourcePage { file, first: first.line, last: last.line });
+    let mut lines = vec![listing.file];
+    lines.extend(listing.lines.into_iter().map(|l| format!("{}  {}", l.line, l.text)));
+    ctx.backend.emit(&lines.join("\n"));
+    Ok(())
 }
 pub(crate) fn cmd_trace(
     ctx: &mut GdbContext<'_>,

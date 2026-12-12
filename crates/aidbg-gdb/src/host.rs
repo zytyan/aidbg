@@ -20,6 +20,7 @@ pub trait GdbHost {
     fn select(&mut self, tid: i32, frame: usize);
     fn locking(&mut self, value: Option<SchedulerLocking>) -> SchedulerLocking;
     fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback;
+    fn unset_paths(&mut self, from: Option<&str>) -> bool;
     fn paths(&mut self, from: &str, to: &str);
     fn emit(&mut self, text: &str);
     fn type_layout(&mut self, expr: &str, layout: bool) -> Result<String>;
@@ -95,10 +96,6 @@ pub(crate) trait HostTools: GdbHost {
         self.view()?
             .line_to_addr(file, line)?
             .ok_or_else(|| error("source address unavailable"))
-    }
-    fn listing(&mut self, at: VAddr) -> Result<Option<m::SourceListing>> {
-        let paths = self.source_paths();
-        Ok(self.view()?.list_source(at, &paths)?)
     }
     fn symbol_at(&mut self, at: VAddr) -> Result<Option<m::SymbolRow>> {
         Ok(self.view()?.lookup_symbol(at)?)
@@ -299,7 +296,10 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         }
         Frames(tid, full, n) => trace(h, tid, full, n)?,
         SelectFrame(i) => select_frame(h, i)?,
-        FrameVariables { arguments } => format::variables(&h.frame(index)?, arguments),
+        FrameVariables { arguments, pattern } => {
+            let re = pattern.map(regex::Regex::new).transpose().map_err(|e| syntax(&e.to_string()))?;
+            format::variables(&h.frame(index)?, arguments, re.as_ref())
+        }
         Registers(names) => {
             let map = h.registers()?;
             let keys = if names.is_empty() {
@@ -327,23 +327,6 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
             h.source(at)?
                 .map(|l| format!("{}:{}", l.file, l.line))
                 .unwrap_or_else(|| "Source unavailable".into())
-        }
-        List(loc) => {
-            let at = match loc {
-                Some(v) => v,
-                None => h.frame(index)?.lookup_pc,
-            };
-            if let Some(row) = h.listing(at)? {
-                let mut lines = vec![row.file];
-                lines.extend(
-                    row.lines
-                        .into_iter()
-                        .map(|l| format!("{}  {}", l.line, l.text)),
-                );
-                lines.join("\n")
-            } else {
-                "Source unavailable".into()
-            }
         }
         Address(at) => {
             let mut s = format!("{at} <{}>", h.describe_symbol(at)?);

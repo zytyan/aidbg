@@ -436,6 +436,7 @@ impl Target {
         list_source(
             self.source_location(args.address.0)?,
             radius,
+            radius,
             &args.source_paths,
         )
     }

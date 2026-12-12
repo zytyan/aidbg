@@ -1,5 +1,13 @@
 use super::*;
 impl Target {
+    pub(crate) fn code_dwarf(&self, pc: u64) -> Result<Option<(DwarfImage, u64)>> {
+        if let Some((attached, link)) = self.attached_frame(pc) {
+            return Ok(Some((attached.image, link)));
+        }
+        let Some(image) = self.image_at(pc) else { return Ok(None) };
+        Ok(image.dwarf(self)?.zip(image.link(pc)))
+    }
+
     pub(super) fn missing_memory(&self, address: u64) -> aidbg_model::ModelError {
         aidbg_model::ModelError::coded(aidbg_model::ErrorKind::Unavailable,
             "CORE_MEMORY_MISSING",

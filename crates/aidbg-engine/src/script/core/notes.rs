@@ -59,7 +59,7 @@ impl Target {
         let read_len = if note.owner == b"CORE\0" {
             match kind {
                 elf::NT_FILE | elf::NT_AUXV => desc_len,
-                elf::NT_PRPSINFO => desc_len.min(28),
+                elf::NT_PRPSINFO => desc_len.min(56),
                 elf::NT_PRSTATUS => {
                     *note_tid = None;
                     desc_len.min(1024)
@@ -101,6 +101,10 @@ impl Target {
         match kind {
             elf::NT_FILE => self.read_file_note(&desc)?,
             elf::NT_PRPSINFO if desc.len() >= 28 => {
+                self.process_name = desc.get(40..56).and_then(|field| {
+                    let name = field.split(|&b| b == 0).next()?;
+                    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+                });
                 self.pid = i32::try_from(uint(&desc, 24, 4))
                     .ok()
                     .filter(|&pid| pid > 0);

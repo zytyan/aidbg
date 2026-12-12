@@ -77,7 +77,23 @@ MCP 普通文本响应上限为 32 KiB。响应会标明展示截断、还有缓
 
 栈回溯复用已验证调试镜像的 DWARF 数据。源码行号和内联帧按镜像内地址缓存，可在后续回溯中复用。
 
-GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all bt`、`thread TID`、`frame`、`up`、`down`、常用 `info` 查询、`b`、`delete`、`disable`、`enable`、`c`、`si`、`ni`、`finish` 和 `disassemble`。`p` 和 `ptype` 接受当前帧的变量名。`x` 支持默认的十六进制字和显式 `x/16xb`。源代码重映射可通过 `set substitute-path FROM TO` 或 `dbg.substitutePath(from, to)` 注册。`list` 读取重映射后的路径。
+GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all bt`、`thread TID`、`frame`、`up`、`down`、常用 `info` 查询、`b`、`delete`、`disable`、`enable`、`c`、`si`、`ni`、`finish` 和 `disassemble`。`p` 和 `ptype` 接受当前帧的变量名。`x` 支持默认的十六进制字和显式 `x/16xb`。源代码重映射可通过 `set substitute-path FROM TO` 或 `dbg.substitutePath(from, to)` 注册。用 `show substitute-path [PATH]` 列出全部规则或查询指定路径首个匹配的规则。`list` 读取重映射后的路径。
+
+`info threads` 每行显示 TID、线程名、栈顶 PC，以及可解析的函数和源码行。当前线程以 `*` 标记，线程名缺失时显示 `?`。用 `info locals ^req` 或 `info args ^arg` 按名称正则过滤当前帧的变量或参数。
+
+首次 `list` 显示当前帧源码及前后各 5 行。`list` 或 `list +` 从上一页末尾继续，`list -` 向前翻一页。`list .` 回到所选帧，`list LOCATION` 跳到指定位置。翻页保留源码路径重映射。
+
+`info source` 显示所选帧的源码行、重映射后的路径，以及 DWARF 中可用的编译单元、编译目录、语言、编译器和 DWARF 版本。`unset substitute-path FROM` 删除起点完全相同的规则，省略 `FROM` 清空所有规则。
+
+`info scope LOCATION` 按函数名、地址或可解析的 `文件:行号` 列出该位置作用域中的参数、局部变量、类型和 DWARF 存储描述，同名外层声明标为 `(shadowed)`。可以查询尚未执行到的位置；优化后缺少位置描述时会显示不可用。
+
+用 `info sources [REGEXP]` 搜索 DWARF 源文件路径，用 `info types [REGEXP]` 搜索类型名并显示所属模块。每次最多打印 512 项。`clear LOCATION` 删除解析地址上的执行断点，省略位置时删除当前帧所在源码行上的执行断点。
+
+`find/b packet,+16,3,0` 在 16 字节内查找字节序列。也可指定包含在范围内的结束地址。数字支持十进制和十六进制整数，宽度可选 `b/h/w/g`（1/2/4/8 字节，小端），默认 4 字节，超出 32 位的整数用 8 字节。双引号字符串支持 JSON 转义，按 UTF-8 加结尾零字节匹配，包括引号中的逗号。可用 `find/b10` 将结果限制为 10 处。单次最多扫描 64 MiB，显示 512 处。显式指定位宽时也可搜索当前帧中可求值的整数表达式。
+
+`p`、`ptype`、`whatis` 等查询遇到符号、类型或数据读取错误时打印 `Error:` 并继续下一条命令，适用于 MCP 的 `gdb` 和脚本中的 `fmt.gdb`。命令语法错误和断点操作失败仍会报错。
+
+用 `apropos REGEXP` 按命令路径、别名和简要帮助搜索，忽略大小写，最多显示 16 项。例如 `apropos ^info .*frame` 可查找帧信息命令。`apropos -v REGEXP` 还会列出别名。
 
 调试器用 `*` 标记事件和警告。异步脚本报告脚本 ID 和运行或等待状态，完成时会通知。异步断点回调可以通过 `ask()` 等待输入。使用 `status` 可重新查看待处理事件，该查询保留事件和未收集的输出。
 

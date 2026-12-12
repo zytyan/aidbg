@@ -89,6 +89,7 @@ pub struct Target {
     pub last_snapshot: Mutex<Option<SnapshotSelection>>,
     id: String,
     pid: Option<i32>,
+    process_name: Option<String>,
     file: File,
     segments: Vec<Segment>,
     threads: BTreeMap<i32, Thread>,

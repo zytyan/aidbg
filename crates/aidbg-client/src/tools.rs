@@ -127,7 +127,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Run GDB commands. Use help for forms, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. c/continue/resume return immediately after resuming. Execution control must come last. Inspect status for stops."
+        description = "Run GDB commands. Use apropos REGEXP to find commands, help for forms, info threads for names and locations, info locals or info args with an optional name regexp, list +/- to page and list . for the selected frame, info sources/types [REGEXP] for debug names, info source for compilation details, info scope LOCATION for declarations, find/b START,+LEN,BYTE for memory, clear LOCATION to remove breakpoints, show substitute-path [PATH] for source mappings, unset substitute-path [FROM] to remove them, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. c/continue/resume return immediately after resuming. Execution control must come last. Inspection lookup errors print and subsequent commands continue. Inspect status for stops."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if !args

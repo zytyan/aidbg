@@ -1,5 +1,5 @@
 use aidbg_model::{Frame, VarValue};
-pub(crate) fn variables(row: &Frame, args: bool) -> String {
+pub(crate) fn variables(row: &Frame, args: bool, pattern: Option<&regex::Regex>) -> String {
     let (label, groups) = if args {
         ("Arguments:", [&row.parameters, &row.unavailable_parameters])
     } else {
@@ -7,6 +7,7 @@ pub(crate) fn variables(row: &Frame, args: bool) -> String {
     };
     let mut lines = vec![label.to_owned()];
     for (name, v) in groups.into_iter().flatten().flatten() {
+        if pattern.is_some_and(|re| !re.is_match(name)) { continue; }
         let value = if matches!(v.value, VarValue::Unavailable) {
             format!("<{}>", v.availability.as_deref().unwrap_or("unavailable"))
         } else {
@@ -17,6 +18,7 @@ pub(crate) fn variables(row: &Frame, args: bool) -> String {
             v.r#type.as_deref().unwrap_or("?")
         ));
     }
+    if pattern.is_some() && lines.len() == 1 { lines.push("  No matches.".into()); }
     lines.join("\n")
 }
 pub(crate) fn frame(row: &Frame, index: usize, full: bool) -> String {
@@ -43,8 +45,8 @@ pub(crate) fn frame(row: &Frame, index: usize, full: bool) -> String {
     if full {
         s.push_str(&format!(
             "\n{}\n{}",
-            variables(row, true),
-            variables(row, false)
+            variables(row, true, None),
+            variables(row, false, None)
         ));
     }
     s

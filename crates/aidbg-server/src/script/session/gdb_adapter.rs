@@ -30,6 +30,11 @@ impl GdbHost for SessionGdbAdapter<'_> {
         }
         self.shared.fallback
     }
+    fn unset_paths(&mut self, from: Option<&str>) -> bool {
+        let count = self.shared.paths.len();
+        self.shared.paths.retain(|r| from.is_some_and(|key| r.from != key));
+        count != self.shared.paths.len()
+    }
     fn paths(&mut self, a: &str, b: &str) {
         self.shared.path(a, b)
     }

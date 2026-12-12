@@ -13,7 +13,57 @@ impl m::MemoryView for Target {
         Target::read_prefix(self, at.0, max).map_err(backend)
     }
 }
+impl Target {
+    fn code_dwarf(&self, at: VAddr) -> crate::Result<Option<(crate::symbols::inspect::offline::DwarfImage, u64)>> {
+        match self {
+            Self::Live(live) => {
+                live.verify()?;
+                for attached in live.dwarf.iter().rev() {
+                    if let Some(link) = attached.link_address(at.0) {
+                        return Ok(Some((attached.image.clone(), link)));
+                    }
+                }
+                crate::symbols::inspect::code_dwarf(&live.root, at.0)
+            }
+            Self::Core(core) => core.code_dwarf(at.0),
+        }
+    }
+}
+
 impl m::ModuleView for Target {
+    fn compilation_unit(&mut self, at: VAddr) -> m::Result<Option<m::CompilationUnit>> {
+        let Some((image, link)) = self.code_dwarf(at).map_err(backend)? else { return Ok(None) };
+        image.compilation_unit(link).map_err(backend)
+    }
+    fn lexical_scope(&mut self, at: VAddr) -> m::Result<Option<Vec<String>>> {
+        let Some((image, link)) = self.code_dwarf(at).map_err(backend)? else { return Ok(None) };
+        image.lexical_scope(link).map_err(backend)
+    }
+    fn debug_names(&mut self, sources: bool, pattern: &str) -> m::Result<Vec<String>> {
+        let re = regex::Regex::new(pattern).map_err(|err| m::ModelError::new(m::ErrorKind::InvalidInput, err.to_string()))?;
+        if !sources {
+            use crate::symbols::inspect::type_graph::TypeNameMatch;
+            return Ok(self.type_source().type_graphs(pattern, TypeNameMatch::Regex, false, 0, 513, None)
+                .map_err(backend)?.into_iter().map(|(name, graph)| format!("{name} ({})", graph.module.display())).collect());
+        }
+        let mut files = std::collections::BTreeSet::new();
+        match self {
+            Self::Live(live) => {
+                live.verify().map_err(backend)?;
+                for attached in &live.dwarf {
+                    attached.image.source_files(&re, &mut files).map_err(backend)?;
+                }
+                crate::symbols::inspect::live_source_files(&live.root, &re, &mut files).map_err(backend)?;
+            }
+            Self::Core(core) => {
+                for image in core.debug_images(None).map_err(backend)? {
+                    image.source_files(&re, &mut files).map_err(backend)?;
+                    if files.len() >= 513 { break; }
+                }
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
     fn line_to_addr(&mut self, file: &str, line: u64) -> m::Result<Option<VAddr>> {
         self.inspect_line_to_addr(file, line).map_err(backend)
     }
@@ -42,7 +92,9 @@ impl m::ModuleView for Target {
     }
     fn list_source(
         &mut self,
-        at: VAddr,
+        location: m::SourceLine,
+        before: u64,
+        after: u64,
         paths: &[(String, String)],
     ) -> m::Result<Option<m::SourceListing>> {
         let source_paths = paths
@@ -51,13 +103,8 @@ impl m::ModuleView for Target {
                 from: from.clone(),
                 to: to.clone(),
             })
-            .collect();
-        Ok(self
-            .inspect_list_source(ListSourceArgs {
-                address: at,
-                source_paths,
-                radius: None,
-            })
+            .collect::<Vec<_>>();
+        Ok(super::list_source(Some(location), before, after, &source_paths)
             .map_err(backend)?
             .map(|l| aidbg_model::SourceListing {
                 file: l.file,
@@ -116,6 +163,15 @@ impl m::ModuleView for Target {
     }
 }
 impl m::ThreadView for Target {
+    fn thread_name(&self, tid: i32) -> Option<String> {
+        match self {
+            Self::Live(live) => {
+                let bytes = std::fs::read(crate::procfs::task_path(&live.root, tid).join("comm")).ok()?;
+                Some(String::from_utf8_lossy(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).into_owned())
+            }
+            Self::Core(core) => core.thread_name(tid).map(str::to_owned),
+        }
+    }
     fn registers(&mut self, tid: i32) -> m::Result<std::collections::BTreeMap<String, String>> {
         let regs = self.inspect_registers(tid, false).map_err(backend)?;
         Ok(regs.into_iter().map(|(k, v)| (k, v.to_string())).collect())
@@ -143,7 +199,10 @@ impl m::ThreadView for Target {
         })
     }
     fn step_pc(&mut self, tid: i32) -> m::Result<VAddr> {
-        self.inspect_step_pc(tid).map_err(backend)
+        match self {
+            Self::Live(_) => self.inspect_step_pc(tid),
+            Self::Core(core) => core.thread_pc(tid).map(VAddr),
+        }.map_err(backend)
     }
     fn disassemble(
         &mut self,
@@ -198,6 +257,12 @@ impl m::DebugTarget for Target {
     }
 }
 impl m::ExecControl for Target {
+    fn breakpoint_sites(&mut self) -> m::Result<Vec<(u32, VAddr)>> {
+        let live = self.live().map_err(backend)?;
+        Ok(live.points.iter().filter(|(_, p)| !p.software_watch &&
+            matches!(p.kind, crate::breakpoint::Kind::Hardware | crate::breakpoint::Kind::Software))
+            .map(|(&id, p)| (id, VAddr(p.address))).collect())
+    }
     fn continue_threads(&mut self, locked: Option<i32>) -> m::Result<()> {
         let live = self.live().map_err(backend)?;
         if locked.is_some() {

@@ -532,3 +532,13 @@ int main(int argc, char **argv) {
     fixture_stop(&packet);
     for (;;) pause();
 }
+
+__attribute__((noinline)) int fixture_lexical_scope(int value) {
+    int result = value;
+    if (value) {
+        volatile long value = result;
+        asm volatile("nop"); /* fixture_scope_inner */
+        result += value;
+    }
+    return result;
+}

@@ -135,14 +135,43 @@ pub trait MemoryView {
     fn read_into(&mut self, addr: VAddr, dst: &mut [u8]) -> Result<()>;
     fn read_prefix(&mut self, addr: VAddr, max: usize) -> Result<Vec<u8>>;
 }
+/// Apply the first matching source-directory rule, comparing whole path components.
+pub fn substitute_source_path<'a>(
+    path: &std::path::Path,
+    rules: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<std::path::PathBuf> {
+    for (from, to) in rules {
+        if from.is_empty() || to.is_empty() {
+            return Err(crate::ModelError::new(crate::ErrorKind::InvalidInput, "expected nonempty source path prefixes"));
+        }
+        if let Ok(suffix) = path.strip_prefix(from) {
+            return Ok(std::path::Path::new(to).join(suffix));
+        }
+    }
+    Ok(path.to_owned())
+}
+
+pub struct CompilationUnit {
+    pub name: Option<String>,
+    pub directory: Option<String>,
+    pub language: Option<String>,
+    pub producer: Option<String>,
+    pub version: u16,
+}
+
 pub trait ModuleView {
+    fn compilation_unit(&mut self, at: VAddr) -> Result<Option<CompilationUnit>>;
+    fn lexical_scope(&mut self, at: VAddr) -> Result<Option<Vec<String>>>;
+    fn debug_names(&mut self, sources: bool, pattern: &str) -> Result<Vec<String>>;
     fn line_to_addr(&mut self, file: &str, line: u64) -> Result<Option<VAddr>>;
     fn data_type(&mut self, at: VAddr) -> Result<Option<String>>;
     fn label(&self, at: VAddr) -> Result<Option<crate::disassembly::Label>>;
     fn source_lines(&mut self, addresses: &[VAddr]) -> Result<Vec<Option<SourceLine>>>;
     fn list_source(
         &mut self,
-        at: VAddr,
+        location: SourceLine,
+        before: u64,
+        after: u64,
         paths: &[(String, String)],
     ) -> Result<Option<SourceListing>>;
     fn source_at(&mut self, at: VAddr) -> Result<Option<SourceLine>>;
@@ -152,6 +181,7 @@ pub trait ModuleView {
     fn resolve_symbol(&mut self, name: &str) -> Result<VAddr>;
 }
 pub trait ThreadView {
+    fn thread_name(&self, tid: i32) -> Option<String>;
     fn registers(&mut self, tid: i32) -> Result<std::collections::BTreeMap<String, String>>;
     fn eval(&mut self, tid: i32, frame: u32, expr: &str) -> Result<EvalValue>;
     fn step_pc(&mut self, tid: i32) -> Result<VAddr>;
@@ -165,6 +195,7 @@ pub trait ThreadView {
 }
 pub trait InspectView: MemoryView + ModuleView + ThreadView {}
 pub trait ExecControl {
+    fn breakpoint_sites(&mut self) -> Result<Vec<(u32, VAddr)>>;
     fn continue_threads(&mut self, locked: Option<i32>) -> Result<()>;
     fn detach(&mut self) -> Result<i32>;
     fn breakpoint_status(&mut self) -> Result<String>;

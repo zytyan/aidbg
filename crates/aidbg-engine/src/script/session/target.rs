@@ -814,26 +814,17 @@ fn live_source_row(
 }
 fn list_source(
     location: Option<aidbg_model::SourceLine>,
-    radius: u64,
+    before: u64,
+    after: u64,
     source_paths: &[api::SourcePath],
 ) -> Result<Option<api::Listing>> {
     let Some((path, line)) = location.as_ref().map(|l| (l.file.as_str(), l.line)) else {
         return Ok(None);
     };
-    let original = Path::new(path);
-    let mut resolved = original.to_path_buf();
-    for rule in source_paths {
-        let from = Some(rule.from.as_str())
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| error("expected a source path prefix"))?;
-        let to = Some(rule.to.as_str())
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| error("expected a source path replacement"))?;
-        if let Ok(suffix) = original.strip_prefix(from) {
-            resolved = Path::new(to).join(suffix);
-            break;
-        }
-    }
+    let resolved = aidbg_model::substitute_source_path(
+        Path::new(path),
+        source_paths.iter().map(|rule| (rule.from.as_str(), rule.to.as_str())),
+    )?;
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -858,8 +849,8 @@ fn list_source(
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
         return Err(error("source file exceeds 4 MiB"));
     }
-    let lower = line.saturating_sub(radius).max(1);
-    let upper = line.saturating_add(radius);
+    let lower = line.saturating_sub(before).max(1);
+    let upper = line.saturating_add(after);
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<_> = text
         .lines()

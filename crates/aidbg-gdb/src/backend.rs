@@ -4,6 +4,7 @@ pub(crate) enum Command<'a> {
     Identity,
     FrameVariables {
         arguments: bool,
+        pattern: Option<&'a str>,
     },
     Modules {
         libraries: bool,
@@ -27,7 +28,6 @@ pub(crate) enum Command<'a> {
         end: Option<aidbg_model::VAddr>,
         style: Option<DisasMode>,
     },
-    List(Option<aidbg_model::VAddr>),
     SelectThread(i32),
     Frames(i32, bool, Option<isize>),
     SelectFrame(usize),

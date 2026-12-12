@@ -1157,7 +1157,8 @@ export interface Format {
     symbols(options: { pattern: string; all: boolean; limit?: number; functionsOnly?: boolean }): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
-    /** Shares native GDB state. c/continue/resume return immediately. Place execution control last and await dbg.waitStops() separately. */
+    /** Shares native GDB state. c/continue/resume return immediately. Place execution control last and await dbg.waitStops() separately.
+     * Missing symbols, unknown types and unavailable inspection data print an error and allow subsequent commands to run. */
     gdb(command: string): Promise<void>;
 }
 

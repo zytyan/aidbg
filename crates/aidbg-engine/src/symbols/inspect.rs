@@ -11,12 +11,25 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 mod cache;
+mod code_scope;
 mod expression;
 mod source_cache;
 pub(crate) mod type_graph;
 pub(crate) use cache::warm as warm_dwarf;
 pub(crate) mod offline;
 use expression::Number;
+
+pub(crate) fn live_source_files(root: &Path, re: &regex::Regex, files: &mut BTreeSet<String>) -> Result<()> {
+    let exe = fs::metadata(root.join("exe")).ok();
+    for module in modules::read(root)? {
+        if files.len() >= 513 { break; }
+        let Ok(image) = cache::live_image(root, &module, exe.as_ref()) else { continue };
+        if let Some(data) = image.separate.as_ref().or(image.primary.as_ref()) {
+            offline::DwarfImage { data: data.clone(), bias: 0, path: module.path() }.source_files(re, files)?;
+        }
+    }
+    Ok(())
+}
 
 type Reader<'a> = EndianSlice<'a, LittleEndian>;
 type Die<'a> = DebuggingInformationEntry<Reader<'a>>;
@@ -66,6 +79,10 @@ pub(crate) use live::live_data_at;
 pub(crate) use live::symbol_data_type;
 
 pub(crate) use live::live_variable_image;
+
+pub(crate) fn code_dwarf(root: &Path, pc: u64) -> Result<Option<(offline::DwarfImage, u64)>> {
+    Ok(live::mapped_dwarf(root, pc)?.map(|mapped| (mapped.dwarf, mapped.link)))
+}
 
 struct MappedDwarf {
     dwarf: offline::DwarfImage,

@@ -33,6 +33,7 @@ impl Target {
             last_snapshot: Mutex::default(),
             id: id.clone(),
             pid: None,
+            process_name: None,
             file,
             segments: Vec::new(),
             threads: BTreeMap::new(),

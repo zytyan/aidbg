@@ -8,6 +8,7 @@ mod disasm;
 mod exec;
 mod info;
 mod inspect;
+mod find;
 mod set_show;
 pub use args::*;
 mod commands;
@@ -37,6 +38,14 @@ pub enum Error {
     Target(Box<aidbg_model::ModelError>),
 }
 impl Error {
+    fn is_inspection_error(&self) -> bool {
+        use aidbg_model::ErrorKind::*;
+        match self {
+            Self::Backend(_) => true,
+            Self::Target(e) => matches!(e.kind, NotFound | Ambiguous | Unavailable | SourceUnavailable | Backend | InvalidInput),
+            _ => false,
+        }
+    }
     fn at(mut self, parents: &[&'static str]) -> Self {
         match &mut self {
             Self::UnknownCommand { path, .. } | Self::AmbiguousCommand { path, .. } => {
@@ -117,6 +126,7 @@ impl Default for ExamineState {
 }
 
 pub struct GdbContext<'a> {
+    page: &'a mut Option<inspect::SourcePage>,
     pub examine: &'a mut ExamineState,
     pub backend: &'a mut dyn GdbHost,
 }
@@ -126,6 +136,7 @@ pub type HandlerFn = for<'a> fn(&mut GdbContext<'_>, &mut Cursor<'a>) -> Result<
 #[derive(Clone, Copy)]
 pub struct CommandEntry {
     pub resumes_target: bool,
+    pub query: bool,
     pub name: &'static str,
     pub aliases: &'static [&'static str],
     pub help: &'static str,
@@ -158,6 +169,7 @@ macro_rules! gdb_table {
             $(
                 $crate::CommandEntry {
                     name: $name, resumes_target:$crate::gdb_table!(@flag $($flag)?),
+                    query: $crate::gdb_table!(@query $($flag)?),
                     aliases: &[$($alias),*],
                     help: $help,
                     subcommands: $crate::gdb_table!(@sub $($sub)?),
@@ -167,7 +179,8 @@ macro_rules! gdb_table {
         ]
     };
 
-    (@flag) => {false}; (@flag resumes) => {true};
+    (@flag) => {false}; (@flag resumes) => {true}; (@flag query) => {false};
+    (@query) => {false}; (@query resumes) => {false}; (@query query) => {true};
     (@sub) => { &[] };
     (@sub $sub:expr) => { $sub };
 
@@ -223,6 +236,47 @@ fn help(table: &[CommandEntry]) -> String {
         })
         .collect::<Vec<_>>();
     bounded(&rows, MAX_HELP_ITEMS, "\n")
+}
+fn cmd_apropos(ctx: &mut GdbContext<'_>, query: Expr<'_>) -> Result<()> {
+    let mut args = Cursor::new(query.0);
+    let verbose = args.peek_word() == Some("-v");
+    if verbose {
+        args.next_word();
+    }
+    let pattern = Expr::parse(&mut args)?;
+    let re = regex::RegexBuilder::new(pattern.0)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| Error::Syntax(format!("invalid search pattern: {e}")))?;
+    fn search(table: &[CommandEntry], prefix: &str, re: &regex::Regex, verbose: bool, rows: &mut Vec<String>) {
+        for entry in table {
+            let path = format!("{prefix}{}", entry.name);
+            if re.is_match(&path) || re.is_match(entry.name) || re.is_match(entry.help)
+                || entry.aliases.iter().any(|alias| re.is_match(alias)) {
+                let mut row = format!("{path}  {}", entry.help);
+                if verbose && !entry.aliases.is_empty() {
+                    row.push_str(&format!(" (aliases: {})", entry.aliases.join(", ")));
+                }
+                rows.push(row);
+            }
+            if !entry.subcommands.is_empty() {
+                search(entry.subcommands, &format!("{path} "), re, verbose, rows);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    search(ROOT, "", &re, verbose, &mut rows);
+    if rows.is_empty() {
+        ctx.backend.emit("No matching commands.");
+    } else {
+        if rows.len() > MAX_HELP_ITEMS {
+            let remaining = rows.len() - MAX_HELP_ITEMS;
+            rows.truncate(MAX_HELP_ITEMS);
+            rows.push(format!("({remaining} more; narrow the search pattern)"));
+        }
+        ctx.backend.emit(&rows.join("\n"));
+    }
+    Ok(())
 }
 fn cmd_help(ctx: &mut GdbContext<'_>, topic: Option<Expr<'_>>) -> Result<()> {
     let mut table = ROOT;
@@ -299,15 +353,16 @@ pub fn resolve<'a>(table: &'a [CommandEntry], token: &str) -> Result<&'a Command
         }
     }
 }
-/// Stateful GDB command frontend owning only GDB-private state (`ExamineState`).
+/// Holds the memory and source listing cursors for the current target.
 #[derive(Default)]
 pub struct GdbFrontend {
     examine: ExamineState,
+    page: Option<inspect::SourcePage>,
 }
 
 impl GdbFrontend {
     pub fn reset(&mut self) {
-        self.examine = ExamineState::default();
+        *self = Self::default();
     }
 
     pub fn execute(&mut self, backend: &mut dyn GdbHost, input: &str) -> Result<()> {
@@ -330,14 +385,20 @@ impl GdbFrontend {
             plan.push((entry, cursor, path));
         }
         for (entry, mut cursor, path) in plan {
-            (entry.handler.unwrap())(
+            let query = entry.query || (entry.name == "frame" && cursor.is_empty());
+            let result = (entry.handler.unwrap())(
                 &mut GdbContext {
                     examine: &mut self.examine,
+                    page: &mut self.page,
                     backend,
                 },
                 &mut cursor,
-            )
-            .map_err(|e| match e {
+            );
+            if query && let Err(err) = &result && err.is_inspection_error() {
+                backend.emit(&format!("Error: {err}"));
+                continue;
+            }
+            result.map_err(|e| match e {
                 Error::Syntax(msg) => {
                     Error::Syntax(format!("{msg}. Usage: {} {}", path.join(" "), entry.help))
                 }
@@ -399,6 +460,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBackend {
+        paths: Vec<(String, String)>,
         steps: u64,
         core: bool,
         stack: Vec<m::Frame>,
@@ -423,13 +485,23 @@ mod tests {
         }
     }
     impl m::ModuleView for FakeBackend {
+        fn compilation_unit(&mut self, _: m::VAddr) -> m::Result<Option<m::CompilationUnit>> { Ok(None) }
+        fn lexical_scope(&mut self, _: m::VAddr) -> m::Result<Option<Vec<String>>> { Ok(None) }
+        fn debug_names(&mut self, _: bool, _: &str) -> m::Result<Vec<String>> { Ok(vec![]) }
         #[allow(unused_variables)]
         fn list_source(
             &mut self,
-            at: m::VAddr,
+            location: m::SourceLine,
+            before: u64,
+            after: u64,
             paths: &[(String, String)],
         ) -> m::Result<Option<m::SourceListing>> {
-            Err(m::ModelError::not_support("fixture unavailable"))
+            let first = location.line.saturating_sub(before).max(1);
+            let last = location.line.saturating_add(after).min(19);
+            Ok(Some(m::SourceListing {
+                file: location.file,
+                lines: (first..=last).map(|line| m::SourceText { line, text: "text".into() }).collect(),
+            }))
         }
 
         #[allow(unused_variables)]
@@ -472,6 +544,7 @@ mod tests {
         }
     }
     impl m::ThreadView for FakeBackend {
+        fn thread_name(&self, tid: i32) -> Option<String> { (tid == 1001).then(|| "main".into()) }
         #[allow(unused_variables)]
         fn disassemble(
             &mut self,
@@ -494,6 +567,7 @@ mod tests {
 
         #[allow(unused_variables)]
         fn step_pc(&mut self, tid: i32) -> m::Result<m::VAddr> {
+            if tid == 1002 { return Err(m::ModelError::new(m::ErrorKind::Unavailable, "exited")); }
             Ok(m::VAddr(self.steps))
         }
 
@@ -534,6 +608,7 @@ mod tests {
         }
     }
     impl m::ExecControl for FakeBackend {
+        fn breakpoint_sites(&mut self) -> m::Result<Vec<(u32, m::VAddr)>> { Ok(vec![]) }
         #[allow(unused_variables)]
         fn step(&mut self, r: &m::StepRequest) -> m::Result<m::StepOutcome> {
             self.steps += 1;
@@ -577,6 +652,62 @@ mod tests {
         fn control(&mut self) -> Option<&mut dyn m::ExecControl> {
             if self.core { None } else { Some(self) }
         }
+    }
+    #[test]
+    fn discover_commands_and_source_rules() {
+        let mut h = FakeBackend::default();
+        let mut g = GdbFrontend::default();
+        for (command, expected) in [
+            ("apropos -v ^BT$", "thread apply all backtrace"),
+            ("apropos ^info proc mappings$", "info proc mappings"),
+            ("apropos missing-cmd", "No matching commands."),
+            ("apropos .", "more;"),
+            ("show substitute-path", "No substitution rules."),
+            ("set substitute-path /src /one; set substitute-path /src/sub /two; show substitute-path /src/sub/main.c", "/src -> /one"),
+            ("show substitute-path /src2/main.c", "No substitution rule matches"),
+            ("show substitute-path", "/src -> /one\n/src/sub -> /two"),
+        ] {
+            g.execute(&mut h, command).unwrap();
+            assert!(h.output.last().unwrap().contains(expected), "{command}");
+        }
+        for command in ["apropos [", "apropos -v"] {
+            assert!(matches!(g.execute(&mut h, command), Err(Error::Syntax(_))));
+        }
+    }
+    #[test]
+    fn source_pages_handle_partial_pages_and_reset() {
+        let mut backend = FakeBackend::default();
+        let mut gdb = GdbFrontend::default();
+        gdb.execute(&mut backend, "list main; list -; list; list; list +; list -; list -").unwrap();
+        let page = |first, last| {
+            let mut rows = vec!["a.c".to_string()];
+            rows.extend((first..=last).map(|i| format!("{i}  text")));
+            rows.join("\n")
+        };
+        assert_eq!(backend.output, [
+            page(1, 6), "Beginning of source file.".into(), page(7, 17), page(18, 19),
+            "End of source file.".into(), page(7, 17), page(1, 6),
+        ]);
+        gdb.reset();
+        backend.stack.push(m::Frame::default());
+        gdb.execute(&mut backend, "list").unwrap();
+        assert_eq!(backend.output.last(), Some(&page(1, 6)));
+    }
+    #[test]
+    fn find_preserves_matches_across_read_windows() {
+        let mut h = FakeBackend::default();
+        let mut g = GdbFrontend::default();
+        for (command, expected) in [
+            ("find/b 0x5000,+65537,255,0", "0x14fff"),
+            ("find/b1 0x5000,+9,2,3", "0x5002"),
+            ("find/h 0x5000,+2,0x0100", "0x5000"),
+            ("find/b 0x5000,+1,0,1", "not found"),
+            ("find/b 0x5000,+0,0", "not found"),
+        ] {
+            g.execute(&mut h, command).unwrap();
+            assert!(h.output.last().unwrap().contains(expected), "{command}");
+        }
+        assert!(g.execute(&mut h, "find/b 0x5000,+67108865,0").is_err());
     }
     #[test]
     fn live_and_core_disassembly() {
@@ -650,11 +781,16 @@ mod tests {
         fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback {
             value.unwrap_or_default()
         }
-        #[allow(unused_variables)]
-        fn paths(&mut self, from: &str, to: &str) {}
-        #[allow(unused_variables)]
+        fn unset_paths(&mut self, from: Option<&str>) -> bool {
+            let count = self.paths.len();
+            self.paths.retain(|r| from.is_some_and(|key| r.0 != key));
+            count != self.paths.len()
+        }
+        fn paths(&mut self, from: &str, to: &str) {
+            self.paths.push((from.into(), to.into()));
+        }
         fn source_paths(&self) -> Vec<(String, String)> {
-            vec![]
+            self.paths.clone()
         }
         fn next_point_id(&mut self) -> Result<u32> {
             Ok(1)
@@ -728,7 +864,7 @@ mod tests {
                 "PRINT(fmt=None, expr=a + b)",
                 "X(addr=0x7fff0000, count=16, fmt=x, unit=b)",
                 "X(addr=0x7fff0010, count=1, fmt=x, unit=b)", // remembers next_addr, format, unit!
-                "* 1001\n  1002",
+                "* 1001 \"main\"  0x0 at a.c:1\n  1002 ?  <location unavailable>",
                 "0x401000: sym@0x401000",
             ]
         );
@@ -759,8 +895,8 @@ mod tests {
             Error::AmbiguousCommand {
                 prefix: "s".into(),
                 path: vec!["info"],
-                total: 3,
-                shown: vec!["sharedlibrary", "symbol", "system"],
+                total: 6,
+                shown: vec!["scope", "sharedlibrary", "source", "sources", "symbol", "system"],
             }
         );
         let err = gdb.execute(&mut backend, "info sy").unwrap_err();
@@ -830,12 +966,12 @@ mod tests {
             Error::AmbiguousCommand {
                 prefix: "t".into(),
                 path: vec!["info"],
-                total: 3,
-                shown: vec!["target", "tasks", "threads"],
+                total: 4,
+                shown: vec!["target", "tasks", "threads", "types"],
             }
         );
         gdb.execute(&mut backend, "info th").unwrap();
-        assert_eq!(backend.output.last().unwrap(), "* 1001\n  1002");
+        assert_eq!(backend.output.last().unwrap(), "* 1001 \"main\"  0x0 at a.c:1\n  1002 ?  <location unavailable>");
 
         assert_eq!(
             gdb.execute(&mut backend, "info ta").unwrap_err(),
@@ -943,12 +1079,8 @@ mod tests {
         }
         g.execute(&mut b, "b main; c").unwrap();
         assert_eq!(b.output.len(), 1);
-        assert!(
-            g.execute(&mut b, "thread apply all bt full 2")
-                .unwrap_err()
-                .to_string()
-                .contains("unwind")
-        );
+        g.execute(&mut b, "thread apply all bt full 2").unwrap();
+        assert!(b.output.last().unwrap().contains("unwind"));
         assert_eq!((b.selected_tid(), b.selected_frame()), (Some(1001), 1));
         for cmd in [
             "if 1",

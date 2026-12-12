@@ -594,6 +594,24 @@ def validate_native_gdb(client, fixture, owned):
     for alias in ("c", "n"):
         client.tool("gdb", command=f"b fixture_stop; {alias}; bt", error=True)
     start = int(gdb("x/xb packet")[0].split(":")[0], 16)
+    assert "session_fixture.c" in "\n".join(gdb("info sources session_fixture[.]c$"))
+    # Query a function that has no frame on this stack yet.
+    scope = gdb("info scope fixture_stop")[0]
+    assert "argument argument: Packet *" in scope and "local local:" not in scope, scope
+    assert "local local:" in gdb("info scope frame_inner")[0]
+    source_lines = Path(__file__).with_name("session_fixture.c").read_text().splitlines()
+    inner_line = next(i for i, text in enumerate(source_lines, 1) if "/* fixture_scope_inner */" in text)
+    inner = gdb(f"info scope session_fixture.c:{inner_line}")[0]
+    assert "local value:" in inner and re.search(r"argument value: int, .+ \(shadowed\)", inner), inner
+    assert "LookupFixtureType" in "\n".join(gdb("info types ^LookupFixtureType$"))
+    assert hex(start) in gdb("find/b packet,+4,3,0")[0]
+    assert "not found" in gdb("find/b packet,+2,0xff")[0]
+    for run in (gdb, lambda cmd: output(client.script(f"await fmt.gdb({json.dumps(cmd)});"))):
+        rows = run("ptype aidbg_missing_type; p &aidbg_missing_symbol; p/d 7")
+        assert len(rows) >= 3 and all(row.startswith("Error:") for row in rows[:2]) and rows[-1] == "7", rows
+    clear_id = int(gdb("b fixture_stop")[0].split("#")[1])
+    gdb("clear fixture_stop")
+    client.tool("gdb", command=f"enable {clear_id}", error=True)
     reverse = gdb(f"x/-2xb {start + 2}; x")
     assert all(int(line.split(":")[0], 16) == start for line in reverse), reverse
     gdb("x/s packet")
@@ -609,8 +627,31 @@ def validate_native_gdb(client, fixture, owned):
     temporary = int(gdb("tbreak fixture_stop; c")[0].split("#")[1])
     await_state(client, lambda r: pid in r["paused_threads"])
     client.tool("gdb", command=f"enable {temporary}", error=True)
+    threads = gdb("info threads")[0]
+    comm = Path(f"/proc/{pid}/comm").read_text().rstrip("\n")
+    assert f'* {pid} "{comm}"' in threads and "fixture_stop" in threads and "session_fixture.c:" in threads, threads
+    source = gdb("info source")[0]
+    assert all(label in source for label in ("Compilation unit:", "Compilation directory:", "Producer:", "Language:", "Debug format: DWARF")), source
+    original = re.search(r"^Source path: (.+)$", source, re.M).group(1)
+    assert original.endswith("session_fixture.c"), source
+    prefix = str(Path(original).parent)
+    changed = gdb(f"set substitute-path {prefix} /test-remap; info source")
+    assert "Source path: /test-remap/session_fixture.c" in changed[-1], changed
+    restored = gdb(f"unset substitute-path {prefix}; info source")
+    assert restored[-1] == source, restored
+    assert "No substitution rule for" in gdb(f"unset substitute-path {prefix}")[0]
+    gdb("set substitute-path /a /b; set substitute-path /c /d")
+    assert gdb("unset substitute-path; show substitute-path") == ["No substitution rules."]
+    args = gdb("info args ^arg; info args ^missing$")
+    assert "argument:" in args[0] and "No matches." in args[1], args
+    first, second, previous, repeated, current = gdb("list .; list; list -; list +; list .")
+    assert previous == first == current and second == repeated, (first, second, previous)
+    numbers = lambda page: [int(n) for n in re.findall(r"^(\d+)  ", page, re.M)]
+    assert numbers(first)[-1] + 1 == numbers(second)[0], (first, second)
     rows = gdb("frame 1; p &local; p $pc == 0")
     assert rows[1].startswith("0x") and rows[2] == "false", rows
+    locals_rows = gdb("info locals ^loc; info locals ^missing$")
+    assert "local:" in locals_rows[0] and "No matches." in locals_rows[1], locals_rows
     frame = output(client.script('fmt.frame(); await fmt.gdb("p local.length");'))
     assert "#1" in frame[0] and frame[1] == "17", frame
     client.script("await dbg.kill();")
@@ -1374,7 +1415,11 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', wait_ms=15000)
     assert saved["result"]["status"] == "completed" and Path(dump).is_file(), saved
     reply = client.tool("core_open", path=dump, executable=fixture)
-    client.tool("gdb", command="info threads; bt 2; x/i $pc")
+    core_threads = client.tool("gdb", command="info threads; bt 2; x/i $pc")
+    core_scope = client.tool("gdb", command="info scope fixture_stop")
+    assert any("argument argument: Packet *" in r["value"].get("text", "") for r in core_scope["output"]), core_scope
+    thread_text = core_threads["output"][0]["value"]["text"]
+    assert re.search(rf'^. {pid} "[^"]+"  0x[0-9a-f]+', thread_text, re.M), thread_text
     assert "NotSupport" in client.tool("gdb", command="c", error=True)["error"]
     assert not reply["paused_threads"] and reply["result"]["dwarf_available"], reply
     raw_core = client.tool("snapshot")["result"]
