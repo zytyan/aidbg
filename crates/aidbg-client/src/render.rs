@@ -323,7 +323,7 @@ impl Presentation {
         }
         if data.event_queue_full {
             blocks
-                .push("* Event queue full. Use dbg.waitStops() to consume retained events.".into());
+                .push("* Event queue full. Check status and narrow the breakpoint conditions.".into());
         }
         if let Some(message) = data.target_error.as_deref() {
             blocks.push(format!("* Target error: {message}"));

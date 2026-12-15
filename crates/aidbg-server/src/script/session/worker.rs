@@ -6,9 +6,10 @@ pub(super) fn run(
     cancelled: Arc<AtomicBool>,
     wake: Arc<Wake>,
     running: Arc<Mutex<BTreeSet<u64>>>,
+    holding: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut poll = SessionPoll::default();
-    let execution = Rc::new(Execution::new());
+    let execution = Rc::new(Execution::new(holding));
     let flag = cancelled.clone();
     let runtime = Runtime::new()?;
     files::install(&runtime);
@@ -24,6 +25,9 @@ pub(super) fn run(
         watchdog.interrupted(&flag, raw_context.as_ptr())
     })));
     let state = Rc::new(RefCell::new(State {
+        execution: execution.clone(),
+        pause: None,
+        next_pause: 0,
         shared: Default::default(),
         gdb: Default::default(),
         session_id,
@@ -84,9 +88,11 @@ pub(super) fn run(
         memory::install(&ctx, &api, &state, &execution)?;
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
+        let expire: Function = api.get("expirePause")?;
         let event_result: Function = api.get("eventResult")?;
         let poll_output: Function = api.get("pollOutput")?;
         let fire_timer: Function = api.get("fireTimer")?;
+        let forget_points: Function = api.get("forgetPoints")?;
         let input: Function = api.get("input")?;
         let publish: Function = api.get("publish")?;
         let reset: Function = api.get("reset")?;
@@ -94,18 +100,14 @@ pub(super) fn run(
         while !cancelled.load(Ordering::Relaxed) {
             wake.clear()?;
             execution.begin(false, "callback");
-            tick(&state, &dispatch, &input, &ctx)?;
+            tick(&state, &dispatch, &input, &forget_points, &ctx)?;
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
             files::poll(&ctx)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-            let removed = std::mem::take(&mut state.borrow_mut().shared.removed_points);
-            if !removed.is_empty() {
-                api.get::<_, Function>("forgetPoints")?.call::<_, ()>((removed,))?;
-            }
             let mut state_ref = state.borrow_mut();
             let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
                 let awaiting_input = state_ref.waiting.values().any(|input| input.script_id == Some(*id));
@@ -210,7 +212,7 @@ pub(super) fn run(
                     if let Some(run) = run {
                         response["run"] = state.borrow_mut().launch(run)?;
                         sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-                        pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+                        pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
                     }
                     let generation = current_generation;
                     let id = next_script;
@@ -260,6 +262,7 @@ pub(super) fn run(
                     Command::Input(handler, result) => {
                         let wait = state.borrow_mut().waiting.remove(&handler).ok_or_else(||error("input handler is not waiting"))?;
                         if let Some(mut timing) = wait.timing {timing.finish(if result.is_ok() {"input"} else {"interrupted"});}
+                        state.borrow_mut().resume_budget(&handler);
                         deliver(&input, &handler, result)?;
                         Ok(serde_json::to_value(InputId{handler}).expect("serializable InputId"))
                     }
@@ -365,12 +368,12 @@ pub(super) fn run(
             drop(submitted);
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             execution.begin(false, "callback");
-            tick(&state, &dispatch, &input, &ctx)?;
+            tick(&state, &dispatch, &input, &forget_points, &ctx)?;
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             match result {
                 Ok(response) if !reply.is_closed() && wait_ms > 0 && response["status"] == "accepted" => {

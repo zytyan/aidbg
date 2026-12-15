@@ -17,7 +17,7 @@ impl State {
             Some(Target::Live(live)) => Some(live),
             _ => None,
         };
-        if live.is_some_and(Live::software_step_ready) {
+        if live.is_some_and(Live::has_runnable_stop) {
             return Ok(());
         }
         let pid = live.map(|live| live.pid);
@@ -155,6 +155,8 @@ impl State {
         self.signals.clear();
         self.events.reset();
         self.dispatches.clear();
+        self.pause = None;
+        self.execution.set_pause_deadline(None);
         self.reported_signals.clear();
         self.dropped_signals = 0;
         self.timers.clear();
@@ -223,26 +225,17 @@ impl State {
         &mut self,
         tid: i32,
         token: u64,
-        pause: Option<bool>,
         pass: Option<bool>,
     ) {
-        let Some(sequences) = self
-            .dispatches
-            .get(&tid)
-            .filter(|sequences| sequences.first() == Some(&token))
-        else {
+        if self.dispatches.get(&tid).and_then(|seq| seq.first()) != Some(&token) {
             return;
         };
-        let interested = sequences
-            .iter()
-            .any(|&sequence| self.events.interested(sequence));
-        let pause = pause.or(interested
-            .then_some(true)
-            .filter(|_| sequences.iter().any(|&seq| self.events.is_breakpoint(seq))));
         let Some(Target::Live(live)) = &mut self.target else {
             return;
         };
-        live.finish_callback(tid, pause, pass);
+        if let Err(err) = live.finish_callback(tid, pass) {
+            self.target_error = Some(err.to_string());
+        }
         let held = live.paused.contains(&tid);
         if held {
             self.shared.locked = false;
@@ -266,6 +259,7 @@ impl State {
             }
         }
         self.events.trim_history();
+        if self.dispatches.is_empty() { self.execution.set_pause_deadline(self.active_deadline()); }
         for (sequence, text) in summaries {
             self.log(
                 0,
@@ -297,33 +291,8 @@ impl State {
         request: events::Request,
     ) -> Result<aidbg_model::JsInt> {
         self.target.as_mut().ok_or_else(no_target)?.live()?;
-        let target = &self.target;
         let timing = self.wait_timing(request.script_id, "event");
-        let (id, resume) = self.events.register(&request, timing, |tid, sequence| {
-            matches!(target.as_ref(), Some(Target::Live(live)) if live.holds_stop(tid, sequence))
-        })?;
-        if let Some((tid, token)) = request.handoff_tid.zip(request.handoff) {
-            if self
-                .dispatches
-                .get(&{ tid })
-                .and_then(|values| values.first())
-                .copied()
-                != Some(token)
-            {
-                self.events.remove(id);
-                return Err(error("the callback no longer controls this stop"));
-            }
-            let pass = request.pass;
-            self.complete_callback(tid, token, Some(pass.is_none()), pass);
-        }
-        if resume {
-            self.shared.locked = false;
-            let live = self.target.as_mut().unwrap().live()?;
-            if let Err(err) = live.continue_threads(request.tid) {
-                self.events.remove(id);
-                return Err(err);
-            }
-        }
+        let id = self.events.register(&request, timing)?;
         Ok(aidbg_model::JsInt::try_from(i64::try_from(id)?)?)
     }
 

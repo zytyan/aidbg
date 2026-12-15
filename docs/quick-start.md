@@ -11,11 +11,14 @@ returned `session` token after a client restart. A stale token returns a
 session error. Use `connect({new_session: true})` to start a fresh session.
 Use `ps` to find a PID, `run` to launch a program, `attach` to inspect an
 existing process, or `core_open` for postmortem debugging. Both `run` and
-`attach` leave the live target running by default. Set `pause: true` to inspect
-a stopped target immediately.
+`attach` leave the live target running by default. Use `attach({pid})` for a running service.
+Leave it running while you think.
 
 Use `status` to check target state and pending requests, `snapshot` to sample
-threads, and `gdb` for common debugger commands. Use `script_run({src: "..."})`
+threads, and `withPauseThis` in scripts for a short inspection. GDB `interrupt`,
+stepping and native breakpoints can leave the target stopped between calls.
+Use GDB `continue` promptly after an accidental interrupt. A pending signal
+requires a separate decision. `passToTarget(false)` leaves its thread stopped. Use `script_run({src: "..."})`
 for TypeScript. Both `script_run` and `script_wait` default to 90 seconds and
 accept `wait_ms` from 0 through 300000. A script input request returns early
 so you can respond with `send_input`. If the wait expires, pass the returned
@@ -29,7 +32,9 @@ and available variables. In scripts `await dbg.snapshot()` resolves symbols in a
 belong to the original capture. Live module mappings are read when resolving,
 so a library loaded or unloaded in between can change the result. Capture with
 `sync_symbols: true` (script option `syncSymbols: true`) when both must come
-from the same stop. A new quick capture replaces the previous ID.
+from the same stop. This keeps temporary stops through symbol resolution.
+On a live service prefer the default deferred lookup over `syncSymbols: true`
+or `dbg.backtraceAll()`, which requests synchronous resolution. A new quick capture replaces the previous ID.
 
 Scripts execute as TypeScript modules at the top level. A function executes
 when called. Await Promise-returning operations at the top level when the
@@ -74,7 +79,7 @@ objects expose the destination through `resolvedAddress`, `resolvedModule`, and
 `resolvedOffset`.
 
 Use `tools/list` to discover tools. In breakpoint callbacks call
-`hit.thread.backtrace()`. Use `dbg.resumeAll()` to resume and
+`hit.thread.backtrace()`. The callback releases its own stop. Use
 `console.log(value)` to print. Use `dbg.pid` or `await dbg.waitExit()`
 for the target process.
 
@@ -86,15 +91,35 @@ Find type candidates with `m.findTypes("Header")` and select one with
 Script results can contain bigint addresses. Print them with `console.log(value)`
 or serialize them with `dbg.stringify(value)`. Mapping bounds are `start` and
 `end`. Check nullable symbol lookups, then use the address inside the guard.
-Acquire stepping control with `const thread = await dbg.pauseThread(tid)`.
+Step inside `await dbg.thread(tid).withPauseThis(async t => { await t.step(); })`.
 Use `import type { BreakpointHit } from "aidbg"` for explicit annotations.
 Share declarations using `export const Loop = ...` and read `$.Loop` in later
 scripts on the same target. After `await dbg.kill()` or `await dbg.detach()`,
 the target is released. Use `status` before issuing another target operation.
 
-Use `c`, `continue` or `resume` to resume immediately. Check `status` or await
-`dbg.waitStops()` for a stop. Place resume and stepping commands last, e.g.
-`b main; c`. Use `interrupt` to pause all threads and `detach` to release the target.
+GDB `interrupt`, execution commands and GDB breakpoints may leave a target
+stopped between tool calls. Use `status` to inspect such stops. GDB `continue`
+resumes an intentional GDB stop immediately. Avoid persistent stops on a service.
+
+## Short pauses
+
+```ts
+const frames = await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8));
+console.log(frames);
+```
+
+Choose `dbg.withPauseSome([tid1, tid2], fn)` for distinct TIDs in a specified
+order or `dbg.withPauseAll(fn)` for every thread. Both pass a readonly array.
+Thread control expires on callback exit. Existing stops stay owned by their
+original cause. Internal operations may briefly stop peers and restore them.
+Acquisition, stepping and asynchronous work share a 750 ms budget. Cleanup
+can take additional time, especially for a thread blocked in the kernel.
+
+Return plain data and let the script finish before thinking. If a script needs
+a reply, call `dbg.ask(data)` **after** the scope returns. `PausedThread.ask`
+is an explicit exception for disposable fixtures. It holds a thread during
+input (default 180 s) and can stall the whole service. Keep waits, timers, sleeps,
+nested pauses and GDB execution control outside pause and hit callbacks.
 
 ## Inspect typed memory
 
@@ -226,20 +251,32 @@ target IPC namespace, using the kernel's column names and numeric strings.
 operation. Await it for an asynchronous operation. Exceptions and rejected
 promises propagate to the caller.
 
-## Run to a breakpoint
+## Collect breakpoint results
 
-On a paused live target, install a breakpoint for a symbol the program will
-execute after resuming. A breakpoint callback temporarily stops its thread.
-Here `hit.pause()` keeps it paused. A wait can also return a timeout or exit.
+Replace `fixture_stop` with a low-frequency function that the service will call again. Read locals and registers in
+the callback. Capture plain values before it returns. A point without a
+callback counts matching hits and releases the thread. Avoid loops of short
+pauses on a busy service. Take a bounded sample and analyze it after release.
 
 ```ts
-export const breakpoint = dbg.softwareBreakpoint("main", hit => hit.pause());
-console.log(await dbg.continueForStop("all", {pausedOnly: true, timeoutMs: 5000}));
+const point = dbg.softwareBreakpoint("fixture_stop", hit => {
+    console.log(hit.thread.tid, hit.thread.backtrace(4));
+});
+try {
+    console.log(await point.waitHits(1, 500));
+} finally {
+    point.remove();
+}
 ```
 
-For repeated hits, `await dbg.traceHits("main", {limit: 1, timeoutMs: 5000})`
-collects hits while allowing execution to continue. Use `await dbg.detach()`
-to release a target or `await dbg.kill()` to terminate it.
+`waitHits(count, timeoutMs)` returns the cumulative number completed since
+installation. Failed callbacks do not count. A timeout, removal or process exit can return a short count. It never resumes a
+previously stopped process. For a disposable fixture launched with
+`run({path, pause: true})`, install the point and use `await fmt.gdb("continue")`
+before waiting, in the same script. For a running service,
+`await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 5000})` collects a bounded
+sample. Use `await dbg.detach()` to release a target. Only use `await dbg.kill()`
+to terminate a disposable process you intend to destroy.
 
 ## Inspect a core without symbols
 

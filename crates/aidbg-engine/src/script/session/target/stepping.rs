@@ -3,10 +3,11 @@ impl Live {
     pub(super) fn step(&mut self, tid: i32, args: &api::StepArgs) -> Result<api::StepResult> {
         if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
             return Err(error(
-                "thread is not controlled by the debugger. Use interrupt in GDB or await dbg.pauseThread(tid) in a script.",
+                "thread is not controlled by the debugger. Use await dbg.thread(tid).withPauseThis(async t => { await t.step(); }) in a script.",
             ));
         }
-        let deadline = Instant::now() + DEADLINE;
+        let deadline = args.deadline.unwrap_or_else(|| Instant::now() + DEADLINE);
+        if Instant::now() >= deadline { return Err(error("PAUSE_TIMEOUT")); }
         let mode = args.mode.as_str();
         let count = args.count.unwrap_or(1);
         if !(1..=10_000).contains(&count) {

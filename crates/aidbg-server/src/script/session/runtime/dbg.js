@@ -85,46 +85,21 @@ function stopEvent(row) {
         if (row.parameters == null) delete row.parameters;
         else row.parameters = Object.freeze(row.parameters.map(parameter => parameter && Object.freeze(parameter)));
     }
-    if (row.kind === "signal") {
-        const {tid, sequence} = row, generation = jsState.targetGeneration();
-        Object.defineProperty(row, "passToTarget", {
-            value(pass) { host.passSignal({tid, sequence, generation, pass}); },
-        });
-    }
-
-    if (row.length != null) {
-        if (row.before != null) row.before = immediateWatch(row.length, row.before);
-        else delete row.before;
-        if (row.after != null) row.after = immediateWatch(row.length, row.after);
-        else delete row.after;
-        if (row.access == null) delete row.access;
-    }
     return Object.freeze(row);
 }
 
-function waitEvent(options, callback) {
-    let args = options;
-    if (callback?.active) {
-        if (options.kind !== "hit") {
-            throw new Error("finish the current callback before waiting for another stop");
-        }
-        if (callback.signal && callback.pass === undefined) {
-            throw new Error("call passToTarget before waiting for the next hit");
-        }
-        args = {...options, handoff:callback.token, handoffTid:callback.tid,
-            pass:callback.pass};
-    }
+function waitEvent(args) {
     const id = host.eventWait({...args, scriptStack: new Error().stack});
-    if (callback?.active) callback.active = false;
     return new Promise((resolve, reject) => eventWaiters.set(id, {resolve, reject}));
 }
 
-function ask(payload, timeoutMs, tid) {
+function ask(payload, timeoutMs, tid, context) {
     if (payload == null || typeof payload !== "object") throw new TypeError("ask requires a JSON object or array");
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000)) {
         throw new RangeError("invalid timeoutMs");
     }
-    const handler = host.ask({payload:parse(jsonText(payload)), timeoutMs, tid, scriptStack: new Error().stack});
+    const handler = host.ask({payload:parse(jsonText(payload)), timeoutMs, tid, pause:context?.id, scriptStack: new Error().stack});
+    if (context) context.input = handler;
     return new Promise((resolve, reject) => inputs.set(handler,{resolve,reject}));
 }
 
@@ -134,22 +109,46 @@ function scope(tid) {
     return tid;
 }
 
-/** @param {number | "all"} [tid] */
-async function continueForStop(tid = "all", options = {}) {
-    const {until:predicate, timeoutMs = 180000} = options;
-    if (predicate !== undefined && typeof predicate !== "function") throw new TypeError("expected a stop predicate");
-    scope(tid);
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000) throw new RangeError("invalid timeoutMs");
-    const deadline = host.clock() + timeoutMs;
-    while (true) {
-        const event = await waitEvent({kind:"stop", tid:scope(tid), resume:true, pausedOnly:options.pausedOnly,
-            timeoutMs:Math.max(0,deadline-host.clock())}, jsState.callbackContext);
-        if (["exit","ended","timeout"].includes(event.kind)) return event;
-        if (predicate === undefined) return event;
-        if (event.kind === "signal" && event.paused) return event;
-        if (event.paused && predicate?.(event) === true) return event;
-        if (event.paused) host.continue(event.tid);
-        if (host.clock() >= deadline) return Object.freeze({kind:"timeout"});
+const warning = "I understand this thread will remain paused while I think";
+const activeScopes = new Set();
+
+function expirePause() {
+    for (const context of activeScopes) {
+        if (context.input && inputs.has(context.input)) continue;
+        context.active = false;
+        activeScopes.delete(context);
+        context.reject(new Error("PAUSE_TIMEOUT: move waits and expensive work outside the callback"));
+    }
+}
+
+function lifetime(context) {
+    activeScopes.add(context);
+    return new Promise((_, reject) => { context.reject = reject; });
+}
+
+async function scopedPause(tids, single, callback) {
+    if (typeof callback !== "function") throw new TypeError("expected a pause callback");
+    if (tids !== undefined && (!Array.isArray(tids) || !tids.length ||
+        tids.some(tid => !Number.isSafeInteger(tid) || tid <= 0 || tid > 0x7fffffff))) {
+        throw new TypeError("expected a nonempty array of numeric thread IDs");
+    }
+    const {id, tids:stopped} = host.beginPause({tids, single});
+    const context = {id, single, active:true};
+    try {
+        const expired = lifetime(context);
+        const threads = Object.freeze(stopped.map(tid => makeThread(tid, true, context)));
+        return await Promise.race([callback(single ? threads[0] : threads), expired]);
+    } finally {
+        activeScopes.delete(context);
+        if (context.active) {
+            context.active = false;
+            if (context.input) {
+                const wait = inputs.get(context.input);
+                inputs.delete(context.input);
+                wait?.reject(new Error("pause callback ended before input"));
+            }
+            host.endPause(id);
+        }
     }
 }
 
@@ -172,7 +171,10 @@ function makeThread(tid, controlled = false, callback) {
         try { return host.identity(tid) === identity && jsState.inspect.threadStatus(tid) !== "Unexists"; }
         catch (_) { return false; }
     };
-    const check = () => { if (!exists()) throw new Error("thread no longer exists"); };
+    const check = () => {
+        if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
+        if (!exists()) throw new Error("thread no longer exists");
+    };
     const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
     const registers = full => { check(); return host.registers(tid, full); };
     const writeRegisters = values => { check(); host.writeRegisters(tid, values); };
@@ -210,29 +212,28 @@ function makeThread(tid, controlled = false, callback) {
             return Object.freeze(jsState.inspect.frames(tid, count).map(frame));
         },
         locals() { check(); return host.locals(tid).map(variable); },
-        async waitThreadStop(timeoutMs) {
-            return waitEvent({kind:"stop",tid,timeoutMs}, callback?.active ? callback : jsState.callbackContext);
-        },
         async waitThreadExit(timeoutMs) {
-            return waitEvent({kind:"thread_exit",tid,timeoutMs}, callback?.active ? callback : jsState.callbackContext);
+            checkControl();
+            return waitEvent({kind:"thread_exit",tid,timeoutMs});
         },
         passToTarget(pass) {
             check();
             host.passSignal({tid, generation, pass});
         },
-        async ask(payload, timeoutMs) {
-            check();
-            return ask(payload,timeoutMs,tid);
-        },
         injectSyscall(id, ...args) { return access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))}); },
+        async withPauseThis(fn) {
+            check();
+            return scopedPause([tid], true, fn);
+        },
     };
     if (!controlled) return Object.freeze(thread);
     /** @type {ControlledThread} */
     const active = Object.assign(thread, {
-        async nextHit(timeoutMs) {
+        ...(callback?.single ? {async ask(ack, payload, timeoutMs) {
             check();
-            return waitEvent({kind:"hit",tid,timeoutMs,resume:true,fresh:true},callback);
-        },
+            if (ack !== warning) throw new Error("Paused ask requires the exact warning: " + warning);
+            return ask(payload, timeoutMs, tid, callback);
+        }} : {}),
         async step(count) { control(host.step, {mode:"step", count}); },
         async next(count, fallback = selection().fallback) {
             control(host.step, {mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
@@ -260,10 +261,22 @@ function install(type, at, callback, options = {}) {
     const address = pending
         ? host.addPendingPoint({id, name:at, ...targetOptions})
         : host.addPoint({id, kind:type, ...targetOptions, at:checkedAddress(at)});
+    let completed = 0;
+    const waiters = new Set();
+    let inFlight = 0;
+    const finish = (removed = false, success = true) => {
+        if (!removed) {
+            inFlight--;
+            if (success) completed++;
+        }
+        const ended = !inFlight && (removed || !pointCallbacks.has(id));
+        for (const waiter of waiters) if (ended || completed >= waiter.count) waiter.done();
+    };
     const change = (remove,enable = false) => {
         if (generation !== jsState.targetGeneration()) throw new Error("breakpoint no longer exists");
+        if (remove && !pointCallbacks.has(id)) return;
         host.point({id, remove, enable});
-        if (remove) pointCallbacks.delete(id);
+        if (remove) { pointCallbacks.delete(id); finish(true); }
     };
     const point = Object.freeze({
         id, type:pending ? "software_breakpoint" : type,
@@ -277,6 +290,25 @@ function install(type, at, callback, options = {}) {
             if (generation !== jsState.targetGeneration()) return Object.freeze([]);
             return Object.freeze(targetOptions.tid === undefined ? jsState.inspect.threads() : [targetOptions.tid]);
         },
+        async waitHits(count = 1, timeoutMs = 5000) {
+            host.requireRunning();
+            if (!Number.isSafeInteger(count) || count < 1) throw new RangeError("expected a positive hit count");
+            if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000) throw new RangeError("invalid timeoutMs");
+            if (completed >= count || generation !== jsState.targetGeneration() || !pointCallbacks.has(id)) return completed;
+            return new Promise((resolve, reject) => {
+                const waiter = {count, done() {
+                    waiters.delete(waiter);
+                    clearTimeout(timer);
+                    resolve(completed);
+                }};
+                const timer = setTimeout(waiter.done, timeoutMs);
+                timers.get(timer).cancel = () => {
+                    waiters.delete(waiter);
+                    reject(new Error("target changed"));
+                };
+                waiters.add(waiter);
+            });
+        },
         get callback() { return callback; },
         set callback(value) {
             if (typeof value !== "function") throw new TypeError("expected breakpoint callback");
@@ -286,7 +318,7 @@ function install(type, at, callback, options = {}) {
         enable() { change(false,true); },
         remove() { change(true); },
     });
-    pointCallbacks.set(id, {point, condition});
+    pointCallbacks.set(id, {point, condition, start() { inFlight++; }, finish});
     return point;
 }
 
@@ -405,25 +437,21 @@ function create_dbg() {
             if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1024) {
                 throw new RangeError("trace hit limit must be in 1..=1024");
             }
-            const generation = jsState.targetGeneration();
+            host.requireRunning();
             const hits = [];
             const point = dbg.softwareBreakpoint(at, hit => {
-                hits.push(Object.freeze({tid:hit.thread.tid, hitCount:hit.hitCount}));
-                if (hits.length >= limit) hit.pause();
-                else hit.continue();
+                if (hits.length < limit) hits.push(Object.freeze({tid:hit.thread.tid, hitCount:hit.hitCount}));
+                if (hits.length === limit) hit.breakpoint.remove();
             }, tid);
-            let stop;
             try {
-                stop = await continueForStop("all", {timeoutMs, pausedOnly:true});
-                return Object.freeze({stop, hits:Object.freeze(hits), limitReached:hits.length >= limit});
+                await point.waitHits(limit, timeoutMs);
+                return Object.freeze({hits:Object.freeze(hits), limitReached:hits.length >= limit});
             } finally {
-                if (generation === jsState.targetGeneration()) {
-                    if (stop?.kind === "exit" || stop?.kind === "ended") pointCallbacks.delete(point.id);
-                    else point.remove();
-                }
+                if (pointCallbacks.has(point.id)) point.remove();
             }
         },
         async waitOutput(tid, timeoutMs = 180000) {
+            host.requireRunning();
             tid = integer(tid, "invalid thread ID");
             const timeout = integer(timeoutMs, "invalid output timeout");
             if (timeout > 86400000) throw new RangeError("invalid output timeout");
@@ -453,22 +481,13 @@ function create_dbg() {
                 }
             });
         },
-        async pauseThread(tid) {
-            if (scope(tid) === undefined) throw new TypeError("pauseThread requires a numeric thread ID");
-            return makeThread(host.pause(tid)[0], true);
+        async withPauseAll(callback) { return scopedPause(undefined, false, callback); },
+        async withPauseSome(tids, callback) {
+            if (!Array.isArray(tids)) throw new TypeError("withPauseSome requires an array of thread IDs");
+            return scopedPause(tids, false, callback);
         },
-        async pauseAll() {
-            return host.pause("all").map(tid => makeThread(tid, true));
-        },
-        resumeThread(tid) {
-            if (scope(tid) === undefined) throw new TypeError("resumeThread requires a numeric thread ID");
-            host.continue(tid);
-        },
-        resumeAll() { host.continue("all"); },
-        continueForStop,
-        async waitExit(timeoutMs) { return waitEvent({kind:"process_exit",timeoutMs},jsState.callbackContext); },
-        async waitStops(limit, timeoutMs) { return waitEvent({kind:"batch",limit,timeoutMs},jsState.callbackContext); },
-        async ask(payload, timeoutMs) { return ask(payload,timeoutMs,jsState.callbackTid); },
+        async waitExit(timeoutMs) { return waitEvent({kind:"process_exit",timeoutMs}); },
+        async ask(payload, timeoutMs) { return ask(payload,timeoutMs); },
         async detach() { host.detach({scriptStack: new Error().stack}); },
         setForkPolicy(mode) { host.setForkPolicy(mode); },
         scriptHeap() { return jsState.heapInfo(); },
@@ -654,9 +673,10 @@ function create_dbg() {
 
 async function dispatch(tid, token, events) {
     const generation = jsState.targetGeneration();
-    /** @type {{tid:number, token:typeof token, active:boolean, pause:boolean|null, signal:boolean, pass:boolean|undefined}} */
-    const context = {tid,token,active:true,pause:null,signal:false,pass:undefined};
-    let skippedPoint = false, matchedPoint = false;
+    /** @type {{tid:number, token:typeof token, active:boolean, pass:boolean|undefined}} */
+    const context = {tid,token,active:true,pass:undefined};
+    const expired = lifetime(context);
+    const completed = [];
     const thread = makeThread(tid, true, context);
     const check = () => {
         if (!context.active || jsState.targetGeneration() !== generation) throw new Error("the callback no longer controls this stop");
@@ -664,28 +684,22 @@ async function dispatch(tid, token, events) {
     try {
         for (const event of events) {
             if (!context.active || jsState.targetGeneration() !== generation) return;
-            let result;
-            const previousContext = jsState.callbackContext, previousTid = jsState.callbackTid;
-            jsState.callbackContext = context;
+            let result, receipt;
+            const previousTid = jsState.callbackTid;
             jsState.callbackTid = tid;
             try {
                 if (event.kind === "syscall") {
                     const installed = [syscallCatches.get(tid), syscallCatches.get("all")]
                         .find(catchpoint => catchpoint?.id === event.catchId);
                     if (!installed) continue;
-                    if (installed.callback == null) context.pause = true;
-                    else result = installed.callback(Object.freeze({
+                    if (installed.callback != null) result = installed.callback(Object.freeze({
                         ...stopEvent(event), thread,
-                        pause() { check(); context.pause = true; },
-                        continue() { check(); context.pause = false; },
                     }));
                 } else if (event.breakpointId !== undefined) {
                     const installed = pointCallbacks.get(event.breakpointId);
-                    if (!installed) { matchedPoint = true; context.pause = true; continue; }
+                    if (!installed) continue;
                     const hit = {
                         thread, breakpoint:installed.point, hitCount:event.hitCount,
-                        pause() { check(); context.pause = true; },
-                        continue() { check(); context.pause = false; },
                         preventOtherBreakpointOnThisThread() { check(); host.preventOtherStops(tid); },
                     };
                     if (event.length != null) {
@@ -695,16 +709,12 @@ async function dispatch(tid, token, events) {
                         if (event.access != null) hit.access = event.access;
                     }
                     Object.freeze(hit);
-                    if (installed.condition && installed.condition(hit) !== true) {
-                        skippedPoint = true;
-                    } else {
-                        matchedPoint = true;
-                        const callback = installed.point.callback;
-                        if (callback == null) context.pause = true;
-                        else result = callback(hit);
-                    }
+                    if (installed.condition && installed.condition(hit) !== true) continue;
+                    installed.start();
+                    receipt = {installed, success:false};
+                    completed.push(receipt);
+                    result = installed.point.callback?.(hit);
                 } else {
-                    context.signal = true;
                     const callback = signals.get(event.signalNumber);
                     if (!callback) continue;
                     result = callback(Object.freeze({
@@ -722,19 +732,20 @@ async function dispatch(tid, token, events) {
                 }
             } finally {
                 jsState.callbackTid = previousTid;
-                jsState.callbackContext = previousContext;
             }
-            await result;
+            if (result != null) await Promise.race([result, expired]);
+            if (receipt) receipt.success = true;
         }
     } catch (error) {
         if (jsState.targetGeneration() === generation) reportError(error);
     } finally {
+        activeScopes.delete(context);
         if (context.active) {
             context.active = false;
-            if (skippedPoint && !matchedPoint && !context.signal) context.pause ??= false;
-            host.callbackDone({generation,tid,token,pause:context.pause ?? undefined,pass:context.pass});
+            host.callbackDone({generation,tid,token,pass:context.pass});
         }
+        for (const {installed, success} of completed) installed.finish(false, success);
     }
 }
 
-export { annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, frame, stopEvent, storageAddress };
+export { annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, expirePause, frame, stopEvent, storageAddress };

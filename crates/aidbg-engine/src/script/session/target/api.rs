@@ -103,6 +103,8 @@ pub struct ListSourceArgs {
 }
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct AddPointArgs {
+    #[serde(skip)]
+    pub native_gdb: bool,
     pub id: u32,
     pub at: At,
     pub kind: String,
@@ -128,6 +130,8 @@ pub struct AddPendingPointArgs {
 }
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct StepArgs {
+    #[serde(skip)]
+    pub deadline: Option<std::time::Instant>,
     pub tid: i32,
     pub mode: String,
     pub count: Option<u64>,

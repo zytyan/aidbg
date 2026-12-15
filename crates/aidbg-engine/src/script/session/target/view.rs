@@ -281,6 +281,7 @@ impl m::ExecControl for Target {
     }
     fn add_breakpoint(&mut self, r: m::BreakpointAdd) -> m::Result<u32> {
         self.inspect_add_point(AddPointArgs {
+            native_gdb: true,
             id: r.id,
             at: At::Address(r.at.0),
             tid: r.tid,
@@ -325,6 +326,7 @@ impl m::ExecControl for Target {
             StepKind::Finish => "untilFrame",
         };
         let args = StepArgs {
+            deadline: None,
             tid: r.tid,
             mode: mode.into(),
             count: Some(r.count as u64),

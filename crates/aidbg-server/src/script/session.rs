@@ -3,6 +3,7 @@ mod check;
 mod core_open;
 mod events;
 mod execution;
+mod pause;
 mod files;
 mod gdb;
 mod heap;
@@ -134,6 +135,7 @@ impl Drop for CancelOnDrop {
     }
 }
 pub struct Request {
+    holding: Arc<AtomicBool>,
     _cancel: CancelOnDrop,
     reply: oneshot::Receiver<ToolReply>,
     submitted: Option<oneshot::Receiver<Value>>,
@@ -169,6 +171,18 @@ impl Request {
             biased;
             reply = &mut self.reply => Ok(reply?),
             _ = tokio::time::sleep(wait) => {
+                // Don't return a synthetic timeout while a short callback still
+                // owns target stops. An acknowledged input wait is explicit.
+                while self.holding.load(Ordering::Acquire) {
+                    tokio::select! {
+                        reply = &mut self.reply => return Ok(reply?),
+                        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
+                }
+                // Close first, then collect any reply that won the race with
+                // the timer. A successful send consumes the queued output.
+                self.reply.close();
+                if let Ok(reply) = self.reply.try_recv() { return Ok(reply); }
                 let id = response["script_id"].as_u64().unwrap();
                 response["status"] = serde_json::Value::from(status);
                 Ok(ToolReply {
@@ -182,6 +196,7 @@ impl Request {
 }
 
 pub struct Worker {
+    holding: Arc<AtomicBool>,
     wake: Arc<Wake>,
     queue: CommandQueue,
     cancelled: Arc<AtomicBool>,
@@ -205,11 +220,13 @@ impl Worker {
         let flag = cancelled.clone();
         let running = Arc::new(Mutex::new(BTreeSet::new()));
         let active = running.clone();
+        let holding = Arc::new(AtomicBool::new(false));
+        let worker_holding = holding.clone();
         let thread = thread::Builder::new()
             .name("aidbg-session".into())
             .spawn(move || {
                 let _permit = permit;
-                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active) {
+                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active, worker_holding) {
                     eprintln!("aidbg session: {err}");
                 }
             })?;
@@ -218,6 +235,7 @@ impl Worker {
             queue,
             cancelled,
             running,
+            holding,
             thread: Some(thread),
         })
     }
@@ -258,6 +276,7 @@ impl Worker {
         }
         self.wake.notify();
         Ok(Request {
+            holding: self.holding.clone(),
             _cancel: CancelOnDrop(cancel),
             reply: receive,
             submitted: submission,
@@ -291,6 +310,9 @@ struct Waiting {
 }
 
 struct State {
+    execution: Rc<Execution>,
+    pause: Option<pause::Pause>,
+    next_pause: u64,
     shared: gdb::SharedDebugState,
     gdb: aidbg_gdb::GdbFrontend,
     wake: Arc<Wake>,
@@ -538,10 +560,12 @@ fn script_hint(message: &str) -> Option<&'static str> {
         Some(
             " In the breakpoint callback, call hit.thread.backtrace() to read the stopped thread's frames.",
         )
-    } else if message.contains("'resume' does not exist on type 'Debugger'") {
-        Some(
-            " Use dbg.resumeAll() to resume all threads, or await dbg.continueForStop(dbg.pid) to resume the main thread and await a stop.",
-        )
+    } else if ["withPause", "withPauseThis", "withPauseAll", "withPauseSome", "pauseThread", "pauseAll", "resume", "resumeAll", "resumeThread"]
+        .iter().any(|name| message.contains(&format!("'{name}' does not exist"))) {
+        Some(" Use dbg.thread(tid).withPauseThis(fn), dbg.withPauseSome(tids, fn) or dbg.withPauseAll(fn). The callback releases its own pauses automatically.")
+    } else if ["waitStops", "waitThreadStop", "continueForStop", "nextHit", "pause", "continue"]
+        .iter().any(|name| message.contains(&format!("'{name}' does not exist"))) {
+        Some(" Read hit.thread inside a breakpoint callback. Await point.waitHits(count, timeoutMs) outside the callback.")
     } else if message.contains("'error' does not exist on type 'Console'") {
         Some(
             " Use console.log(value) for script output. Throw new Error(message) to fail the script.",
@@ -557,7 +581,7 @@ fn script_hint(message: &str) -> Option<&'static str> {
             .iter()
             .any(|name| message.contains(name))
     {
-        Some(" Acquire a ControlledThread with const thread = await dbg.pauseThread(tid).")
+        Some(" Use await dbg.thread(tid).withPauseThis(async t => { await t.step(); }).")
     } else if message.contains("Cannot find name 'BreakpointHit'") {
         Some(
             " Use import type { BreakpointHit } from 'aidbg', or let the callback infer its parameter.",
@@ -606,7 +630,7 @@ fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> Str
             {
                 message.push_str(" Use dbg.stringify(value) to serialize debugger addresses, or console.log(value) to inspect them.");
             } else if name == "TypeError" && message == "not a function" {
-                message.push_str(". Check the receiver in docs. Thread stepping requires await dbg.pauseThread(tid).");
+                message.push_str(". Check the receiver in docs. Step inside dbg.thread(tid).withPauseThis(async t => { await t.step(); }).");
             }
             if name == "Error" {
                 message

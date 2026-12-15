@@ -4,6 +4,7 @@ pub(super) fn tick(
     state: &RefCell<State>,
     dispatch: &Function<'_>,
     input: &Function<'_>,
+    forget_points: &Function<'_>,
     ctx: &Ctx<'_>,
 ) -> Result<()> {
     let now = Instant::now();
@@ -23,11 +24,12 @@ pub(super) fn tick(
         {
             timing.finish("timeout");
         }
+        state.borrow_mut().resume_budget(&handler);
         deliver(input, &handler, Err("input timed out".into()))?;
     }
     let events = {
         let mut state = state.borrow_mut();
-        let locked = state.events.scheduler_locked() || state.shared.locked;
+        let locked = state.shared.locked;
         let State {
             target, signals, ..
         } = &mut *state;
@@ -59,6 +61,7 @@ pub(super) fn tick(
             return Ok(());
         }
     };
+    let mut exited = false;
     let mut by_tid = BTreeMap::<i32, Vec<StopEvent>>::new();
     {
         let mut state = state.borrow_mut();
@@ -126,7 +129,7 @@ pub(super) fn tick(
                         .as_mut()
                         .ok_or_else(no_target)?
                         .live()?
-                        .point_hit(id)?;
+                        .point_hit(tid, id)?;
                     let mut row = StopEvent {
                         kind: if watch.is_some() {
                             "watchpoint"
@@ -209,6 +212,7 @@ pub(super) fn tick(
                     result,
                 } => {
                     if process {
+                        exited = true;
                         state.shared.reset();
                         state.gdb.reset();
                     } else {
@@ -245,13 +249,25 @@ pub(super) fn tick(
             }
         }
     }
+    let removed = std::mem::take(&mut state.borrow_mut().shared.removed_points);
+    if exited {
+        forget_points.call::<_, ()>(())?;
+    } else if !removed.is_empty() {
+        forget_points.call::<_, ()>((removed,))?;
+    }
     for (tid, rows) in by_tid {
         let sequences: Vec<_> = rows
             .iter()
             .map(|row| row.sequence.unwrap_or_default())
             .collect();
         let token = sequences[0];
-        state.borrow_mut().dispatches.insert(tid, sequences);
+        {
+            let mut state = state.borrow_mut();
+            if state.dispatches.is_empty() {
+                state.execution.set_pause_deadline(Some(Instant::now() + target::DEADLINE));
+            }
+            state.dispatches.insert(tid, sequences);
+        }
         if let Err(err) = dispatch
             .call::<_, ()>((tid, token, serde_qjs::Js(rows)))
             .catch(ctx)
@@ -265,7 +281,7 @@ pub(super) fn tick(
                 })
                 .expect("serializable CallbackError"),
             );
-            state.complete_callback(tid, token, None, None);
+            state.complete_callback(tid, token, None);
         }
     }
     Ok(())
@@ -294,14 +310,7 @@ pub(super) fn fire_timers(state: &RefCell<State>, fire: &Function<'_>) -> Result
 }
 
 pub(super) fn resolve_events(state: &RefCell<State>, function: &Function<'_>) -> Result<()> {
-    let results = {
-        let mut state = state.borrow_mut();
-        let State { events, target, .. } = &mut *state;
-        events.poll(
-            Instant::now(),
-            |tid,sequence| matches!(target.as_ref(),Some(Target::Live(live)) if live.holds_stop(tid,sequence)),
-        )
-    };
+    let results = state.borrow_mut().events.poll(Instant::now());
     for (id, result) in results {
         function.call::<_, ()>((id, serde_qjs::Js(result)))?;
     }
@@ -311,6 +320,7 @@ pub(super) fn resolve_events(state: &RefCell<State>, function: &Function<'_>) ->
 pub(super) fn pump<'js>(
     ctx: &Ctx<'js>,
     state: &RefCell<State>,
+    expire: &Function<'js>,
     publish: &Function<'js>,
     exports: &mut Exports,
     pending: &mut Vec<Pending<'js>>,
@@ -321,11 +331,25 @@ pub(super) fn pump<'js>(
     let turn_end = Instant::now() + Duration::from_millis(20);
     let mut ran_jobs = false;
     let core = matches!(state.borrow().target, Some(Target::Core(_)));
-    for _ in 0..256 {
+    let mut jobs = 0;
+    loop {
+        // A suspended callback must not leak through a tool reply. Drain just
+        // QuickJS jobs and background completions until release or explicit ask.
+        if let Some(end) = execution.pause_deadline.get()
+            && (Instant::now() >= end || state.borrow().cancelled.load(Ordering::Relaxed))
+        {
+            state.borrow_mut().expire_pauses();
+            execution.begin(false, "pause cleanup");
+            expire.call::<_, ()>(())?;
+        }
         execution.begin(core, "continuation");
         if !ctx.execute_pending_job() {
-            break;
+            if execution.pause_deadline.get().is_none() { break; }
+            files::poll(ctx)?;
+            thread::sleep(Duration::from_millis(1));
+            continue;
         }
+        jobs += 1;
         ran_jobs = true;
         if let Some(failure) = execution.failure() {
             clear_exception(ctx);
@@ -344,9 +368,14 @@ pub(super) fn pump<'js>(
                 None,
                 Some(failure.diagnostic()),
             );
+            if execution.pause_deadline.get().is_some() {
+                state.borrow_mut().expire_pauses();
+                execution.begin(false, "pause cleanup");
+                expire.call::<_, ()>(())?;
+            }
             break;
         }
-        if Instant::now() >= turn_end {
+        if execution.pause_deadline.get().is_none() && (jobs >= 256 || Instant::now() >= turn_end) {
             break;
         }
     }

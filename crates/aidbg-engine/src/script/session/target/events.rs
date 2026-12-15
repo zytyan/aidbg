@@ -126,12 +126,11 @@ impl Live {
             })
     }
 
-    pub fn software_step_ready(&self) -> bool {
+    pub fn has_runnable_stop(&self) -> bool {
         self.trace.threads.iter().any(|(&tid, thread)| {
             thread.stop.is_some()
                 && !self.paused.contains(&tid)
                 && !self.callbacks.contains(&tid)
-                && self.traced(tid)
         })
     }
 
@@ -269,7 +268,7 @@ impl Live {
         std::mem::take(&mut self.branches)
     }
 
-    pub fn finish_callback(&mut self, tid: i32, pause: Option<bool>, pass: Option<bool>) {
+    pub fn finish_callback(&mut self, tid: i32, pass: Option<bool>) -> Result<()> {
         self.callbacks.remove(&tid);
         self.suppress.remove(&tid);
         if let Some(thread) = self.trace.threads.get_mut(&tid) {
@@ -277,24 +276,22 @@ impl Live {
                 thread.stop,
                 Some(Stop::Delivery(_) | Stop::UnnamedDelivery(_))
             );
-            let pause = if signal && pass != Some(true) {
-                pause.or(Some(true))
-            } else {
-                pause
-            };
-            match pause {
-                Some(true) => {
-                    self.paused.insert(tid);
-                }
-                Some(false) => {
-                    self.paused.remove(&tid);
-                }
-                None => {}
+            if signal && pass != Some(true) {
+                self.paused.insert(tid);
             }
             if signal && pass == Some(false) {
                 thread.stop = Some(Stop::Interrupt);
             }
         }
+        // Release a handled hit before resolving waitHits or replying to MCP.
+        // A new event encountered while stepping still needs normal dispatch.
+        if !self.paused.contains(&tid) && !self.traced(tid)
+            && let Some(stop) = self.trace.threads.get(&tid).and_then(|t| t.stop)
+            && (self.handled_stops.contains(&tid) || matches!(stop, Stop::Interrupt | Stop::Step))
+        {
+            self.resume(tid)?;
+        }
+        Ok(())
     }
 
     pub fn close(&mut self) -> Result<()> {

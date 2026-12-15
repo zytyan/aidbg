@@ -372,7 +372,7 @@ export interface WaitOutputResult {
     readonly exitSignal?: number;
 }
 
-/** 回调可使用 await；通过 hit.pause() 或 hit.continue() 指定回调结束后的线程状态。 */
+/** 回调结束即释放本次命中。可 await 步进，等待输入、睡眠和其他事件应放在回调外。 */
 // mcp help: breakpoints | Breakpoints, watchpoints and callbacks
 export type BreakpointCallback = (hit: BreakpointHit) => void | Promise<void>;
 
@@ -415,7 +415,7 @@ export interface Debugger {
 
 export interface BreakpointOptions {
     readonly tid?: number;
-    /** 只有返回 true 时执行回调或停下。 */
+    /** 只有返回 true 时执行回调并计入 waitHits。 */
     readonly condition?: (hit: BreakpointHit) => boolean;
 }
 
@@ -425,7 +425,9 @@ export interface Breakpoint {
     readonly address: bigint;
     readonly type: BreakpointType;
 
-    callback: BreakpointCallback;
+    callback: BreakpointCallback | null | undefined;
+    /** 等到此断点累计完成 count 次命中，返回已完成次数。默认 1 次、5000 ms，回调失败不计数，超时、删除或进程退出时可小于 count。 */
+    waitHits(count?: number, timeoutMs?: number): Promise<number>;
     disable(): void;
     enable(): void;
     /** 删除该断点 */
@@ -441,10 +443,6 @@ export interface BreakpointHit {
     readonly breakpoint: Breakpoint;
     readonly hitCount: number;
 
-    /** 回调结束后继续保持暂停本线程（与 continue() 均支持多次调用，以最后一次为准） */
-    pause(): void;
-    /** 回调结束后放开本线程（与 pause() 均支持多次调用，以最后一次为准） */
-    continue(): void;
     /** 在本次回调执行及 await 期间，禁止该线程因命中其他断点而触发回调 */
     preventOtherBreakpointOnThisThread(): void;
 }
@@ -506,29 +504,29 @@ export interface Thread {
     /** 获取当前位置作用域内可读的局部变量（若有 DWARF 信息）。 */
     locals(): Variable[];
 
-    /** 消费该线程最早的停点事件。仅观察，不恢复线程。默认等待 180 秒。 */
-    waitThreadStop(timeoutMs?: number): Promise<WaitResult<StopEvent>>;
+    /** 只在回调期间持有本线程。内部操作可短暂停其他线程，结束后立即归还。 */
+    withPauseThis<T>(callback: (thread: PausedThread) => T | Promise<T>): Promise<T>;
     /** 消费该线程的退出事件。默认等待 180 秒。 */
     waitThreadExit(timeoutMs?: number): Promise<WaitResult<ExitEvent>>;
-    /** 在 MCP 回包中请求 LLM 回复。携带本线程 TID，不消费停点。 */
-    ask(payload: object, timeoutMs?: number): Promise<string>;
+}
+
+/** 仅限可销毁夹具。等待模型期间该线程持续暂停，可能阻塞整个服务。请显式指定短超时，优先在恢复后用 dbg.ask。 */
+export interface PausedThread extends ControlledThread {
+    ask(warning: "I understand this thread will remain paused while I think", payload: object, timeoutMs?: number): Promise<string>;
 }
 
 /** 步进默认保留其它线程的运行或暂停状态。通过 fmt.gdb("set scheduler-locking step")
  * 锁住指令步进，on 还会锁住 until 和 finish。软件返回断点生效期间其它线程始终暂停。
- * 需要 all-stop 起停和自动切换线程时使用 fmt.gdb("nexti") 等 GDB 命令。
+ * 回调结束后控制权失效。原生 GDB 步进可能在工具调用结束后仍保持暂停。
  */
 export interface ControlledThread extends Thread {
-    /** 指令步进，跨过调用并匹配返回地址和栈指针。完成后仍暂停，不进入公共停点队列。
+    /** 指令步进，跨过调用并匹配返回地址和栈指针。步进后仍在回调内，回调退出时释放本次暂停。
      * 硬件槽位不足时使用所选后备策略。省略时使用目标的 next-fallback 设置。
      * scratchpad 在函数入口替换返回地址。中断后目标可能经 scratchpad 返回，回溯显示真实调用者。 */
     next(n?: number, fallback?: "software" | "scratchpad"): Promise<void>;
     /** 走到下 n 个分支指令时断住 */
     nextBranch(n?: number): Promise<void>;
     nextCall(n?: number, followCall?: boolean): Promise<void>;
-    /** 先登记等待，再恢复本线程。只匹配恢复后的断点或观察点，默认 180 秒。 */
-    nextHit(timeoutMs?: number): Promise<WaitResult<BreakpointStop | ExitEvent>>;
-
     step(n?: number): Promise<void>;
     /** 运行至当前函数返回，仍会被用户断点或信号打断。 */
     finish(): Promise<void>;
@@ -781,9 +779,8 @@ export interface Debugger {
     /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
-    /** 记录指定断点的命中并自动继续，直到退出、超时、达到命中上限或遇到其他暂停事件。 */
+    /** 记录指定断点的命中并自动继续，在运行中的目标上等待达到命中上限或超时。 */
     traceHits(at: AddressOrSymbol, options?: { tid?: number; timeoutMs?: number; limit?: number }): Promise<{
-        readonly stop: WaitResult<StopEvent>;
         readonly hits: readonly { readonly tid: number; readonly hitCount: number }[];
         readonly limitReached: boolean;
     }>;
@@ -815,13 +812,10 @@ export interface Debugger {
      */
     coredump(toFile: string, kind: CoredumpKind): void;
 
-    /** Await this to acquire step/next control. Casting an ordinary Thread cannot acquire a stop. */
-    pauseThread(tid: number): Promise<ControlledThread>;
-    pauseAll(): Promise<ControlledThread[]>;
-    /** 立即恢复指定线程。 */
-    resumeThread(tid: number): void;
-    /** 立即恢复所有线程。 */
-    resumeAll(): void;
+    /** 按传入顺序暂停指定线程。TID 必须非空、互异。退出时只恢复本次取得的暂停。 */
+    withPauseSome<T>(tids: readonly number[], callback: (threads: readonly ControlledThread[]) => T | Promise<T>): Promise<T>;
+    /** 暂停全部线程。回调共享 750 ms 时间预算，禁止嵌套、等待输入或其他事件。 */
+    withPauseAll<T>(callback: (threads: readonly ControlledThread[]) => T | Promise<T>): Promise<T>;
     iterDwarfTypes(pattern: RegExp): AsyncIterableIterator<Type.Base<unknown>>;
     getDwarfTypes(name: string): AsyncIterableIterator<Type.Base<unknown>>;
 
@@ -853,41 +847,19 @@ export interface Debugger {
 export type WaitResult<T> = T | { readonly kind: "timeout" } | { readonly kind: "ended" };
 
 export interface Debugger {
-    /** 先取最早匹配的排队事件。没有时先登记等待，再恢复指定范围。 */
-    continueForStop(tid?: number | "all", options?: ContinueOptions): Promise<WaitResult<StopEvent>>;
-    /** 等待并消费一批已排队的停点，不恢复线程。默认最多 16 条。 */
-    waitStops(limit?: number, timeoutMs?: number): Promise<WaitResult<StopBatch | ExitEvent>>;
-}
-
-export interface Debugger {
-    /** 设置或移除指定范围的系统调用捕获。省略回调时命中会保持暂停。 */
+    /** 设置或移除指定范围的系统调用捕获。省略回调时命中自动放行。 */
     catchSyscall(tid: number | "all", phase: "entry" | "exit" | "both" | null,
         callback?: (hit: SyscallCaught) => void | Promise<void>): void;
 }
 
 export interface Debugger {
-    /** 消费进程退出事件。正常退出或信号退出都作为结果返回。 */
-    /** Wait for a process exit while the target is attached. kill and detach release the target themselves. */
+    /** 消费进程退出事件。正常退出或信号退出都作为结果返回。kill 和 detach 会直接释放目标。 */
     waitExit(timeoutMs?: number): Promise<WaitResult<ExitEvent>>;
 }
 
 export interface Debugger {
     /** 回调必须明确调用 passToTarget 才会处理待投递信号。 */
     onSignal(signal: number | string, cb: SignalCallback | null): void;
-}
-
-export interface ContinueOptions {
-    /** 只交付仍暂停的停点及退出结果。已恢复的记录保留给其他等待接口。 */
-    pausedOnly?: boolean;
-    /** 默认 180 秒。超时不改变目标状态。 */
-    timeoutMs?: number;
-    /** 只在仍暂停的停点调用。返回 false 时释放该停点并继续等待。 */
-    until?: (stop: StoppedEvent) => boolean;
-}
-
-export interface StopBatch {
-    readonly kind: "stops";
-    readonly events: readonly StoppedEvent[];
 }
 
 interface EventLocation {
@@ -897,17 +869,6 @@ interface EventLocation {
     readonly paused: boolean;
     readonly reason: "fork" | "exec" | "signal" | "breakpoint" | "syscall";
 }
-
-export type BreakpointStop = EventLocation & {
-    readonly kind: "breakpoint" | "watchpoint";
-    readonly breakpointId: number;
-    readonly address: bigint;
-    readonly hitCount?: number;
-    readonly length?: number;
-    readonly access?: "read" | "write";
-    readonly before?: Value.Base;
-    readonly after?: Value.Base;
-};
 
 export type SyscallStop = EventLocation & {
     readonly kind: "syscall";
@@ -927,25 +888,7 @@ export type SyscallStop = EventLocation & {
 
 export type SyscallCaught = SyscallStop & {
     readonly thread: ControlledThread;
-    pause(): void;
-    continue(): void;
 };
-
-export type StoppedEvent =
-    | BreakpointStop
-    | SyscallStop
-    | (EventLocation & { readonly kind: "fork"; readonly parentPid: number })
-    | (EventLocation & { readonly kind: "exec"; readonly executable: string | null })
-    | (EventLocation & {
-        readonly kind: "signal";
-        readonly signalNumber: number;
-        readonly signalName: string;
-        readonly faultAddress?: bigint;
-        /** true 投递原信号并恢复线程，false 丢弃信号并保持暂停。只对仍待投递的信号有效。 */
-        passToTarget(pass: boolean): void;
-    });
-
-export type StopEvent = StoppedEvent | ExitEvent;
 
 // mcp help: debugger
 export interface ProcessOutput {
@@ -1157,8 +1100,7 @@ export interface Format {
     symbols(options: { pattern: string; all: boolean; limit?: number; functionsOnly?: boolean }): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
-    /** Shares native GDB state. c/continue/resume return immediately. Place execution control last and await dbg.waitStops() separately.
-     * Missing symbols, unknown types and unavailable inspection data print an error and allow subsequent commands to run. */
+    /** GDB 执行控制命令仅能在回调外执行。原生 GDB 停点可用 status 查看、continue 恢复。查询缺失数据时打印错误并继续执行后续命令。 */
     gdb(command: string): Promise<void>;
 }
 

@@ -95,7 +95,7 @@ GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all
 
 用 `apropos REGEXP` 按命令路径、别名和简要帮助搜索，忽略大小写，最多显示 16 项。例如 `apropos ^info .*frame` 可查找帧信息命令。`apropos -v REGEXP` 还会列出别名。
 
-调试器用 `*` 标记事件和警告。异步脚本报告脚本 ID 和运行或等待状态，完成时会通知。异步断点回调可以通过 `ask()` 等待输入。使用 `status` 可重新查看待处理事件，该查询保留事件和未收集的输出。
+调试器用 `*` 标记事件和警告。异步脚本报告脚本 ID 和运行或等待状态，完成时会通知。断点回调结束后自动放行。先返回采样数据，再用 `dbg.ask()` 等待输入。使用 `status` 可重新查看待处理事件，该查询保留事件和未收集的输出。
 
 `run` 捕获 stdout 和 stderr，工具收集到新输出时会按捕获顺序标注所属流。缓冲区溢出和分批返回会有各自的提示。脚本可用 `await dbg.waitOutput(pid, timeoutMs)` 从独立游标读取输出及退出或超时信息。目标切换后，仍可按旧 PID 查询保留的输出。live 和 core 共用 TypeScript 声明，core 中的执行控制和写入操作会抛出 `NotSupport`。
 
@@ -106,7 +106,7 @@ GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all
 脚本成功完成后，可通过同一会话的 `$` 使用其具名导出。切换调试目标会重置导出。
 
 - `console.log({address: 0x1234n})` 可直接输出含 BigInt 的对象。需要 JSON 文本时用 `dbg.stringify(value)`，其中 BigInt 保留为十进制字符串。控制台会标出循环引用和数组、对象或字符串的显示裁剪。脚本直接输出的字符串会按原文呈现。大批脚本输出会分次返回，缓冲区丢失另行报告。
-- `dbg.continueForStop("all", {pausedOnly: true})` 等待仍暂停的现场或退出。已经继续的命中可用 `dbg.waitStops()` 读取。`dbg.traceHits("push")` 可记录断点命中并自动继续。
+- 在线排查先用 `attach({pid})` 和 `snapshot`。在 `hit.thread` 上读取命中现场，回调外用 `point.waitHits(count, timeoutMs)` 等待累计完成次数。`dbg.traceHits("push")` 在运行中的目标上记录命中。
 - `dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
 - `m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。断点选项的 `condition` 可筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
@@ -115,23 +115,20 @@ AI 可直接调用 MCP 的 `docs` 工具获取 `script_run` 的完整 TypeScript
 
 MCP 资源 `aidbg://debugger.d.ts` 提供调试器接口，`aidbg://node.d.ts` 提供文件和路径模块接口。脚本以 TypeScript 模块的顶层作用域执行，宿主能力限于声明中的全局对象和模块。文件模块支持同步及 Promise 读操作，二进制读取返回 `Uint8Array`，单次读取上限为 16 MiB。相对路径基于 aidbg 服务端工作目录。源码见 [debugger.d.ts](docs/debugger.d.ts)，设计见 [需求文档](docs/下一代演进调试器需求文档.md)。
 
-调用 `run` 或 `attach` 后，可以用 `script_run` 安装断点并恢复目标。
+对运行中的目标，先在短回调里采集数据，离开回调后再分析。
 
 ```ts
-export const breakpoint = dbg.softwareBreakpoint("main", async hit => {
-    const [frame] = hit.thread.backtrace(1);
-    console.log(frame?.symbol, frame?.pc);
-    const answer = await hit.thread.ask({ prompt: "pause or continue?" }, 30_000);
-    if (answer === "pause") hit.pause();
-});
-dbg.resumeAll();
+const frames = await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8));
+console.log(frames);
 ```
 
-`dbg.resumeThread(tid)` 和 `dbg.resumeAll()` 同步恢复线程，调用完成后立即返回。`dbg.continueForStop()` 会取出一个排队的停点或恢复并等待，`dbg.waitStops()` 可以批量取出停点。脚本可用 `dbg.ask({ stop })` 将现场放进工具回包，等待 `send_input` 写回字符串。消费停点和回复输入都不自动恢复线程。
+`dbg.withPauseSome([tid1, tid2], fn)` 按传入顺序提供线程数组，`dbg.withPauseAll(fn)` 提供全部线程。只有回调里的受控线程可以步进。回调结束或失败时恢复本次暂停的线程，保留原有停点。禁止嵌套、定时器、睡眠、等待事件以及 GDB 执行控制。暂停预算为 750 ms，跨 `await` 累计，底层清理可能额外耗时。
+
+优先在回调外调用 `dbg.ask(data)`。只有 `withPauseThis` 提供需要显式确认风险的 `PausedThread.ask`。输入等待单独计时，期间保持该线程暂停，可能阻塞整个服务。带 watchdog 的现场请避免此操作。
 
 顶层脚本至少要有一项执行操作，例如调用函数或读取可能触发 getter 的属性。仅声明或导出的脚本可在开头使用 `"I know this is a no-op script"`。顶层 Promise 调用应使用 `await` 或 `.then()` 处理，可用 `"I intentionally allow unawaited Promises"` 显式豁免。
 
-`m.typeOfVar("variable")` 从当前顶层栈帧查询 DWARF 类型描述符。Live 目标中，`dbg.catchSyscall(tid, "entry" | "exit" | "both", callback?)` 捕获系统调用，使用 `"all"` 选择整个进程，使用 `null` 作为阶段取消该范围的捕获。省略回调时命中会暂停，回调中可调用 `hit.pause()` 或 `hit.continue()`。系统调用捕获要求 Linux 支持 `PTRACE_GET_SYSCALL_INFO`（Linux 5.3 起）。成功 exec 后会产生 `exec` 停点。
+`m.typeOfVar("variable")` 从当前顶层栈帧查询 DWARF 类型描述符。Live 目标中，`dbg.catchSyscall(tid, "entry" | "exit" | "both", callback?)` 捕获系统调用，使用 `"all"` 选择整个进程，使用 `null` 作为阶段取消该范围的捕获。命中处理结束后自动放行，省略回调也会放行。系统调用捕获要求 Linux 支持 `PTRACE_GET_SYSCALL_INFO`（Linux 5.3 起）。成功 exec 后会产生 `exec` 停点。
 
 合成类型按目标 GCC 的布局规则计算，支持位域、枚举、匿名成员、字节序、对齐及 packing。`Type.offsetOf()` 查询静态偏移，`Type.layout()` 展示布局，`Type.$readBytes(addr)` 和 `Type.$writeBytes(addr, bytes)` 同步访问静态存储。终止指针用 `$deref()` 读取序列，用 `$writeContents()` 写入序列和终止元素。写入超过原序列范围时，结果包含 `warning`。
 
@@ -145,7 +142,7 @@ dbg.resumeAll();
 
 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-MCP 的 `gdb` 与脚本的 `fmt.gdb` 共用原生命令层。`c`、`continue` 和 `resume` 恢复成功即返回。把恢复和步进命令放在最后，通过 `status` 查看状态或用 `dbg.waitStops()` 等待停点。
+MCP 的 `gdb` 与脚本的 `fmt.gdb` 共用原生命令层。`c`、`continue` 和 `resume` 恢复成功即返回。把恢复和步进命令放在最后，通过 `status` 查看状态。
 
 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
 
@@ -155,7 +152,7 @@ GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/
 | `step` | 仅当前线程 | 其它线程可运行 |
 | `on` | 仅当前线程 | 仅当前线程 |
 
-表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。若需要 GDB 的全进程起停行为，可以直接调用 `await fmt.gdb("nexti")`。显式的 `dbg.resumeThread()` 等脚本控制操作保持原有作用范围。
+表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。若需要 GDB 的全进程起停行为，可以直接调用 `await fmt.gdb("nexti")`。GDB 执行控制命令只能在回调外使用。
 
 为防止其它线程误中或错过共享代码上的断点，跨调用使用临时软件断点期间仍暂停其它线程。越过已有软件断点时也会短暂停顿。在这些情况下或锁定调度时，被调函数若依赖暂停线程，仍可能超时。
 

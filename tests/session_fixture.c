@@ -348,6 +348,16 @@ static int storage_fixture(int argc, char **argv) {
     return 0;
 }
 
+// Keep main's two fixture_stop references unchanged for the xref pagination test.
+static __attribute__((noinline)) int progress_fixture(void) {
+    unsigned char request;
+    while (read(STDIN_FILENO, &request, 1) == 1) {
+        fixture_stop(&packet);
+        if (write(STDOUT_FILENO, &request, 1) != 1) return 97;
+    }
+    return 0;
+}
+
 static void *paused_worker(void *unused) {
     (void)unused;
     for (;;) pause();
@@ -522,6 +532,7 @@ int main(int argc, char **argv) {
         }
         puts("ready");
         fflush(stdout);
+        if (strcmp(argv[1], "attach-progress") == 0) return progress_fixture();
         for (;;) pause();
     }
     signal(SIGUSR1, on_signal);

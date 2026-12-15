@@ -34,6 +34,8 @@ impl Interrupt {
 }
 
 pub(super) struct Execution {
+    holding: std::sync::Arc<AtomicBool>,
+    pub(super) pause_deadline: Cell<Option<Instant>>,
     start: Cell<Instant>,
     limit: Cell<Duration>,
     bytes_read: Cell<u64>,
@@ -42,9 +44,16 @@ pub(super) struct Execution {
 }
 
 impl Execution {
-    pub(super) fn new() -> Self {
+    pub(super) fn set_pause_deadline(&self, deadline: Option<Instant>) {
+        self.pause_deadline.set(deadline);
+        self.holding.store(deadline.is_some(), Ordering::Release);
+    }
+
+    pub(super) fn new(holding: std::sync::Arc<AtomicBool>) -> Self {
         Self {
+            holding,
             start: Cell::new(Instant::now()),
+            pause_deadline: Cell::new(None),
             limit: Cell::new(LIVE_SLICE),
             bytes_read: Cell::new(0),
             interrupt: Cell::new(None),
@@ -73,6 +82,8 @@ impl Execution {
         let limit = self.limit.get();
         let code = if cancelled.load(Ordering::Relaxed) {
             "SCRIPT_CANCELLED"
+        } else if self.pause_deadline.get().is_some_and(|until| Instant::now() >= until) {
+            "PAUSE_TIMEOUT"
         } else if elapsed >= limit {
             "SCRIPT_EXECUTION_LIMIT"
         } else {
@@ -89,7 +100,7 @@ impl Execution {
             code,
             phase,
             elapsed,
-            limit,
+            limit: if code == "PAUSE_TIMEOUT" { super::target::DEADLINE } else { limit },
             bytes_read: self.bytes_read.get(),
         }));
         true

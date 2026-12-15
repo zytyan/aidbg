@@ -23,11 +23,28 @@ expectType<Promise<DebugSnapshot>>(dbg.snapshot({ syncSymbols: true }));
     expectType<Promise<DebugSnapshot>>(dbg.snapshotSymbols(sample.snapshotId));
 }
 expectType<Thread>(dbg.thread(17));
-expectType<Promise<ControlledThread>>(dbg.pauseThread(17));
-expectType<Promise<ControlledThread[]>>(dbg.pauseAll());
-expectType<Promise<ControlledThread>>(dbg.pauseThread(17));
-expectType<Promise<ControlledThread[]>>(dbg.pauseAll());
+expectType<Promise<number>>(dbg.thread(17).withPauseThis(t => t.tid));
+expectType<Promise<void>>(dbg.withPauseSome([17, 19], async ([t]) => { await t.step(); }));
+expectType<Promise<readonly ControlledThread[]>>(dbg.withPauseAll(threads => threads));
+expectType<Promise<number>>(dbg.softwareBreakpoint("main").waitHits(2));
+expectError(dbg.pauseThread(17));
+expectError(dbg.pauseAll());
+expectError(dbg.thread(1).withPause(() => 0));
+expectError(dbg.waitStops());
+expectError(dbg.continueForStop());
 expectError(dbg.thread(1).next());
+expectError(dbg.thread(1).ask);
+dbg.thread(1).withPauseThis(t => {
+    expectError(t.ask("yes", {}));
+    expectType<Promise<string>>(t.ask("I understand this thread will remain paused while I think", {}, 100));
+});
+dbg.withPauseAll(([t]) => { expectError(t.ask); });
+dbg.withPauseSome([1], ([t]) => { expectError(t.ask); });
+dbg.softwareBreakpoint("main", hit => {
+    expectError(hit.pause);
+    expectError(hit.thread.ask);
+    expectError(hit.breakpoint.nextHit);
+});
 expectType<bigint>(dbg.memory.readPointer(1n));
 expectError(dbg.memory.readPointer(1));
 

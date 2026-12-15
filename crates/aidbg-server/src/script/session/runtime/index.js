@@ -1,7 +1,7 @@
 // @ts-check
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
-import { create_dbg, create_processIo, dispatch, stopEvent } from "aidbg:runtime/dbg";
+import { create_dbg, create_processIo, dispatch, expirePause, stopEvent } from "aidbg:runtime/dbg";
 import { create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
@@ -338,10 +338,7 @@ export default {
         const entry = eventWaiters.get(id);
         if (!entry) return;
         eventWaiters.delete(id);
-        const result = data;
-        if (result.kind === "stops") {
-            entry.resolve(Object.freeze({...result,events:Object.freeze(result.events.map(stopEvent))}));
-        } else entry.resolve(stopEvent(result));
+        entry.resolve(stopEvent(data));
     },
     input(handler, ok, text) {
         const entry = inputs.get(handler);
@@ -350,10 +347,11 @@ export default {
         if (ok) entry.resolve(text);
         else entry.reject(new Error(text));
     },
-    dispatch,
-    forgetPoints(ids) { for (const id of ids) pointCallbacks.delete(id); },
+    dispatch, expirePause,
+    forgetPoints(ids = pointCallbacks.keys()) { for (const id of ids) { pointCallbacks.get(id)?.finish(true); pointCallbacks.delete(id); } },
     publish(namespace, keys) { for (const key of keys) exports[key] = namespace; },
     reset() {
+        expirePause();
         for (const timer of timers.values()) timer.cancel?.();
         timers.clear();
         for (const waiter of eventWaiters.values()) waiter.reject(new Error("target changed"));

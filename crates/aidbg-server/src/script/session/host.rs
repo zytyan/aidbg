@@ -55,6 +55,7 @@ pub(super) struct ReportErrorArgs {
 }
 #[derive(serde::Deserialize)]
 pub(super) struct AskArgs {
+    pub pause: Option<u64>,
     pub payload: serde_json::Value,
     #[serde(rename = "timeoutMs")]
     pub timeout_ms: Option<u64>,
@@ -74,7 +75,6 @@ pub(super) struct CallbackDoneArgs {
     pub generation: u64,
     pub tid: i32,
     pub token: u64,
-    pub pause: Option<bool>,
     pub pass: Option<bool>,
 }
 #[derive(serde::Deserialize)]
@@ -178,11 +178,9 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "locals", |s, tid| s.target_mut()?.inspect_locals(tid))?;
     bind(&api, state, "eval", |s, a| s.target_mut()?.inspect_eval(a))?;
     bind(&api, state, "typeOfVar", State::host_type_of_var)?;
-    bind(&api, state, "pause", |s, tid| s.target_mut()?.inspect_pause(tid))?;
-    bind(&api, state, "continue", |s, args| {
-        s.shared.locked = false;
-        s.target_mut()?.inspect_continue(args)
-    })?;
+    bind(&api, state, "beginPause", State::begin_pause)?;
+    bind(&api, state, "endPause", State::end_pause)?;
+    bind0(&api, state, "requireRunning", |s| s.require_outside_pause())?;
     bind(&api, state, "catchSyscall", |s, a| s.target_mut()?.inspect_catch_syscall(a))?;
     bind(&api, state, "detach", State::host_detach)?;
     bind(&api, state, "syscall", |s, a| s.target_mut()?.inspect_syscall(a))?;
@@ -204,7 +202,10 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
     bind(&api, state, "addPendingPoint", |s, a| s.target_mut()?.inspect_add_pending_point(a))?;
     bind(&api, state, "pendingPointAddress", |s, id| s.target_mut()?.inspect_pending_point_address(id))?;
-    bind(&api, state, "step", |s, a| s.target_mut()?.inspect_step(a))?;
+    bind(&api, state, "step", |s, mut a: StepArgs| {
+        a.deadline = s.execution.pause_deadline.get();
+        s.target_mut()?.inspect_step(a)
+    })?;
     bind2(&api, state, "recordBranch", |s, tid, all_reg| s.target_mut()?.inspect_record_branch(tid, all_reg))?;
     bind(&api, state, "preventOtherStops", |s, tid| s.target_mut()?.inspect_prevent_other_stops(tid))?;
     bind2(&api, state, "linkObjAt", |s, path: String, address| s.target_mut()?.inspect_link_obj_at(&path, address))?;
@@ -305,6 +306,7 @@ impl State {
         Ok(())
     }
     pub(super) fn host_set_timer(&mut self, ms: u64) -> Result<JsInt> {
+        self.require_outside_pause()?;
         if self.timers.len() >= 1024 {
             return Err(error("too many pending script timers"));
         }
@@ -323,6 +325,7 @@ impl State {
         Ok(())
     }
     pub(super) fn host_event_wait(&mut self, args: events::Request) -> Result<JsInt> {
+        self.require_outside_pause()?;
         let mut args = args;
         if let Some(stack) = &args.script_stack {
             args.script_id = source_map::origin(stack, |id| self.active_scripts.contains(&id));
@@ -390,15 +393,31 @@ impl State {
                 return Err(error("timeoutMs must be in 0..=86400000"));
             }
             let tid = args.tid;
+            if self.in_pause() {
+                let allowed = self.pause.as_ref().is_some_and(|p|
+                    Some(p.id) == args.pause && p.single && p.threads.tids.first().copied() == tid
+                    && p.input.is_none() && self.dispatches.is_empty());
+                if !allowed {
+                    return Err(error("ask while paused requires the withPauseThis callback thread and its explicit warning"));
+                }
+            } else if args.pause.is_some() {
+                return Err(error("pause scope has expired"));
+            }
             self.next_handler += 1;
             let handler = format!("input-{}", self.next_handler);
+            if let Some(p) = &mut self.pause {
+                p.input = Some((handler.clone(), Instant::now()));
+                self.execution.set_pause_deadline(None);
+            }
             self.waiting.insert(
                 handler.clone(),
                 Waiting {
                     timing: self.wait_timing(args.script_id, "input"),
                     script_id: args.script_id,
                     tid,
-                    payload: payload.clone(),
+                    payload: if args.pause.is_some() {
+                        serde_json::json!({"warning": "This thread remains paused while you think. It may hold locks or block service progress.", "request": payload})
+                    } else { payload.clone() },
                     deadline: Instant::now() + Duration::from_millis(timeout),
                 },
             );
@@ -430,11 +449,12 @@ impl State {
     }
     pub(super) fn host_callback_done(&mut self, args: CallbackDoneArgs) -> Result<()> {
         if args.generation == self.generation {
-            self.complete_callback(args.tid, args.token, args.pause, args.pass)
+            self.complete_callback(args.tid, args.token, args.pass)
         }
         Ok(())
     }
     pub(super) fn host_pass_signal(&mut self, args: PassSignalArgs) -> Result<()> {
+        self.require_outside_pause()?;
         if args.generation != self.generation {
             return Err(error("this signal stop is no longer pending"));
         }
@@ -465,6 +485,7 @@ impl State {
         Ok(())
     }
     pub(super) fn host_detach(&mut self, args: DetachArgs) -> Result<()> {
+        self.require_outside_pause()?;
         let mut args = args;
         if let Some(stack) = &args.script_stack {
             args.script_id = source_map::origin(stack, |id| self.active_scripts.contains(&id));
@@ -492,6 +513,7 @@ impl State {
         }
     }
     pub(super) fn host_kill(&mut self, args: KillArgs) -> Result<()> {
+        self.require_outside_pause()?;
         let mut args = args;
         if let Some(stack) = &args.script_stack {
             args.script_id = source_map::origin(stack, |id| self.active_scripts.contains(&id));

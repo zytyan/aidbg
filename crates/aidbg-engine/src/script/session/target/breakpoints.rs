@@ -1,5 +1,65 @@
 use super::*;
+/// A pause owns only the threads it stopped. Preserve earlier debugger stops,
+/// and never release a recycled TID or a pending signal on scope exit.
+pub struct ScopedPause {
+    pub tids: Vec<i32>,
+    owned: Vec<(i32, u64)>,
+}
+
 impl Live {
+    pub fn pause_scope(&mut self, selected: Option<Vec<i32>>, deadline: Instant) -> Result<ScopedPause> {
+        self.verify()?;
+        let previous = self.trace.threads.iter()
+            .filter_map(|(&tid, t)| t.stop.map(|_| tid)).collect();
+        let acquire = (|| {
+            let tids = match selected {
+                Some(tids) => {
+                    if tids.is_empty() || tids.iter().collect::<BTreeSet<_>>().len() != tids.len() {
+                        return Err(error("expected a nonempty list of distinct thread IDs"));
+                    }
+                    for &tid in &tids { self.identity(tid)?; }
+                    for &tid in &tids { self.trace.stop_thread(tid, deadline)?; }
+                    tids
+                }
+                None => { self.trace.freeze(deadline)?; self.tids() }
+            };
+            if Instant::now() >= deadline { return Err(error("PAUSE_TIMEOUT")); }
+            let mut owned = Vec::new();
+            for &tid in &tids {
+                let identity = self.identity(tid)?;
+                if self.callbacks.contains(&tid) {
+                    return Err(error("thread is controlled by a callback"));
+                }
+                if !self.paused.contains(&tid) {
+                    if !matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt | Stop::Step)) {
+                        return Err(error("thread has a pending target event"));
+                    }
+                    owned.push((tid, identity));
+                }
+            }
+            self.paused.extend(tids.iter().copied());
+            Ok(ScopedPause { tids, owned })
+        })();
+        if acquire.is_err() { self.restore_temporary_stops(&previous)?; }
+        acquire
+    }
+
+    pub fn release_scope(&mut self, scope: ScopedPause) -> Result<()> {
+        let mut result = Ok(());
+        for (tid, identity) in scope.owned {
+            if self.identity(tid).ok() != Some(identity) { continue; }
+            // New signals and breakpoints belong to the normal dispatch loop.
+            if matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt | Stop::Step))
+                && !self.callbacks.contains(&tid) && !self.traced(tid)
+                && let Err(err) = self.resume(tid)
+            {
+                result = Err(err);
+            }
+            self.paused.remove(&tid);
+        }
+        result
+    }
+
     pub fn pause(&mut self, tid: Option<i32>) -> Result<Vec<i32>> {
         self.verify()?;
         match tid {
@@ -436,6 +496,7 @@ impl Live {
             .map(|tid| -> Result<_> { Ok((tid, self.identity(tid)?)) })
             .transpose()?;
         let point = Point {
+            native_gdb: args.native_gdb,
             temporary: args.temporary,
             kind,
             address,

@@ -452,10 +452,13 @@ impl Live {
         self.points.contains_key(&id) || self.pending_points.contains_key(&id)
     }
 
-    pub fn point_hit(&mut self, id: u32) -> Result<u64> {
+    pub fn point_hit(&mut self, tid: i32, id: u32) -> Result<u64> {
         let Some(point) = self.points.get_mut(&id) else {
             return Ok(1);
         };
+        // Decide ownership before callbacks can remove a point that another
+        // thread hit in the same batch. Only native GDB points retain stops.
+        if point.native_gdb { self.paused.insert(tid); }
         // A pending breakpoint survives unload/rebind of its concrete site.
         let count = self
             .pending_points

@@ -111,7 +111,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Attach the debugger to an existing Linux process. By default fork tracing follows the parent."
+        description = "Use attach({pid}) on an existing service. It stays running by default. Start with snapshot. Fork tracing follows the parent."
     )]
     async fn attach(&self, Parameters(args): Parameters<AttachArgs>) -> CallToolResult {
         self.finish_reply(
@@ -127,7 +127,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Run GDB commands. Use apropos REGEXP to find commands, help for forms, info threads for names and locations, info locals or info args with an optional name regexp, list +/- to page and list . for the selected frame, info sources/types [REGEXP] for debug names, info source for compilation details, info scope LOCATION for declarations, find/b START,+LEN,BYTE for memory, clear LOCATION to remove breakpoints, show substitute-path [PATH] for source mappings, unset substitute-path [FROM] to remove them, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. c/continue/resume return immediately after resuming. Execution control must come last. Inspection lookup errors print and subsequent commands continue. Inspect status for stops."
+        description = "Run GDB commands. Interrupt, stepping and native breakpoints can leave a service stopped between calls. Prefer snapshot for a running service. Use apropos REGEXP to find commands, help for forms, info threads for names and locations, info locals or info args with an optional name regexp, list +/- to page and list . for the selected frame, info sources/types [REGEXP] for debug names, info source for compilation details, info scope LOCATION for declarations, find/b START,+LEN,BYTE for memory, clear LOCATION to remove breakpoints, show substitute-path [PATH] for source mappings, unset substitute-path [FROM] to remove them, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. c/continue/resume return immediately after resuming. Execution control must come last. Inspection lookup errors print and subsequent commands continue. Inspect status for stops."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if !args
@@ -152,7 +152,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Type-check and execute a TypeScript module on the debugger server. Supply exactly one of src (inline), client (client .ts path), or server (server .ts path). Exports are available on $ across calls."
+        description = "Type-check and execute a TypeScript module on the debugger server. For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). Supply exactly one of src (inline), client (client .ts path), or server (server .ts path). Exports are available on $ across calls."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
         let (src, server) = match (args.src, args.client, args.server) {

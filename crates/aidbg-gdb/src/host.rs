@@ -14,6 +14,7 @@ impl From<m::ModelError> for Error {
 }
 
 pub trait GdbHost {
+    fn check_execution(&self) -> Result<()> { Ok(()) }
     fn view(&mut self) -> Result<&mut dyn m::DebugTarget>;
     fn selected_tid(&self) -> Option<i32>;
     fn selected_frame(&self) -> usize;
@@ -203,6 +204,9 @@ fn step(
 
 pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
     use Command::*;
+    if matches!(op, Continue | Interrupt | Detach | StepInstruction { .. } | Finish | Until(_)) {
+        h.check_execution()?;
+    }
     let index = h.selected_frame();
     Ok(match op {
         Identity => {

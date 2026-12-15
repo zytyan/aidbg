@@ -3,6 +3,12 @@ fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
     crate::into_model_error(e).into()
 }
 impl GdbHost for SessionGdbAdapter<'_> {
+    fn check_execution(&self) -> g::Result<()> {
+        if self.scoped {
+            return Err(g::Error::Backend("GDB execution control is unavailable in pause and hit callbacks. Use the callback thread for stepping.".into()));
+        }
+        Ok(())
+    }
     fn selected_frame(&self) -> usize {
         self.shared.frame
     }

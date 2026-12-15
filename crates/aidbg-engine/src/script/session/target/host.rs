@@ -290,13 +290,6 @@ impl Target {
             Err(err) => Err(err),
         }
     }
-    pub fn inspect_pause(&mut self, tid: Selector) -> Result<Vec<i32>> {
-        self.live()?.pause(tid.id())
-    }
-    pub fn inspect_continue(&mut self, tid: Selector) -> Result<()> {
-        self.live()?.continue_threads(tid.id())?;
-        Ok(())
-    }
     pub fn inspect_catch_syscall(&mut self, args: CatchSyscallArgs) -> Result<()> {
         let scope = args.tid.id();
         let live = self.live()?;

@@ -50,12 +50,12 @@ export function onHit(hit: BreakpointHit) {
 
 ```ts
 "I intentionally allow unawaited Promises";
-dbg.continueForStop();
+dbg.waitExit();
 ```
 
 ### 暂停、恢复和进程生命周期
 
-- 顶层 `dbg` 的暂停接口统一为 `pauseThread` 和 `pauseAll`，恢复接口统一为 `resumeThread` 和 `resumeAll`。删除原有的 `dbg.pause`、`dbg.resume`、`dbg.continue`。 两个恢复接口均为同步调用。
+- 主动暂停使用 `thread.withPauseThis`、`dbg.withPauseSome`、`dbg.withPauseAll`，仅在回调中取得控制权。
 - MCP 工具和脚本均可通过 `setForkPolicy("child" | "parent")` 配置 fork 跟踪策略。成功执行 `execve` 时应触发暂停。
 - 每个调试会话跟踪一个目标。普通 fork 后按策略选择父进程或子进程。
 

@@ -128,7 +128,7 @@ struct RunArgs {
 #[serde(deny_unknown_fields)]
 struct AttachArgs {
     pid: i32,
-    /// Keep the target paused after attach.
+    /// Leave every thread stopped across tool calls. Omit for running services.
     #[serde(default)]
     pause: bool,
 }

@@ -245,7 +245,7 @@ pub const MAX_HELP_ITEMS: usize = 16;
 
 - **整体命令层约定：GDB 命令不挂起等待未来停点**，所有 handler 签名保持最简 `Result<()>`，无需 `ExecOutcome::Pending`、`pending_commands` 或任务续等接口：
   - `c`、`continue`、`resume` 共用同一恢复语义：将目标恢复执行成功即立即返回（失败则报错），不卡住等待未来停点。
-  - `gdb` MCP 工具与 `await fmt.gdb("c")` 语义完全一致；需要等待下一次停点时，由调用方通过 `status` 或脚本显式等待停点事件（`waitStops`）。
+  - `gdb` MCP 工具与 `await fmt.gdb("c")` 语义完全一致；需要等待下一次停点时，由调用方通过 `status` 查看停点。
   - 对于 `next`、`until`、`finish` 等可能涉及内部临时断点或多次步进的命令，同样遵守**不无限阻塞事件循环**原则：要么在短有界预算内完成，要么移交 `Session` 接管后续步进与临时断点清理并通过事件报告最终停点/错误。
 - **恢复/续跑命令末位预检（执行前整行校验）**：
   - **`resumes_target = true` 的统一判定标准**：**命令成功返回时，目标仍可能在运行**（涵盖 `c`/`continue`/`cont`/`resume`，以及可能将后续步进移交 `Session` 的 `step`/`s`、`next`/`n`、`nexti`/`ni`、`until`/`u`、`finish`）。

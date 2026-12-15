@@ -180,7 +180,7 @@ fn structured_reply(
     let mut prompts = Vec::new();
     if !result.paused_threads.is_empty() {
         prompts.push(
-            "Target threads are paused by the debugger. Use dbg.resumeThread(tid) to resume, or dbg.thread(tid).passToTarget(...) to handle a pending signal.",
+            "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or dbg.thread(tid).passToTarget(...) to handle a pending signal.",
         );
     }
     if !result.waiting_inputs.is_empty() {
@@ -194,7 +194,7 @@ fn structured_reply(
     }
     if result.event_queue_full {
         prompts.push(
-            "The target event queue is full. Use dbg.waitStops() to consume retained events.",
+            "The target event queue is full. Check status and narrow the breakpoint conditions.",
         );
     }
 

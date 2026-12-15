@@ -9,70 +9,58 @@ or calculate with the data. Each snippet runs at the top level.
 results.** Use `value.$toJson()` for a `Value`, or `dbg.stringify(data)` for
 data already converted with `$toJS()`.
 
-## Reproduce a stop and trace the caller
+## Inspect a running service
 
-1. Connect with `connect({socket: "/absolute/path/to/aidbg.sock"})`, or use
-   `connect({})` when `AIDBG_SERVER` is set. Launch the program with
-   `run({path: "/absolute/path/to/fixture", arg: ["frame-fields"], pause: true})`.
-   This example uses `tests/session_fixture.c` compiled with debug info.
-   Substitute your own program, arguments and symbols. For an existing
-   process use `ps` to find it and `attach({pid, pause: true})` to inspect it.
-2. Set a breakpoint at the point of interest. Wait for the stop and use its
-   backtrace to choose the thread and frame to inspect.
+Connect with `connect({})` when `AIDBG_SERVER` is set, or use
+`connect({socket: "/absolute/path/to/aidbg.sock"})`. Find the PID with `ps`.
+Use **`attach({pid})`**. Leave the service running while you think.
+GDB `interrupt`, step commands and native breakpoints can leave a service
+stopped while you think. If you interrupted it by mistake, check `status`
+and use GDB `continue` promptly. Pending signals need a separate decision.
+Start with `snapshot` and `snapshot_symbols` or run this script.
 
 ```ts
-const point = dbg.softwareBreakpoint("fixture_stop");
-const stop = await dbg.continueForStop("all", {pausedOnly: true, timeoutMs: 5000});
-if (stop.kind !== "breakpoint" || stop.breakpointId !== point.id) {
-    throw new Error("Expected fixture_stop, got " + stop.kind);
-}
-fmt.backtrace(stop.tid);
-await fmt.gdb("thread " + stop.tid);
+const sample = await dbg.snapshot();
+console.log(sample.threads.map(t => [t.tid, t.frames[0]?.symbol]));
 ```
 
-3. Look at the caller's variables and code together. Here frames 1 and 2
-   each have a `local.length`. Check the values in their own frames before
-   deciding which one explains the behavior.
+For a closer look, collect data in one short callback. This example picks
+the main thread. Use the TID from your sample to inspect a worker.
 
 ```ts
-await fmt.gdb("frame 1");
-fmt.locals();
-await fmt.gdb("p local.length");
-fmt.disassemble("frame_inner", 24);
-await fmt.gdb("frame 2; p local.length");
+const frames = await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8));
+console.log(frames);
 ```
 
-The fixture shows `17` in `frame_inner` and `42` in `frame_outer`. For your
-target, record the stop location, thread, frame and relevant values. If a
-branch or call is unclear, use its instruction address in
-`fmt.disassemble(address, 16)`. For a named function, omitting the count
-uses its known symbol range within the automatic disassembly limits.
+`dbg.withPauseSome([tid1, tid2], fn)` passes threads in that order.
+`dbg.withPauseAll(fn)` holds every thread. Use the narrowest scope you need.
+Only the callback thread objects have `step()` and `next()`. Await them inside
+the callback. Returning or throwing releases just the pauses you acquired.
+A previous GDB stop stays stopped. Even one paused thread can block progress.
 
-4. When you want to label a typed value, concatenate it with a string. Use
-   the raw value when the script needs a calculation.
+## Observe a recurring event
+
+For counts alone use `await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000})`.
+Pick a low-frequency function and remove probes promptly. Repeated stops in
+a hot loop can starve the service. Replace `fixture_stop` with your symbol. The callback
+captures the stack and releases its thread automatically. `waitHits` waits
+outside it for a cumulative count of completed callbacks. Check for a short
+count on timeout. Remove the point when finished.
 
 ```ts
-const packet = await dbg.getSymbol("packet");
-if (packet) {
-    const length = m.fromDwarf("Packet").at(packet.address).length;
-    fmt.print("packet.length = " + length);
-    fmt.print("packet.length + 1 = " + (length.$read() + 1));
+const point = dbg.softwareBreakpoint("fixture_stop", hit => {
+    console.log(hit.thread.tid, hit.thread.backtrace(4));
+});
+try {
+    console.log(await point.waitHits(1, 1000));
+} finally {
+    point.remove();
 }
 ```
 
-5. Resume the fixture and check the exit code against the expected outcome.
-   For an attached process, `await dbg.detach()` releases debugger control.
-
-```ts
-dbg.resumeAll();
-const exit = await dbg.waitExit(5000);
-if (exit.kind !== "exit") throw new Error("Expected exit, got " + exit.kind);
-if (exit.reason === "code") fmt.print("Exit code " + exit.code);
-else if (exit.reason === "signal") fmt.print("Exit signal " + exit.signal);
-else fmt.print("Exit status unavailable");
-```
-
-The fixture exits with code `23` after both calls return.
+Pause and hit callbacks have a shared 750 ms budget per scope, including
+time across awaits. Keep timers, sleeps, event waits, `dbg.ask` and GDB execution
+commands outside. Return plain data before asking for input. `passToTarget(false)` discards a pending signal and leaves the thread stopped. Use `await dbg.detach()` when you finish inspecting it.
 
 ## When the first path stalls
 
@@ -83,7 +71,7 @@ The fixture exits with code `23` after both calls return.
 - For ambiguous symbols, try
   `await fmt.symbols({pattern: "open", all: true})` and use a qualified name
   such as `"libapp.so!app::open(int)"`. For an expected library that has yet
-  to load, use `dbg.pendingBreakpoint("open", null, {module: "libapp.so"})`.
+  to load, keep the handle from `dbg.pendingBreakpoint("open", null, {module: "libapp.so"})` and remove it in `finally`.
 - Script tools wait up to 90 seconds by default. If a wait expires, use
   the returned `script_id` with `script_wait`.
   If a call loses its response, check `status` before retrying. Use

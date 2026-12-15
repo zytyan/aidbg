@@ -11,13 +11,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from server_fixture import wait_for_socket
-from session import STEP_CATCH_TIMING, STEP_FULL_TIMING, STEP_TIMING, Client, logs
+from session import GDB_RUN_TO, STEP_CATCH_TIMING, STEP_FULL_TIMING, STEP_TIMING, Client, logs
 from snapshot_timing import memory_kib, run_round
 
-HIT = """
-const arm = dbg.measure(() => dbg.softwareBreakpoint("fixture_stop"));
-const hit = await dbg.measure(() => dbg.continueForStop(dbg.pid, {timeoutMs:5000}));
-console.log(hit.value.kind, arm.elapsedMs, hit.elapsedMs);
+HIT = GDB_RUN_TO + """
+const address = (await dbg.getSymbol("fixture_stop"))!.address;
+const arm = await dbg.measure(() => fmt.gdb("tbreak *0x" + address.toString(16)));
+const hit = await dbg.measure(async () => {
+    await fmt.gdb("continue");
+    await waitForNativeStop(() => dbg.resources.thread(dbg.pid).state?.startsWith("t") === true &&
+        dbg.thread(dbg.pid).backtrace(1)[0]?.pc === address);
+});
+console.log("breakpoint", arm.elapsedMs, hit.elapsedMs);
 """
 INSPECT = """
 const Packet = m.fromDwarf("Packet");
@@ -48,7 +53,7 @@ class BenchClient(Client):
         assert not reply.get("target_error") and not reply.get("error"), (label, reply)
         self.samples[label].append(elapsed / 1e6)
         if name not in ("connect", "docs"):
-            op = {"gdb": "script_run", "send_input": "input"}.get(name, name)
+            op = "input" if name == "send_input" else name
             script = reply["result"]["script_id"] if op in ("script_run", "script_wait") else None
             self.requests.append((label, op, script))
         if name in ("script_run", "gdb", "script_wait") and args.get("wait_ms") != 0:
@@ -103,7 +108,12 @@ def workload(c, socket, fixture, dump):
         ("symbol", "info symbol fixture_stop"),
         ("disassemble", "x/1024i fixture_disassembly"),
     ):
-        out = c.call("gdb." + label, "gdb", command=cmd)["output"]
+        reply = c.call("gdb." + label, "gdb", command=cmd)
+        out = reply["output"]
+        while reply["session"]["moreOutput"]:
+            reply = c.call("gdb." + label + ".page", "syscall_table", name="read")
+            assert reply["output"], reply
+            out.extend(reply["output"])
         text = "\n".join(row["value"]["text"] for row in out if row["value"]["kind"] == "fmt")
         assert text and (not label.startswith("stack") or "fixture_stop" in text), (cmd, text)
         if label == "disassemble":
@@ -123,10 +133,11 @@ def workload(c, socket, fixture, dump):
     assert c.execute(
         "step",
         """
-        const t = await dbg.pauseThread(dbg.pid);
-        const pc = t.backtrace(1)[0].pc;
-        await t.step();
-        console.log(t.backtrace(1)[0].pc !== pc);
+        await dbg.thread(dbg.pid).withPauseThis(async t => {
+            const pc = t.backtrace(1)[0].pc;
+            await t.step();
+            console.log(t.backtrace(1)[0].pc !== pc);
+        });
     """,
     ) == [[True]]
 
@@ -154,7 +165,10 @@ def workload(c, socket, fixture, dump):
     [[next_ms, source_ms]] = c.execute("step.scenario", STEP_TIMING)
     c.samples["inner.next1024"].append(next_ms)
     c.samples["inner.source16"].append(source_ms)
-    c.execute("kill.steps", "await dbg.kill();")
+    assert c.execute("exit.steps", """
+        await fmt.gdb("continue");
+        console.log((await dbg.waitExit(3000)).kind);
+    """) == [["exit"]]
 
     c.call("run.steps.catch", "run", path=str(fixture), pause=True, arg=["steps"])
     [[caught_ms]] = c.execute("step.catch", STEP_CATCH_TIMING)

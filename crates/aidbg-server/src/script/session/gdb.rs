@@ -62,6 +62,7 @@ struct SessionGdbAdapter<'a> {
     shared: &'a mut SharedDebugState,
     output: &'a mut dyn FnMut(Value),
     detached: bool,
+    scoped: bool,
 }
 impl State {
     pub(super) fn execute_gdb(
@@ -76,6 +77,7 @@ impl State {
             self.shared.frame = 0;
         }
         let mut adapter = SessionGdbAdapter {
+            scoped: self.in_pause(),
             target: &mut self.target,
             shared: &mut self.shared,
             output: &mut |row| {

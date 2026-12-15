@@ -25,6 +25,7 @@ function queueMicrotask(callback) {
 }
 
 function sleep(ms, signal) {
+    host.requireRunning();
     const state = signal === undefined ? undefined : abortSignals.get(signal);
     if (signal !== undefined && !state) throw new TypeError("expected an AbortSignal");
     return new Promise((resolve,reject) => {

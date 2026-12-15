@@ -69,6 +69,7 @@ pub enum Lookup {
 
 #[derive(Clone, Copy)]
 struct Point {
+    native_gdb: bool,
     temporary: bool,
     kind: Kind,
     address: u64,
@@ -969,6 +970,7 @@ mod lifecycle;
 mod snapshot;
 
 mod breakpoints;
+pub use breakpoints::ScopedPause;
 
 mod events;
 

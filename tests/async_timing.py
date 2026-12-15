@@ -54,7 +54,7 @@ def check(bin_dir, fixture):
                 assert int(frame["pc"], 0) == entry_pc(pid), frame
                 reply = client.tool(
                     "script_run",
-                    src='await dbg.waitStops(1,60); await dbg.ask({kind:"test"},3000);',
+                    src='await dbg.waitExit(60); await dbg.ask({kind:"test"},3000);',
                     wait_ms=0,
                 )
                 script_id = reply["result"]["script_id"]
