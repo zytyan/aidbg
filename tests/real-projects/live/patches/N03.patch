@@ -1,0 +1,5 @@
+--- a/src/http/ngx_http_upstream.c
++++ b/src/http/ngx_http_upstream.c
+@@ -2690 +2690 @@
+-            r->cache->valid_sec = valid;
++            r->cache->valid_sec = now + valid;

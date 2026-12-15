@@ -1,0 +1,5 @@
+--- a/proto_text.c
++++ b/proto_text.c
+@@ -2124 +2124 @@
+-    exptime = realtime(EXPTIME_TO_POSITIVE_TIME(exptime_int));
++    exptime = EXPTIME_TO_POSITIVE_TIME(exptime_int);

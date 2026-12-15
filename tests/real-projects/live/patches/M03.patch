@@ -1,0 +1,4 @@
+--- a/proto_text.c
++++ b/proto_text.c
+@@ -2133 +2132,0 @@
+-        item_remove(it);

@@ -1,0 +1,7 @@
+--- a/src/http/ngx_http_upstream_round_robin.c
++++ b/src/http/ngx_http_upstream_round_robin.c
+@@ -852 +852,3 @@
+-    peer->conns--;
++    if (!(state & NGX_PEER_FAILED)) {
++        peer->conns--;
++    }

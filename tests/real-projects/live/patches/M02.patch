@@ -1,0 +1,11 @@
+--- a/memcached.c
++++ b/memcached.c
+@@ -3125,7 +3125 @@
+-                    /* We have already read in data into the input buffer,
+-                       so libevent will most likely not signal read events
+-                       on the socket (unless more data is available. As a
+-                       hack we should just put in a request to write data,
+-                       because that should be possible ;-)
+-                    */
+-                    if (!update_event(c, EV_WRITE | EV_PERSIST)) {
++                    if (!update_event(c, EV_READ | EV_PERSIST)) {

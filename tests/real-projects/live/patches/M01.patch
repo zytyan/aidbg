@@ -1,0 +1,5 @@
+--- a/thread.c
++++ b/thread.c
+@@ -613 +613 @@
+-    for (int x = 0; x < ev_count; x++) {
++    for (int x = 0; x < ev_count && x < settings.reqs_per_event; x++) {

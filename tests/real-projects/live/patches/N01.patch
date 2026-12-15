@@ -1,0 +1,5 @@
+--- a/src/http/ngx_http_upstream_round_robin.c
++++ b/src/http/ngx_http_upstream_round_robin.c
+@@ -750 +750 @@
+-        if (peer->effective_weight < peer->weight) {
++        if (!peer->fails && peer->effective_weight < peer->weight) {
