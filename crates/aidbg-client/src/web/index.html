@@ -2522,7 +2522,7 @@
     }
 
     function renderVarValue(v) {
-      if (v === null || v === undefined) return '<null>';
+      if (v === null || v === undefined) return '<unavailable>';
       if (typeof v !== 'object') return String(v);
       if ('text' in v && typeof v.text === 'string') return v.text;
       if ('value' in v) return typeof v.value === 'object' ? JSON.stringify(v.value) : String(v.value);
@@ -2541,7 +2541,21 @@
       const pushVars = (obj, role) => {
         if (!obj || typeof obj !== 'object') return;
         for (const [name, item] of Object.entries(obj)) {
-          vars.push({ role, name: item.name || name, type: item.type || '-', val: renderVarValue(item.value), avail: item.availability });
+          const unavailable = Boolean(
+            (item.availability && item.availability !== 'available')
+            || (item.value === null || item.value === undefined)
+          );
+          const display = unavailable
+            ? `<${item.availability && item.availability !== 'available' ? item.availability : 'unavailable'}>`
+            : renderVarValue(item.value);
+          vars.push({
+            role,
+            name: item.name || name,
+            type: item.type || '-',
+            display,
+            unavailable,
+            addr: item.address || ''
+          });
         }
       };
       if (frame) {
@@ -2552,12 +2566,26 @@
       }
       if (vars.length === 0 && Array.isArray(thread.locals) && ui.selectedFrameIdx === 0) {
         for (const item of thread.locals) {
-          vars.push({ role: 'local', name: item.name, type: item.type || '-', val: renderVarValue(item.value), avail: item.availability });
+          const unavailable = Boolean(
+            (item.availability && item.availability !== 'available')
+            || (item.value === null || item.value === undefined)
+          );
+          const display = unavailable
+            ? `<${item.availability && item.availability !== 'available' ? item.availability : 'unavailable'}>`
+            : renderVarValue(item.value);
+          vars.push({
+            role: 'local',
+            name: item.name,
+            type: item.type || '-',
+            display,
+            unavailable,
+            addr: item.address || ''
+          });
         }
       }
       const table = vars.length > 0
         ? `<table><thead><tr><th>项</th><th>类型</th><th>值</th></tr></thead><tbody>` +
-          vars.map(v => `<tr><td class="mono"><strong>${esc(v.name)}</strong> <span class="muted">${esc(v.role)}</span></td><td class="mono muted">${esc(v.type)}</td><td class="mono">${esc(v.avail || v.val)}</td></tr>`).join('') +
+          vars.map(v => `<tr title="${v.addr ? esc('@ ' + v.addr) : ''}"><td class="mono"><strong>${esc(v.name)}</strong> <span class="muted">${esc(v.role)}</span></td><td class="mono muted">${esc(v.type)}</td><td class="mono ${v.unavailable ? 'muted' : ''}">${esc(v.display)}</td></tr>`).join('') +
           `</tbody></table>`
         : `<div class="muted">当前栈帧无可用 DWARF 局部变量。</div>`;
 
