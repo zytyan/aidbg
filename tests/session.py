@@ -579,9 +579,9 @@ def validate_text_output(client, fixture, owned):
     pid = int(running.split("Started process ", 1)[1].split(":", 1)[0])
     owned.add(pid)
     waiting = script("""
-        const point = dbg.softwareBreakpoint("fixture_stop");
+        const sample = dbg.traceHits("fixture_stop", {limit:1, timeoutMs:2000});
         await fmt.gdb("continue");
-        console.log("hits", await point.waitHits(1, 2000));
+        console.log("hits", (await sample).hits.length);
     """, wait_ms=3000)
     assert "hits 1" in waiting and "paused" not in waiting.lower(), waiting
     killed = script("await dbg.kill();")
@@ -907,12 +907,14 @@ def validate_session_extensions(client, fixture, owned):
                 dbg.catchSyscall(dbg.pid, null);
             }
         });
-        const point = dbg.softwareBreakpoint("fixture_stop", () => {
+        const done = createCompletion();
+        dbg.softwareBreakpoint("fixture_stop", () => {
             console.log(m.typeOfVar("packet")?.$size === m.fromDwarf("Packet").$size,
                         m.typeOfVar("no_such_var") === undefined);
+            done.complete();
         });
         await fmt.gdb("continue");
-        await point.waitHits(1, 3000);
+        if (!await done.wait(3000)) throw Error("missed fixture_stop");
         await dbg.waitExit(3000);
     """)
     output = logs(reply)
@@ -1550,6 +1552,7 @@ def validate_event_queue(client, fixture, owned):
     numeric = client.script("""
         const seen = new Set<bigint>();
         const points: import("aidbg").Breakpoint[] = [];
+        const observed = new Set<bigint>();
         for (const name of ["42", "0x2a"]) {
             const symbol = await dbg.getSymbol(name);
             if (!symbol || symbol.address === 42n || seen.has(symbol.address)) throw Error("missing distinct ELF symbol " + name);
@@ -1562,18 +1565,21 @@ def validate_event_queue(client, fixture, owned):
                 fmt.memory(at,1);
                 fmt.disassemble(at,1);
             }
-            const point = dbg.softwareBreakpoint(name);
+            const point = dbg.softwareBreakpoint(name, () => { observed.add(addr); });
             if (point.address !== addr) throw Error("wrong breakpoint address for " + name);
             points.push(point);
         }
         const tids: number[] = [];
-        const workers = dbg.softwareBreakpoint("fixture_stop", hit => { tids.push(hit.thread.tid); });
+        const done = createCompletion();
+        const workers = dbg.softwareBreakpoint("fixture_stop", hit => {
+            tids.push(hit.thread.tid);
+            if (tids.length === 2) done.complete();
+        });
         await fmt.gdb("continue");
-        for (const point of points) {
-            if (await point.waitHits(1,3000) !== 1) throw Error("numeric symbol was missed");
-            point.remove();
-        }
-        if (await workers.waitHits(2,3000) !== 2 || new Set(tids).size !== 2) throw Error("worker hits");
+        if (!await done.wait(3000) || new Set(tids).size !== 2) throw Error("worker hits");
+        if (observed.size !== 2) throw Error("numeric symbol was missed");
+        for (const point of points) point.remove();
+        workers.remove();
         console.log("hit both numeric symbols");
     """, wait_ms=10000)
     assert logs(numeric)[-1:] == [["hit both numeric symbols"]], numeric
@@ -1810,7 +1816,6 @@ def validate_parallel_steps(client, fixture, owned):
             try {
                 if (!await finished.wait(5000)) throw Error("parallel steps did not finish");
                 await sleep(1);
-                await bp.waitHits(""" + ("4" if mode == "finish" else "5") + """, 5000);
                 console.log(threads.size, peak, results.sort(), dbg.memory.readUint32(patched));
             """ + ("checkCode();" if full else "") + """
             } finally { bp.remove(); }
@@ -1896,10 +1901,11 @@ def validate_stepping(client, fixture, owned):
     check("step-tail-jump", tail + "await t.withPauseThis(thread => thread.step()); await t.withPauseThis(thread => thread.finish()); checkReturn();")
     inner_stop = """
         const inside = dbg.disassemble("step_bare", 4).find(i => i.mnemonic === "nop")!;
-        const bp = dbg.softwareBreakpoint(inside.address);
+        const arrived = createCompletion();
+        const bp = dbg.softwareBreakpoint(inside.address, arrived.complete);
         try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missed frameless stop"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
-        if (await bp.waitHits(1,1000) !== 1 || t.backtrace(3)[1]?.pc !== dest)
+        if (!await arrived.wait(1000) || t.backtrace(3)[1]?.pc !== dest)
             throw Error("missing caller at frameless stop");
         bp.remove();
     """
@@ -1927,9 +1933,10 @@ def validate_stepping(client, fixture, owned):
     check("step-fork", stop_on_call("step_fork") + FULL_BANK + """
         try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missing fork"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
-        const line = dbg.softwareBreakpoint("step_line");
+        const arrived = createCompletion();
+        dbg.softwareBreakpoint("step_line", arrived.complete);
         await fmt.gdb("continue");
-        if (await line.waitHits(1, 3000) !== 1) throw Error("fork child failed to return");
+        if (!await arrived.wait(3000)) throw Error("fork child failed to return");
     """)
     check("step-schedule", start + FULL_BANK + """
         let observed = 0;
@@ -1951,10 +1958,11 @@ def validate_stepping(client, fixture, owned):
         await t.withPauseThis(thread => thread.next(1, "scratchpad")); checkReturn(); checkCode();
     """)
     check("step-schedule", start + FULL_BANK + """
-        const walk = dbg.softwareBreakpoint("step_walk_chain");
+        const arrived = createCompletion();
+        dbg.softwareBreakpoint("step_walk_chain", arrived.complete);
         try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missed inner stop"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
-        if (await walk.waitHits(1,1000) !== 1 || !t.backtrace(6).some(f => f.pc === dest))
+        if (!await arrived.wait(1000) || !t.backtrace(6).some(f => f.pc === dest))
             throw Error("missing true caller at inner stop");
         const raw = dbg.snapshotSync({frameLimit:6});
         if (!raw.threads.find(row => row.tid === dbg.pid)!.frames.some(f => f.pc === dest))
@@ -2086,31 +2094,35 @@ def validate_stepping(client, fixture, owned):
     # partially occupied bank when the return slot is available.
     for extra in ([], ["step_wait", "step_recursive", "step_blocked"]):
         check("steps", stop_on_call("step_driver") + f"""
-            const user = dbg.hardwareBreakpoint("step_line");
+            const arrived = createCompletion();
+            dbg.hardwareBreakpoint("step_line", arrived.complete);
             for (const name of {json.dumps(extra)} as string[]) dbg.hardwareBreakpoint(name);
             await t.withPauseThis(thread => thread.next());
             checkReturn();
             await fmt.gdb("continue");
-            if (!await user.waitHits(1, 1000)) throw Error("lost hardware slot");
+            if (!await arrived.wait(1000)) throw Error("lost hardware slot");
         """)
     for op in ("await t.withPauseThis(thread => thread.finish());", "await t.withPauseThis(thread => thread.until(dest));"):
         check("steps", stop_on_call("step_driver") + "await t.withPauseThis(thread => thread.step());" + op + "checkReturn();")
     check("steps", stop_on_call("step_driver") + """
-        const user = dbg.softwareBreakpoint(dest);
+        const arrived = createCompletion();
+        dbg.softwareBreakpoint(dest, arrived.complete);
         await t.withPauseThis(thread => thread.next());
         checkReturn();
         await fmt.gdb("continue");
-        if (!await user.waitHits(1, 1000)) throw Error("lost breakpoint");
+        if (!await arrived.wait(1000)) throw Error("lost breakpoint");
     """)
     check("steps", stop_on_call("step_driver") + FULL_BANK + """
-        const user = dbg.softwareBreakpoint(dest, hit => {
+        const arrived = createCompletion();
+        dbg.softwareBreakpoint(dest, hit => {
             hit.breakpoint.remove();
             checkCode();
+            arrived.complete();
         });
         await t.withPauseThis(thread => thread.next());
         checkReturn();
         await fmt.gdb("continue");
-        if (await user.waitHits(1, 1000) !== 1) throw Error("shared user breakpoint lost");
+        if (!await arrived.wait(1000)) throw Error("shared user breakpoint lost");
     """)
     check("steps", stop_on_call("step_driver") + FULL_BANK + """
         let cancelled = false;
@@ -2124,11 +2136,12 @@ def validate_stepping(client, fixture, owned):
     """)
     for bank in ("", FULL_BANK):
         check("steps", stop_on_call("step_driver") + bank + """
-            const user = dbg.softwareBreakpoint("fixture_disassembly");
+            const arrived = createCompletion();
+            dbg.softwareBreakpoint("fixture_disassembly", arrived.complete);
             let interrupted = false;
             try { await t.withPauseThis(thread => thread.next()); } catch { interrupted = true; }
             if (!interrupted) throw Error("missed inner breakpoint");
-            if (!await user.waitHits(1, 1000)) throw Error("wrong breakpoint");
+            if (!await arrived.wait(1000)) throw Error("wrong breakpoint");
             if (t.backtrace(2)[1].pc !== dest) throw Error("wrong caller");
         """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.withPauseThis(thread => thread.until(dest)); checkReturn();")
     stops = (("step-timeout", "deadline"), ("step-signal", "interrupted"))
@@ -2138,10 +2151,11 @@ def validate_stepping(client, fixture, owned):
             catch (e) { console.log(String(e)); }
         """ + ("checkCode();" if bank else "") + ("""
             if (!t.backtrace(4).some(f => f.pc === dest)) throw Error("missing caller after timeout");
-            const user = dbg.softwareBreakpoint("step_line");
+            const arrived = createCompletion();
+            dbg.softwareBreakpoint("step_line", arrived.complete);
             dbg.memory.writeUint32((await dbg.getSymbol("step_release"))!.address, 1);
             await fmt.gdb("continue");
-            if (!await user.waitHits(1, 1000)) throw Error("stale return point");
+            if (!await arrived.wait(1000)) throw Error("stale return point");
         """ if arg == "step-timeout" else ""))
         assert reason in logs(reply)[0][0], reply
         if arg == "step-signal":
@@ -2250,33 +2264,59 @@ def validate_pause_scopes(client, fixture, owned):
     owned.add(pid)
     reply = client.script("""
         await dbg.withPauseAll(ts => console.log(ts.length));
-        const bp = dbg.softwareBreakpoint("fixture_stop", async hit => {
+        const done = createCompletion();
+        dbg.softwareBreakpoint("fixture_stop", async hit => {
             try { await dbg.ask({}, 10); } catch { console.log("blocked"); }
             hit.breakpoint.remove();
+            done.complete();
         });
         await fmt.gdb("continue");
-        console.log(await bp.waitHits(1, 2000), (await dbg.waitExit(2000)).kind);
+        console.log(await done.wait(2000), (await dbg.waitExit(2000)).kind);
     """, wait_ms=5000)
-    assert logs(reply) == [[1], ["blocked"], [1, "exit"]] and not reply["paused_threads"], reply
+    assert logs(reply) == [[1], ["blocked"], [True, "exit"]] and not reply["paused_threads"], reply
     owned.remove(pid)
 
 
-def validate_hit_counts(client, fixture, owned):
+def validate_callback_filtering(client, fixture, owned):
     target = client.tool("run", pause=True, path=fixture, arg=[])
     pid = target["result"]["pid"]
     owned.add(pid)
+    for obsolete, hint in (
+        ('dbg.softwareBreakpoint("fixture_stop").waitHits(1);', "createCompletion()"),
+        ('dbg.softwareBreakpoint("fixture_stop", hit => console.log(hit.hitCount));', "++hits"),
+        ('dbg.softwareBreakpoint("fixture_stop", null, {condition: () => false});', "Filter inside"),
+        ('console.log((await dbg.traceHits("fixture_stop")).hits[0].hitCount);', "trace.hits.length"),
+    ):
+        diagnostics = client.script(obsolete, invalid=True)["result"]["diagnostics"]
+        assert any(hint in row["message"] for row in diagnostics), diagnostics
+    # Structural typing allows extra properties on a variable. Reject stale
+    # filters before installing an unfiltered breakpoint on the live target.
+    reply = client.script("""
+        const options = {tid: dbg.pid, condition: () => false};
+        try { dbg.softwareBreakpoint("fixture_stop", null, options); }
+        catch (e) { console.log(String(e).includes("callback")); }
+        const sample = await dbg.traceHits("fixture_stop", {timeoutMs: 10});
+        console.log(sample.limitReached, sample.hits.length);
+    """)
+    assert logs(reply) == [[True], [False, 0]], reply
+    assert "fixture_stop" not in client.tool("status")["result"]
     reply = client.script("""
         dbg.onSignal("SIGUSR1", hit => hit.passToTarget(true));
-        const seen: number[] = [];
+        let hits = 0;
+        const second = createCompletion(), third = createCompletion();
         const point = dbg.softwareBreakpoint("fixture_stop", async hit => {
+            if ("hitCount" in hit || "waitHits" in hit.breakpoint) throw Error("legacy hit API");
+            const index = ++hits;
+            if (index < 2) return;
             await Promise.resolve();
-            seen.push(hit.hitCount);
+            (index === 2 ? second : third).complete();
         });
-        await fmt.gdb("continue");
-        console.log(await point.waitHits(2,3000),seen);
-        console.log(await point.waitHits(3,20));
+        try {
+            await fmt.gdb("continue");
+            console.log(await second.wait(3000), await third.wait(20), hits);
+        } finally { point.remove(); }
     """)
-    assert logs(reply) == [[2,[1,2]],[2]] and not reply["paused_threads"], reply
+    assert logs(reply) == [[True, False, 2]] and not reply["paused_threads"], reply
     assert [(s["signalName"],s["paused"]) for s in reply["signals"]] == [("SIGUSR1",False)], reply
     os.kill(pid, signal.SIGKILL)
     reply = client.script("""
@@ -2287,6 +2327,18 @@ def validate_hit_counts(client, fixture, owned):
     if not logs(reply):
         reply = await_state(client, lambda row: bool(logs(row)))
     assert logs(reply) == [[9]] and not reply["paused_threads"], reply
+    owned.remove(pid)
+
+    # An exit before the requested limit must end the trace immediately.
+    pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
+    owned.add(pid)
+    reply = client.script("""
+        const sample = dbg.traceHits("fixture_stop", {limit: 2, timeoutMs: 30000});
+        await fmt.gdb("continue");
+        const trace = await sample;
+        console.log(trace.limitReached, trace.hits.map(hit => hit.tid));
+    """, wait_ms=4000)
+    assert reply["result"]["status"] == "completed" and logs(reply) == [[False, [pid]]], reply
     owned.remove(pid)
 
 
@@ -2479,13 +2531,18 @@ def validate_simultaneous_stops(client_exe, socket, fixture, server_pid, directo
             launched = client.tool("run", pause=True, path=fixture, arg=["simultaneous", *map(str, paths)])
             pid = launched["result"]["pid"]
             owned.add(pid)
-            client.script('export const gatePoint = dbg.softwareBreakpoint("fixture_stop");')
+            client.script("""
+                export const gates = Array.from({length:8}, () => createCompletion());
+                export const state = {count:0};
+                dbg.softwareBreakpoint("fixture_stop", () => gates[state.count++].complete());
+            """)
             sessions.append((client, pid, *pipes))
 
         for count in range(1, 9):
             waits = [pool.submit(client.tool, "script_run", wait_ms=12000, src=f"""
                 {'await fmt.gdb("continue");' if count == 1 else ""}
-                console.log(await $.gatePoint.waitHits({count}, 10000));
+                if (!await $.gates[{count - 1}].wait(10000)) throw Error("gate timeout");
+                console.log($.state.count);
             """) for client, _, _, _ in sessions]
             for _, _, _, ready in sessions:
                 assert select.select([ready], [], [], 6)[0] and os.read(ready, 1) == b"R"
@@ -2543,6 +2600,19 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
                 reply = client.script(snippet, wait_ms=4000)
                 assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
                 request(b"c")
+            # Run the guide verbatim against a live service, including its success path.
+            section = client.quick_start.split("## Collect breakpoint results\n", 1)[1]
+            snippet = section.split("```ts\n", 1)[1].split("```", 1)[0]
+            reply = client.script(snippet, wait_ms=20)
+            script_id = reply["result"]["script_id"]
+            request(b"1")
+            pending = client.tool("script_wait", script_id=script_id, wait_ms=10)
+            assert pending["running_scripts"] and not logs(pending), pending
+            request(b"2")
+            reply = client.tool("script_wait", script_id=script_id, wait_ms=2000)
+            assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
+            assert len(logs(reply)) == 1 and "fixture_stop" in str(logs(reply)), reply
+            request(b"3")
             # Make an outer timer due while a real asynchronous hit still owns
             # the stop. A timer continuation must not inherit the hit's ban on waits.
             for wait in (
@@ -2581,11 +2651,15 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
                 assert not reply["paused_threads"] and not reply["running_scripts"], reply
                 request(b"i")
             reply = client.script("""
-                export const probe = dbg.softwareBreakpoint("fixture_stop", () => new Promise<void>(() => {}));
+                export const finished = createCompletion();
+                export const probe = dbg.softwareBreakpoint("fixture_stop", async () => {
+                    await new Promise<void>(() => {});
+                    finished.complete();
+                });
             """)
             request(b"d")
-            reply = client.script("console.log(await $.probe.waitHits(1, 20)); $.probe.remove();")
-            assert logs(reply) == [[0]] and "PAUSE_TIMEOUT" in str(reply) and not reply["paused_threads"], reply
+            reply = client.script("console.log(await $.finished.wait(20)); $.probe.remove();")
+            assert logs(reply) == [[False]] and "PAUSE_TIMEOUT" in str(reply) and not reply["paused_threads"], reply
             request(b"e")
             reply = client.script("""
                 await dbg.thread(dbg.pid).withPauseThis(t =>
@@ -2826,9 +2900,10 @@ def validate_known_issues(client, fixture, owned, directory):
             if (!String(error).includes("already contains the trap instruction")) throw error;
         }
         console.log(loaderBytes() === original);
-        const point = dbg.pendingBreakpoint("fixture_stop", null);
+        const bound = createCompletion();
+        dbg.pendingBreakpoint("fixture_stop", bound.complete);
         await fmt.gdb("continue");
-        console.log(await point.waitHits(1,3000) === 1);
+        console.log(await bound.wait(3000));
         const exit = await dbg.waitExit(3000);
         console.log(exit.kind === "exit" && exit.reason === "code" && exit.code);
         dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});
@@ -2843,7 +2918,7 @@ def validate_known_issues(client, fixture, owned, directory):
         f"PID {pid}", "fixture_linked", "session-test.so", "stop target threads", "target exited",
     )), issue
     assert (issue["line"], issue["column"], issue["sourceLine"].strip()) == (
-        22, 13, 'dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});'
+        23, 13, 'dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});'
     ), issue
     assert "fixture_linked" not in client.tool("status")["result"], reply
     owned.remove(pid)
@@ -2898,7 +2973,8 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
     parent = launch("kid")
     check(WAIT_FOR_STOP + """
         const parent = dbg.pid;
-        const pending = dbg.pendingBreakpoint("fixture_stop", null);
+        const bound = createCompletion();
+        const pending = dbg.pendingBreakpoint("fixture_stop", bound.complete);
         if (pending.address === null) throw new Error("initial symbol was not bound");
         const parentView = m.u8().at(pending.address);
         const stale = (view: typeof parentView) => {
@@ -2916,7 +2992,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         if (!stale(childView)) throw Error("child view survived exec");
         console.log(dbg.resources.thread(dbg.pid).state?.startsWith("t"), pending.address !== null);
         await fmt.gdb("continue");
-        console.log(await pending.waitHits(1,3000) === 1);
+        console.log(await bound.wait(3000));
         const exit = await dbg.waitExit(3000);
         console.log(exit.kind === "exit" && exit.reason === "code" && exit.code);
     """, [[True, True], [True, True], [True], [23]])
@@ -2926,8 +3002,9 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
     reply = check(f"const verifyFrameValues = {json.dumps(verify_frame_values)};\n" + """
         const point = dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});
         console.log(point.address === null);
+        let hits = 0;
         point.callback = async hit => {
-            const i = hit.hitCount;
+            const i = ++hits;
             console.log(hit.breakpoint.id === point.id && hit.breakpoint.address === point.address, i);
             if (i === 1) {
                 try {
@@ -2993,13 +3070,15 @@ def validate_debug_cases(client, fixtures, owned):
         assert logs(result) == expected, result
 
     reply = client.tool("script_run", run={"path": str(fixtures / "D02"), "pause": True}, wait_ms=5000, src="""
+        const tid = dbg.pid;
         const pending = dbg.traceHits("push", {limit:4, timeoutMs:3000});
         await fmt.gdb("continue");
         const trace = await pending;
-        console.log((await dbg.waitExit()).kind, trace.hits.map(hit => hit.hitCount), trace.hits.length);
+        console.log((await dbg.waitExit()).kind, trace.limitReached, trace.hits.length,
+            trace.hits.every(hit => hit.tid === tid && Object.keys(hit).join() === "tid"));
     """)
     assert reply["result"]["status"] == "completed", reply
-    assert logs(reply) == [["exit", [1, 2, 3, 4], 4]], reply
+    assert logs(reply) == [["exit", True, 4, True]], reply
     assert reply["process_output"]["stdout"] == "10 20 30 10\n", reply
 
     pid = launch("D04")
@@ -3033,12 +3112,14 @@ def validate_debug_cases(client, fixtures, owned):
         script(f"""
             import type {{Value}} from "aidbg";
             const at = (await dbg.getSymbol("{symbol}"))!.address + {offset}n;
-            const point = dbg.hardwareWatchpoint(at, stop => {{
-            console.log((stop.before as Value.Scalar<number>).$read(),
-                        (stop.after as Value.Scalar<number>).$read(), dbg.memory.readUint32(at));
+            const done = createCompletion();
+            dbg.hardwareWatchpoint(at, stop => {{
+                console.log((stop.before as Value.Scalar<number>).$read(),
+                            (stop.after as Value.Scalar<number>).$read(), dbg.memory.readUint32(at));
+                done.complete();
             }}, {{length:4, access:"write"}});
             await fmt.gdb("continue");
-            await point.waitHits(1,3000);
+            if (!await done.wait(3000)) throw Error("watchpoint missed");
         """, [[before, after, after]])
         assert logs(client.script("console.log((await dbg.waitExit(3000)).kind);")) == [["exit"]]
         owned.remove(pid)
@@ -3062,16 +3143,23 @@ def validate_debug_cases(client, fixtures, owned):
     pid = launch("D02")
     reply = client.tool("script_run", wait_ms=5000, src="""
         const at = (await dbg.getSymbol("push"))!.address;
-        const point = dbg.softwareBreakpoint(at, async stop => {
+        const done = createCompletion();
+        let count = 0;
+        const point = dbg.softwareBreakpoint(at, async () => {
+        const index = ++count;
+        if (index !== 3) return;
         const source = await dbg.addrToLine(at);
         if (!source) throw new Error("missing DWARF source");
         const directory = source.file.slice(0, source.file.lastIndexOf("/"));
         const mapped = dbg.list(at, 1, [{from:directory, to:directory + "/../cases"}]);
-        console.log(stop.hitCount, mapped?.originalFile === source.file && mapped?.file !== source.file,
+        console.log(index, mapped?.originalFile === source.file && mapped?.file !== source.file,
             mapped?.lines.some(row => row.text.includes("static void push")));
-        }, {condition: hit => hit.hitCount === 3});
-        await fmt.gdb("continue");
-        if (await point.waitHits(1,3000) !== 1) throw Error("condition not matched");
+        done.complete();
+        });
+        try {
+            await fmt.gdb("continue");
+            if (!await done.wait(3000)) throw Error("third hit missed");
+        } finally { point.remove(); }
     """)
     assert reply["result"]["status"] == "completed", reply
     assert logs(reply) == [[3, True, True]], reply
@@ -3081,9 +3169,16 @@ def validate_debug_cases(client, fixtures, owned):
     pid = launch("D10")
     script("""
         const at = (await dbg.getSymbol("Reader::read"))!.address;
+        const done = createCompletion();
+        let count = 0;
         const point = dbg.softwareBreakpoint(at, async hit => {
-        if (hit.hitCount === 2) { console.log(hit.breakpoint.id === point.id, hit.hitCount); return; }
-        if (hit.hitCount !== 1) return;
+        const index = ++count;
+        if (index === 2) {
+            console.log(hit.breakpoint.id === point.id, index);
+            done.complete();
+            return;
+        }
+        if (index !== 1) return;
         const thread = hit.thread;
         const frame = thread.backtrace(1)[0];
         const match = dbg.symbolAt(frame.lookupPc);
@@ -3095,14 +3190,15 @@ def validate_debug_cases(client, fixtures, owned):
         await thread.next(1);
         });
         await fmt.gdb("continue");
-        await point.waitHits(2,3000);
+        if (!await done.wait(3000)) throw Error("second read missed");
     """, [[True, 2]])
     assert logs(client.script("console.log((await dbg.waitExit(3000)).kind);")) == [["exit"]]
     owned.remove(pid)
 
     pid = launch("D05")
     script("""
-        const point = dbg.softwareBreakpoint("blocks_for", async hit => {
+        const done = createCompletion();
+        dbg.softwareBreakpoint("blocks_for", async hit => {
         const [callee, caller] = hit.thread.backtrace(2);
         const listing = dbg.list(caller, 2);
         const raw = await dbg.addrToLine(caller.lookupPc);
@@ -3134,9 +3230,10 @@ def validate_debug_cases(client, fixtures, owned):
             if (parameter === 4464) break;
         }
         console.log(parameter);
+        done.complete();
         });
         await fmt.gdb("continue");
-        await point.waitHits(1,3000);
+        if (!await done.wait(3000)) throw Error("missing parameter");
     """, [["blocks_for", "main", 70000, True], [70001], [4464]])
     assert logs(client.script("console.log((await dbg.waitExit(3000)).kind);")) == [["exit"]]
     owned.remove(pid)
@@ -3357,7 +3454,7 @@ def main():
                 validate_parallel_steps(client, fixtures[0], owned)
                 validate_tail_frames(client, directory, owned)
                 validate_pause_scopes(client, fixtures[0], owned)
-                validate_hit_counts(client, fixtures[0], owned)
+                validate_callback_filtering(client, fixtures[0], owned)
                 validate_signal_policy(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
                 validate_known_issues(client, fixtures[0], owned, directory)

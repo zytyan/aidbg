@@ -41,7 +41,8 @@ An existing stop stays stopped. Even one paused thread can block progress.
 
 ## Observe a recurring event
 
-For counts alone use `await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000})`.
+For a count, use `const sample = await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000})`
+and read `sample.hits.length`. Filter or count specific calls in your own callback.
 Pick a low-frequency function and remove probes promptly. Repeated stops in
 a hot loop can starve the service. Replace `fixture_stop` with your symbol.
 Call `complete()` when you have the data. Wait outside the callback.

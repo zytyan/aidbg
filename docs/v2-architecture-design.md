@@ -122,7 +122,7 @@ flowchart TD
 | `Module.size`、`SymbolInfo.size?`、`SymbolMatch.size?` | JS `number`（`JsInt` 校验范围），保留可选性 |
 | `StackFrame.pc / lookupPc / sp / fp` | JS `bigint`（`VAddr`） |
 | `StackFrame.line?`、`StackFrame.offset?` | JS `number`，不按同名字段一刀切推断 |
-| `EventLocation.sequence`、`EventLocation.hitCount?`、`BreakpointHit.hitCount` | JS `number`，严格按声明区分必填与可选 |
+| `EventLocation.sequence` | JS `number`，事件序号 |
 | `StackFrame.locals / parameters / unavailableLocals / unavailableParameters` | 四个按变量名索引的可选对象；由绑定层将 `Frame` 的变量列表按可用性分组，缺少帧上下文时省略字段 |
 | `null` vs `undefined` vs 省略字段 | 逐字段显式区分（例如待解析断点的地址允许为 `null`，用独立 wrapper 类型或显式序列化表达） |
 

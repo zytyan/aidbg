@@ -415,8 +415,6 @@ export interface Debugger {
 
 export interface BreakpointOptions {
     readonly tid?: number;
-    /** 只有返回 true 时执行回调并计入 waitHits。 */
-    readonly condition?: (hit: BreakpointHit) => boolean;
 }
 
 export interface Breakpoint {
@@ -426,8 +424,6 @@ export interface Breakpoint {
     readonly type: BreakpointType;
 
     callback: BreakpointCallback | null | undefined;
-    /** 等到此断点累计完成 count 次命中，返回已完成次数。默认 1 次、5000 ms，回调失败不计数，超时、删除或进程退出时可小于 count。 */
-    waitHits(count?: number, timeoutMs?: number): Promise<number>;
     disable(): void;
     enable(): void;
     /** 删除该断点 */
@@ -441,7 +437,6 @@ export interface PendingBreakpoint extends Omit<Breakpoint, "address"> {
 export interface BreakpointHit {
     readonly thread: ControlledThread;
     readonly breakpoint: Breakpoint;
-    readonly hitCount: number;
 
     /** 在本次回调执行及 await 期间，禁止该线程因命中其他断点而触发回调 */
     preventOtherBreakpointOnThisThread(): void;
@@ -781,9 +776,9 @@ export interface Debugger {
     /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
-    /** 记录指定断点的命中并自动继续，在运行中的目标上等待达到命中上限或超时。 */
+    /** 按命中顺序记录线程 ID，次数为 hits.length。达到 limit、超时或目标退出时返回。默认最多 1024 条、5000 ms。 */
     traceHits(at: AddressOrSymbol, options?: { tid?: number; timeoutMs?: number; limit?: number }): Promise<{
-        readonly hits: readonly { readonly tid: number; readonly hitCount: number }[];
+        readonly hits: readonly { readonly tid: number }[];
         readonly limitReached: boolean;
     }>;
     /** 从脚本专用游标读取进程输出，可传进程 PID。默认等 180 秒，通过 timedOut 判断超时。 */

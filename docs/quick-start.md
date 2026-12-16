@@ -282,29 +282,34 @@ promises propagate to the caller.
 
 ## Collect breakpoint results
 
-Replace `fixture_stop` with a low-frequency function that the service will call again. Read locals and registers in
-the callback. Capture plain values before it returns. A point without a
-callback counts matching hits and releases the thread. Avoid loops of short
-pauses on a busy service. Take a bounded sample and analyze it after release.
+Replace `fixture_stop` with a low-frequency function that the service will call again.
+Use `{tid}` to select a thread. Filter calls in the callback and keep the
+counter outside it. This example captures the second call on the main thread.
 
 ```ts
+const done = createCompletion();
+let calls = 0;
 const point = dbg.softwareBreakpoint("fixture_stop", hit => {
-    console.log(hit.thread.tid, hit.thread.backtrace(4));
-});
+    if (++calls !== 2) return;
+    console.log(hit.thread.backtrace(4));
+    done.complete();
+}, {tid: dbg.pid});
 try {
-    console.log(await point.waitHits(1, 500));
+    if (!await done.wait(500)) console.log("timeout", calls);
 } finally {
     point.remove();
 }
 ```
 
-`waitHits(count, timeoutMs)` returns the cumulative number completed since
-installation. Failed callbacks do not count. A timeout, removal or process exit can return a short count. It never resumes a
-previously stopped process. For a disposable fixture launched with
-`run({path, pause: true})`, install the point and use `await fmt.gdb("continue")`
-before waiting, in the same script. For a running service,
-`await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 5000})` collects a bounded
-sample. Use `await dbg.detach()` to release a target. Only use `await dbg.kill()`
+For a bounded sample of all matching calls, use
+`await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 5000})`.
+Each entry in `hits` contains the thread ID (`tid`). Read `hits.length` for the
+count and `limitReached` to distinguish a full sample from a partial one.
+A timeout or target exit ends the sample. Repeated hits can starve a busy service.
+
+For a disposable fixture launched with `run({path, pause: true})`, install
+the point and use `await fmt.gdb("continue")` before waiting, in the same
+script. Use `await dbg.detach()` to release a target. Only use `await dbg.kill()`
 to terminate a disposable process you intend to destroy.
 
 ### Capture a return value

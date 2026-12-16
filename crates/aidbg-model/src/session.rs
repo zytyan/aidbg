@@ -36,8 +36,8 @@ pub struct StopEvent {
     pub before: Option<VAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<VAddr>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(serialize_with = "event_number")]
+    // Only used by native stop summaries. Scripts count the hits they select.
+    #[serde(skip)]
     pub hit_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

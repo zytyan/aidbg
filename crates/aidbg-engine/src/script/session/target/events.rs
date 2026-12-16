@@ -289,7 +289,7 @@ impl Live {
                 None => { self.paused.insert(tid); }
             }
         }
-        // Release a handled hit before resolving waitHits or replying to MCP.
+        // Release a handled hit before waking script waiters or replying to MCP.
         // A new event encountered while stepping still needs normal dispatch.
         if !self.paused.contains(&tid) && !self.traced(tid)
             && let Some(stop) = self.trace.threads.get(&tid).and_then(|t| t.stop)

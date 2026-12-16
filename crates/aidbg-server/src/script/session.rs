@@ -563,7 +563,11 @@ fn script_hint(message: &str) -> Option<&'static str> {
     } else if ["withPause", "withPauseThis", "withPauseAll", "withPauseSome", "pauseThread", "pauseAll", "resume", "resumeAll", "resumeThread"]
         .iter().any(|name| message.contains(&format!("'{name}' does not exist"))) {
         Some(" Use dbg.thread(tid).withPauseThis(fn), dbg.withPauseSome(tids, fn) or dbg.withPauseAll(fn). The callback releases its own pauses automatically.")
-    } else if ["waitStops", "waitThreadStop", "continueForStop", "nextHit", "pause", "continue"]
+    } else if message.contains("'condition'") && message.contains("BreakpointOptions") {
+        Some(" Filter inside the callback, e.g. hit => { if (hit.thread.tid !== dbg.pid) return; console.log(hit.thread.tid); }.")
+    } else if message.contains("'hitCount' does not exist") && (message.contains("BreakpointHit") || message.contains("WatchpointHit") || message.contains("readonly tid: number")) {
+        Some(" Declare let hits = 0 before installing the point and use ++hits after filtering in the callback. For dbg.traceHits(), use trace.hits.length.")
+    } else if ["waitHits", "waitStops", "waitThreadStop", "continueForStop", "nextHit", "pause", "continue"]
         .iter().any(|name| message.contains(&format!("'{name}' does not exist"))) {
         Some(" Create const done = createCompletion() before installing the breakpoint. Read hit.thread and call done.complete() in the callback. Check await done.wait(1000) outside it.")
     } else if message.contains("'error' does not exist on type 'Console'") {

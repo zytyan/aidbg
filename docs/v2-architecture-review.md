@@ -15,7 +15,7 @@
 | `Module.size`、`SymbolInfo.size?`、`SymbolMatch.size?` | JS number，保留可选性 |
 | `StackFrame.pc / lookupPc / sp / fp` | JS bigint |
 | `StackFrame.line?`、`StackFrame.offset?` | JS number，不能按同名字段统一推断类型 |
-| `EventLocation.sequence`、`EventLocation.hitCount?`、`BreakpointHit.hitCount` | JS number，按各自声明区分必填与可选 |
+| `EventLocation.sequence` | JS number，事件序号 |
 | `StackFrame.locals / parameters / unavailableLocals / unavailableParameters` | 四个可选的按名称索引的对象。将领域模型里的变量列表按可用性分组，保留缺少帧上下文时省略字段的语义 |
 
 宽整数映射到 number 时先校验安全整数范围，越界返回结构化错误，禁止静默舍入。为 `JsInt` 定义能与普通 `i64` 区分的编码路径。逐字段区分缺省、显式 `undefined` 和 `null`，例如待解析断点的地址允许为 `null`。
