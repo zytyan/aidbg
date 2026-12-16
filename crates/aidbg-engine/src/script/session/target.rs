@@ -1,4 +1,5 @@
 mod scratch_return;
+mod script_step;
 
 use super::super::{
     CoreSymbols,
@@ -243,7 +244,10 @@ pub struct Live {
     syscall_catches: BTreeMap<Option<i32>, super::syscalls::Catch>,
     syscall_entries: BTreeMap<i32, super::syscalls::Entry>,
     programmed: BTreeMap<i32, u64>,
+    // Native GDB runs one synchronous command. Scripts may have a step per thread.
     temporary: Option<ReturnPoint>,
+    steps: BTreeMap<i32, script_step::StepTask>,
+    step_sites: BTreeMap<u64, usize>,
     watch_values: BTreeMap<u32, u64>,
     branch_record: BTreeMap<i32, (u64, bool)>,
     branches: Vec<Value>,
@@ -267,6 +271,11 @@ enum ReturnTrap {
     Scratch,
     Hardware(usize),
     Software,
+}
+
+pub struct StepCompletion {
+    pub id: u64,
+    pub error: Option<String>,
 }
 
 pub enum Event {

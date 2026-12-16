@@ -154,7 +154,9 @@ Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb
 
 表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。脚本使用 `await dbg.thread(tid).withPauseThis(t => t.next())` 跨过一条指令。
 
-为防止其它线程误中或错过共享代码上的断点，跨调用使用临时软件断点期间仍暂停其它线程。越过已有软件断点时也会短暂停顿。在这些情况下或锁定调度时，被调函数若依赖暂停线程，仍可能超时。
+脚本里的 `step`、`next`、`nextCall`、`nextBranch`、`finish` 和 `until` 按线程异步执行。同一线程一次只能有一个请求。默认调度下，其它线程命中断点时照常执行回调。当前线程遇到其它断点或信号仍可中断步进。所有受控线程都在运行并等待临时断点时，等待时间不计入 750 ms 暂停预算。每次脚本步进另有 3 秒执行上限。
+
+脚本的 `finish`、跨调用的 `next` 和 `until` 优先用线程硬件断点。槽位耗尽时默认尝试在私有、不可写的文件代码页上设置临时软件断点，`until` 请传入准确的指令地址。相同地址共享一处补丁，装卸和跨过原指令时短暂冻结其它线程。Web 原生 GDB 跨调用使用临时软件断点时仍暂停其它线程。
 
 多线程竞争严重时，可以为当前目标设置 aidbg 扩展命令 `set next-fallback scratchpad`。用 `show next-fallback` 查看，用 `set next-fallback software` 恢复默认。切换目标后恢复默认。它只影响 `next`、`nexti` 和脚本 `thread.next()`。也可用 `await thread.next(1, "scratchpad")` 仅覆盖本次调用。硬件断点仍优先，线程调度仍遵循上表。
 

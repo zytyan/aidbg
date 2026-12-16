@@ -12,6 +12,18 @@ impl Live {
         locked: bool,
         deadline: Instant,
     ) -> Result<bool> {
+        if !self.arm_scratch_return(point, step_call, caller_sp, deadline)? {
+            return Ok(false);
+        }
+        point.trap = ReturnTrap::Scratch;
+        self.temporary = Some(point);
+        self.run_to_point(point, locked, deadline)
+    }
+
+    pub(super) fn arm_scratch_return(
+        &mut self, point: ReturnPoint, step_call: bool, caller_sp: u64, deadline: Instant,
+    ) -> Result<bool> {
+        if self.trace.redirected.is_some() { return Ok(false); }
         let Some(pad) = self.scratch.and_then(|scratch| scratch.next_stop()) else {
             return Ok(false);
         };
@@ -66,9 +78,7 @@ impl Live {
             ptrace::setregs(pid, r)?;
         }
         self.trace.redirected = Some(link);
-        point.trap = ReturnTrap::Scratch;
-        self.temporary = Some(point);
-        self.run_to_point(point, locked, deadline)
+        Ok(true)
     }
 
     pub(super) fn restore_scratch_return(&mut self, tid: i32) -> Result<bool> {

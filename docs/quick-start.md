@@ -124,8 +124,10 @@ Choose `dbg.withPauseSome([tid1, tid2], fn)` for distinct TIDs in a specified
 order or `dbg.withPauseAll(fn)` for every thread. Both pass a readonly array.
 Thread control expires on callback exit. Existing stops stay owned by their
 original cause. Internal operations may briefly stop peers and restore them.
-Acquisition, stepping and asynchronous work share a 750 ms budget. Cleanup
-can take additional time, especially for a thread blocked in the kernel.
+The 750 ms pause budget covers acquisition and time holding stops. Waiting
+for a temporary breakpoint with all controlled threads running is excluded.
+Each script step has a 3 second execution limit. Cleanup can take longer
+for a thread blocked in the kernel.
 
 Return plain data and let the script finish before thinking. If a script needs
 a reply, call `dbg.ask(data)` **after** the scope returns. Even one thread can
@@ -288,6 +290,26 @@ before waiting, in the same script. For a running service,
 `await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 5000})` collects a bounded
 sample. Use `await dbg.detach()` to release a target. Only use `await dbg.kill()`
 to terminate a disposable process you intend to destroy.
+
+### Capture a return value
+
+For an AArch64 function returning a scalar in x0, save the argument before
+`finish()`. Each hit has its own callback and registers are live views.
+
+```ts
+import type { ARM64Registers } from "aidbg";
+const point = dbg.softwareBreakpoint("fixture_sum", async hit => {
+    const t = hit.thread;
+    const arg = (t.registers as ARM64Registers).x0;
+    await t.finish();
+    console.log(t.tid, arg, (t.registers as ARM64Registers).x0);
+});
+try { await sleep(1000); } finally { point.remove(); }
+```
+
+Await one step at a time per thread. With default scheduling, another
+thread hitting the same point gets its own callback. A signal or another
+breakpoint on the stepping thread can interrupt its step.
 
 ## Inspect a core without symbols
 

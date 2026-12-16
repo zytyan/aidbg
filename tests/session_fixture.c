@@ -364,6 +364,62 @@ static void *paused_worker(void *unused) {
     return NULL;
 }
 
+// Four calls share a return PC. None can return until all four have entered
+// and a fifth, unobserved call has crossed that PC on the heartbeat thread.
+static pthread_barrier_t parallel_start;
+static _Atomic unsigned parallel_ready, parallel_crossed;
+static unsigned parallel_spacing, parallel_exit, parallel_delay = 90000;
+_Atomic unsigned parallel_beat, parallel_patched;
+
+__attribute__((noinline)) int parallel_body(int id) {
+    atomic_fetch_add(&parallel_ready, 1);
+    while (!parallel_crossed) usleep(1000);
+    if (parallel_exit && id == 0) pthread_exit(NULL);
+    usleep(parallel_delay);
+    return 100 + id;
+}
+
+static __attribute__((noinline)) int parallel_bystander(int id) {
+    volatile unsigned char *pc = __builtin_return_address(0);
+#if defined(__aarch64__)
+    parallel_patched = (*(volatile uint32_t *)pc & 0xffe0001f) == 0xd4200000;
+#elif defined(__x86_64__)
+    parallel_patched = *pc == 0xcc;
+#endif
+    return id;
+}
+
+__attribute__((noinline)) int parallel_call(int id, int (*fn)(int)) {
+    return fn(id);
+}
+
+static void *parallel_worker(void *arg) {
+    int id = (int)(intptr_t)arg;
+    pthread_barrier_wait(&parallel_start);
+    if (parallel_spacing && id) usleep(parallel_spacing * id);
+    int result = parallel_call(id, parallel_body);
+    return (void *)(intptr_t)(result != 100 + id);
+}
+
+static int parallel_steps(unsigned spacing) {
+    pthread_t workers[4];
+    alarm(8);
+    parallel_spacing = spacing;
+    if (pthread_barrier_init(&parallel_start, NULL, 5)) return 91;
+    for (intptr_t i = 0; i < 4; ++i)
+        if (pthread_create(&workers[i], NULL, parallel_worker, (void *)i)) return 92;
+    pthread_barrier_wait(&parallel_start);
+    while (parallel_ready < 4) { ++parallel_beat; usleep(1000); }
+    if (parallel_call(4, parallel_bystander) != 4) return 93;
+    parallel_crossed = 1;
+    for (unsigned i = 0; i < parallel_delay / 1000 + 100; ++i) { ++parallel_beat; usleep(1000); }
+    for (int i = 0; i < 4; ++i) {
+        void *result;
+        if (pthread_join(workers[i], &result) || result) return 94;
+    }
+    return 0;
+}
+
 // The callee cannot return until a *different* thread responds.
 _Atomic int step_request, step_ack, step_started;
 __attribute__((noinline)) void step_reply(void) { step_ack = 1; }
@@ -439,6 +495,16 @@ int main(int argc, char **argv) {
         numeric_decimal();
         numeric_hex();
     }
+    if (argc > 1 && !strcmp(argv[1], "step-exit")) {
+        parallel_exit = 1;
+        return parallel_steps(0);
+    }
+    if (argc > 1 && !strcmp(argv[1], "step-long")) {
+        parallel_delay = 900000;
+        return parallel_steps(0);
+    }
+    if (argc > 1 && !strcmp(argv[1], "step-parallel")) return parallel_steps(0);
+    if (argc > 1 && !strcmp(argv[1], "step-staggered")) return parallel_steps(30000);
     if (argc > 1 && !strcmp(argv[1], "step-tail")) return step_tail_call(0);
     if (argc > 1 && !strcmp(argv[1], "step-tail-jump")) return step_tail_call(1);
     if (argc > 1 && !strcmp(argv[1], "step-bare")) {

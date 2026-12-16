@@ -54,6 +54,26 @@ impl State {
         Ok(Started { id, tids })
     }
 
+    pub(super) fn poll_steps(&mut self) -> Result<Option<Vec<target::StepCompletion>>> {
+        let Some(Target::Live(live)) = &mut self.target else { return Ok(None) };
+        if !live.has_steps() { return Ok(None); }
+        let completed = live.poll_steps()?;
+        if completed.is_empty() {
+            let free = self.dispatches.keys().all(|&tid| live.running_step(tid))
+                && self.pause.as_ref().is_none_or(|p| p.threads.tids.iter().all(|&tid| live.running_step(tid)));
+            let start = Instant::now();
+            live.wait_for_step(start + Duration::from_millis(5))?;
+            // Only exclude native waits with every controlled thread running.
+            // JS work, single-stepping and temporary freezes still cost budget.
+            if free && let Some(end) = self.execution.pause_deadline.get() {
+                let elapsed = start.elapsed();
+                if let Some(p) = &mut self.pause { p.deadline += elapsed; }
+                self.execution.set_pause_deadline(Some(end + elapsed));
+            }
+        }
+        Ok(Some(completed))
+    }
+
     pub(super) fn resume_budget(&mut self, handler: &str) {
         if let Some(p) = &mut self.pause
             && let Some((id, since)) = &p.input

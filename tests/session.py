@@ -1743,6 +1743,58 @@ def validate_tail_frames(client, directory, owned):
             print(binary.name, "GDB comparison skipped (GDB unavailable)")
 
 
+def validate_parallel_steps(client, fixture, owned):
+    cases = list(product(("finish", "next", "until"), (False, True), ("step-parallel", "step-staggered")))
+    # A call longer than the pause budget is fine while all threads run.
+    cases.append(("finish", True, "step-long"))
+    cases.append(("finish", True, "step-exit"))
+    for mode, full, arg in cases:
+        pid = client.tool("run", path=fixture, arg=[arg], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script("""
+            const call = dbg.disassemble("parallel_call").find(i => ["call", "blr"].includes(i.mnemonic))!;
+            const dest = call.address + BigInt(call.bytes.length);
+            const beat = (await dbg.getSymbol("parallel_beat"))!.address;
+            const patched = (await dbg.getSymbol("parallel_patched"))!.address;
+        """ + (FULL_BANK if full else "") + """
+            const results: number[] = [];
+            const expectExit = """ + str(arg == "step-exit").lower() + """;
+            const threads = new Set<number>();
+            let active = 0, peak = 0;
+            const bp = dbg.softwareBreakpoint(""" + ('"parallel_body"' if mode == "finish" else 'call.address') + """, async hit => {
+                const t = hit.thread;
+                const r = t.registers as any;
+                const arg = Number(dbg.arch === "aarch64" ? r.x0 : r.rdi);
+                if (arg === 4) return;
+                const before = dbg.memory.readUint32(beat);
+                threads.add(t.tid);
+                peak = Math.max(peak, ++active);
+                try {
+                    await t.""" + mode + ("(dest)" if mode == "until" else "()") + """;
+                    const ret = Number(dbg.arch === "aarch64" ? r.x0 : r.rax);
+                    if (ret !== 100 + arg || t.backtrace(1)[0].pc !== dest)
+                        throw Error("wrong thread or return PC");
+                    if (dbg.memory.readUint32(beat) <= before) throw Error("heartbeat blocked");
+                    results.push(ret);
+                } catch (e) {
+                    if (!expectExit || arg !== 0 || !String(e).includes("thread exit")) throw e;
+                    results.push(-1);
+                } finally { --active; }
+            });
+            await fmt.gdb("continue");
+            try {
+                await bp.waitHits(""" + ("4" if mode == "finish" else "5") + """, 5000);
+                console.log(threads.size, peak, results.sort(), dbg.memory.readUint32(patched));
+            """ + ("checkCode();" if full else "") + """
+            } finally { bp.remove(); }
+        """, wait_ms=6500)
+        expected = [-1 if arg == "step-exit" else 100, 101, 102, 103]
+        assert logs(reply) == [[4, 4, expected, int(full)]], (mode, full, arg, reply)
+        assert not reply["paused_threads"], reply
+        assert logs(client.script("const exit = await dbg.waitExit(3000); console.log(exit.kind === 'exit' && exit.reason === 'code' && exit.code);")) == [[0]]
+        owned.remove(pid)
+
+
 def validate_stepping(client, fixture, owned):
     def check(arg, src):
         pid = client.tool("run", path=fixture, arg=[arg], pause=True)["result"]["pid"]
@@ -1853,15 +1905,20 @@ def validate_stepping(client, fixture, owned):
         if (await line.waitHits(1, 3000) !== 1) throw Error("fork child failed to return");
     """)
     check("step-schedule", start + FULL_BANK + """
-        const bp = dbg.softwareBreakpoint("step_reply");
-        try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missed peer"); }
-        catch (e) { if (!String(e).includes("interrupted by thread")) throw e; }
-        if (dbg.memory.readUint32(ack) || !t.backtrace(8).some(f => f.pc === dest))
-            throw Error("missing true caller at peer stop");
-        if (await bp.waitHits(1, 1000) !== 1) throw Error("lost peer software hit");
-        bp.remove(); slots[0].remove();
-        await t.withPauseThis(thread => thread.until(dest));
+        let observed = 0;
+        const bp = dbg.softwareBreakpoint("step_reply", hit => {
+            if (dbg.memory.readUint32(ack)) throw Error("late peer callback");
+            observed = hit.thread.tid;
+        });
+        await t.withPauseThis(thread => thread.next(1, "scratchpad"));
+        if (observed !== peer || !dbg.memory.readUint32(ack)) throw Error("peer failed to progress");
+        bp.remove();
         checkReturn();
+    """)
+    check("step-reenter", start + FULL_BANK + """
+        await t.withPauseThis(thread => thread.next());
+        checkReturn(); checkCode();
+        if (!dbg.memory.readUint32(ack)) throw Error("bystander could not cross return point");
     """)
     check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
         await t.withPauseThis(thread => thread.next(1, "scratchpad")); checkReturn(); checkCode();
@@ -1900,13 +1957,14 @@ def validate_stepping(client, fixture, owned):
             if (!dbg.memory.readUint32(ack)) throw Error("peer remained paused");
         """)
     check("step-schedule", start + """
-        const bp = dbg.hardwareBreakpoint("step_reply");
-        try { await t.withPauseThis(thread => thread.next()); throw Error("missed peer"); }
-        catch (e) { if (!String(e).includes("interrupted by thread " + peer)) throw e; }
-        if (dbg.memory.readUint32(ack) || frame().pc === dest) throw Error("missed peer breakpoint");
-        if (await bp.waitHits(1, 1000) !== 1) throw Error("lost peer hardware hit");
+        let observed = 0;
+        const bp = dbg.hardwareBreakpoint("step_reply", hit => {
+            if (dbg.memory.readUint32(ack)) throw Error("late peer callback");
+            observed = hit.thread.tid;
+        });
+        await t.withPauseThis(thread => thread.next());
+        if (observed !== peer || !dbg.memory.readUint32(ack)) throw Error("peer failed to progress");
         bp.remove();
-        await t.withPauseThis(thread => thread.until(dest));
         checkReturn();
     """)
     for mode in ("on", "step"):
@@ -2016,6 +2074,26 @@ def validate_stepping(client, fixture, owned):
         checkReturn();
         await fmt.gdb("continue");
         if (!await user.waitHits(1, 1000)) throw Error("lost breakpoint");
+    """)
+    check("steps", stop_on_call("step_driver") + FULL_BANK + """
+        const user = dbg.softwareBreakpoint(dest, hit => {
+            hit.breakpoint.remove();
+            checkCode();
+        });
+        await t.withPauseThis(thread => thread.next());
+        checkReturn();
+        await fmt.gdb("continue");
+        if (await user.waitHits(1, 1000) !== 1) throw Error("shared user breakpoint lost");
+    """)
+    check("steps", stop_on_call("step_driver") + FULL_BANK + """
+        let cancelled = false;
+        await t.withPauseThis(thread => {
+            void thread.next().catch(() => { cancelled = true; });
+        });
+        if (!cancelled) throw Error("unfinished step outlived scope");
+        checkCode();
+        await t.withPauseThis(thread => thread.next());
+        checkReturn(); checkCode();
     """)
     for bank in ("", FULL_BANK):
         check("steps", stop_on_call("step_driver") + bank + """
@@ -3096,6 +3174,7 @@ def main():
                 validate_saturated_exit(client, fixtures[0], owned)
                 validate_next_call(client, fixtures[0], owned)
                 validate_stepping(client, fixtures[0], owned)
+                validate_parallel_steps(client, fixtures[0], owned)
                 validate_tail_frames(client, directory, owned)
                 validate_pause_scopes(client, fixtures[0], owned)
                 validate_hit_counts(client, fixtures[0], owned)

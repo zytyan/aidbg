@@ -202,9 +202,9 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
     bind(&api, state, "addPendingPoint", |s, a| s.target_mut()?.inspect_add_pending_point(a))?;
     bind(&api, state, "pendingPointAddress", |s, id| s.target_mut()?.inspect_pending_point_address(id))?;
-    bind(&api, state, "step", |s, mut a: StepArgs| {
+    bind2(&api, state, "step", |s, id: u64, mut a: StepArgs| {
         a.deadline = s.execution.pause_deadline.get();
-        s.target_mut()?.inspect_step(a)
+        s.target_mut()?.live()?.start_step(id, a)
     })?;
     bind2(&api, state, "recordBranch", |s, tid, all_reg| s.target_mut()?.inspect_record_branch(tid, all_reg))?;
     bind(&api, state, "preventOtherStops", |s, tid| s.target_mut()?.inspect_prevent_other_stops(tid))?;

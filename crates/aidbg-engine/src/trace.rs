@@ -993,10 +993,16 @@ impl Trace {
         if Instant::now() >= deadline {
             return Err(error("single-step deadline reached"));
         }
-        let thread = self
-            .threads
-            .get_mut(&tid)
-            .ok_or_else(|| error("unknown thread"))?;
+        let exec_pc = self.start_single_step(tid)?;
+        self.wait_for_thread(tid, deadline)?;
+        if self.retry_exec_step(tid, exec_pc)? {
+            return self.step_one(tid, deadline);
+        }
+        Ok(self.threads.get(&tid).and_then(|thread| thread.stop))
+    }
+
+    pub(crate) fn start_single_step(&mut self, tid: i32) -> Result<Option<u64>> {
+        let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
         if !matches!(
             thread.stop,
             Some(
@@ -1017,7 +1023,10 @@ impl Trace {
         ptrace::step(Pid::from_raw(tid), None)?;
         thread.stop = None;
         thread.stepping = true;
-        self.wait_for_thread(tid, deadline)?;
+        Ok(exec_pc)
+    }
+
+    pub(crate) fn retry_exec_step(&mut self, tid: i32, exec_pc: Option<u64>) -> Result<bool> {
         let stop = self.threads.get(&tid).and_then(|thread| thread.stop);
         // Some kernels first report the synthetic trap from completing exec.
         // User-directed traps and traps from executed instructions are retained.
@@ -1030,9 +1039,9 @@ impl Trace {
             })
         {
             self.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
-            return self.step_one(tid, deadline);
+            return Ok(true);
         }
-        Ok(stop)
+        Ok(false)
     }
 
     pub fn exec_observed(&self) -> bool {

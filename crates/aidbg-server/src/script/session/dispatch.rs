@@ -263,7 +263,7 @@ pub(super) fn tick(
         let token = sequences[0];
         {
             let mut state = state.borrow_mut();
-            if state.dispatches.is_empty() {
+            if state.execution.pause_deadline.get().is_none() {
                 state.execution.set_pause_deadline(Some(Instant::now() + target::DEADLINE));
             }
             state.dispatches.insert(tid, sequences);
@@ -324,8 +324,9 @@ pub(super) fn pump<'js>(
     publish: &Function<'js>,
     exports: &mut Exports,
     pending: &mut Vec<Pending<'js>>,
-    execution: &Execution,
+    progress_steps: &impl Fn() -> Result<bool>,
 ) -> Result<()> {
+    let execution = state.borrow().execution.clone();
     // Each promise continuation is a separate JS job. A long sequence of short
     // jobs must yield to MCP commands without consuming the next job's watchdog.
     let turn_end = Instant::now() + Duration::from_millis(20);
@@ -333,8 +334,8 @@ pub(super) fn pump<'js>(
     let core = matches!(state.borrow().target, Some(Target::Core(_)));
     let mut jobs = 0;
     loop {
-        // A suspended callback must not leak through a tool reply. Drain just
-        // QuickJS jobs and background completions until release or explicit ask.
+        // A suspended callback must not leak through a tool reply. Keep pumping
+        // JS, step events and background completions until release or explicit ask.
         if let Some(end) = execution.pause_deadline.get()
             && (Instant::now() >= end || state.borrow().cancelled.load(Ordering::Relaxed))
         {
@@ -346,6 +347,7 @@ pub(super) fn pump<'js>(
         if !ctx.execute_pending_job() {
             if execution.pause_deadline.get().is_none() { break; }
             files::poll(ctx)?;
+            if progress_steps()? { continue; }
             thread::sleep(Duration::from_millis(1));
             continue;
         }

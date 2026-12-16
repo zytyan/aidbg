@@ -89,6 +89,7 @@ pub(super) fn run(
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
         let expire: Function = api.get("expirePause")?;
+        let step_result: Function = api.get("stepResult")?;
         let event_result: Function = api.get("eventResult")?;
         let poll_output: Function = api.get("pollOutput")?;
         let fire_timer: Function = api.get("fireTimer")?;
@@ -96,6 +97,17 @@ pub(super) fn run(
         let input: Function = api.get("input")?;
         let publish: Function = api.get("publish")?;
         let reset: Function = api.get("reset")?;
+        let progress_steps = || {
+            let Some(completed) = state.borrow_mut().poll_steps()? else { return Ok(false) };
+            if completed.is_empty() {
+                // Keep dispatching other threads while JS awaits a controlled step.
+                tick(&state, &dispatch, &input, &forget_points, &ctx)?;
+            } else {
+                // Let the owner inspect its stop before dispatching new same-thread events.
+                for step in completed { step_result.call::<_, ()>((step.id, step.error))?; }
+            }
+            Ok(true)
+        };
         let mut current_generation = 0;
         while !cancelled.load(Ordering::Relaxed) {
             wake.clear()?;
@@ -104,9 +116,9 @@ pub(super) fn run(
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
             files::poll(&ctx)?;
-            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             let mut state_ref = state.borrow_mut();
             let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
@@ -212,7 +224,7 @@ pub(super) fn run(
                     if let Some(run) = run {
                         response["run"] = state.borrow_mut().launch(run)?;
                         sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-                        pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
+                        pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
                     }
                     let generation = current_generation;
                     let id = next_script;
@@ -371,9 +383,9 @@ pub(super) fn run(
             tick(&state, &dispatch, &input, &forget_points, &ctx)?;
             poll_output.call::<_, ()>(())?;
             fire_timers(&state,&fire_timer)?;
-            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             resolve_events(&state,&event_result)?;
-            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &execution)?;
+            pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             match result {
                 Ok(response) if !reply.is_closed() && wait_ms > 0 && response["status"] == "accepted" => {

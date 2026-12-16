@@ -269,6 +269,7 @@ impl Live {
     }
 
     pub fn finish_callback(&mut self, tid: i32, pass: Option<bool>) -> Result<()> {
+        self.cancel_step(tid)?;
         self.callbacks.remove(&tid);
         self.suppress.remove(&tid);
         if let Some(thread) = self.trace.threads.get_mut(&tid) {
@@ -332,6 +333,9 @@ impl Live {
     }
 
     pub(super) fn close_with_signal_delivery(&mut self, deliver_signals: bool) -> Result<()> {
+        for tid in self.steps.keys().copied().collect::<Vec<_>>() {
+            self.cancel_step(tid)?;
+        }
         if let Some(point) = self.temporary
             && matches!(point.trap, ReturnTrap::Scratch)
         {

@@ -1,0 +1,409 @@
+// Script execution control is cooperative. Only a step over a patched instruction
+// owns the code bytes exclusively. Never wait for a function to return in the
+// host call that starts it.
+use super::*;
+use disassembly::Flow;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+struct Destination {
+    pc: u64,
+    sp: Option<u64>,
+    // Only next can request a scratch return. The call may already have run
+    // while crossing the user breakpoint at its entry.
+    call: Option<u64>,
+}
+
+pub(super) struct StepTask {
+    id: u64,
+    tid: i32,
+    identity: u64,
+    args: api::StepArgs,
+    remaining: u64,
+    destination: Option<Destination>,
+    trap: Option<ReturnTrap>,
+    instruction: Option<Instruction>,
+    frozen: Option<BTreeSet<i32>>,
+    deadline: Instant,
+}
+
+struct Instruction {
+    exec_pc: Option<u64>,
+    disarmed: bool,
+    pc: u64,
+}
+
+impl StepTask {
+    pub(super) fn hardware_slot(&mut self) -> Option<(&mut usize, u64)> {
+        match &mut self.trap {
+            Some(ReturnTrap::Hardware(slot)) => Some((slot, self.destination?.pc)),
+            _ => None,
+        }
+    }
+}
+
+impl Live {
+    pub fn running_step(&self, tid: i32) -> bool {
+        self.steps.get(&tid).is_some_and(|task| !task.args.locked && task.trap.is_some())
+            && self.trace.threads.get(&tid).is_some_and(|t| t.stop.is_none())
+    }
+
+    pub fn has_steps(&self) -> bool { !self.steps.is_empty() }
+
+    pub(super) fn scheduler_locked(&self) -> bool {
+        self.steps.values().any(|t| t.args.locked)
+    }
+
+    pub fn start_step(&mut self, id: u64, args: api::StepArgs) -> Result<()> {
+        let tid = args.tid;
+        if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
+            return Err(error("thread is not controlled by a callback"));
+        }
+        if self.steps.contains_key(&tid) {
+            return Err(error("thread already has a pending step"));
+        }
+        if self.scheduler_locked() || (args.locked && self.has_steps()) {
+            return Err(error("cannot combine scheduler locking with concurrent steps"));
+        }
+        self.verify()?;
+        let identity = self.identity(tid)?;
+        let mut remaining = args.count.unwrap_or(1);
+        if !(1..=10_000).contains(&remaining) {
+            return Err(error("step count must be in 1..=10000"));
+        }
+        let now = Instant::now();
+        let deadline = args.deadline.unwrap_or(now + DEADLINE);
+        if now >= deadline { return Err(error("PAUSE_TIMEOUT")); }
+        let destination = match args.mode.as_str() {
+            "until" => Some(Destination {
+                pc: args.at.ok_or_else(|| error("expected address"))?.0, sp: None, call: None,
+            }),
+            "finish" => self.frames_until(tid, 2, deadline).ok().and_then(|rows| {
+                let frame = rows.get(1)?;
+                if frame.unwind_method.as_deref() != Some("cfi") { return None; }
+                Some(Destination { pc: frame.pc.0, sp: Some(frame.sp.as_ref()?.0), call: None })
+            }),
+            "step" | "next" | "branch" | "call" => None,
+            _ => return Err(error("unknown step mode")),
+        };
+        if destination.is_some() { remaining = 0; }
+        let frozen = if args.locked {
+            let previous = self.trace.threads.iter().filter_map(|(&tid, t)| t.stop.map(|_| tid)).collect();
+            if let Err(issue) = self.trace.freeze(deadline) {
+                self.restore_temporary_stops(&previous)?;
+                return Err(issue);
+            }
+            Some(previous)
+        } else { None };
+        self.stop_sequences.remove(&tid);
+        self.steps.insert(tid, StepTask {
+            id, tid, identity, args, remaining, destination, trap: None, instruction: None,
+            deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
+        });
+        Ok(())
+    }
+
+    // A step still owns its stop when it resolves or rejects. Its JS callback
+    // can inspect the result before handing the thread back to normal dispatch.
+    pub fn poll_steps(&mut self) -> Result<Vec<StepCompletion>> {
+        self.trace.poll()?;
+        self.trace.detach_foreign_children()?;
+        let mut completed = Vec::new();
+        for tid in self.steps.keys().copied().collect::<Vec<_>>() {
+            let mut task = self.steps.remove(&tid).unwrap();
+            let outcome = self.advance_step(&mut task);
+            if matches!(outcome, Ok(false)) {
+                self.steps.insert(tid, task);
+                continue;
+            }
+            let cleanup = self.end_step(&mut task);
+            let issue = cleanup.err().or_else(|| outcome.err()).map(|err| err.to_string());
+            completed.push(StepCompletion { id: task.id, error: issue });
+        }
+        Ok(completed)
+    }
+
+    pub fn cancel_step(&mut self, tid: i32) -> Result<()> {
+        if let Some(mut task) = self.steps.remove(&tid) {
+            self.end_step(&mut task)?;
+        }
+        Ok(())
+    }
+
+    fn end_step(&mut self, task: &mut StepTask) -> Result<()> {
+        let result = (|| {
+            let tid = task.tid;
+            if self.identity(tid).ok() == Some(task.identity) && !self.trace.exec_observed() {
+                if self.trace.threads[&tid].stop.is_none()
+                    && let Err(issue) = self.trace.stop_thread(tid, Instant::now() + DEADLINE)
+                    && self.identity(tid).ok() == Some(task.identity)
+                {
+                    return Err(issue);
+                }
+                if task.instruction.as_ref().is_some_and(|i| i.disarmed)
+                    && self.identity(tid).ok() == Some(task.identity)
+                {
+                    self.program(tid)?;
+                }
+            }
+            self.release_step_trap(task)
+        })();
+        if let Some(previous) = &task.frozen { self.restore_temporary_stops(previous)?; }
+        result
+    }
+
+    pub fn wait_for_step(&mut self, until: Instant) -> Result<()> {
+        if self.steps.keys().all(|tid| self.trace.threads.get(tid).is_some_and(|t| t.stop.is_none()))
+            && (self.scheduler_locked() || !self.has_runnable_stop())
+        {
+            self.trace.wait_for_change(until)?;
+        }
+        Ok(())
+    }
+
+    fn advance_step(&mut self, task: &mut StepTask) -> Result<bool> {
+        let tid = task.tid;
+        if self.identity(tid).ok() != Some(task.identity) || self.trace.exec_observed() || self.trace.awaiting_fork() {
+            return Err(error("step interrupted by target change or thread exit"));
+        }
+        if Instant::now() >= task.deadline { return Err(error("step deadline reached")); }
+        let Some(stop) = self.trace.threads[&tid].stop else { return Ok(false) };
+        if let Some(instruction) = task.instruction.take() {
+            if instruction.disarmed { self.program(tid)?; }
+            if self.trace.retry_exec_step(tid, instruction.exec_pc)?
+                || (matches!(stop, Stop::Interrupt) && self.step_position(tid)?.0 == instruction.pc)
+            {
+                return self.single_instruction(task);
+            }
+            if !matches!(self.trace.threads[&tid].stop, Some(Stop::Step | Stop::Interrupt)) {
+                if self.suppress.contains(&tid) && matches!(stop, Stop::Software {..} | Stop::Breakpoint {..}) {
+                    return self.single_instruction(task);
+                }
+                return Err(error("step interrupted by a signal, breakpoint or target event"));
+            }
+        }
+        if let Some(trap) = task.trap {
+            match stop {
+                Stop::Interrupt | Stop::Event(libc::PTRACE_EVENT_CLONE) => {
+                    self.trace.resume(tid)?;
+                    return Ok(false);
+                }
+                Stop::Syscall if self.filtered_syscall(tid)? => {
+                    self.trace.resume(tid)?;
+                    return Ok(false);
+                }
+                Stop::Syscall => return Err(error("step interrupted by a syscall catch")),
+                _ => {}
+            }
+            let dest = task.destination.unwrap();
+            let ours = match (trap, stop) {
+                (ReturnTrap::Hardware(slot), Stop::Breakpoint { slots, address }) =>
+                    if cfg!(target_arch = "x86_64") { slots == 1 << slot } else { address == Some(dest.pc) },
+                (ReturnTrap::Software, Stop::Software { address }) => address == dest.pc,
+                (ReturnTrap::Scratch, Stop::Software { address }) =>
+                    self.trace.redirected.is_some_and(|link| address == link.pad && link.tid == tid),
+                _ => false,
+            };
+            if !ours {
+                if let Stop::Software {address} = stop
+                    && self.step_sites.contains_key(&address) && !self.new_step_event(tid)?
+                {
+                    // Another task owns this site. Cross it without dropping our
+                    // own return point or resuming unrelated debugger stops.
+                    self.cross_step_site(tid, address, task.deadline)?;
+                    self.trace.resume(tid)?;
+                    return Ok(false);
+                }
+                return Err(error("step interrupted by a signal, breakpoint or target event"));
+            }
+            if matches!(trap, ReturnTrap::Software) {
+                if let Some(sp) = dest.sp && regs::pc_sp(tid)?.1 != sp {
+                    self.cross_step_site(tid, dest.pc, task.deadline)?;
+                    self.trace.resume(tid)?;
+                    return Ok(false);
+                }
+                crate::software_breakpoint::set_pc(tid, dest.pc)?;
+            }
+            self.release_step_trap(task)?;
+            self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Step);
+        }
+
+        loop {
+            if let Some(dest) = task.destination {
+                let (pc, sp) = self.step_position(tid)?;
+                if pc == dest.pc && dest.sp.is_none_or(|expected| expected == sp) {
+                    task.destination = None;
+                    continue;
+                }
+                let can_resume = match self.trace.threads[&tid].stop {
+                    Some(Stop::Step | Stop::Interrupt | Stop::ExecBoundary) => true,
+                    Some(Stop::Syscall) => self.handled_stops.contains(&tid),
+                    _ => false,
+                };
+                let fast = !self.traced(tid) && !self.suppress.contains(&tid);
+                if fast && can_resume && pc != dest.pc && self.arm_step_trap(task, pc)? {
+                    self.handled_stops.remove(&tid);
+                    self.trace.resume(tid)?;
+                    return Ok(false);
+                }
+                if (!fast || (pc != dest.pc && can_resume))
+                    && (self.trace.syscall_all || self.trace.syscall_threads.contains(&tid))
+                {
+                    return Err(error("cannot preserve syscall capture without a temporary breakpoint"));
+                }
+                return self.single_instruction(task);
+            }
+            if task.remaining == 0 { return Ok(true); }
+            if task.args.mode == "step" {
+                task.remaining -= 1;
+                return self.single_instruction(task);
+            }
+            let (pc, sp) = self.step_position(tid)?;
+            let (decoder, width) = disassembly::decoder(regs::ARCH)?;
+            let mut bytes = [0; 15];
+            let got = self.trace.read_code_prefix(pc, &mut bytes[..width as usize])?;
+            let decoded = decoder.disasm_count(&bytes[..got], pc, 1)?;
+            let insn = decoded.iter().next().ok_or_else(|| error("could not decode instruction"))?;
+            let flow = disassembly::instruction_flow(regs::ARCH, insn.id());
+            match task.args.mode.as_str() {
+                "branch" if flow.is_branch() => {
+                    task.remaining -= 1;
+                    if task.remaining == 0 { return Ok(true); }
+                }
+                "call" if flow == Flow::Call => {
+                    task.remaining -= 1;
+                    if task.remaining == 0 && !task.args.follow.unwrap_or(false) { return Ok(true); }
+                }
+                "next" | "finish" => {
+                    if task.args.mode == "next" || flow == Flow::Return { task.remaining -= 1; }
+                    if flow == Flow::Call {
+                        task.destination = Some(Destination {
+                            pc: pc + insn.bytes().len() as u64, sp: Some(sp),
+                            call: (task.args.mode == "next" && task.args.scratchpad).then_some(pc),
+                        });
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            return self.single_instruction(task);
+        }
+    }
+
+    fn cross_step_site(&mut self, tid: i32, address: u64, deadline: Instant) -> Result<()> {
+        let until = deadline.min(Instant::now() + DEADLINE);
+        self.with_frozen_until(until, |live| {
+            live.trace.step_software(tid, address, until)?;
+            Ok(())
+        })?;
+        if !matches!(self.trace.threads.get(&tid).and_then(|t| t.stop), Some(Stop::Step | Stop::Interrupt)) {
+            return Err(error("step interrupted while crossing software breakpoint"));
+        }
+        Ok(())
+    }
+
+    fn single_instruction(&mut self, task: &mut StepTask) -> Result<bool> {
+        let tid = task.tid;
+        let stop = self.trace.threads[&tid].stop;
+        self.handled_stops.remove(&tid);
+        if let Some(Stop::Software {address}) = stop {
+            self.cross_step_site(tid, address, task.deadline)?;
+            return Ok(false);
+        }
+        let disarmed = matches!(stop, Some(Stop::Breakpoint {..}));
+        let pc = self.step_position(tid)?.0;
+        if !disarmed && self.step_sites.contains_key(&pc) && !self.user_site(pc) {
+            self.cross_step_site(tid, pc, task.deadline)?;
+            return Ok(false);
+        }
+        if disarmed { breakpoint::disarm(tid)?; }
+        task.instruction = Some(Instruction {exec_pc: None, disarmed, pc});
+        let exec_pc = self.trace.start_single_step(tid)?;
+        task.instruction.as_mut().unwrap().exec_pc = exec_pc;
+        Ok(false)
+    }
+
+    fn arm_step_trap(&mut self, task: &mut StepTask, pc: u64) -> Result<bool> {
+        let tid = task.tid;
+        let dest = task.destination.unwrap();
+        let mut slots = self.slots(tid).into_iter()
+            .map(|(_, point)| Some((point.address, point.kind))).collect::<Vec<_>>();
+        if slots.contains(&Some((dest.pc, Kind::Hardware))) { return Ok(false); }
+        let index = slots.len();
+        slots.push(Some((dest.pc, Kind::Hardware)));
+        self.programmed.remove(&tid);
+        if breakpoint::session_program(tid, &slots).is_ok() {
+            task.trap = Some(ReturnTrap::Hardware(index));
+            return Ok(true);
+        }
+        self.program(tid)?;
+        if let (Some(call), Some(sp)) = (dest.call, dest.sp)
+            && self.trace.redirected.is_none()
+        {
+            if pc == call { return Ok(false); }
+            let point = ReturnPoint {tid, identity:task.identity, target:dest.pc, trap:ReturnTrap::Scratch};
+            if self.arm_scratch_return(point, false, sp, task.deadline)? {
+                task.trap = Some(ReturnTrap::Scratch);
+                return Ok(true);
+            }
+        }
+        if self.acquire_step_site(dest.pc, task.deadline)? {
+            task.trap = Some(ReturnTrap::Software);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn user_site(&self, address: u64) -> bool {
+        self.loader_hook == Some(address) || self.points.values().any(|p|
+            p.active && p.kind == Kind::Software && p.address == address)
+    }
+
+    fn acquire_step_site(&mut self, address: u64, deadline: Instant) -> Result<bool> {
+        if let Some(count) = self.step_sites.get_mut(&address) {
+            *count += 1;
+            return Ok(true);
+        }
+        if !self.user_site(address) && !self.with_frozen_until(deadline.min(Instant::now() + DEADLINE),
+            |live| live.trace.patch_return(address))? {
+            return Ok(false);
+        }
+        self.step_sites.insert(address, 1);
+        Ok(true)
+    }
+
+    fn release_step_trap(&mut self, task: &mut StepTask) -> Result<()> {
+        let Some(trap) = task.trap.take() else { return Ok(()) };
+        let same = self.identity(task.tid).ok() == Some(task.identity) && !self.trace.exec_observed();
+        match trap {
+            ReturnTrap::Hardware(_) if same => self.program(task.tid)?,
+            ReturnTrap::Hardware(_) => {}
+            ReturnTrap::Scratch => {
+                if same { self.restore_scratch_return(task.tid)?; }
+                self.trace.redirected = None;
+            }
+            ReturnTrap::Software => {
+                let address = task.destination.unwrap().pc;
+                let count = self.step_sites.get_mut(&address).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    self.step_sites.remove(&address);
+                    if !self.user_site(address) && !self.trace.exec_observed() && !self.trace.threads.is_empty() {
+                        self.with_frozen(|live| {
+                            live.trace.rewind_software_stops()?;
+                            live.trace.remove_return_trap(address, Instant::now() + DEADLINE)?;
+                            for thread in live.trace.threads.values_mut() {
+                                if matches!(thread.stop, Some(Stop::Software { address: at }) if at == address) {
+                                    thread.stop = Some(Stop::Interrupt);
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

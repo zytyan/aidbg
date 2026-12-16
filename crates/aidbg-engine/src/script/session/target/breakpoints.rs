@@ -46,6 +46,9 @@ impl Live {
 
     pub fn release_scope(&mut self, scope: ScopedPause) -> Result<()> {
         let mut result = Ok(());
+        for tid in scope.tids {
+            if let Err(err) = self.cancel_step(tid) { result = Err(err); }
+        }
         for (tid, identity) in scope.owned {
             if self.identity(tid).ok() != Some(identity) { continue; }
             // New signals and breakpoints belong to the normal dispatch loop.
@@ -89,12 +92,18 @@ impl Live {
     }
 
     pub fn program(&mut self, tid: i32) -> Result<()> {
-        let slots: Vec<_> = self
+        let mut slots: Vec<_> = self
             .slots(tid)
             .into_iter()
             .map(|(_, point)| Some((point.address, point.kind)))
             .collect();
+        // A user breakpoint can be edited by another callback while this thread
+        // is running to a private return point. Preserve its hardware slot.
+        let task = self.steps.get_mut(&tid);
+        let mut extra = task.and_then(|task| task.hardware_slot());
+        if let Some((_, address)) = &extra { slots.push(Some((*address, Kind::Hardware))); }
         breakpoint::session_program(tid, &slots)?;
+        if let Some((slot, _)) = extra.take() { *slot = slots.len() - 1; }
         self.programmed.insert(tid, self.identity(tid)?);
         Ok(())
     }
@@ -241,7 +250,7 @@ impl Live {
             } else if affected.kind == Kind::Software {
                 let old = previous.is_some_and(|p| p.active);
                 let new = point.is_some_and(|p| p.active);
-                if old == new { Ok(()) } else if new {
+                if old == new || live.step_sites.contains_key(&affected.address) { Ok(()) } else if new {
                     live.trace.patch(affected.address)
                 } else {
                     live.trace.rewind_software_stops().and_then(|()|live.trace.unpatch(affected.address)).map(|()| {
@@ -523,6 +532,12 @@ impl Live {
 
     pub fn tick(&mut self, signals: &BTreeSet<i32>, locked: bool) -> Result<Vec<Event>> {
         self.trace.poll()?;
+        if self.has_steps() && (self.trace.exec_observed() || self.trace.awaiting_fork()
+            || self.steps.keys().any(|tid| !self.trace.threads.contains_key(tid)))
+        {
+            // Finish rejected promises before replacing the target or retiring their callbacks.
+            return Ok(Vec::new());
+        }
         // An uninterruptible system call can outlast timeout recovery.
         // Keep siblings frozen until any shared instruction has been restored.
         if let Some(point) = self.temporary
@@ -659,8 +674,9 @@ impl Live {
                 result: self.trace.exit,
             });
         }
+        if self.scheduler_locked() { return Ok(events); }
         for tid in self.tids() {
-            if self.callbacks.contains(&tid) {
+            if self.steps.contains_key(&tid) || self.callbacks.contains(&tid) {
                 continue;
             }
             let Some(stop) = self.trace.threads.get(&tid).and_then(|thread| thread.stop) else {

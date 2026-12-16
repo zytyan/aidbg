@@ -1,7 +1,7 @@
 // @ts-check
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
-import { create_dbg, create_processIo, dispatch, expirePause, stopEvent } from "aidbg:runtime/dbg";
+import { create_dbg, create_processIo, dispatch, expirePause, stepResult, stopEvent } from "aidbg:runtime/dbg";
 import { create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
@@ -347,7 +347,7 @@ export default {
         if (ok) entry.resolve(text);
         else entry.reject(new Error(text));
     },
-    dispatch, expirePause,
+    dispatch, expirePause, stepResult,
     forgetPoints(ids = pointCallbacks.keys()) { for (const id of ids) { pointCallbacks.get(id)?.finish(true); pointCallbacks.delete(id); } },
     publish(namespace, keys) { for (const key of keys) exports[key] = namespace; },
     reset() {

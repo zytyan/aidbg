@@ -28,6 +28,8 @@ impl Live {
             syscall_entries: BTreeMap::new(),
             programmed: BTreeMap::new(),
             temporary: None,
+            steps: BTreeMap::new(),
+            step_sites: BTreeMap::new(),
             watch_values: BTreeMap::new(),
             branch_record: BTreeMap::new(),
             branches: Vec::new(),

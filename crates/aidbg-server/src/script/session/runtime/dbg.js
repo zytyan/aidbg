@@ -112,11 +112,28 @@ function scope(tid) {
 const warning = "I understand this thread will remain paused while I think";
 const activeScopes = new Set();
 
+const pendingSteps = new Map();
+let nextStep = 0;
+function stepResult(id, issue) {
+    const step = pendingSteps.get(id);
+    if (!step) return;
+    pendingSteps.delete(id);
+    if (issue) step.reject(new Error(issue));
+    else step.resolve();
+}
+
+function discardSteps(context) {
+    for (const [id, step] of pendingSteps) {
+        if (step.context === context) stepResult(id, "callback ended before step completed");
+    }
+}
+
 function expirePause() {
     for (const context of activeScopes) {
         if (context.input && inputs.has(context.input)) continue;
         context.active = false;
         activeScopes.delete(context);
+        discardSteps(context);
         context.reject(new Error("PAUSE_TIMEOUT: move waits and expensive work outside the callback"));
     }
 }
@@ -140,6 +157,7 @@ async function scopedPause(tids, single, callback) {
         return await Promise.race([callback(single ? threads[0] : threads), expired]);
     } finally {
         activeScopes.delete(context);
+        discardSteps(context);
         if (context.active) {
             context.active = false;
             if (context.input) {
@@ -183,9 +201,14 @@ function makeThread(tid, controlled = false, callback) {
     };
     const control = (fn, fields = {}) => {
         checkControl();
-        if (fn === host.step) fields.locked = locksScheduler(fields.mode);
         return access(fn, fields);
     };
+    const step = fields => new Promise((resolve, reject) => {
+        check();
+        const id = ++nextStep;
+        host.step(id, {...fields, tid, locked:locksScheduler(fields.mode)});
+        pendingSteps.set(id, {context:callback, resolve, reject});
+    });
     const proxy = full => new Proxy(Object.create(null), {
         get(_, name) { return registers(full)[name]; },
         set(_, name, value) { writeRegisters({[name]:encodeRegister(value)}); return true; },
@@ -234,14 +257,14 @@ function makeThread(tid, controlled = false, callback) {
             if (ack !== warning) throw new Error("Paused ask requires the exact warning: " + warning);
             return ask(payload, timeoutMs, tid, callback);
         }} : {}),
-        async step(count) { control(host.step, {mode:"step", count}); },
+        async step(count) { return step({mode:"step", count}); },
         async next(count, fallback = selection().fallback) {
-            control(host.step, {mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
+            return step({mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
         },
-        async nextBranch(count) { control(host.step, {mode:"branch", count}); },
-        async nextCall(count, follow) { control(host.step, {mode:"call", count, follow}); },
-        async finish() { control(host.step, {mode:"finish"}); },
-        async until(at) { control(host.step, {mode:"until", at:checkedWord(at)}); },
+        async nextBranch(count) { return step({mode:"branch", count}); },
+        async nextCall(count, follow) { return step({mode:"call", count, follow}); },
+        async finish() { return step({mode:"finish"}); },
+        async until(at) { return step({mode:"until", at:checkedWord(at)}); },
         recordBranch(allReg = false) { checkControl(); check(); host.recordBranch(tid, allReg); },
         async allocate(size, prot = "rw") { return control(host.allocate, {size, prot:protection(prot)}); },
         async free(address, size) { control(host.free, {address:checkedWord(address), size}); },
@@ -740,6 +763,7 @@ async function dispatch(tid, token, events) {
         if (jsState.targetGeneration() === generation) reportError(error);
     } finally {
         activeScopes.delete(context);
+        discardSteps(context);
         if (context.active) {
             context.active = false;
             host.callbackDone({generation,tid,token,pass:context.pass});
@@ -748,4 +772,4 @@ async function dispatch(tid, token, events) {
     }
 }
 
-export { annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, expirePause, frame, stopEvent, storageAddress };
+export { annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, expirePause, stepResult, frame, stopEvent, storageAddress };

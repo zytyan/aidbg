@@ -515,9 +515,10 @@ export interface PausedThread extends ControlledThread {
     ask(warning: "I understand this thread will remain paused while I think", payload: object, timeoutMs?: number): Promise<string>;
 }
 
-/** 步进默认保留其它线程的运行或暂停状态。通过 fmt.gdb("set scheduler-locking step")
- * 锁住指令步进，on 还会锁住 until 和 finish。软件返回断点生效期间其它线程始终暂停。
- * 回调结束后控制权失效。AI 工具禁用 GDB 步进，须在回调内调用受控线程的方法。
+/** 在回调内 await 每次步进。同一线程一次执行一个请求，默认允许其它线程并发命中和步进。
+ * 例如 await hit.thread.finish() 后读取 hit.thread.registers，得到本次返回时的寄存器。
+ * 临时软件断点只在装卸和跨过指令时短暂冻结其它线程。scheduler-locking step 锁定指令步进，
+ * on 还锁定 until 和 finish。回调结束后取消未完成请求并释放控制权。
  */
 export interface ControlledThread extends Thread {
     /** 指令步进，跨过调用并匹配返回地址和栈指针。步进后仍在回调内，回调退出时释放本次暂停。
@@ -528,8 +529,9 @@ export interface ControlledThread extends Thread {
     nextBranch(n?: number): Promise<void>;
     nextCall(n?: number, followCall?: boolean): Promise<void>;
     step(n?: number): Promise<void>;
-    /** 运行至当前函数返回，仍会被用户断点或信号打断。 */
+    /** 运行至当前函数返回。本线程的其它断点或信号可中断等待。 */
     finish(): Promise<void>;
+    /** 运行至指定指令地址。硬件槽位耗尽时可能临时写入软件断点。 */
     until(at: bigint): Promise<void>;
 
     /** 记录分支指令的执行结果及当时使用的寄存器内容 */
