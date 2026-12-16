@@ -10,6 +10,9 @@ impl Presentation {
         blocks: &mut Vec<String>,
     ) {
         let full = tool == "status";
+        if let Some(prompt) = fatal_signal_prompt(data) {
+            blocks.push(prompt);
+        }
         let target = &session.target;
         let has_session = data.session.is_some();
         let result = &data.result;
@@ -255,7 +258,7 @@ impl Presentation {
                 for stop in stops {
                     if !self.stopped.contains(stop)
                         && !summarized_threads.contains(&stop.tid)
-                        && !matches!(stop.reason.as_str(), "attach" | "exec")
+                        && !matches!(stop.reason.as_str(), "attach" | "exec" | "signal_peer" | "fatal_signal" | "fatal_signal_partial")
                     {
                         blocks.push(event_text(
                             &StopEvent {

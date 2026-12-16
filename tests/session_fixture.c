@@ -251,6 +251,59 @@ static void on_signal(int number) {
     signal_count++;
 }
 
+_Atomic unsigned signal_beat, signal_go;
+
+static void *signal_heartbeat(void *unused) {
+    (void)unused;
+    for (;;) {
+        signal_beat++;
+        usleep(1000);
+    }
+    return NULL;
+}
+
+static void *signal_held(void *unused) {
+    (void)unused;
+    raise(SIGUSR2);
+    return NULL;
+}
+
+__attribute__((noinline)) int signal_handled_call(void) {
+    raise(SIGUSR1);
+    raise(SIGPIPE);
+    raise(SIGSEGV);
+    raise(SIGRTMAX);
+    raise(SIGCHLD);
+    raise(SIGWINCH);
+    return signal_count == 3 ? 38 : 94;
+}
+
+static int signal_fixture(const char *mode) {
+    struct sigaction once = { .sa_handler = on_signal, .sa_flags = SA_RESETHAND };
+    sigemptyset(&once.sa_mask);
+    if (sigaction(SIGSEGV, &once, NULL) || signal(SIGUSR1, on_signal) == SIG_ERR ||
+        signal(SIGRTMAX, on_signal) == SIG_ERR || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return 90;
+    int result = signal_handled_call();
+    if (result != 38 || !strcmp(mode, "signal-handled")) return result;
+    pthread_t heartbeat, held;
+    if (pthread_create(&heartbeat, NULL, signal_heartbeat, NULL)) return 91;
+    while (signal_beat < 5) usleep(1000);
+    if (!strcmp(mode, "signal-fault")) {
+        *(volatile int *)(uintptr_t)signal_go = 1;
+        return 95;
+    }
+    if (!strcmp(mode, "signal-control")) {
+        for (;;) pause();
+    }
+    if (pthread_create(&held, NULL, signal_held, NULL)) return 92;
+    while (!signal_go) usleep(1000);
+    // The first delivery reset the handler. This one can safely be discarded.
+    raise(SIGSEGV);
+    pthread_join(held, NULL);
+    return 39;
+}
+
 static void *event_worker(void *argument) {
     fixture_stop(argument);
     return NULL;
@@ -491,6 +544,7 @@ __asm__(".globl \"42\"\n.set \"42\", numeric_decimal\n"
         ".globl \"0x2a\"\n.set \"0x2a\", numeric_hex\n");
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strncmp(argv[1], "signal-", 7)) return signal_fixture(argv[1]);
     if (argc > 1 && !strcmp(argv[1], "events")) {
         numeric_decimal();
         numeric_hex();
@@ -592,6 +646,12 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && argv[1][0] == 'a') {
         if (prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) < 0) return errno;
+        if (!strcmp(argv[1], "attach-signals")) {
+            if (signal(SIGUSR1, on_signal) == SIG_ERR || signal(SIGUSR2, SIG_IGN) == SIG_ERR) return 90;
+            puts("ready");
+            fflush(stdout);
+            signal_heartbeat(NULL);
+        }
         if (strcmp(argv[1], "attach-threads") == 0) {
             pthread_t worker;
             if (pthread_create(&worker, NULL, paused_worker, NULL)) return 91;

@@ -57,7 +57,7 @@ impl State {
     pub(super) fn poll_steps(&mut self) -> Result<Option<Vec<target::StepCompletion>>> {
         let Some(Target::Live(live)) = &mut self.target else { return Ok(None) };
         if !live.has_steps() { return Ok(None); }
-        let completed = live.poll_steps()?;
+        let completed = live.poll_steps(&self.signals)?;
         if completed.is_empty() {
             let free = self.dispatches.keys().all(|&tid| live.running_step(tid))
                 && self.pause.as_ref().is_none_or(|p| p.threads.tids.iter().all(|&tid| live.running_step(tid)));

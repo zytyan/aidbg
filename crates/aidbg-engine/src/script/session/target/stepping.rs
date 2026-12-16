@@ -1,6 +1,7 @@
 use super::*;
 impl Live {
     pub(super) fn step(&mut self, tid: i32, args: &api::StepArgs) -> Result<api::StepResult> {
+        if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
             return Err(error(
                 "thread is not controlled by the debugger. Use await dbg.thread(tid).withPauseThis(async t => { await t.step(); }) in a script.",

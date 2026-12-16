@@ -146,7 +146,7 @@ impl State {
                 error,
                 paused_threads: match &self.target {
                     Some(Target::Live(live)) => {
-                        live.paused.union(&live.callbacks).copied().collect()
+                        live.stopped_tids().into_iter().collect()
                     }
                     _ => Vec::new(),
                 },

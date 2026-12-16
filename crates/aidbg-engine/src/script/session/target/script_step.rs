@@ -56,6 +56,7 @@ impl Live {
     }
 
     pub fn start_step(&mut self, id: u64, args: api::StepArgs) -> Result<()> {
+        if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         let tid = args.tid;
         if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
             return Err(error("thread is not controlled by a callback"));
@@ -106,13 +107,13 @@ impl Live {
 
     // A step still owns its stop when it resolves or rejects. Its JS callback
     // can inspect the result before handing the thread back to normal dispatch.
-    pub fn poll_steps(&mut self) -> Result<Vec<StepCompletion>> {
+    pub fn poll_steps(&mut self, signals: &BTreeSet<i32>) -> Result<Vec<StepCompletion>> {
         self.trace.poll()?;
         self.trace.detach_foreign_children()?;
         let mut completed = Vec::new();
         for tid in self.steps.keys().copied().collect::<Vec<_>>() {
             let mut task = self.steps.remove(&tid).unwrap();
-            let outcome = self.advance_step(&mut task);
+            let outcome = self.advance_step(&mut task, signals);
             if matches!(outcome, Ok(false)) {
                 self.steps.insert(tid, task);
                 continue;
@@ -162,7 +163,8 @@ impl Live {
         Ok(())
     }
 
-    fn advance_step(&mut self, task: &mut StepTask) -> Result<bool> {
+    fn advance_step(&mut self, task: &mut StepTask, signals: &BTreeSet<i32>) -> Result<bool> {
+        if self.fatal_pending() { return Err(error("step interrupted by pending fatal signal")); }
         let tid = task.tid;
         if self.identity(tid).ok() != Some(task.identity) || self.trace.exec_observed() || self.trace.awaiting_fork() {
             return Err(error("step interrupted by target change or thread exit"));
@@ -184,6 +186,12 @@ impl Live {
             }
         }
         if let Some(trap) = task.trap {
+            if let Some(number) = delivery_number(stop)
+                && self.delivery(tid, number, signals) == Delivery::Forward
+            {
+                self.trace.resume(tid)?;
+                return Ok(false);
+            }
             match stop {
                 Stop::Interrupt | Stop::Event(libc::PTRACE_EVENT_CLONE) => {
                     self.trace.resume(tid)?;

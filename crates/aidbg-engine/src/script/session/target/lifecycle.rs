@@ -17,6 +17,8 @@ impl Live {
             raw_snapshot: None,
             exit_reported: false,
             paused: BTreeSet::new(),
+            fatal_stops: BTreeMap::new(),
+            freeze_error: None,
             initial_attach: BTreeSet::new(),
             callbacks: BTreeSet::new(),
             stop_sequences: BTreeMap::new(),
@@ -223,6 +225,7 @@ impl Live {
     }
 
     pub fn resume_initial(&mut self) -> Result<()> {
+        if self.fatal_pending() { return Ok(()); }
         for tid in self.tids() {
             if matches!(
                 self.trace.threads.get(&tid).and_then(|t| t.stop),
@@ -240,6 +243,7 @@ impl Live {
     }
 
     pub fn resume_attach_stops(&mut self) -> Result<()> {
+        if self.fatal_pending() { return Ok(()); }
         for tid in self.tids() {
             if self.paused.contains(&tid)
                 && !self.callbacks.contains(&tid)
@@ -392,6 +396,9 @@ impl Live {
                 .collect::<Vec<_>>();
             writeln!(text, "Thread IDs: {}", tids.join(", ")).unwrap();
         }
+        if let Some(issue) = &self.freeze_error {
+            writeln!(text, "Incomplete signal freeze: {issue}").unwrap();
+        }
         for row in self.paused_stops() {
             if self
                 .trace
@@ -475,11 +482,16 @@ impl Live {
     }
 
     pub fn paused_stops(&self) -> Vec<Value> {
-        self.paused
-            .union(&self.callbacks)
+        self.stopped_tids().iter()
             .map(|tid| {
                 let mut signal_name = None;
                 let reason = match self.trace.threads.get(tid).and_then(|thread| thread.stop) {
+                    Some(stop) if self.fatal_stops.contains_key(tid) => {
+                        signal_name = delivery_number(stop).map(|n| Signal::try_from(n)
+                            .map_or_else(|_| format!("SIG{n}"), |s| s.to_string()));
+                        if self.freeze_error.is_some() { "fatal_signal_partial" } else { "fatal_signal" }
+                    }
+                    _ if self.fatal_pending() && !self.paused.contains(tid) && !self.callbacks.contains(tid) => "signal_peer",
                     Some(Stop::ExecBoundary) => "exec",
                     Some(Stop::Syscall) => "syscall",
                     Some(Stop::Breakpoint { .. } | Stop::Software { .. }) => "breakpoint",

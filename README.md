@@ -99,7 +99,11 @@ GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all
 
 `run` 捕获 stdout 和 stderr，工具收集到新输出时会按捕获顺序标注所属流。缓冲区溢出和分批返回会有各自的提示。脚本可用 `await dbg.waitOutput(pid, timeoutMs)` 从独立游标读取输出及退出或超时信息。目标切换后，仍可按旧 PID 查询保留的输出。live 和 core 共用 TypeScript 声明，core 中的执行控制和写入操作会抛出 `NotSupport`。
 
-`run` 和 `attach` 用于调试。一般 shell 命令请使用 shell 工具。普通 fork 默认跟踪父进程，未注册 `SIGCHLD` 处理器时自动将该信号交付目标。
+`run` 和 `attach` 用于调试。一般 shell 命令请使用 shell 工具。普通 fork 默认跟踪父进程。
+
+`dbg.onSignal` 优先于默认策略。aidbg 在信号到达时读取目标当前的 `SigCgt` 和 `SigIgn`，自动放行有处理函数或被显式忽略的信号。默认忽略的信号、作业控制信号与正常关闭请求（`SIGTERM`、`SIGINT`、`SIGHUP`）也交给系统处理。`SIGKILL` 无法拦截。
+
+其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).passToTarget(true)` 或分离会投递信号，可能终止进程。`false` 丢弃信号并保持该线程暂停，最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
 
 ## TypeScript
 

@@ -482,7 +482,7 @@ export interface SignalHit {
 export interface Thread {
     readonly tid: number;
     readonly status: ThreadStatus;
-    /** 处理本线程待投递的信号。true 投递并恢复线程，false 丢弃信号并维持暂停。 */
+    /** 处理本线程待投递的信号。true 投递，可能导致进程退出。false 丢弃并保持本线程暂停。最后一个致命信号处理完后，其它线程恢复到原有状态。 */
     passToTarget(pass: boolean): void;
 
     /**
@@ -860,7 +860,7 @@ export interface Debugger {
 }
 
 export interface Debugger {
-    /** 回调必须明确调用 passToTarget 才会处理待投递信号。 */
+    /** 优先于默认策略。回调内用 hit.passToTarget(true) 放行。省略决定时保留信号，未处理的致命信号会全停。传 null 恢复默认策略。 */
     onSignal(signal: number | string, cb: SignalCallback | null): void;
 }
 

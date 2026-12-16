@@ -539,7 +539,8 @@ def validate_text_output(client, fixture, owned):
     assert "SIGSEGV" in stopped and "Fault address:" in stopped, stopped[-500:]
     remainder = tool("syscall_table", name="read")
     assert "é" in remainder and "dropped" not in remainder, remainder[-200:]
-    assert "SIGSEGV" in tool("status")
+    for text in (stopped, remainder, tool("status")):
+        assert "Fatal SIGSEGV" in text and f"dbg.thread({pid}).passToTarget" in text, text[-500:]
     killed = script("await dbg.kill();")
     assert killed == f"Killed process {pid}.", killed
     owned.remove(pid)
@@ -1565,20 +1566,12 @@ def validate_event_queue(client, fixture, owned):
     assert logs(reply) == [[True]] and not reply["waiting_events"], reply
     chunks = [numeric, reply]
     deadline = time.monotonic() + 5
-    while not any(row["signals"] for row in chunks):
-        assert time.monotonic() < deadline, chunks
-        chunks.append(client.tool("ps"))
-    reported = [sig for row in chunks for sig in row["signals"]]
-    assert [(sig["signalName"],sig["paused"]) for sig in reported] == [("SIGUSR1", True)], chunks
-    held = client.tool("gdb", command="continue")
-    assert held["paused_threads"] == [pid] and not held["signals"], held
-    chunks.append(client.script("dbg.thread(dbg.pid).passToTarget(true);"))
     while not any("enter data" in row["process_output"]["stdout"] for row in chunks):
         assert time.monotonic() < deadline, chunks
         chunks.append(client.tool("ps"))
         time.sleep(.02)
     assert any("stderr ready" in row["process_output"]["stderr"] for row in chunks), chunks
-    assert sum(len(row["signals"]) for row in chunks) == 1, chunks
+    assert not any(row["signals"] for row in chunks) and not chunks[-1]["paused_threads"], chunks
     output = client.script(r"""
         console.log(dbg.process.stdout.read().text, dbg.process.stderr.read().text);
         console.log(dbg.process.stdin.write("answer\n"));
@@ -2262,6 +2255,120 @@ def validate_hit_counts(client, fixture, owned):
     owned.remove(pid)
 
 
+def validate_signal_policy(client, fixture, owned):
+    def launch(mode):
+        pid = client.tool("run", pause=True, path=fixture, arg=[mode])["result"]["pid"]
+        owned.add(pid)
+        return pid
+
+    def heartbeat():
+        reply = client.script("""
+            const beat = (await dbg.getSymbol("signal_beat"))!.address;
+            console.log(dbg.memory.readUint32(beat));
+        """)
+        return logs(reply)[0][0]
+
+    def check_progress():
+        before = heartbeat()
+        deadline = time.monotonic() + 3
+        while heartbeat() <= before:
+            assert time.monotonic() < deadline, client.tool("status")
+            time.sleep(.01)
+
+    wait_exit = """
+        const e = await dbg.waitExit(3000);
+        if (e.kind !== "exit" || e.reason === "unknown") throw Error(e.kind);
+        console.log(e.reason === "code" ? e.code : -e.signal);
+    """
+    # Even a usually fatal signal can have a handler. No signal may disrupt finish.
+    pid = launch("signal-handled")
+    result = client.script("""
+        dbg.softwareBreakpoint("signal_handled_call", async hit => {
+            await hit.thread.finish();
+            console.log("returned");
+        });
+        await fmt.gdb("continue");
+    """ + wait_exit, wait_ms=5000)
+    assert logs(result) == [["returned"], [38]] and not result["signals"], result
+    owned.remove(pid)
+
+    # A genuine access fault must stop a concurrently running heartbeat.
+    pid = launch("signal-fault")
+    client.tool("gdb", command="continue")
+    stopped = await_state(client, lambda r: len(r["paused_threads"]) == 2)
+    reasons = {s["tid"]: s["reason"] for s in stopped["paused_stops"]}
+    assert reasons[pid] == "fatal_signal" and "signal_peer" in reasons.values(), stopped
+    assert any("SIGSEGV" in p and f"dbg.thread({pid})" in p for p in stopped["prompts"]), stopped
+    before = heartbeat()
+    held = client.tool("gdb", command="continue")
+    time.sleep(.06)
+    assert before > 0 and heartbeat() == before and held["paused_threads"] == stopped["paused_threads"], held
+    result = client.script("dbg.thread(dbg.pid).passToTarget(true);" + wait_exit, wait_ms=5000)
+    assert logs(result) == [[-signal.SIGSEGV]] and not result["paused_threads"], result
+    owned.remove(pid)
+
+    # Explicit callbacks win. Check that resolving the later crash only thaws
+    # previously running peers and preserves both independent stops.
+    pid = launch("signal-reset")
+    client.script("""
+        dbg.onSignal("SIGUSR2", hit => hit.passToTarget(false));
+        await fmt.gdb("continue");
+    """)
+    previous = await_state(client, lambda r: len(r["paused_threads"]) == 1)
+    peer, = previous["paused_threads"]
+    assert peer != pid, previous
+    check_progress()
+    client.script('dbg.memory.writeUint32((await dbg.getSymbol("signal_go"))!.address, 1);')
+    stopped = await_state(client, lambda r: len(r["paused_threads"]) == 3)
+    assert any(s["reason"] == "fatal_signal" and s.get("signalName") == "SIGSEGV"
+               for s in stopped["paused_stops"]), stopped
+    held = client.script("dbg.thread(dbg.pid).passToTarget(false);")
+    assert set(held["paused_threads"]) == {pid, peer}, held
+    check_progress()
+    result = client.script('await fmt.gdb("continue");' + wait_exit, wait_ms=5000)
+    assert logs(result) == [[39]], result
+    owned.remove(pid)
+
+    # Kernel job control still stops and continues the target without an AI decision.
+    pid = launch("signal-control")
+    client.tool("gdb", command="continue")
+    check_progress()
+    os.kill(pid, signal.SIGSTOP)
+    time.sleep(.08)
+    before = heartbeat()
+    time.sleep(.06)
+    assert heartbeat() == before
+    os.kill(pid, signal.SIGCONT)
+    check_progress()
+    state = client.tool("ps")
+    assert not state["paused_threads"] and not state["signals"], state
+    os.kill(pid, signal.SIGTERM)
+    result = client.script(wait_exit, wait_ms=5000)
+    assert logs(result) == [[-signal.SIGTERM]], result
+    owned.remove(pid)
+
+    # Attach to a service that installed both dispositions before we arrived.
+    with subprocess.Popen([fixture, "attach-signals"], stdout=subprocess.PIPE, text=True) as target:
+        try:
+            assert target.stdout.readline().strip() == "ready"
+            client.tool("attach", pid=target.pid)
+            for sig in (signal.SIGUSR2, signal.SIGUSR1):
+                os.kill(target.pid, sig)
+                check_progress()
+            result = client.script('console.log(dbg.memory.readUint32((await dbg.getSymbol("signal_count"))!.address));')
+            assert logs(result) == [[1]] and not result["paused_threads"] and not result["pending_events"], result
+            os.kill(target.pid, signal.SIGABRT)
+            stopped = await_state(client, lambda r: bool(r["paused_threads"]))
+            assert stopped["paused_stops"][0]["reason"] == "fatal_signal", stopped
+            os.kill(target.pid, signal.SIGKILL)
+            result = client.script(wait_exit, wait_ms=5000)
+            assert logs(result) == [[-signal.SIGKILL]] and not result["paused_threads"], result
+            assert target.wait(timeout=3) == -signal.SIGKILL
+        finally:
+            if target.poll() is None:
+                target.kill()
+
+
 def validate_fault_and_kill(client, fixture, owned):
     result = client.tool("run", pause=True, path=fixture, arg=["fault"])
     pid = result["result"]["pid"]
@@ -2282,6 +2389,7 @@ def validate_fault_and_kill(client, fixture, owned):
     time.sleep(.1)
     still = client.tool("ps")
     assert still["paused_threads"] == [pid] and not still["signals"] and still["pending_events"] == 1, still
+    assert still["paused_stops"][0]["reason"] == "fatal_signal", still
     suppressed = client.script("dbg.thread(dbg.pid).passToTarget(false);")
     assert suppressed["paused_threads"] == [pid] and not suppressed["signals"], suppressed
     killed = client.script("await dbg.kill();")
@@ -3178,6 +3286,7 @@ def main():
                 validate_tail_frames(client, directory, owned)
                 validate_pause_scopes(client, fixtures[0], owned)
                 validate_hit_counts(client, fixtures[0], owned)
+                validate_signal_policy(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
                 validate_known_issues(client, fixtures[0], owned, directory)
                 if args.cases:

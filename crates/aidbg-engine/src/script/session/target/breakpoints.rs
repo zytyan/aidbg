@@ -137,16 +137,22 @@ impl Live {
         {
             return Err(error("this signal stop is no longer pending"));
         }
+        let held = self.fatal_stops.remove(&tid);
         if pass {
-            self.resume(tid)?;
+            if let Err(issue) = self.resume(tid) {
+                if let Some(identity) = held { self.fatal_stops.insert(tid, identity); }
+                return Err(issue);
+            }
             self.paused.remove(&tid);
         } else {
             self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
         }
+        if !self.fatal_pending() { self.freeze_error = None; }
         Ok(())
     }
 
     pub(super) fn resume(&mut self, tid: i32) -> Result<()> {
+        if self.fatal_pending() { return Ok(()); }
         if self.temporary.is_some_and(|p| {
             matches!(p.trap, ReturnTrap::Software)
                 || (p.tid == tid && matches!(p.trap, ReturnTrap::Scratch))
@@ -219,6 +225,7 @@ impl Live {
     }
 
     pub fn continue_threads(&mut self, tid: Option<i32>) -> Result<()> {
+        if self.fatal_pending() { return Ok(()); }
         if let Some(tid) = tid {
             self.identity(tid)?;
         }
@@ -674,7 +681,8 @@ impl Live {
                 result: self.trace.exit,
             });
         }
-        if self.scheduler_locked() { return Ok(events); }
+        self.refresh_faults();
+        if self.fatal_pending() || self.scheduler_locked() { return Ok(events); }
         for tid in self.tids() {
             if self.steps.contains_key(&tid) || self.callbacks.contains(&tid) {
                 continue;
@@ -682,11 +690,24 @@ impl Live {
             let Some(stop) = self.trace.threads.get(&tid).and_then(|thread| thread.stop) else {
                 continue;
             };
-            if matches!(stop, Stop::Delivery(Signal::SIGCHLD))
-                && !signals.contains(&(Signal::SIGCHLD as i32))
-                && !self.paused.contains(&tid)
-            {
-                self.resume(tid)?;
+            if let Some(number) = delivery_number(stop) && !self.handled_stops.contains(&tid) {
+                let action = self.delivery(tid, number, signals);
+                if action == Delivery::Forward {
+                    self.resume(tid)?;
+                    continue;
+                }
+                self.handled_stops.insert(tid);
+                let callback = action == Delivery::Callback;
+                events.push(self.signal_event(tid, number, callback));
+                match action {
+                    Delivery::Callback => { self.callbacks.insert(tid); }
+                    Delivery::HoldThread => { self.paused.insert(tid); }
+                    Delivery::HoldProcess => {
+                        self.hold_fault(tid)?;
+                        return Ok(events);
+                    }
+                    Delivery::Forward => unreachable!(),
+                }
                 continue;
             }
             if matches!(stop, Stop::Software { address, .. } if Some(address) == self.loader_hook) {
@@ -743,33 +764,6 @@ impl Live {
                         })
                         .collect()
                     }
-                    Stop::Delivery(signal) => {
-                        let fault = matches!(
-                            signal,
-                            Signal::SIGSEGV | Signal::SIGILL | Signal::SIGBUS | Signal::SIGFPE
-                        )
-                        .then(|| {
-                            ptrace::getsiginfo(Pid::from_raw(tid))
-                                .ok()
-                                .filter(|info| info.si_code > 0)
-                                .map(|info| unsafe { info.si_addr() } as u64)
-                        })
-                        .flatten();
-                        vec![Event::Signal {
-                            tid,
-                            number: signal as i32,
-                            fault,
-                            callback: signals.contains(&(signal as i32)),
-                        }]
-                    }
-                    Stop::UnnamedDelivery(number) => {
-                        vec![Event::Signal {
-                            tid,
-                            number,
-                            fault: None,
-                            callback: signals.contains(&number),
-                        }]
-                    }
                     _ => Vec::new(),
                 };
                 if handled {
@@ -779,21 +773,8 @@ impl Live {
                     if matches!(stop, Stop::Software { .. }) {
                         self.trace.rewind_software_stops()?;
                     }
-                    let callbacks = new_events.iter().any(|event| {
-                        !matches!(
-                            event,
-                            Event::Signal {
-                                callback: false,
-                                ..
-                            }
-                        )
-                    });
                     events.extend(new_events);
-                    if callbacks {
-                        self.callbacks.insert(tid);
-                    } else {
-                        self.paused.insert(tid);
-                    }
+                    self.callbacks.insert(tid);
                     continue;
                 }
             }

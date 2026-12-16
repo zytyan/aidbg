@@ -127,7 +127,7 @@ impl Live {
     }
 
     pub fn has_runnable_stop(&self) -> bool {
-        self.trace.threads.iter().any(|(&tid, thread)| {
+        !self.fatal_pending() && self.trace.threads.iter().any(|(&tid, thread)| {
             thread.stop.is_some()
                 && !self.paused.contains(&tid)
                 && !self.callbacks.contains(&tid)
@@ -272,16 +272,21 @@ impl Live {
         self.cancel_step(tid)?;
         self.callbacks.remove(&tid);
         self.suppress.remove(&tid);
-        if let Some(thread) = self.trace.threads.get_mut(&tid) {
-            let signal = matches!(
-                thread.stop,
-                Some(Stop::Delivery(_) | Stop::UnnamedDelivery(_))
-            );
-            if signal && pass != Some(true) {
-                self.paused.insert(tid);
-            }
-            if signal && pass == Some(false) {
-                thread.stop = Some(Stop::Interrupt);
+        // A new signal interrupting a step still needs normal dispatch. Only
+        // apply a callback decision to a delivery we have already reported.
+        if self.handled_stops.contains(&tid)
+            && let Some(number) = self.trace.threads.get(&tid).and_then(|t| t.stop).and_then(delivery_number)
+        {
+            match pass {
+                Some(true) => {}
+                Some(false) => {
+                    self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
+                    self.paused.insert(tid);
+                }
+                None if self.default_delivery(tid, number) == Delivery::HoldProcess => {
+                    self.hold_fault(tid)?;
+                }
+                None => { self.paused.insert(tid); }
             }
         }
         // Release a handled hit before resolving waitHits or replying to MCP.

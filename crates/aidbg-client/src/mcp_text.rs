@@ -172,13 +172,29 @@ pub fn local(mut reply: CallToolResult, tool: &str, structured: bool) -> CallToo
     }
 }
 
+fn fatal_signal_prompt(data: &SessionReply) -> Option<String> {
+    let stop = data.paused_stops.iter().find(|s|
+        matches!(s.reason.as_str(), "fatal_signal" | "fatal_signal_partial"))?;
+    let signal = stop.signal_name.as_deref()?;
+    let tid = stop.tid;
+    let freeze = if stop.reason == "fatal_signal_partial" {
+        "Some threads may still be running.".to_owned()
+    } else {
+        format!("All threads paused ({}).", data.paused_threads.len())
+    };
+    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with dbg.thread({tid}).backtrace(8). Decide with dbg.thread({tid}).passToTarget(pass). true or detach delivers the signal and may terminate the process. false discards it and keeps this thread paused."))
+}
+
 fn structured_reply(
     result: &SessionReply,
     tool: &str,
     version: Option<&str>,
 ) -> serde_json::Result<Value> {
     let mut prompts = Vec::new();
-    if !result.paused_threads.is_empty() {
+    let fatal = fatal_signal_prompt(result);
+    if let Some(prompt) = fatal.as_deref() {
+        prompts.push(prompt);
+    } else if !result.paused_threads.is_empty() {
         prompts.push(
             "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or dbg.thread(tid).passToTarget(...) to handle a pending signal.",
         );

@@ -18,13 +18,29 @@ Use `status` to check target state and pending requests, `snapshot` to sample
 threads, and `withPauseThis` in scripts for a short inspection. The `gdb`
 tool and `fmt.gdb` disable commands that leave the target stopped while the
 model thinks. A watchdog could restart the service and erase the evidence.
-A pending signal requires a separate decision. `passToTarget(false)` leaves its thread stopped. Use `script_run({src: "..."})`
+Use `script_run({src: "..."})`
 for TypeScript. Both `script_run` and `script_wait` default to 90 seconds and
 accept `wait_ms` from 0 through 300000. A script input request returns early
 so you can respond with `send_input`. If the wait expires, pass the returned
 `script_id` to `script_wait`. Each continuous JS turn has a wall-clock limit of 180 seconds
 on a core and 2 seconds on a live target. Follow reported stops and requests.
 Snapshot sampling can temporarily stop threads and may report partial results.
+
+Signals caught or explicitly ignored by the target pass through silently.
+Job control, normal shutdown (`SIGTERM`, `SIGINT`, `SIGHUP`) and signals ignored
+by default also pass through. `SIGKILL` cannot be intercepted.
+Use `dbg.onSignal("SIGUSR1", hit => { console.log(hit.thread.tid); hit.passToTarget(true); })`
+to observe a signal and forward it. Remove the override with `dbg.onSignal("SIGUSR1", null)`.
+
+Other signals whose default action would terminate the process freeze all
+threads until a decision. If the disposition cannot be read, only the
+receiving thread is held. Check `status` and inspect `dbg.thread(tid).backtrace(8)`
+using the reported TID. A watchdog can still kill a frozen service.
+`continue` leaves the signal pending. `dbg.thread(tid).passToTarget(true)`
+or detach delivers it and may terminate the process.
+`dbg.thread(tid).passToTarget(false)` discards it and keeps that thread
+stopped. Previously running peers resume after the last decision. Resuming
+at an unchanged faulting instruction can immediately repeat the fault.
 
 For a quick sample, call `snapshot` and keep its `snapshotId`. Call
 `snapshot_symbols` with that ID in `snapshot_id` for symbols, source locations

@@ -1,5 +1,7 @@
 mod scratch_return;
 mod script_step;
+mod signal_policy;
+use signal_policy::{Delivery, delivery_number};
 
 use super::super::{
     CoreSymbols,
@@ -234,6 +236,8 @@ pub struct Live {
     launched: bool,
     exit_reported: bool,
     pub paused: BTreeSet<i32>,
+    fatal_stops: BTreeMap<i32, u64>,
+    freeze_error: Option<String>,
     initial_attach: BTreeSet<i32>,
     pub callbacks: BTreeSet<i32>,
     stop_sequences: BTreeMap<i32, BTreeSet<u64>>,

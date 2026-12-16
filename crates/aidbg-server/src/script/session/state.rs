@@ -62,12 +62,7 @@ impl State {
         let fork = if self.follow_fork { "child" } else { "parent" };
         writeln!(text, "Fork policy: {fork}").unwrap();
         if matches!(self.target, Some(Target::Live(_))) {
-            let sigchld = if self.signals.contains(&(nix::libc::SIGCHLD)) {
-                "script callback"
-            } else {
-                "pass to target"
-            };
-            writeln!(text, "Signal policy: stop on delivery (SIGCHLD: {sigchld})").unwrap();
+            writeln!(text, "Signal policy: onSignal callbacks take priority. Pass caught, ignored, job control and shutdown signals. Freeze all threads for unhandled fatal signals.").unwrap();
         }
         writeln!(text, "Pending events: {}", self.events.len()).unwrap();
         let scripts = self

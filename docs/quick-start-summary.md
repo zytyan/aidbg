@@ -61,7 +61,14 @@ try {
 
 Pause and hit callbacks have a shared 750 ms budget per scope, including
 time across awaits. Keep timers, sleeps, event waits, `dbg.ask` and GDB execution
-commands outside. Return plain data before asking for input. `passToTarget(false)` discards a pending signal and leaves the thread stopped. Use `await dbg.detach()` when you finish inspecting it.
+commands outside. Return plain data before asking for input.
+
+Signals caught or ignored by the target pass through automatically.
+An unhandled fatal signal freezes all threads. Check `status` and inspect
+`dbg.thread(tid).backtrace(8)` using the reported faulting TID.
+`continue` cannot resolve it. `passToTarget(true)` on that thread or detach
+delivers the signal and may terminate the target. `passToTarget(false)`
+discards it and keeps that thread paused. Fix the fault before resuming.
 
 ## When the first path stalls
 
