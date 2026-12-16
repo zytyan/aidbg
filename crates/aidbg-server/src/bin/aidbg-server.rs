@@ -37,6 +37,7 @@ struct Args {
 }
 
 struct Lease {
+    audit: Arc<aidbg::audit::Log>,
     id: String,
     renewed: Instant,
     worker: Option<Worker>,
@@ -70,7 +71,7 @@ impl Service {
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let exists = sessions.contains_key(&key);
         match (create, exists) {
-            (Some(false), false) => {
+            (Some(false) | None, false) => {
                 return Err(Status::not_found(
                     "The debugger session expired or the server restarted. Call connect with new_session=true to start a new session, then select the target again.",
                 ));
@@ -89,12 +90,13 @@ impl Service {
         let lease = sessions.entry(key).or_insert_with(|| {
             let id = key[..8].iter().map(|byte| format!("{byte:02x}")).collect();
             Lease {
+                audit: Arc::default(),
                 id,
                 renewed: now,
                 worker: None,
             }
         });
-        lease.renewed = now;
+        if create.is_some() { lease.renewed = now; }
         Ok(lease)
     }
 
@@ -121,11 +123,13 @@ impl Service {
             let worker = match &mut lease.worker {
                 Some(worker) => worker,
                 slot => slot.insert(
-                    Worker::start(self.state_dir.clone(), lease.id.clone()).map_err(internal)?,
+                    Worker::start_with_audit(self.state_dir.clone(), lease.id.clone(), lease.audit.clone()).map_err(internal)?,
                 ),
             };
+            let call = request.metadata().get("aidbg-call").and_then(|v|v.to_str().ok())
+                .filter(|s|s.len()<=64).map(Arc::from);
             worker
-                .request(command(request.into_inner()))
+                .request_traced(command(request.into_inner()),call)
                 .map_err(internal)?
         };
         Ok(receiver)
@@ -139,6 +143,18 @@ fn internal(err: impl std::fmt::Display) -> Status {
 
 #[tonic::async_trait]
 impl Debugger for Service {
+    async fn read_audit(&self, request:Request<AuditCursor>) -> std::result::Result<Response<AuditBatch>, Status> {
+        let log = {
+            let mut sessions=self.sessions.lock().map_err(internal)?;
+            // Observers may neither create sessions nor keep abandoned targets attached.
+            Self::lease(&request,&mut sessions,None)?.audit.clone()
+        };
+        let cursor=request.into_inner();
+        let unix_us=log.unix_us;
+        let (rows,through,more)=tokio::task::spawn_blocking(move || log.read(cursor.after,cursor.end)).await.map_err(internal)?;
+        Ok(Response::new(AuditBatch{rows,through,more,unix_us}))
+    }
+
     async fn heartbeat(
         &self,
         request: Request<HeartbeatRequest>,
@@ -485,6 +501,10 @@ mod tests {
             tonic::Code::NotFound
         );
         Service::lease(&request, &mut sessions, Some(true)).unwrap();
+        let lease=Service::lease(&request,&mut sessions,None).unwrap();
+        lease.renewed=Instant::now()-Duration::from_secs(5);
+        let before=lease.renewed;
+        assert_eq!(Service::lease(&request,&mut sessions,None).unwrap().renewed,before);
         assert_eq!(
             Service::lease(&request, &mut sessions, Some(true))
                 .err()

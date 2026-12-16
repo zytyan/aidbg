@@ -1,5 +1,6 @@
 pub use crate::wait::start_server_notifications;
 mod check;
+mod feedback;
 mod core_open;
 mod events;
 mod execution;
@@ -95,6 +96,7 @@ pub enum Command {
 use crate::wait::{Poller, Wake};
 
 struct Message {
+    call: Option<Arc<str>>,
     cancel: Arc<AtomicBool>,
     command: Command,
     reply: oneshot::Sender<ToolReply>,
@@ -206,6 +208,10 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(state_dir: PathBuf, session_id: String) -> Result<Self> {
+        Self::start_with_audit(state_dir,session_id,Arc::default())
+    }
+
+    pub fn start_with_audit(state_dir:PathBuf, session_id:String, log:Arc<crate::audit::Log>) -> Result<Self> {
         let queue = Arc::new(Mutex::new(Some(VecDeque::new())));
         let commands = CommandReceiver(queue.clone());
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -226,6 +232,7 @@ impl Worker {
             .name("aidbg-session".into())
             .spawn(move || {
                 let _permit = permit;
+                crate::audit::install(log);
                 if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active, worker_holding) {
                     eprintln!("aidbg session: {err}");
                 }
@@ -241,6 +248,9 @@ impl Worker {
     }
 
     pub fn request(&self, command: Command) -> Result<Request> {
+        self.request_traced(command,None)
+    }
+    pub fn request_traced(&self,command:Command,call:Option<Arc<str>>) -> Result<Request> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (reply, receive) = oneshot::channel();
         let (submitted, submission, running_wait, result_wait_ms) = match &command {
@@ -268,6 +278,7 @@ impl Worker {
                 return Err(error("debugger session queue is full"));
             }
             commands.push_back(Message {
+                call,
                 cancel: cancel.clone(),
                 command,
                 reply,
@@ -342,6 +353,7 @@ struct State {
     dropped_signals: u64,
     started: Instant,
     source_maps: BTreeMap<u64, source_map::SourceMap>,
+    feedback: feedback::Feedback,
     timers: BTreeMap<u64, Instant>,
     next_timer: u64,
 }

@@ -41,6 +41,7 @@ pub enum Kind {
     CallbackError,
     StopSummary,
     Diagnostic,
+    Action,
 }
 
 #[derive(Serialize, Deserialize)]

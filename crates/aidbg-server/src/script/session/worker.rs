@@ -57,6 +57,7 @@ pub(super) fn run(
         dropped_signals: 0,
         started: Instant::now(),
         source_maps: BTreeMap::new(),
+        feedback: Default::default(),
         timers: BTreeMap::new(),
         next_timer: 0,
     }));
@@ -132,7 +133,8 @@ pub(super) fn run(
             let ready_waits: Vec<_> = script_waits.extract_if(.., |id, wait| {
                 let awaiting_input = state_ref.waiting.values().any(|input| input.script_id == Some(*id));
                 let status = state_ref.script_outcomes.get(id).copied()
-                    .or_else(|| (awaiting_input || Instant::now() >= wait.until).then_some("wait_timeout"));
+                    .or_else(|| awaiting_input.then_some("waiting_input")
+                        .or_else(|| (Instant::now() >= wait.until).then_some("wait_timeout")));
                 if let Some(status) = status {
                     wait.response["status"] = serde_json::Value::from(status);
                 }
@@ -161,13 +163,14 @@ pub(super) fn run(
             } else {
                 commands.pop(opening.is_some(), checking.is_some())
             };
-            let Some(Message { cancel, mut command, reply, mut submitted }) = message else {
+            let Some(Message { call, cancel, mut command, reply, mut submitted }) = message else {
                 if !cancelled.load(Ordering::Relaxed) {
                     state.borrow().wait_for_activity(&mut poll, &script_waits)?;
                 }
                 continue;
             };
             if cancelled.load(Ordering::Relaxed) || reply.is_closed() { continue; }
+            let _call = crate::audit::enter(call.clone());
             if matches!(command, Command::Status) {
                 let _timing = crate::snapshot_timing::begin("status", None);
                 let mut state = state.borrow_mut();
@@ -181,9 +184,10 @@ pub(super) fn run(
                 continue;
             }
             if let Command::Core(args) = command {
+                crate::audit::record(||crate::audit::Event::Command{name:"core_open",script:None});
 
                 match core_open::start(args, cancel.clone(), cancelled.clone(), wake.clone()) {
-                    Ok(result) => opening = Some(core_open::Opening::new(result, reply,cancel, state.borrow().generation)),
+                    Ok(result) => opening = Some(core_open::Opening::new(call, result, reply,cancel, state.borrow().generation)),
                     Err(err) => state.borrow_mut().send_reply(reply, Err(err), &pending),
                 }
                 continue;
@@ -206,6 +210,10 @@ pub(super) fn run(
                 Command::SyscallTable(..) => ("syscall_table",None), Command::SetForkPolicy(_) => ("set_fork_policy",None),
                 Command::Status => ("status",None), Command::Result(_) => ("result",None),
             };
+            crate::audit::record(||crate::audit::Event::Command {
+                name: if checked.is_some() { "script_checked" } else {operation},
+                script:checked.as_ref().map(|c| c.script.id).or(script_id),
+            });
             let mut _timing = match &mut checked {
                 Some(job) => {
                     let mut timing = job.script.timing.take();
@@ -218,8 +226,14 @@ pub(super) fn run(
                 && checked.is_none() && result_wait_ms <= 300_000
             {
                 let job = (|| {
-                    let run = request.run.take();
+                    if request.rejected_launch.is_some() {
+                        return Err(error("Call run({path}) separately before script_run({src})."));
+                    }
                     let remote = matches!(request.source,Some(run_script_request::Source::Server(_)));
+                    let file=match &request.source {
+                        Some(run_script_request::Source::Server(path))=>Some(format!("server:{path}")),
+                        _=>request.client_file.take().map(|path|format!("client:{path}")),
+                    };
                     let src = match request.source.take() {
                         Some(run_script_request::Source::Server(path)) => script_source::read(Path::new(&path))
                             .map_err(|err| error(format!("cannot read server script {path:?}: {err}")))?,
@@ -227,25 +241,20 @@ pub(super) fn run(
                         _ => return Err(error("supply exactly one of src or server")),
                     };
                     if src.len() > MAX_SOURCE_BYTES { return Err(error("script source exceeds 64 KiB")); }
-                    if run.is_none() && pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }
-                    let mut response = serde_json::Value::Object(Default::default());
-                    if let Some(run) = run {
-                        response["run"] = state.borrow_mut().launch(run)?;
-                        sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-                        pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
-                    }
+                    if pending.len() >= MAX_PENDING { return Err(error("too many running scripts")); }
                     let generation = current_generation;
                     let id = next_script;
                     next_script += 1;
+                    state.borrow_mut().feedback.start(id,file);
                     let current = state.borrow();
                     checker.submit(check::Submission {
-                        id, src, response, generation, lookup_generation:current.lookup_generation,
+                        id, src, generation, lookup_generation:current.lookup_generation,
                         globals:exports.declarations(), timing:_timing.take(),
                     }, &current, remote, exchange.take().ok_or_else(||error("missing compiler stream"))?)
                 })();
                 match job {
                     Ok(result) => checking = Some(check::Checking {
-                        message: Message {cancel,command,reply,submitted}, result,
+                        message: Message {call,cancel,command,reply,submitted}, result,
                     }),
                     Err(err) => state.borrow_mut().send_reply(reply, Err(err), &pending),
                 }
@@ -280,10 +289,15 @@ pub(super) fn run(
                     Command::SnapshotSymbols(id) => state.borrow_mut().target.as_mut().ok_or_else(no_target)?.snapshot_symbols(&id).and_then(snapshot_output),
                     Command::Snapshot(request) => {
                         let mut state = state.borrow_mut();
+                        if request.danger_resolve_symbols_while_paused && matches!(state.target,Some(Target::Live(_))) {
+                            state.log(0,serde_json::json!({"kind":"action","action":"symbols","tid":request.tid,
+                                "text":"Requested symbol resolution while paused. Slow lookups can trigger a watchdog. Use snapshot then snapshot_symbols to release temporary stops first."}));
+                        }
                         state.target.as_mut().ok_or_else(no_target)?.snapshot(request.into()).and_then(snapshot_output)
                     }
                     Command::Input(handler, result) => {
                         let wait = state.borrow_mut().waiting.remove(&handler).ok_or_else(||error("input handler is not waiting"))?;
+                        crate::audit::record(||crate::audit::Event::Input{handler:handler.trim_start_matches("input-").parse().unwrap_or_default(),script:wait.script_id,tid:wait.tid,state:if result.is_ok(){"answered"}else{"rejected"}});
                         if let Some(mut timing) = wait.timing {timing.finish(if result.is_ok() {"input"} else {"interrupted"});}
                         state.borrow_mut().resume_budget(&handler);
                         deliver(&input, &handler, result)?;
@@ -291,7 +305,7 @@ pub(super) fn run(
                     }
                     Command::Script(..) => {
                         let checked = checked.expect("script check completed");
-                        let check::Submission {id, src, mut response, generation, lookup_generation, globals, ..} = checked.script;
+                        let check::Submission {id, src, generation, lookup_generation, globals, ..} = checked.script;
                         if generation != current_generation || lookup_generation != state.borrow().lookup_generation {
                             return Err(error("target changed while checking script"));
                         }
@@ -299,9 +313,9 @@ pub(super) fn run(
                             return Err(error("script exports changed while checking script; retry with current declarations"));
                         }
                         let (mut diagnostics, compiled) = checked.compiled?;
+                        let mut response = serde_json::json!({"script_id": id});
                         let Some((js,declarations,map)) = compiled else {
                             state.borrow_mut().record_script_outcome(id, "check_failed");
-                            response["script_id"] = serde_json::Value::from(id);
                             response["status"] = serde_json::Value::from("check_failed");
                             for row in &mut diagnostics {
                                 if let Some(hint) = script_hint(&row.message) {
@@ -326,7 +340,6 @@ pub(super) fn run(
                         current.source_maps.insert(id,source_map::SourceMap::parse(&map,src,_timing.as_ref().and_then(|t|t.request_id()))?);
                         drop(current);
                         let js = format!("const [console, fmt] = globalThis.__aidbgOutput({id}, {generation});\n{js}");
-                        response["script_id"] = serde_json::Value::from(id);
                         response["status"] = serde_json::Value::from("accepted");
                         let core = {
                             let mut state = state.borrow_mut();

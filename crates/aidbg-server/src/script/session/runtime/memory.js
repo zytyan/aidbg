@@ -1,6 +1,6 @@
 // @ts-check
 /** @import { InstructionXrefOptions, InstructionXrefResult, MemoryView, PointerXrefOptions, PointerXrefResult } from "aidbg:contract" */
-import { checkedWord, apply, arrayBufferLength, dbg, integer, jsState, host, typedArrayBuffer } from "aidbg:runtime/index";
+import { action, checkedWord, apply, arrayBufferLength, dbg, integer, jsState, host, typedArrayBuffer } from "aidbg:runtime/index";
 import { presentationRead } from "aidbg:runtime/value_format";
 import { fromUtf8, utf8 } from "aidbg:runtime/bridge";
 
@@ -20,6 +20,7 @@ function writeBytes(address, bytes) {
     if (!(bytes instanceof Uint8Array)) throw new TypeError("expected Uint8Array");
     apply(arrayBufferLength,apply(typedArrayBuffer,bytes,[]),[]);
     jsState.write(checkedWord(address),bytes);
+    action("write", undefined, undefined, bytes.length+" B at 0x"+address.toString(16));
 }
 
 function create_memory() {

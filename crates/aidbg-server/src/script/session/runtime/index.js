@@ -49,6 +49,11 @@ function markHostError(error) {
 }
 
 let host;
+/** @param {string} name @param {number} [tid] @param {number} [probe] @param {string} [detail] @param {string} [stack] */
+export function action(name, tid, probe, detail, stack) {
+    // An observation must never turn a successful mutation into a failed one.
+    try { host.action({name, tid, probe, detail, stack:stack ?? new Error().stack}); } catch (_) {}
+}
 function guarded(fn) {
     return (...args) => {
         try { return fn(...args); }

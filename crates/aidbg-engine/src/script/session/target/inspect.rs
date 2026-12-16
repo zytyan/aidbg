@@ -25,7 +25,9 @@ impl Target {
                 live.trace.read_memory(address, bytes)
             }
             Self::Core(core) => core.read_at(address, bytes),
-        }
+        }?;
+        crate::audit::memory(false,address,bytes);
+        Ok(())
     }
 
     pub fn read_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>> {
@@ -39,6 +41,7 @@ impl Target {
             Self::Core(core) => core.read_prefix(address, &mut bytes)?,
         };
         bytes.truncate(count);
+        crate::audit::memory(false,address,&bytes);
         Ok(bytes)
     }
 
@@ -49,7 +52,9 @@ impl Target {
         if bytes.is_empty() {
             return Ok(());
         }
-        live.trace.write_memory(address, bytes)
+        live.trace.write_memory(address, bytes)?;
+        crate::audit::memory(true,address,bytes);
+        Ok(())
     }
 
     pub(super) fn with_symbol_lookup<T>(

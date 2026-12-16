@@ -43,6 +43,10 @@ impl Connection {
             .metadata_mut()
             .insert("aidbg-session", self.session.clone());
 
+        if self.feed.is_some() {
+            let id=tools::REQUEST.try_with(|r|r.call).ok().flatten().or_else(web::call_id).map_or_else(||"web".into(),|id|id.to_string());
+            request.metadata_mut().insert("aidbg-call",id.parse().unwrap());
+        }
         request
     }
 
@@ -91,6 +95,9 @@ impl Connection {
         };
         let updated = *health;
         drop(health);
+        if updated!=previous && let Some(feed)=&self.feed {
+            feed.log.data("link",json!({"session_id":feed.session,"ready":updated==LinkHealth::Ready,"lost":updated==LinkHealth::Lost}));
+        }
         if let Some(hub) = &self.web {
             hub.on_health(updated);
         }
@@ -141,6 +148,9 @@ impl Connection {
         }
         let updated = *health;
         drop(health);
+        if updated!=LinkHealth::Ready && let Some(feed)=&self.feed {
+            feed.log.data("link",json!({"session_id":feed.session,"ready":updated==LinkHealth::Ready,"lost":updated==LinkHealth::Lost}));
+        }
         if let Some(hub) = &self.web {
             hub.on_health(updated);
         }

@@ -1,0 +1,70 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Feedback {
+    files:BTreeMap<u64,Arc<str>>,
+    seen:BTreeSet<(Arc<str>,u64,&'static str)>,
+    order:VecDeque<(Arc<str>,u64,&'static str)>,
+}
+impl Feedback {
+    pub fn start(&mut self,id:u64,file:Option<String>) {
+        if self.files.len()>=512 { self.files.pop_first(); }
+        let key=file.filter(|s|s.len()<=4096).unwrap_or_else(||format!("script-{id}.ts"));
+        self.files.insert(id,key.into());
+    }
+}
+#[derive(serde::Deserialize)]
+pub(super) struct Action {
+    name:String, tid:Option<i32>, probe:Option<u64>, detail:Option<String>, stack:String,
+}
+impl State {
+    pub(super) fn action(&mut self,a:Action)->Result<()> {
+        let Some((script,line))=source_map::site(&a.stack,&self.source_maps) else {return Ok(())};
+        let Some(file)=self.feedback.files.get(&script).cloned() else {return Ok(())};
+        let (key,message)=match a.name.as_str() {
+            "sample"=>("sample","Temporary probe installed. traceHits removes it when sampling ends."),
+            "call"=>("call","Target function returned. Its side effects persist after the callback."),
+            "syscall"=>("syscall","System call executed in the target. Check the return value."),
+            "probe"=>("probe","Probe installed. It remains active after script completion until removed. Use point.remove() in finally."),
+            "pending"=>("pending","Pending probe registered. It can bind when a module loads. Use point.remove() to cancel."),
+            "removed"=>("removed","Probe removed."),
+            "disabled"=>("disabled","Probe disabled. The handle can enable it again."),
+            "enabled"=>("enabled","Probe enabled."),
+            "pauseAll"=>("pauseAll","All threads acquired for this callback. Return promptly to release temporary stops."),
+            "pauseSome"=>("pauseSome","Selected threads acquired for this callback. Return promptly to release temporary stops."),
+            "write"=>("write","Target memory written. Changes persist after the callback."),
+            "registers"=>("registers","Registers written. Resuming uses the new values."),
+            "allocate"=>("allocate","Target memory allocated. Free it when no longer needed."),
+            "free"=>("free","Target mapping released. Do not reuse its addresses."),
+            "protect"=>("protect","Target mapping permissions changed."),
+            "symbols"=>("symbols","Requested symbol resolution while paused. Slow lookups can trigger a watchdog. Omit dangerResolveSymbolsWhilePaused to release temporary stops first."),
+            "holdAsk"=>("holdAsk","Thread held while waiting for input. Reply or reject, then leave the callback to release it."),
+            "signalOn"=>("signalOn","Signal callback registered. Set a decision before returning or the signal remains pending."),
+            "signalOff"=>("signalOff","Signal override removed. Default policy applies to future signals."),
+            "syscallOn"=>("syscallOn","Syscall tracing enabled. Frequent stops can slow the service. Pass null as the phase to stop tracing."),
+            "syscallOff"=>("syscallOff","Syscall tracing disabled for this selection."),
+            "decision"=>("decision","Signal decision recorded. It takes effect at callback end."),
+            "deliverAndResume"=>("deliverAndResume","Signal delivered. The target may exit."),
+            "discardAndStayPaused"=>("discardAndStayPaused","Signal discarded. Thread remains paused. Use continue when ready."),
+            "discardAndResume"=>("discardAndResume","Signal discarded and resume requested. An unchanged fault may recur."),
+            "scratchpad"=>("scratchpad","Target scratchpad ready."),
+            _=>return Ok(()),
+        };
+        let Action{tid,probe,detail,..}=a;
+        crate::audit::record(||crate::audit::Event::Action{script,line,action:key,tid,probe,detail:detail.clone()});
+        // Limit memory and output even for generated scripts with thousands of distinct lines.
+        if !self.feedback.seen.insert((file.clone(),line,key)) {return Ok(())}
+        self.feedback.order.push_back((file,line,key));
+        if self.feedback.order.len()>4096 && let Some(old)=self.feedback.order.pop_front() {
+            self.feedback.seen.remove(&old);
+        }
+        let mut text=format!("script-{script}.ts:{line}");
+        if let Some(tid)=tid {text.push_str(&format!(" TID {tid}"));}
+        if let Some(id)=probe {text.push_str(&format!(" probe #{id}"));}
+        if let Some(d)=&detail {text.push_str(&format!(" ({d})"));}
+        text.push(' ');
+        text.push_str(message);
+        self.log(script,serde_json::json!({"kind":"action","action":key,"text":text,"line":line,"tid":tid,"probe":probe,"detail":detail}));
+        Ok(())
+    }
+}

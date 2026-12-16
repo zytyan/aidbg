@@ -5,7 +5,6 @@ use crate::{
     script::Diagnostic,
     snapshot_timing::{self, Report},
 };
-use serde_json::Value;
 use std::sync::{Arc, mpsc};
 use tokio::sync::oneshot;
 
@@ -15,7 +14,6 @@ pub(super) struct Submission {
     pub id: u64,
     pub src: String,
     pub globals: String,
-    pub response: Value,
     pub generation: u64,
     pub lookup_generation: u64,
     pub timing: Option<Report>,
@@ -203,6 +201,23 @@ mod tests {
     use crate::{Result, rpc::RunScriptRequest};
 
     #[tokio::test]
+    async fn reject_combined_launch_before_compiling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = Worker::start(dir.path().into(), "rejected-launch".into())?;
+        let reply = worker.request(Command::Script(
+            RunScriptRequest {
+                source: Some(crate::rpc::run_script_request::Source::Src("console.log(42)".into())),
+                rejected_launch: Some(Vec::new()),
+                ..Default::default()
+            },
+            None,
+        ))?.receive().await?;
+        assert!(reply.error.as_deref().is_some_and(|s| s.contains("run({path}) separately")), "{reply:?}");
+        worker.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn input_and_pending_js_progress_during_type_check() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let worker = Worker::start(dir.path().into(), "check-test".into())?;
@@ -275,7 +290,6 @@ fn reject_invalid_client_frames() {
         id: 0,
         src: String::new(),
         globals: String::new(),
-        response: Value::Null,
         generation: 0,
         lookup_generation: 0,
         timing: None,

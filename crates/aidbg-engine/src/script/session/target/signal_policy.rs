@@ -62,8 +62,11 @@ pub(super) fn delivery_number(stop: Stop) -> Option<i32> {
 
 impl Live {
     pub(super) fn delivery(&self, tid: i32, number: i32, callbacks: &BTreeSet<i32>) -> Delivery {
-        if callbacks.contains(&number) { return Delivery::Callback; }
-        self.default_delivery(tid, number)
+        let action=if callbacks.contains(&number) {Delivery::Callback} else {self.default_delivery(tid, number)};
+        crate::audit::record(||crate::audit::Event::Signal{tid,number,policy:match action {
+            Delivery::Callback=>"callback",Delivery::Forward=>"forward",Delivery::HoldThread=>"hold_thread",Delivery::HoldProcess=>"hold_process"
+        }});
+        action
     }
 
     pub(super) fn default_delivery(&self, tid: i32, number: i32) -> Delivery {

@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 use tonic::{Code, Request, Status, metadata::AsciiMetadataValue};
 
 mod mcp_text;
+mod audit;
 
 const API_URI: &str = "aidbg://debugger.d.ts";
 const NODE_API_URI: &str = "aidbg://node.d.ts";
@@ -46,9 +47,17 @@ const DEFAULT_WEB_ADDR: &str = "127.0.0.1:28765";
 
 #[derive(Subcommand)]
 enum Command {
+    /// Summarize an audit JSONL file locally without contacting the server.
+    Audit {
+        #[command(subcommand)]
+        command: audit::Command,
+    },
     /// Start the MCP stdio process, optionally exposing a Web GUI.
     #[command(after_help = START_SERVER)]
     Mcp {
+        /// Record local JSONL including scripts, replies and target data. Requires a new file.
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
         /// Expose the Web GUI on HOST:PORT (defaults to 127.0.0.1:28765 when passed without a value).
         #[arg(long, num_args = 0..=1, default_missing_value = DEFAULT_WEB_ADDR, require_equals = false)]
         web: Option<SocketAddr>,
@@ -137,7 +146,7 @@ struct AttachArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DocsArgs {
-    /// Omit for the Quick Start and topic index. Use all for complete declarations.
+    /// Omit for the Quick Start. Use guide for worked examples and the topic index, all for declarations.
     section: Option<String>,
 }
 
@@ -158,8 +167,6 @@ struct ScriptArgs {
     server: Option<String>,
     /// Wait after checking and submitting the script, from 0 to 300000 ms. Defaults to 90000. A timeout leaves it running.
     result_wait_ms: Option<u32>,
-    /// Launch before checking the script. Defaults to paused at exec. Set run.pause=false to run immediately.
-    run: Option<RunArgs>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -264,6 +271,7 @@ struct PerfArgs {
 
 #[derive(Clone, Default)]
 struct Mcp {
+    audit: Option<audit::Audit>,
     connection: Arc<Mutex<Option<Connection>>>,
     web: Option<Arc<web::WebHub>>,
 }
@@ -340,6 +348,7 @@ enum LinkHealth {
 
 #[derive(Clone)]
 struct Connection {
+    feed: Option<Arc<audit::Feed>>,
     compiler: Arc<compile::CompilerThread>,
     client: Client,
     server: ServerAddress,
@@ -411,6 +420,17 @@ impl rmcp::ServerHandler for Mcp {
                     .chain(Connection::router().list_all())
                     .map(|mut tool| {
                         let schema = Arc::make_mut(&mut tool.input_schema);
+                        if matches!(tool.name.as_ref(), "script_run" | "script_wait") {
+                            let wait = &mut schema.get_mut("properties").unwrap()["result_wait_ms"];
+                            wait["maximum"] = json!(300_000);
+                            wait["default"] = json!(DEFAULT_SCRIPT_WAIT_MS);
+                        }
+                        if tool.name == "script_run" {
+                            let sources = ["src", "client", "server"].map(|key| json!({
+                                "required":[key], "properties":{(key):{"type":"string"}}
+                            }));
+                            schema.insert("oneOf".into(), json!(sources));
+                        }
                         if !schema.get("properties").is_some_and(Value::is_object) {
                             schema.insert("properties".into(), serde_json::Value::Object(Default::default()));
                         }
@@ -507,13 +527,7 @@ impl rmcp::ServerHandler for Mcp {
         let path = request
             .arguments
             .as_ref()
-            .and_then(|args| {
-                if name == "script_run" {
-                    args.get("run").and_then(|run| run.get("path"))
-                } else {
-                    args.get("path")
-                }
-            })
+            .and_then(|args| args.get("path"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         if matches!(
@@ -545,6 +559,11 @@ impl rmcp::ServerHandler for Mcp {
             return match connection.verify(false).await {
                 Ok(()) => tools::REQUEST.scope(
                     tools::RequestMeta {
+                        call: connection.feed.as_ref().map(|feed| {
+                            let call=feed.log.next();
+                            feed.log.data("dispatch",json!({"session_id":feed.session,"call":call,"rpc_id":context.id,"tool":name}));
+                            call
+                        }),
                         tool: name.to_string(),
                         path,
                         structured,
@@ -726,7 +745,17 @@ impl Mcp {
         let session_str = session.to_str()?.to_owned();
         let server_clone = server.clone();
         let version_clone = server_version.clone();
-        *active = Some(Connection {
+        let feed=if let Some(log)=&self.audit {
+            log.secret(&session_str);
+            if let ServerAddress::Tcp(endpoint)=&server {log.secret(endpoint);}
+            if let Some(old)=active.as_ref() && let Some(feed)=&old.feed && (old.server!=server || old.session!=session) {
+                feed.drain(old).await;
+            }
+            Some(existing.filter(|c|c.session==session).and_then(|c|c.feed.clone())
+                .unwrap_or_else(||Arc::new(audit::Feed::new(log.clone()))))
+        } else {None};
+        let connection = Connection {
+            feed,
             compiler: Default::default(),
             client,
             server,
@@ -735,7 +764,15 @@ impl Mcp {
             health: Arc::new(Mutex::new(LinkHealth::Ready)),
             presentation,
             web: self.web.clone(),
-        });
+        };
+        if let Some(feed)=&connection.feed {
+            feed.log.data("connected",json!({"session_id":feed.session,"source":source,"server":version_clone,"resumed":!create}));
+            if let Err(e)=feed.poll(&connection,false).await {
+                feed.log.data("gap",json!({"session_id":feed.session,"initial_read":e.code().to_string()}));
+                eprintln!("Server audit unavailable: {}",e.code());
+            }
+        }
+        *active=Some(connection);
         drop(active);
         if let Some(hub) = &self.web {
             hub.on_connected(
@@ -840,8 +877,9 @@ fn resolve_writable(
 #[tokio::main]
 async fn main() -> Result<()> {
     match Args::parse().command {
+        Command::Audit{command:audit::Command::Report{path}} => audit::report(path),
         Command::Mcp {
-            web,
+            audit_log, web,
             web_readonly,
             web_writable,
             web_token,
@@ -851,7 +889,15 @@ async fn main() -> Result<()> {
                 listen,
                 token: web_token,
             });
-            serve_mcp(web_cfg).await
+            if let Some(path)=audit_log {
+                let (log,writer)=audit::Audit::open(path)?;
+                if let Some(secret)=web_cfg.as_ref().and_then(|cfg|cfg.token.as_ref()) {log.secret(secret);}
+                eprintln!("Local audit enabled. This file may contain source, memory and process output.");
+                let result=serve_mcp(web_cfg,Some(log.clone())).await;
+                log.close();
+                writer.join().map_err(|_| "audit writer failed")??;
+                result
+            } else {serve_mcp(web_cfg,None).await}
         }
         Command::Web {
             listen,
@@ -895,13 +941,13 @@ fn spawn_heartbeat(mcp: Mcp) -> tokio::task::JoinHandle<()> {
     })
 }
 
-async fn serve_mcp(web_cfg: Option<web::WebConfig>) -> Result<()> {
+async fn serve_mcp(web_cfg: Option<web::WebConfig>,audit:Option<audit::Audit>) -> Result<()> {
     let hub = web_cfg
         .as_ref()
         .map(|cfg| web::WebHub::new("mcp", cfg.writable, cfg.token.clone()));
     let mcp = Mcp {
         connection: Arc::new(Mutex::new(None)),
-        web: hub.clone(),
+        audit:audit.clone(), web: hub.clone(),
     };
     let running_web = match (web_cfg, hub) {
         (Some(cfg), Some(hub)) => {
@@ -919,7 +965,28 @@ async fn serve_mcp(web_cfg: Option<web::WebConfig>) -> Result<()> {
         _ => None,
     };
     let task = spawn_heartbeat(mcp.clone());
-    let service = mcp.serve(rmcp::transport::stdio()).await?;
+    let reader = audit.as_ref().map(|log| {
+        let mcp=mcp.clone();
+        let log=log.clone();
+        tokio::spawn(async move {
+            let mut failed=false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Some(conn)=mcp.current_connection().await && let Some(feed)=&conn.feed {
+                    match feed.poll(&conn,false).await {
+                        Err(e) if !failed=>{
+                            failed=true;
+                            log.data("audit_disconnected",json!({"session_id":feed.session,"error":e.code().to_string()}));
+                        }
+                        Ok(()) if failed=>{failed=false;log.data("audit_reconnected",json!({"session_id":feed.session}));}
+                        _=>{}
+                    }
+                }
+            }
+        })
+    });
+    let (input,output)=rmcp::transport::stdio();
+    let service = mcp.clone().serve((audit::Tap::new(input,audit.clone()),audit::Tap::new(output,audit))).await?;
     tokio::select! {
         result = service.waiting() => { result?; }
         result = tokio::signal::ctrl_c() => { result?; }
@@ -928,6 +995,11 @@ async fn serve_mcp(web_cfg: Option<web::WebConfig>) -> Result<()> {
     if let Some(web) = running_web {
         web.abort();
     }
+    if let Some(reader)=reader {
+        reader.abort();
+        let _=reader.await;
+        if let Some(conn)=mcp.current_connection().await && let Some(feed)=&conn.feed {feed.drain(&conn).await;}
+    }
     Ok(())
 }
 
@@ -935,7 +1007,7 @@ async fn serve_web(cfg: web::WebConfig, initial_connect: ConnectArgs) -> Result<
     let hub = web::WebHub::new("web", cfg.writable, cfg.token.clone());
     let mcp = Mcp {
         connection: Arc::new(Mutex::new(None)),
-        web: Some(hub.clone()),
+        audit:None, web: Some(hub.clone()),
     };
     let explicit = initial_connect.socket.is_some()
         || initial_connect.endpoint.is_some()

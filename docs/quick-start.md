@@ -15,11 +15,11 @@ existing process, or `core_open` for postmortem debugging.
 - Use `attach({pid})` for an existing service. No `continue` needed.
   Use `dbg.findThread(tid)` to look up a worker. Check `t.existsNow()` before
   reusing a saved thread. A reused TID does not revive an old handle.
-- `run({path})` and `script_run({run:{path}, src})` start paused at exec.
-  Set probes, then call `await fmt.gdb("continue")`. Set `pause:false` in the
-  launch options to start running immediately. A failed script check can
-  leave the new target at exec. Inspect `status` before retrying.
-- Both tools prepare scratchpad by default. `scratchpad:false` skips automatic
+- `run({path})` starts a new process paused at exec. In a separate
+  `script_run` call, set probes and call `await fmt.gdb("continue")`.
+  If the script fails type checking, fix it and retry `script_run` on the
+  same process. Use `run({path, pause:false})` to start running immediately.
+- `attach` and `run` prepare scratchpad by default. `scratchpad:false` skips automatic
   allocation. `await dbg.preloadDwarf()` warms debug info only. Explicitly
   enable scratchpad with `await dbg.prepareScratchPad()` when needed.
 - For output use `const out = await dbg.process.waitOutput({timeoutMs:1000})`.
@@ -77,8 +77,32 @@ Use structured `dbg` results when JavaScript needs to filter, compare or
 calculate with the data. Use MCP `output_format: "structured"` when the
 client needs a structured tool response.
 Text responses distinguish display truncation, buffered output, and buffer loss.
-Use `ps` offsets for more processes, or another collecting call such as
-`status` to read buffered output.
+Use `ps` offsets for more processes. To collect more buffered script output,
+call `script_wait({script_id, result_wait_ms:0})` on the same connection.
+`status` shows pending work without consuming the output. Output is shared
+across scripts, so check the script ID on each row.
+With structured output, `result.status` is `waiting_input` when a script
+requests a reply. Check `waiting_inputs` for the handler. On `wait_timeout`
+the tool stopped waiting. Keep the same script ID and check again.
+
+### Read a script reply
+
+```js
+script_wait({script_id, result_wait_ms:0, output_format:"structured"})
+```
+
+- `accepted` or `wait_timeout` means the script may still run. Poll the same ID.
+- `waiting_input` means the script asked a question. Use the handler from
+  `waiting_inputs` with `reply_to_ask({handler, data:"yes"})` or
+  `reject_ask({handler, msg:"cancel"})`.
+- `check_failed` means the module did not run. Read `result.diagnostics`.
+  On `failed`, inspect the error and existing effects before retrying.
+- On `completed`, check `running_scripts`, `paused_threads` and active probes.
+  Installed probes can outlive their installing script.
+- `output[].value.kind === "action"` describes an operation. Repeated actions
+  from the same source line are summarized once. Use `status` to verify
+  the current state. When `session.moreOutput` is true, collect the next page
+  on the same connection.
 
 ## Inspect a stopped target
 

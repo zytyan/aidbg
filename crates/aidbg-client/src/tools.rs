@@ -3,6 +3,7 @@ use aidbg_protocol::reply::SessionReply;
 
 #[derive(Clone)]
 pub(super) struct RequestMeta {
+    pub call:Option<u64>,
     pub tool: String,
     pub path: Option<String>,
     pub structured: bool,
@@ -39,6 +40,7 @@ impl Connection {
                 return self.transport_error(e, true, &req.tool, req.structured).await;
             }
         };
+        if let (Some(feed),Some(call))=(&self.feed,req.call) {feed.log.reply(call,&wire);}
         let reply = match SessionReply::decode(wire) {
             Ok(r) => r,
             Err(e) => {
@@ -98,7 +100,7 @@ impl Connection {
         .await
     }
 
-    #[tool(description = "Read the current debugger session and target state without pausing it.")]
+    #[tool(description = "Read session and target state without pausing or consuming output. To collect buffered script output use script_wait({script_id, result_wait_ms:0}).")]
     async fn status(&self) -> CallToolResult {
         self.finish_reply(
             self.client
@@ -157,6 +159,7 @@ impl Connection {
         description = "Type-check and execute a TypeScript module on the debugger server. For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). Supply exactly one of src (inline), client (client .ts path), or server (server .ts path). Exports are available on $ across calls."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
+        let client_file=args.client.as_ref().map(|p|p.to_string_lossy().into_owned());
         let (src, server) = match (args.src, args.client, args.server) {
             (Some(src), None, None) => (Some(src), None),
             (None, None, Some(path)) => (None, Some(path)),
@@ -178,16 +181,12 @@ impl Connection {
         };
         self.finish_reply(
             self.compile_script(RunScriptRequest {
+                client_file,
                 source: src
                     .map(run_script_request::Source::Src)
                     .or_else(|| server.map(run_script_request::Source::Server)),
                 result_wait_ms: args.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
-                run: args.run.map(|run| RunProcessRequest {
-                    path: run.path,
-                    arg: run.arg,
-                    pause: Some(run.pause),
-                    scratchpad: Some(run.scratchpad),
-                }),
+                ..Default::default()
             })
             .await,
         )
@@ -195,7 +194,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Wait for a submitted script by ID and collect its current output. A wait timeout leaves the script running."
+        description = "Wait by script_id and collect buffered session output. waiting_input needs reply_to_ask or reject_ask. wait_timeout leaves the script running. Use result_wait_ms:0 to poll."
     )]
     async fn script_wait(&self, Parameters(args): Parameters<ScriptWaitArgs>) -> CallToolResult {
         self.finish_reply(

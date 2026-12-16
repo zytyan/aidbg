@@ -6,7 +6,7 @@
 
 ## 已实现
 
-- `attach({pid})` 归还附加时的临时暂停。`run({path})` 和 `script_run.run` 默认停在 exec。二者首次取得目标时默认准备 scratchpad。
+- `attach({pid})` 归还附加时的临时暂停。`run({path})` 默认停在 exec。二者首次取得目标时默认准备 scratchpad。
 - `withPauseThis`、`withPauseSome` 和 `withPauseAll` 管理临时暂停。已捕获或忽略的信号默认放行。未处理的致命信号会冻结所有线程，等待明确决定。
 - `stepi`、`nexti`、`runToCall`、`runToAndEnterCall`、`runToBranch`、`finish`、`until` 按线程异步执行。A 等待返回时，B 可以命中同一入口并执行自己的回调。硬件槽位耗尽时，多个等待者可以共享同一处软件断点。
 - 每次脚本步进有 3 秒执行上限。所有受控线程都在运行并等待临时断点时，等待时间不消耗 750 ms 暂停预算。回调结束后取消未完成的步进。Web 原生 GDB 保留原有调度行为。
@@ -77,7 +77,7 @@ dbg.onSignal("SIGCHLD", hit => {
 ### 符号解析
 
 - 默认使用 `await dbg.snapshot()`，捕获寄存器和栈后先归还临时暂停，再解析符号。`dbg.backtraceAll()` 和 `fmt.backtraceAll()` 同样默认先恢复，去掉内部隐式的 `syncSymbols:true`。
-- 需要在同一停点完成解析时，脚本显式传 `{dangerResolveSymbolsWhilePaused:true}`，MCP 传 `{danger_resolve_symbols_while_paused:true}`，分别取代 `syncSymbols` 和 `sync_symbols`。大体积调试信息或慢存储会延长全停时间，参数说明提示 watchdog 风险。按源码行去重的运行时提示仍待实施。
+- 需要在同一停点完成解析时，脚本显式传 `{dangerResolveSymbolsWhilePaused:true}`，MCP 传 `{danger_resolve_symbols_while_paused:true}`，分别取代 `syncSymbols` 和 `sync_symbols`。大体积调试信息或慢存储会延长全停时间，参数说明提示 watchdog 风险。脚本请求该选项时按源码行提示，MCP 直接采样时在回包中提示。
 - 保留 `snapshotSync()` 表示同步返回、占用 JS 会话线程。默认仍先归还采样引入的暂停。已有的启动、信号或回调停点由各自的持有者释放。
 
 ### ask
@@ -176,10 +176,13 @@ console.log(now.filter(tid => !before.includes(tid)));
 | 从同一条直接调用指令开始步进 | 分别核对原 PC、被调入口和返回地址。另从普通指令起步，确认按指令走一步和查找调用再进入的区别。 |
 | 创建、退出和复用线程 ID | 连续两次查询能看到线程范围变化，旧数组不变。限定线程的断点不跟随复用的 TID。 |
 
+## 审计与动作反馈（已实现）
+
+- **交互审计**。使用 `aidbg mcp --audit-log ./case.jsonl` 显式开启。记录 MCP 输入输出、源码、编译结果、分页前回包以及独立采集的服务端线程和控制事件。用 `aidbg audit report ./case.jsonl` 离线检查。详见[审计文件和边界](audit.md)。
+- **动作反馈**。脚本在安装探针、改变线程或目标数据、做信号决定、请求在停点内等待输入或解析符号等操作时，通过普通回包报告动作及影响。以会话、源文件、原始行号和动作去重，内联脚本按脚本编号区分。普通读取和 `dbg.ask` 不产生动作提示。反馈不屏蔽错误、超时和仍待处理的请求。
+
 ## 仍待实施的工作
 
-- **交互审计**。拟提供 `--audit-log <path>`，默认关闭。按 JSONL 在本地记录工具定义、帮助原文、请求、脚本、结果、错误、截断信息，以及线程暂停和恢复的时间与原因。用会话、调用、脚本和线程身份关联事件。保留模型实际收到的回包，区分原始结果和展示截断。过滤连接凭据，提示日志可能包含源码和目标数据。现有 `debug_args` 只回显参数。
-- **调用时提示**。在确实会持有暂停的危险操作开始时，说明涉及的线程、可能延长停顿的原因以及如何释放。按会话、原脚本文件和源码行去重，同一行在循环或高频回调中只提示一次。不同调用位置分别提示。普通 `dbg.ask` 不报警。错误、超时和未处理信号仍逐次报告。
 - **轻量脚本检查器**。计划用自写的小型检查器替换现有 TypeScript 检查路径，复用一次解析结果，避免二次编译。先支持基本类型、trait 组合和 `any`，按真实脚本需求评估联合类型。优先检查成员、参数、回调签名、返回值和遗漏的 `await`，用现有类型用例及模型误调用做对照。动态输入仍需运行时校验，尤其要在安装探针和暂停目标前拒绝危险参数。
 
 ### 迁移和回归

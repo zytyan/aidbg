@@ -9,9 +9,9 @@ impl State {
         if !reply.is_closed() {
             if let Ok(value) = &mut result
                 && matches!(value["status"].as_str(), Some("accepted" | "wait_timeout"))
-                && let Some(outcome) = value["script_id"]
-                    .as_u64()
-                    .and_then(|id| self.script_outcomes.get(&id))
+                && let Some(id) = value["script_id"].as_u64()
+                && let Some(outcome) = self.script_outcomes.get(&id).copied().or_else(||
+                    self.waiting.values().any(|w| w.script_id == Some(id)).then_some("waiting_input"))
             {
                 value["status"] = serde_json::to_value(outcome).expect("serializable report");
             }

@@ -98,6 +98,10 @@ impl Live {
             Some(previous)
         } else { None };
         self.stop_sequences.remove(&tid);
+        crate::audit::record(|| crate::audit::Event::Step{tid,step:id,state:"begin",mode:match args.mode.as_str(){
+            "finish"=>"finish","until"=>"until","step"=>"stepi","next"=>"nexti","branch"=>"runToBranch",
+            _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
+        },address:destination.as_ref().map(|d| d.pc)});
         self.steps.insert(tid, StepTask {
             id, tid, identity, args, remaining, destination, trap: None, instruction: None,
             deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
@@ -120,6 +124,7 @@ impl Live {
             }
             let cleanup = self.end_step(&mut task);
             let issue = cleanup.err().or_else(|| outcome.err()).map(|err| err.to_string());
+            crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:if issue.is_some() {"failed"} else {"completed"},mode:"end",address:None});
             completed.push(StepCompletion { id: task.id, error: issue });
         }
         Ok(completed)
@@ -127,6 +132,7 @@ impl Live {
 
     pub fn cancel_step(&mut self, tid: i32) -> Result<()> {
         if let Some(mut task) = self.steps.remove(&tid) {
+            crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"cancelled",mode:"end",address:None});
             self.end_step(&mut task)?;
         }
         Ok(())
@@ -343,6 +349,7 @@ impl Live {
         self.programmed.remove(&tid);
         if breakpoint::session_program(tid, &slots).is_ok() {
             task.trap = Some(ReturnTrap::Hardware(index));
+            crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"hardware",address:Some(dest.pc)});
             return Ok(true);
         }
         self.program(tid)?;
@@ -353,11 +360,13 @@ impl Live {
             let point = ReturnPoint {tid, identity:task.identity, target:dest.pc, trap:ReturnTrap::Scratch};
             if self.arm_scratch_return(point, false, sp, task.deadline)? {
                 task.trap = Some(ReturnTrap::Scratch);
+            crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"scratchpad",address:Some(dest.pc)});
                 return Ok(true);
             }
         }
         if self.acquire_step_site(dest.pc, task.deadline)? {
             task.trap = Some(ReturnTrap::Software);
+            crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"software",address:Some(dest.pc)});
             return Ok(true);
         }
         Ok(false)

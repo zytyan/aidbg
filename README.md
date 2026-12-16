@@ -6,6 +6,12 @@ aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请�
 
 脚本输出分批返回。结构化回复中的 `session.moreOutput` 为真时，可以继续用 `script_wait` 收取脚本输出。`status` 只查询状态。客户端暂存的余页属于当前连接，超过 16 MiB 或 65536 行会丢弃最旧的行并报告 `output_dropped`。
 
+## 会话审计和动作反馈
+
+使用 `aidbg mcp --audit-log ./case.jsonl` 记录一次调试，用 `aidbg audit report ./case.jsonl` 离线查看回包、暂停和异常摘要。默认关闭。请使用新文件，分享前检查源码、目标内存和进程输出中的敏感信息。完整格式、关联方式和缺口处理见[审计说明](docs/audit.md)。
+
+脚本对目标有明显影响的操作会返回动作反馈，包括探针变更、内存和寄存器写入、多线程暂停、信号决定、暂停期间解析符号和等待回复。结构化回包中查看 `output[].value.kind == "action"`。同一会话按源文件、原始 TS 行号和动作去重，保留最近 4096 个位置，内联脚本各自独立。重复操作仍被审计。提示描述发生过的动作，当前状态看 `status`。只读查询和普通 `dbg.ask` 不产生动作提示。
+
 ## 下载
 
 GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 统一使用 `linux-aarch64` 包。服务端不依赖 TypeScript 编译器，客户端需支持 tsrs 默认的压缩指针地址空间。
@@ -56,8 +62,8 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | `attach` | 用 `attach({pid})` 检查运行中的服务。只归还附加取得的暂停，保留独立停点。短暂采样用 `withPauseThis`。 |
 | `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
-| `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。可通过 `run: {path, arg, pause, scratchpad}` 在检查脚本前启动目标，默认停在 exec。脚本提交后默认等 90 秒收集结果。`result_wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
-| `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 90 秒。超时后脚本继续执行。 |
+| `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。需要启动新进程时先单独调用 `run({path})`。脚本提交后默认等 90 秒收集结果。`result_wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
+| `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 90 秒。`wait_timeout` 时脚本继续执行。`waiting_input` 时按 `waiting_inputs` 的 handler 回复或拒绝。 |
 | `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。停点历史和信号报告各保留至多 4096 条已完成记录，溢出计数见 `dropped_events` 和 `dropped_signals`。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
 | `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。默认采集全部选定线程、每线程最多 64 帧。可用 `tid` 选择线程，`thread_limit` 和 `frame_limit` 限制采集范围，`context: true` 附加进程状态。文本展示截断后仍可按原快照 ID 补符号。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `danger_resolve_symbols_while_paused: true`。 |
@@ -69,7 +75,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | `syscall_table` | 列出服务端原生架构的 Linux syscall ID、名称和六个顺序固定的参数槽。可按 `id` 或 `name` 筛选。 |
 | `set_fork_policy` | 传入 `mode: "parent"` 或 `mode: "child"`，设置普通 fork 后跟踪哪一侧。 |
 
-MCP 普通文本响应上限为 32 KiB。响应会标明展示截断、还有缓冲数据或已发生缓冲区丢失。显式结构化响应的上限为 2 MiB。完整声明可用 `docs({section: "all"})` 或 MCP resource 获取。
+MCP 普通调试文本响应上限为 32 KiB，`docs` 直接返回所选文档。响应会标明展示截断、还有缓冲数据或已发生缓冲区丢失。显式结构化响应的上限为 2 MiB。完整声明可用 `docs({section: "all"})` 或 MCP resource 获取。
 
 脚本可用 `fmt.status()`、`fmt.snapshot()`、`fmt.frame()`、`fmt.registers()`、`await fmt.address(addr)` 和 `fmt.disassemble(addr)` 直接输出调试信息。需要继续处理数据时，使用 `dbg.snapshot()`、`dbg.symbolAt(addr)`、`dbg.disassemble(addr, count)` 和 `value.$toJS()`。`fmt.printf`、`fmt.sprintf`、`fmt.hexdump`、`fmt.bytesFromHex` 接管原调试输出辅助方法。
 

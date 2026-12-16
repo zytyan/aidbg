@@ -41,6 +41,7 @@ pub(super) fn start(
 }
 
 pub(super) struct Opening {
+    call:Option<Arc<str>>,
     result: oneshot::Receiver<Result<Opened>>,
     reply: oneshot::Sender<ToolReply>,
     cancel: Arc<AtomicBool>,
@@ -50,6 +51,7 @@ pub(super) struct Opening {
 
 impl Opening {
     pub fn new(
+        call:Option<Arc<str>>,
         result: oneshot::Receiver<Result<Opened>>,
         reply: oneshot::Sender<ToolReply>,
         cancel: Arc<AtomicBool>,
@@ -58,6 +60,7 @@ impl Opening {
     ) -> Self {
         Self {
             result,
+            call,
             reply,
             cancel,
             generation,
@@ -73,6 +76,7 @@ impl Opening {
     }
 
     pub fn commit(self, result: Result<Opened>, state: &mut State) -> Option<Message> {
+        let _call=crate::audit::enter(self.call.clone());
         // The background job has finished and no longer observes this sender.
         let reply = self.reply;
         if reply.is_closed() {
@@ -87,6 +91,7 @@ impl Opening {
             Ok(info)
         });
         Some(Message {
+            call:self.call,
             cancel: self.cancel,
             command: Command::Result(result),
             reply,

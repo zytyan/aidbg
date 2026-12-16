@@ -120,3 +120,7 @@ impl From<OpenCoreRequest> for aidbg_model::native::OpenCoreRequest {
         }
     }
 }
+
+pub fn message_size(message: &impl prost::Message) -> usize {
+    message.encoded_len()
+}

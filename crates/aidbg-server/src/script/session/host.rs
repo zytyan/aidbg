@@ -108,32 +108,38 @@ pub(super) fn measured<T>(ctx: &Ctx<'_>, call: impl FnOnce() -> Result<T>) -> rq
 }
 
 fn bind<'js, A: serde::de::DeserializeOwned + 'js, T: serde::Serialize + 'js>(
-    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &str,
+    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &'static str,
     call: impl Fn(&mut State, A) -> Result<T> + 'js,
 ) -> rquickjs::Result<()> {
     let state = state.clone();
     api.set(name, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<A>| {
-        measured(&ctx, || call(&mut state.borrow_mut(), args))
+        let result = measured(&ctx, || call(&mut state.borrow_mut(), args));
+        crate::audit::record(||crate::audit::Event::Api{name,ok:result.is_ok()});
+        result
     })?)
 }
 
 fn bind2<'js, A: serde::de::DeserializeOwned + 'js, B: serde::de::DeserializeOwned + 'js, T: serde::Serialize + 'js>(
-    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &str,
+    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &'static str,
     call: impl Fn(&mut State, A, B) -> Result<T> + 'js,
 ) -> rquickjs::Result<()> {
     let state = state.clone();
     api.set(name, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(a): Js<A>, Js(b): Js<B>| {
-        measured(&ctx, || call(&mut state.borrow_mut(), a, b))
+        let result = measured(&ctx, || call(&mut state.borrow_mut(), a, b));
+        crate::audit::record(||crate::audit::Event::Api{name,ok:result.is_ok()});
+        result
     })?)
 }
 
 fn bind0<'js, T: serde::Serialize + 'js>(
-    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &str,
+    api: &Object<'js>, state: &Rc<RefCell<State>>, name: &'static str,
     call: fn(&mut State) -> Result<T>,
 ) -> rquickjs::Result<()> {
     let state = state.clone();
     api.set(name, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>| {
-        measured(&ctx, || call(&mut state.borrow_mut()))
+        let result = measured(&ctx, || call(&mut state.borrow_mut()));
+        crate::audit::record(||crate::audit::Event::Api{name,ok:result.is_ok()});
+        result
     })?)
 }
 
@@ -141,6 +147,7 @@ pub(super) fn bindings<'js>(
     ctx: &Ctx<'js>, state: &Rc<RefCell<State>>, meter: &Rc<execution::Execution>,
 ) -> rquickjs::Result<Object<'js>> {
     let api = Object::new(ctx.clone())?;
+    bind(&api,state,"action",State::action)?;
     bind0(&api, state, "pid", |s| Ok(s.target_mut()?.pid()))?;
     bind(&api, state, "identity", |s, tid| s.target_mut()?.inspect_identity(tid))?;
     bind(&api, state, "storageLocation", |s, addr: VAddr| s.target_mut()?.storage_location(addr.0))?;
@@ -404,6 +411,7 @@ impl State {
                 return Err(error("pause scope has expired"));
             }
             self.next_handler += 1;
+            crate::audit::record(||crate::audit::Event::Input{handler:self.next_handler,script:args.script_id,tid:args.tid,state:"waiting"});
             let handler = format!("input-{}", self.next_handler);
             if let Some(p) = &mut self.pause {
                 p.input = Some((handler.clone(), Instant::now()));

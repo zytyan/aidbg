@@ -32,6 +32,24 @@ pub enum Stop {
     Step,
 }
 
+impl Stop {
+    fn audit(self,pid:Pid,tid:i32,identity:u64,state:&'static str) {
+        crate::audit::record(|| {
+            let (reason,detail)=match self {
+                Self::Interrupt=>("interrupt",None),Self::ExecBoundary=>("exec",None),
+                Self::Syscall=>("syscall",None),Self::Step=>("step",None),
+                Self::Group(sig)=>("group_stop",Some(sig as u64)),
+                Self::Delivery(sig)=>("signal",Some(sig as u64)),
+                Self::UnnamedDelivery(sig)=>("signal",Some(sig as u64)),
+                Self::Event(event)=>("ptrace_event",Some(event as u64)),
+                Self::Breakpoint{address,..}=>("hardware",address),
+                Self::Software{address}=>("software",Some(address)),
+            };
+            crate::audit::Event::Thread{pid:pid.as_raw(),tid,identity,state,reason,detail}
+        });
+    }
+}
+
 /// A redirected call can survive a fork in both address spaces.
 #[derive(Clone, Copy)]
 pub(crate) struct SavedReturn {
@@ -321,6 +339,7 @@ impl Trace {
         }
         let entry = software::pc(tid)?;
         ptrace::syscall(self.pid, None)?;
+        Stop::Syscall.audit(self.pid,tid,thread.identity,"resumed");
         thread.stop = None;
         self.wait_for_stops(deadline)?;
         let Some(thread) = self.threads.get_mut(&tid) else {
@@ -330,6 +349,7 @@ impl Trace {
             return Err(error("expected exec syscall exit at the entry point"));
         }
         thread.stop = Some(Stop::ExecBoundary);
+        Stop::ExecBoundary.audit(self.pid,tid,thread.identity,"held");
         Ok(())
     }
 
@@ -441,6 +461,7 @@ impl Trace {
             .ok_or_else(|| error("thread no longer exists"))?;
         if thread.stop.is_none() && !thread.requested && !thread.newborn {
             ptrace::interrupt(Pid::from_raw(tid))?;
+            Stop::Interrupt.audit(self.pid,tid,thread.identity,"requested");
             thread.requested = true;
         }
         loop {
@@ -464,7 +485,10 @@ impl Trace {
                 continue;
             }
             match ptrace::interrupt(Pid::from_raw(tid)) {
-                Ok(()) | Err(Errno::ESRCH) => thread.requested = true,
+                Ok(()) | Err(Errno::ESRCH) => {
+                    Stop::Interrupt.audit(self.pid,tid,thread.identity,"requested");
+                    thread.requested = true;
+                }
                 Err(e) => {
                     failure.get_or_insert_with(|| error(format!("PTRACE_INTERRUPT {tid}: {e}")));
                 }
@@ -615,6 +639,10 @@ impl Trace {
                         Wait::Terminated(signal) => LaunchExit::Signal(signal),
                         _ => unreachable!(),
                     };
+                    crate::audit::record(|| {
+                        let (reason,code)=match outcome {LaunchExit::Signal(n)=>("signal",n), LaunchExit::Code(n)=>("code",n)};
+                        crate::audit::Event::Thread{pid:self.pid.as_raw(),tid,identity:thread.identity,state:"exited",reason,detail:Some(code as u64)}
+                    });
                     if (self.launched || self.retired.is_some()) && tid == self.pid.as_raw() {
                         self.exit = Some(outcome);
                     }
@@ -637,7 +665,8 @@ impl Trace {
                     None
                 }
             };
-            if thread.stop.is_some() {
+            if let Some(stop)=thread.stop {
+                stop.audit(self.pid,tid,thread.identity,"stopped");
                 thread.requested = false;
                 thread.stepping = false;
             }
@@ -718,6 +747,10 @@ impl Trace {
             ),
             _ => resume(None),
         };
+        stop.audit(self.pid,tid,thread.identity,match result {
+            Ok(()) if matches!(stop,Stop::Group(_))=>"listening",
+            Ok(())=>"resumed", Err(Errno::ESRCH)=>"vanished", Err(_)=>"resume_failed",
+        });
         match result {
             Ok(()) => {
                 thread.stop = None;
@@ -1021,6 +1054,7 @@ impl Trace {
             .then(|| software::pc(tid))
             .transpose()?;
         ptrace::step(Pid::from_raw(tid), None)?;
+        Stop::Step.audit(self.pid,tid,thread.identity,"resumed");
         thread.stop = None;
         thread.stepping = true;
         Ok(exec_pc)
@@ -1241,6 +1275,7 @@ impl Trace {
                     Err(Errno::ESRCH) if !task_path(&self.root, tid).is_dir() => ("exited", None),
                     Err(e) => ("failed", Some(format!("PTRACE_DETACH: {e}"))),
                 };
+            stop.audit(self.pid,tid,thread.identity,outcome);
             result.threads.push(CleanupThread {
                 tid,
                 outcome,

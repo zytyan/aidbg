@@ -108,6 +108,14 @@ pub struct Location {
 static FRAME: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"script-(\d+)\.js:(\d+)(?::(\d+))?").unwrap());
 
+pub fn site(stack:&str, maps:&BTreeMap<u64,SourceMap>) -> Option<(u64,u64)> {
+    let frame=FRAME.captures(stack)?;
+    let id=frame[1].parse().ok()?;
+    let line=frame[2].parse().ok()?;
+    let column=frame.get(3).and_then(|c|c.as_str().parse().ok());
+    Some((id,maps.get(&id)?.original(line,column)?.0))
+}
+
 pub fn origin(stack: &str, active: impl Fn(u64) -> bool) -> Option<u64> {
     let mut nearest = None;
     for frame in FRAME.captures_iter(stack) {

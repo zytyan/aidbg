@@ -1,6 +1,6 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
-import { checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
+import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
@@ -59,6 +59,7 @@ async function queryInBackground(operation, input) {
 
 function captureSnapshot(options) {
     const request = typeof options === "object" ? options : {tid:options};
+    if (request?.dangerResolveSymbolsWhilePaused) action("symbols",request.tid);
     const raw = host.snapshot(request);
     // Rust restores only temporary stops before this first RPC returns.
     return snapshot(raw.symbolStatus === "deferred"
@@ -150,6 +151,7 @@ async function scopedPause(tids, single, callback) {
         throw new TypeError("expected a nonempty array of numeric thread IDs");
     }
     const {id, tids:stopped} = host.beginPause({tids, single});
+    if (!single) action(tids ? "pauseSome" : "pauseAll", undefined, undefined, String(stopped.length));
     const context = {id, single, active:true};
     try {
         const expired = lifetime(context);
@@ -195,13 +197,16 @@ function makeThread(tid, controlled = false, callback) {
     };
     const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
     const registers = full => { check(); return host.registers(tid, full); };
-    const writeRegisters = values => { check(); host.writeRegisters(tid, values); };
+    const writeRegisters = values => { check(); host.writeRegisters(tid, values); action("registers",tid); };
     const checkControl = () => {
         if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
     };
     const control = (fn, fields = {}) => {
         checkControl();
-        return access(fn, fields);
+        const result = access(fn, fields);
+        if (fn === host.allocate || fn === host.free || fn === host.protect)
+            action(fn === host.allocate ? "allocate" : fn === host.free ? "free" : "protect", tid);
+        return result;
     };
     const step = fields => new Promise((resolve, reject) => {
         check();
@@ -240,10 +245,14 @@ function makeThread(tid, controlled = false, callback) {
             checkControl();
             return waitEvent({kind:"thread_exit",tid,timeoutMs});
         },
-        deliverSignalAndResume() { access(host.decideSignal, {generation, decision:"deliverAndResume"}); },
-        discardSignalAndStayPaused() { access(host.decideSignal, {generation, decision:"discardAndStayPaused"}); },
-        discardSignalAndResume() { access(host.decideSignal, {generation, decision:"discardAndResume"}); },
-        injectSyscall(id, ...args) { return access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))}); },
+        deliverSignalAndResume() { access(host.decideSignal, {generation, decision:"deliverAndResume"}); action("deliverAndResume",tid); },
+        discardSignalAndStayPaused() { access(host.decideSignal, {generation, decision:"discardAndStayPaused"}); action("discardAndStayPaused",tid); },
+        discardSignalAndResume() { access(host.decideSignal, {generation, decision:"discardAndResume"}); action("discardAndResume",tid); },
+        injectSyscall(id, ...args) {
+            const result = access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))});
+            action("syscall",tid,undefined,String(id));
+            return result;
+        },
         async withPauseThis(fn) {
             check();
             return scopedPause([tid], true, fn);
@@ -255,7 +264,9 @@ function makeThread(tid, controlled = false, callback) {
         ...(callback?.single ? {async dangerHoldThreadAndAsk(ack, payload, timeoutMs) {
             check();
             if (ack !== warning) throw new Error("dangerHoldThreadAndAsk requires the exact warning: " + warning);
-            return ask(payload, timeoutMs, tid, callback);
+            const pending = ask(payload, timeoutMs, tid, callback);
+            action("holdAsk",tid);
+            return pending;
         }} : {}),
         async stepi(count) { return step({mode:"step", count}); },
         async nexti(count, fallback = selection().fallback) {
@@ -301,6 +312,7 @@ function install(type, at, callback, options = {}, onRemove) {
         if (generation !== jsState.targetGeneration()) throw new Error("breakpoint no longer exists");
         if (remove && !pointCallbacks.has(id)) return;
         host.point({id, remove, enable});
+        action(remove ? "removed" : enable ? "enabled" : "disabled",targetOptions.tid,id);
         if (remove) forgetPoints([id]);
     };
     const selected = targetOptions.tid === undefined ? undefined : makeThread(targetOptions.tid);
@@ -315,7 +327,8 @@ function install(type, at, callback, options = {}, onRemove) {
         listMatchingThreadIdsNow() {
             if (generation !== jsState.targetGeneration() || !pointCallbacks.has(id)) return Object.freeze([]);
             if (selected) return Object.freeze(selected.existsNow() ? [targetOptions.tid] : []);
-            return Object.freeze(jsState.inspect.threads());
+            // Exited threads can remain in the trace table until the next waitpid poll.
+            return Object.freeze(jsState.inspect.threads().filter(tid => jsState.inspect.threadStatus(tid) !== "Unexists"));
         },
         get callback() { return callback; },
         set callback(value) {
@@ -327,6 +340,7 @@ function install(type, at, callback, options = {}, onRemove) {
         remove() { change(true); },
     });
     pointCallbacks.set(id, {point, onRemove});
+    action(onRemove ? "sample" : pending ? "pending" : "probe",targetOptions.tid,id,type);
     return point;
 }
 
@@ -470,6 +484,7 @@ function create_dbg() {
             const request = typeof options === "object" ? options : {tid:options};
             const generation = jsState.targetGeneration();
             // Give the caller its Promise before entering the bounded stop operation.
+            if (request?.dangerResolveSymbolsWhilePaused) action("symbols",request.tid);
             await Promise.resolve();
             if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
             const raw = host.snapshot(request);
@@ -529,15 +544,17 @@ function create_dbg() {
             host.catchSyscall({tid:key, phase:phase ?? undefined, catchId});
             if (phase == null) syscallCatches.delete(key);
             else syscallCatches.set(key, {id:catchId, callback});
+            action(phase == null ? "syscallOff" : "syscallOn",key === "all" ? undefined : key);
         },
         async kill(signal) { host.kill({signal, scriptStack: new Error().stack}); },
         async preloadDwarf() { host.preloadDwarf(); },
-        async prepareScratchPad() { host.prepareScratchPad(); },
+        async prepareScratchPad() { host.prepareScratchPad(); action("scratchpad"); },
         onSignal(signal, callback) {
             if (callback != null && typeof callback !== "function") throw new TypeError("expected signal callback");
             const n = host.signal(signal, callback == null);
             if (callback == null) signals.delete(n);
             else signals.set(n, callback);
+            action(callback == null ? "signalOff" : "signalOn",undefined,undefined,String(n));
         },
         lineToAddr(file,line) {
             /** @type {bigint | undefined} */
@@ -735,11 +752,12 @@ async function dispatch(tid, token, events) {
                     result = callback(Object.freeze({
                         thread, signalNumber:event.signalNumber, signalName:event.signalName,
                         faultAddress:event.faultAddress,
-                        setDecisionForCallbackEnd(action) {
+                        setDecisionForCallbackEnd(decision) {
                             check();
-                            if (!["deliverAndResume", "discardAndStayPaused", "discardAndResume"].includes(action))
+                            if (!["deliverAndResume", "discardAndStayPaused", "discardAndResume"].includes(decision))
                                 throw new TypeError("expected deliverAndResume, discardAndStayPaused or discardAndResume");
-                            context.decision = action;
+                            context.decision = decision;
+                            action("decision",tid,undefined,decision);
                         },
                         removeThisHandler() {
                             if (signals.get(event.signalNumber) === callback) dbg.onSignal(event.signalNumber, null);

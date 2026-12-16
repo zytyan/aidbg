@@ -305,9 +305,12 @@ def validate_types_and_input(client):
     assert set(tools) == TOOLS
     schema = {name: tool["inputSchema"]["properties"] for name, tool in tools.items()}
     assert set(schema["attach"]) == {"pid", "scratchpad", "output_format"}
+    assert "run" not in schema["script_run"]
+    assert {tuple(row["required"]) for row in tools["script_run"]["inputSchema"]["oneOf"]} == {("src",), ("client",), ("server",)}
     assert schema["run"]["pause"]["default"] is True and schema["run"]["scratchpad"]["default"] is True
     for name in ("script_run", "script_wait"):
         assert "result_wait_ms" in schema[name] and "wait_ms" not in schema[name]
+        assert schema[name]["result_wait_ms"]["maximum"] == 300000 and schema[name]["result_wait_ms"]["default"] == 90000
     assert "danger_resolve_symbols_while_paused" in schema["snapshot"] and "sync_symbols" not in schema["snapshot"]
     for old, replacement in (
         ("dbg.thread(1).passToTarget(false);", "discardSignalAndStayPaused"),
@@ -443,6 +446,9 @@ def validate_types_and_input(client):
     assert error["message"] == "mapped" and error["line"] == 2 and error["file"].endswith(".ts"), error
     assert ".ts:2" in error["stack"], error
     reply = client.script("console.log(await dbg.ask({}));")
+    assert reply["result"]["status"] == "waiting_input", reply
+    again = client.tool("script_wait", script_id=reply["result"]["script_id"], result_wait_ms=0)
+    assert again["result"]["status"] == "waiting_input", again
     assert len(reply["running_scripts"]) == 1 and len(reply["waiting_inputs"]) == 1, reply
     handler = reply["waiting_inputs"][0]["handler"]
     status = client.tool("status")
@@ -2358,15 +2364,18 @@ def validate_callback_filtering(client, fixture, owned):
 
 
 def validate_start_options(client, fixture, owned):
-    result = client.tool("script_run", run={"path":fixture, "arg":["child"], "scratchpad":False},
-                         src="await dbg.preloadDwarf(); console.log(dbg.thread(dbg.pid).existsNow());")
-    launch = result["result"]["run"]
+    result = client.tool("run", path=fixture, arg=["child"], scratchpad=False)
+    launch = result["result"]
     pid = launch["pid"]
     owned.add(pid)
     assert launch["reason"] == "exec" and result["paused_threads"] == [pid], result
     assert any("Paused at exec" in prompt for prompt in result["prompts"]), result
     assert launch["scratchpad_skipped"] and not launch["scratchpad"] and not launch["scratchpad_error"], result
-    assert logs(result) == [[True]], result
+    rejected = client.rpc("tools/call", name="script_run",
+                          arguments={"run": {"path": fixture, "arg": ["child"]}, "src": "console.log(42);"})
+    assert rejected["isError"] and "unknown field `run`" in rejected["content"][0]["text"], rejected
+    result = client.script("await dbg.preloadDwarf(); console.log(dbg.pid, dbg.thread(dbg.pid).existsNow());")
+    assert logs(result) == [[pid, True]] and result["paused_threads"] == [pid], result
     same = client.tool("attach", pid=pid)
     assert same["paused_threads"] == [pid] and same["result"]["scratchpad_skipped"], same
     assert not same["result"]["scratchpad"], same
@@ -3163,7 +3172,8 @@ def validate_debug_cases(client, fixtures, owned):
             result["output"] += tail["output"]
         assert logs(result) == expected, result
 
-    reply = client.tool("script_run", run={"path": str(fixtures / "D02"), "pause": True}, result_wait_ms=5000, src="""
+    pid = launch("D02")
+    reply = client.tool("script_run", result_wait_ms=5000, src="""
         const tid = dbg.pid;
         const pending = dbg.traceHits("push", {limit:4, timeoutMs:3000});
         await fmt.gdb("continue");
@@ -3174,6 +3184,7 @@ def validate_debug_cases(client, fixtures, owned):
     assert reply["result"]["status"] == "completed", reply
     assert logs(reply) == [["exit", True, 4, True]], reply
     assert reply["process_output"]["stdout"] == "10 20 30 10\n", reply
+    owned.remove(pid)
 
     pid = launch("D04")
     reply = client.tool("script_run", result_wait_ms=5000, src="""

@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 aidbg-model={path="../aidbg-model"}
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive","rc"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision"] }
 sha2 = "=0.11.1"
 tempfile = "3"

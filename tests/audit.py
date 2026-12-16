@@ -1,0 +1,114 @@
+"""Exercise real MCP frames, script source maps and asynchronous engine events."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from server_fixture import wait_for_socket
+from session import Client, logs
+
+
+def check(bins, fixture):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "case.jsonl"
+        socket = root / "audit.sock"
+        token = os.urandom(24).hex()
+        server = subprocess.Popen([bins/"aidbg-server", "--socket", socket, "--state-dir", root])
+        try:
+            wait_for_socket(server, socket)
+            c = Client.__new__(Client)
+            c.process = subprocess.Popen([bins/"aidbg", "mcp", "--audit-log", path],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            c.counter = 0
+            try:
+                c.rpc("initialize", protocolVersion="2024-11-05", capabilities={}, clientInfo={"name":"audit","version":"1"})
+                c.write({"jsonrpc":"2.0","method":"notifications/initialized"})
+                tools = c.rpc("tools/list")
+                help_text = c.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
+                c.rpc("tools/call", name="connect", arguments={"socket":str(socket),"session":token,"new_session":True})
+                pid = c.tool("run", path=str(fixture), arg=["child"])["result"]["pid"]
+                c.script("dbg.unknown();", invalid=True)
+                file = root / "probe.ts"
+                file.write_text('''for (let i=0; i<3; i++) {
+    dbg.onSignal("SIGUSR1", hit => hit.setDecisionForCallbackEnd("deliverAndResume"));
+}
+dbg.onSignal("SIGUSR1", null);
+dbg.onSignal("SIGUSR1", null);
+''')
+                for i,origin in enumerate(("client","client","server")):
+                    result = c.tool("script_run", **{origin:str(file)})
+                    feedback = [r["value"] for r in result["output"] if r["value"]["kind"]=="action"]
+                    assert [r["line"] for r in feedback] == ([2,4,5] if i!=1 else []), feedback
+                answer = c.script('await dbg.ask({ok:true},3000);')
+                assert answer["result"]["status"] == "waiting_input", answer
+                assert not any(row["value"]["kind"]=="action" for row in answer["output"])
+                c.tool("reply_to_ask", handler=answer["waiting_inputs"][0]["handler"],data="yes")
+                c.script('await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(1));')
+                dangerous = c.script('await dbg.snapshot({dangerResolveSymbolsWhilePaused:true});')
+                assert any(row["value"].get("action")=="symbols" for row in dangerous["output"]), dangerous
+                sample = c.script('const p = (await dbg.getSymbol("fixture_stop"))!.address; console.log(dbg.memory.readUint8(p));')
+                assert not any(row["value"]["kind"]=="action" for row in sample["output"]), sample
+                script = '''const done = createCompletion();
+const bp = dbg.softwareBreakpoint("fixture_stop", hit => { console.log(hit.thread.tid); done.complete(); });
+try {
+    await fmt.gdb("continue");
+    if (!await done.wait(2000)) throw Error("timeout");
+} finally { bp.remove(); }
+await dbg.waitExit(2000);'''
+                hit = c.script(script,result_wait_ms=0)
+                time.sleep(.55)
+                # The independent reader collects asynchronous events before another tool call.
+                deadline = time.monotonic() + 3
+                while '"event":"callback"' not in path.read_text():
+                    assert time.monotonic() < deadline, path.read_text()[-1200:]
+                    time.sleep(.05)
+                tail = c.tool("script_wait",script_id=hit["result"]["script_id"],result_wait_ms=3000)
+                assert [pid] in logs(hit)+logs(tail), (hit,tail)
+                result = c.rpc("tools/call",name="script_run",arguments={"src":'console.log("x".repeat(50000));'})
+                assert "truncated" in result["content"][0]["text"]
+                invalid = c.rpc("tools/call",name="script_run",arguments={"src":"", "run":{}})
+                assert invalid["isError"]
+            finally:
+                c.close()
+        finally:
+            server.terminate()
+            server.wait(timeout=8)
+        text=path.read_text()
+        assert token not in text
+        assert not path.stat().st_mode & 0o077
+        rows=[json.loads(line) for line in text.splitlines()]
+        assert rows[0]["kind"]=="start" and rows[-1]["kind"]=="end"
+        assert not [r for r in rows if r["kind"]=="gap"]
+        def data(kind):
+            return [r["data"] for r in rows if r["kind"]==kind]
+        assert any(r.get("src")==file.read_text() for r in data("source"))
+        assert any(not r["result"].get("compiled") for r in data("check"))
+        assert any(r.get("result")==tools for r in data("mcp_out"))
+        assert any(r.get("result",{}).get("content")==[{"type":"text","text":help_text}] for r in data("mcp_out"))
+        assert any(r.get("result")==invalid for r in data("mcp_out"))
+        assert any(r.get("result")==result for r in data("mcp_out"))
+        assert any("x"*50000 in json.dumps(r) for r in data("raw_reply"))
+        events=data("engine")
+        assert any(e["event"]=="memory" and e["sampled"] for e in events)
+        assert [e["seq"] for e in events]==list(range(1,len(events)+1))
+        assert {"stopped","resumed","exited"} <= {e["state"] for e in events if e["event"]=="thread"}
+        assert {"begin","end"} <= {e["state"] for e in events if e["event"]=="callback"}
+        assert sum(e.get("action")=="signalOn" for e in events)==9
+        assert {"waiting","answered"} <= {e["state"] for e in events if e["event"]=="input"}
+        assert {int(e["call"]) for e in events if "call" in e} <= {e["call"] for e in data("dispatch")}
+        report=subprocess.check_output([bins/"aidbg","audit","report",path],text=True)
+        assert "gaps 0, end marker true" in report and "check errors 1" in report and "Longest observed" in report, report
+        again=subprocess.run([bins/"aidbg","mcp","--audit-log",path],input=b"",capture_output=True)
+        assert again.returncode and path.read_text()==text
+        interrupted = root / "interrupted.jsonl"
+        interrupted.write_text(text[:text.rfind("\n",0,-1)] + '\n{"n":')
+        partial = subprocess.check_output([bins/"aidbg","audit","report",interrupted],text=True)
+        assert "Incomplete audit" in partial and "end marker false" in partial, partial
+        print("Verified private audit, independent callback capture, source-line feedback and raw vs rendered replies")
+
+
+if __name__=="__main__":
+    check(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve())

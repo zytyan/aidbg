@@ -50,6 +50,7 @@ impl State {
         self.next_pause += 1;
         let id = self.next_pause;
         let tids = threads.tids.clone();
+        for &tid in &tids {crate::audit::record(||crate::audit::Event::Scope{scope:id,tid,state:"acquired"});}
         self.pause = Some(Pause { id, threads, single: request.single, deadline, input: None });
         Ok(Started { id, tids })
     }
@@ -90,6 +91,7 @@ impl State {
             return Err(error("pause scope is no longer active"));
         }
         let p = self.pause.take().unwrap();
+        for &tid in &p.threads.tids {crate::audit::record(||crate::audit::Event::Scope{scope:id,tid,state:"release_requested"});}
         if let Some((handler, _)) = &p.input { self.waiting.remove(handler); }
         let cleanup = self.target.as_mut().ok_or_else(no_target)?.live()?.release_scope(p.threads);
         if self.dispatches.is_empty() { self.execution.set_pause_deadline(None); }

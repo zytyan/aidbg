@@ -1,4 +1,4 @@
-import { checkedWord } from "aidbg:runtime/index";
+import { action, checkedWord } from "aidbg:runtime/index";
 import { bound, dynamicLength, encodeValue, resolve, scalarBytes, terminatedBytes } from "aidbg:runtime/types";
 import { UnreadableValue, activePrinters, addr, arrayIndex, derefPointer, integer, isIndexed, jsState, maxAddress, memberOffset, memberType, missingValueProperty, host, scalarSpec, summarizeValue, typeInfo, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, word } from "aidbg:runtime/index";
 import { readBytes, writeBytes } from "aidbg:runtime/memory";
@@ -364,8 +364,10 @@ function invoke(info, store, args) {
         return {kind:arg.scalar, bytes:scalarBytes(arg.scalar,value)};
     });
     const ret = typeInfo(resolve(info.returns));
+    const stack = new Error().stack;
     return Promise.resolve().then(() => {
         const bytes = host.call({tid,address:checkedWord(store[valueKeys.address]),args:encoded,returns:ret.scalar ?? ret.kind,fixed:info.args.length,variadic:info.variadic});
+        action("call",tid,undefined,undefined,stack);
         return ret.kind === "void" ? undefined : makeValue(info.returns, {[valueKeys.bytes]:bytes});
     });
 }

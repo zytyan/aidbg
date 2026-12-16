@@ -138,6 +138,7 @@ impl State {
         self.shared = Default::default();
         self.gdb.reset();
         self.generation += 1;
+        crate::audit::record(||crate::audit::Event::Target{generation:self.generation,pid:self.target.as_ref().map(Target::pid)});
         self.lookup_generation += 1;
         self.target_change_script = None;
         self.signals.clear();
@@ -153,6 +154,7 @@ impl State {
     }
 
     pub(super) fn record_script_outcome(&mut self, script_id: u64, outcome: &'static str) {
+        crate::audit::record(||crate::audit::Event::Script{script:script_id,state:outcome});
         self.running.lock().unwrap().remove(&script_id);
         self.script_outcomes.insert(script_id, outcome);
         if self.script_outcomes.len() > 512 {
@@ -221,6 +223,7 @@ impl State {
         let Some(Target::Live(live)) = &mut self.target else {
             return;
         };
+        crate::audit::record(||crate::audit::Event::Callback{tid,callback:token,probe:None,state:"end"});
         if let Err(err) = live.finish_callback(tid, decision) {
             self.target_error = Some(err.to_string());
         }

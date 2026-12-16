@@ -5,7 +5,6 @@ impl Presentation {
         data: &SessionReply,
         session: &SessionState,
         tool: &str,
-        launch: &Value,
         ordinary: &mut Vec<String>,
         blocks: &mut Vec<String>,
     ) {
@@ -16,6 +15,7 @@ impl Presentation {
         let target = &session.target;
         let has_session = data.session.is_some();
         let result = &data.result;
+        let launched = tool == "run" && result["pid"].is_number();
         let output = &data.output;
         let id = result["script_id"].as_u64();
         let status = result["status"].as_str().unwrap_or_default();
@@ -271,7 +271,7 @@ impl Presentation {
                         ));
                     }
                 }
-                if (tool == "attach" || launch["pid"].is_number())
+                if (tool == "attach" || launched)
                     && !data.paused_threads.is_empty()
                 {
                     let tids = data
@@ -285,7 +285,7 @@ impl Presentation {
                 self.stopped = stops.clone();
             }
             if has_session && target != &self.target {
-                if launch["pid"].is_null()
+                if !launched
                     && tool != "attach"
                     && tool != "core_open"
                     && let Some(t) = target

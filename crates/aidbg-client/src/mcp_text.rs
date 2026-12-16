@@ -309,22 +309,17 @@ impl Presentation {
             }
         }
         let target = &session.target;
-        let launch = if tool == "run" {
-            result
-        } else {
-            &result["run"]
-        };
-        if let Some(pid) = launch["pid"].as_i64() {
+        if tool == "run" && let Some(pid) = result["pid"].as_i64() {
             let path = path.map(|path| format!(": {path}")).unwrap_or_default();
             blocks.push(format!(
                 "Started process {pid}{path}\nState: {}",
-                state(target, launch)
+                state(target, result)
             ));
-            if launch["reason"] == "exec" && data.paused_stops.iter().any(|stop| stop.reason == "exec") {
+            if result["reason"] == "exec" && data.paused_stops.iter().any(|stop| stop.reason == "exec") {
                 blocks.push("Paused at exec. Set probes, then use continue.".into());
             }
-            if launch["scratchpad_skipped"] == true { blocks.push("Scratchpad preparation skipped.".into()); }
-            if let Some(warning) = launch["scratchpad_error"].as_str() {
+            if result["scratchpad_skipped"] == true { blocks.push("Scratchpad preparation skipped.".into()); }
+            if let Some(warning) = result["scratchpad_error"].as_str() {
                 blocks.push(format!("* Scratchpad unavailable: {warning}"));
             }
         } else if tool == "attach"
@@ -340,11 +335,7 @@ impl Presentation {
             }
         }
 
-        let released = if launch["pid"].is_number() {
-            &launch["released"]
-        } else {
-            &result["released"]
-        };
+        let released = &result["released"];
         if !rows(released).is_empty() {
             let pids = rows(released)
                 .iter()
@@ -388,7 +379,7 @@ impl Presentation {
             blocks.push(diagnostics(id, rows(&result["diagnostics"])));
         }
 
-        self.activity(&data, session, tool, launch, &mut ordinary, &mut blocks);
+        self.activity(&data, session, tool, &mut ordinary, &mut blocks);
         let text = if blocks.is_empty() && ordinary.is_empty() {
             String::from("OK")
         } else {

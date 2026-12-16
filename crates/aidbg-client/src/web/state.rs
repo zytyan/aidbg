@@ -320,7 +320,7 @@ fn extract_outputs(reply: &SessionReply, next_id: &mut u64, ts: u64) -> Vec<Outp
                     Kind::OperationResult => "result",
                     Kind::ScriptError | Kind::CallbackError => "error",
                     Kind::StopSummary => "event",
-                    Kind::ScriptComplete | Kind::ScriptCancelled | Kind::Diagnostic => "event",
+                    Kind::ScriptComplete | Kind::ScriptCancelled | Kind::Diagnostic | Kind::Action => "event",
                 };
                 let text = if let Some(text) = frame.text.as_deref() {
                     text.to_owned()
@@ -349,6 +349,7 @@ fn extract_outputs(reply: &SessionReply, next_id: &mut u64, ts: u64) -> Vec<Outp
                         Kind::CallbackError => "Callback error".into(),
                         Kind::StopSummary => "Stop summary".into(),
                         Kind::Diagnostic => "Diagnostic".into(),
+                        Kind::Action => "Action".into(),
                         Kind::Console | Kind::Fmt | Kind::OperationResult => String::new(),
                     }
                 };
@@ -742,7 +743,7 @@ fn record_script_submission(
         "completed" => "completed",
         "failed" => "failed",
         "cancelled" => "cancelled",
-        "accepted" | "wait_timeout" => "running",
+        "accepted" | "wait_timeout" | "waiting_input" => "running",
         _ if has_err && script_id.is_none() => "compile_error",
         _ if has_err => "failed",
         _ => "completed",

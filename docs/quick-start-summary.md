@@ -78,17 +78,25 @@ Completion wakes all waiters after stop cleanup. It stays complete even
 if you call `wait` later. Create a new one for the next observation.
 
 Pause and hit callbacks have a shared 750 ms budget per scope, including
-time across awaits. Keep timers, sleeps, event waits, `dbg.ask` and GDB execution
+time across awaits. Native step waits with all controlled threads running
+are excluded (3 s per step). Explicit `dangerHoldThreadAndAsk` can hold a
+thread beyond this budget while awaiting input. Avoid it on services.
+Keep timers, sleeps, event waits, `dbg.ask` and GDB execution
 commands outside. Return plain data before asking for input. Answer with
 `reply_to_ask({handler, data})` or `reject_ask({handler, msg})`.
 
 Signals caught or ignored by the target pass through automatically.
-An unhandled fatal signal freezes all threads. Check `status` and inspect
+An unhandled fault normally freezes all threads. If the signal disposition
+is unknown, only the receiving thread is held. Check `status` and inspect
 `dbg.thread(tid).backtrace(8)` using the reported faulting TID.
 `continue` cannot resolve it. `deliverSignalAndResume()` on that thread or detach
 delivers the signal and may terminate the target. `discardSignalAndStayPaused()`
 discards it and keeps that thread paused. `discardSignalAndResume()` discards
 and resumes. An unchanged fault can recur immediately.
+
+Action messages describe what a script did, including probe changes and
+writes. Repeated actions on the same source line can be silent. Use
+`status` for current stops and active probes.
 
 ## When the first path stalls
 
@@ -101,10 +109,13 @@ and resumes. An unchanged fault can recur immediately.
   such as `"libapp.so!app::open(int)"`. For an expected library that has yet
   to load, keep the handle from `dbg.pendingBreakpoint("open", null, {module: "libapp.so"})` and remove it in `finally`.
 - `result_wait_ms` limits tool waiting (default 90000 ms). It never cancels the script. If a wait expires, use
-  the returned `script_id` with `script_wait`.
+  the returned `script_id` with `script_wait`. Collect buffered script output with
+  `script_wait({script_id, result_wait_ms:0})`. `status` leaves output queued.
+  For `waiting_input`, answer or reject the reported handler.
   If a call loses its response, check `status` before retrying. Use
   `tools/list` to discover actual MCP tools and their arguments.
 
 See `docs({section: "guide"})` for more examples and the topic index,
 `docs({section: "core_dump"})` for core analysis, or `docs({section: "all"})` for
-the full declarations.
+the full declarations. For signatures, use `docs({section:"breakpoints"})` or choose
+`debugger`, `events`, `format`, `types`, `value` or `elf`.

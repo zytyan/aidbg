@@ -137,6 +137,11 @@ impl Connection {
             .or_else(|| context.source.take())
             .filter(|s| s.len() <= 65536)
             .ok_or_else(|| Status::internal("invalid compiler source"))?;
+        let script=context.id;
+        let call=tools::REQUEST.try_with(|r|r.call).ok().flatten().or_else(web::call_id);
+        if let Some(feed)=&self.feed {
+            feed.log.data("source",json!({"session_id":feed.session,"call":call,"script":script,"src":src,"globals":context.globals}));
+        }
         let (steps, mut results) = mpsc::channel(1);
         self.compiler
             .submit(Job {
@@ -162,6 +167,14 @@ impl Connection {
                     }
                 }
                 Step::Done(body) => {
+                    if let Some(feed)=&self.feed {
+                        let result=match &body {
+                            Out::Compiled(c)=>json!({"compiled":c.module.is_some(),"diagnostics":serde_json::from_slice::<Value>(&c.diagnostics).ok()}),
+                            Out::Failure(message)=>json!({"error":message}),
+                            _=>Value::Null,
+                        };
+                        feed.log.data("check",json!({"session_id":feed.session,"call":call,"script":script,"result":result}));
+                    }
                     send(&tx, body).await?;
                     break;
                 }

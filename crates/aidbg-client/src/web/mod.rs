@@ -69,6 +69,24 @@ pub(crate) async fn start(
     Ok(RunningWeb { addr, task, poller })
 }
 
+// Only explicit Web POST operations participate. Passive polling remains invisible.
+tokio::task_local! {
+    static WEB_CALL: (crate::audit::Audit,u64);
+}
+
+async fn trace_post(State(state):State<AppState>,request:axum::extract::Request,next:axum::middleware::Next)->Response {
+    if request.method()==axum::http::Method::POST && let Some(log)=&state.mcp.audit {
+        let call=log.next();
+        let session=state.mcp.current_connection().await.and_then(|c|c.feed.map(|f|f.session));
+        log.data("web_call",json!({"session_id":session,"call":call,"path":request.uri().path()}));
+        let response=WEB_CALL.scope((log.clone(),call),next.run(request)).await;
+        log.data("web_result",json!({"call":call,"http_status":response.status().as_u16()}));
+        return response;
+    }
+    next.run(request).await
+}
+pub(super) fn call_id()->Option<u64>{ WEB_CALL.try_with(|(_,id)|*id).ok() }
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -87,6 +105,7 @@ fn router(state: AppState) -> Router {
         .route("/api/reply_to_ask", post(api_reply_to_ask))
         .route("/api/reject_ask", post(api_reject_ask))
         .route("/api/control", post(api_control))
+        .layer(axum::middleware::from_fn_with_state(state.clone(),trace_post))
         .with_state(state)
 }
 
@@ -135,6 +154,11 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 fn parse_json<T: for<'de> Deserialize<'de>>(
     body: &Bytes,
 ) -> std::result::Result<T, Box<Response>> {
+    let _=WEB_CALL.try_with(|(log,call)| {
+        if let Ok(args)=serde_json::from_slice::<serde_json::Value>(body) {
+            log.data("web_args",json!({"call":call,"arguments":args}));
+        }
+    });
     if body.is_empty() {
         return serde_json::from_slice(b"{}").map_err(|e| {
             Box::new(json_error(
@@ -191,6 +215,9 @@ async fn handle_reply(
     code: Option<String>,
     response: std::result::Result<tonic::Response<ToolReply>, tonic::Status>,
 ) -> Response {
+    if let Ok(resp)=&response {
+        let _=WEB_CALL.try_with(|(log,call)|log.reply(*call,resp.get_ref()));
+    }
     match response {
         Ok(resp) => match SessionReply::decode(resp.into_inner()) {
             Ok(reply) => {
@@ -608,7 +635,7 @@ async fn api_script_run(
         .compile_script(RunScriptRequest {
             source: Some(run_script_request::Source::Src(req.src)),
             result_wait_ms: req.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS).min(300_000),
-            run: None,
+            ..Default::default()
         })
         .await;
     handle_reply(&state.hub, "script_run", summary, code, resp).await

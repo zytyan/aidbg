@@ -303,7 +303,7 @@ def test_mcp_companion(client_bin: Path, server_bin: Path):
         tmp = Path(d)
         server, sock = start_server(server_bin, tmp)
         mcp = subprocess.Popen(
-            [str(client_bin), "mcp", "--web", "127.0.0.1:0"],
+            [str(client_bin), "mcp", "--web", "127.0.0.1:0", "--audit-log", str(tmp / "web.jsonl")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -354,11 +354,25 @@ def test_mcp_companion(client_bin: Path, server_bin: Path):
             mcp_entries = [e for e in st["timeline"] if e["source"] == "mcp"]
             assert any(e["tool"] == "script_run" and "mcp-seen-by-web" in (e.get("code") or "") for e in mcp_entries), mcp_entries
             assert any("mcp-seen-by-web" in o["text"] for o in st["outputs"]), st["outputs"]
+            code, body = http_req(base, "POST", "/api/gdb", {"command":"info registers"})
+            assert code == 200 and json.loads(body)["ok"], body
         finally:
-            mcp.terminate()
-            server.terminate()
-            mcp.wait(timeout=5)
-            server.wait(timeout=5)
+            mcp.stdin.close()
+            try:
+                mcp.wait(timeout=8)
+            finally:
+                if mcp.poll() is None:
+                    mcp.kill()
+                    mcp.wait(timeout=5)
+                server.terminate()
+                server.wait(timeout=5)
+        audit = [json.loads(line) for line in (tmp / "web.jsonl").read_text().splitlines()]
+        calls = [r["data"] for r in audit if r["kind"]=="web_call"]
+        assert len(calls)==1 and calls[0]["path"]=="/api/gdb", calls
+        entries = {r["kind"]:r["data"] for r in audit if isinstance(r["data"],dict) and r["data"].get("call")==calls[0]["call"]}
+        assert entries["web_args"]["arguments"]["command"]=="info registers"
+        assert entries["web_result"]["http_status"]==200 and "raw_reply" in entries
+        assert audit[-1]["kind"]=="end"
     print("PASS: mcp --web companion (zero stdio pollution, MCP output intact, live timeline tap)")
 
 

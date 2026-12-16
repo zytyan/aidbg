@@ -20,7 +20,10 @@ pub(super) fn tick(
             .borrow_mut()
             .waiting
             .remove(&handler)
-            .and_then(|w| w.timing)
+            .and_then(|w| {
+                crate::audit::record(||crate::audit::Event::Input{handler:handler.trim_start_matches("input-").parse().unwrap_or_default(),script:w.script_id,tid:w.tid,state:"timeout"});
+                w.timing
+            })
         {
             timing.finish("timeout");
         }
@@ -261,6 +264,7 @@ pub(super) fn tick(
             .map(|row| row.sequence.unwrap_or_default())
             .collect();
         let token = sequences[0];
+        for row in &rows {crate::audit::record(||crate::audit::Event::Callback{callback:token,tid,probe:row.breakpoint_id.map(u64::from),state:"begin"});}
         {
             let mut state = state.borrow_mut();
             if state.execution.pause_deadline.get().is_none() {

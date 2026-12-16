@@ -4,6 +4,7 @@ package aidbg;
 
 // The session token is carried in aidbg-session metadata on every call.
 service Debugger {
+  rpc ReadAudit (AuditCursor) returns (AuditBatch);
   rpc Heartbeat (HeartbeatRequest) returns (HeartbeatReply);
   rpc Run (RunProcessRequest) returns (ToolReply);
   rpc Status (HeartbeatRequest) returns (ToolReply);
@@ -23,6 +24,8 @@ service Debugger {
   rpc SyscallTable (SyscallTableRequest) returns (ToolReply);
 }
 
+message AuditCursor { uint64 after = 1; bool end = 2; }
+message AuditBatch { bytes rows = 1; uint64 through = 2; bool more = 3; uint64 unix_us = 4; }
 message HeartbeatReply { optional string server_version = 1; }
 message HeartbeatRequest {
   optional bool create_session = 1;
@@ -37,8 +40,10 @@ message AttachRequest { int32 pid = 1; reserved 2; optional bool scratchpad = 3;
 message RunScriptRequest {
   oneof source { string src = 1; string server = 4; }
   uint32 result_wait_ms = 2;
-  RunProcessRequest run = 3;
-
+  reserved "run";
+  // Reject old combined requests. Ignoring field 3 would run the script on the current target.
+  optional bytes rejected_launch = 3;
+  optional string client_file = 5;
 }
 message WaitScriptRequest { uint64 script_id = 1; uint32 result_wait_ms = 2; }
 message OpenCoreRequest {
