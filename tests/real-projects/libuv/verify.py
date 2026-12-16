@@ -16,21 +16,22 @@ from server_fixture import wait_for_socket
 from session import Client, logs
 
 PROBE = """
-const thread = dbg.thread(dbg.pid);
-const frames = thread.backtrace(10);
-const lookup = (expr:string) => thread.eval(expr).value;
 const loop = (await dbg.getSymbol("service_loop"))!;
 const callback = (await dbg.getSymbol("consume"))!;
 const timer = (await dbg.getSymbol("ready"))!;
-console.log(dbg.stringify({
-    frames:frames.map(f => f.symbol), loop:loop.address,
-    loopType:!!m.typeOfVar("service_loop"),
-    active:String(lookup("service_loop.active_handles")),
-    asyncLoop:String(lookup("notifications.loop")),
-    asyncCallback:String(lookup("notifications.async_cb")),
-    timerCallback:String(lookup("startup.timer_cb")),
-    callback:callback.address,timer:timer.address
-}));
+const loopType = !!m.typeOfVar("service_loop");
+console.log(dbg.stringify(await dbg.thread(dbg.pid).withPauseThis(thread => {
+    const frames = thread.backtrace(10);
+    const lookup = (expr:string) => thread.eval(expr).value;
+    return {
+        frames:frames.map(f => f.symbol), loop:loop.address, loopType,
+        active:String(lookup("service_loop.active_handles")),
+        asyncLoop:String(lookup("notifications.loop")),
+        asyncCallback:String(lookup("notifications.async_cb")),
+        timerCallback:String(lookup("startup.timer_cb")),
+        callback:callback.address,timer:timer.address
+    };
+})));
 """
 
 
@@ -52,7 +53,6 @@ def verify(bin_dir, service):
                 time.sleep(0.025)
             else:
                 raise RuntimeError("service did not reach epoll wait")
-            client.tool("gdb", command="interrupt")
             result = client.tool("script_run", src=PROBE, wait_ms=10000)
             values = logs(result)
             if not values:

@@ -11,18 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from server_fixture import wait_for_socket
-from session import GDB_RUN_TO, STEP_CATCH_TIMING, STEP_FULL_TIMING, STEP_TIMING, Client, logs
+from session import STEP_CATCH_TIMING, STEP_FULL_TIMING, STEP_TIMING, Client, logs
 from snapshot_timing import memory_kib, run_round
 
-HIT = GDB_RUN_TO + """
+HIT = """
 const address = (await dbg.getSymbol("fixture_stop"))!.address;
-const arm = await dbg.measure(() => fmt.gdb("tbreak *0x" + address.toString(16)));
-const hit = await dbg.measure(async () => {
-    await fmt.gdb("continue");
-    await waitForNativeStop(() => dbg.resources.thread(dbg.pid).state?.startsWith("t") === true &&
-        dbg.thread(dbg.pid).backtrace(1)[0]?.pc === address);
-});
-console.log("breakpoint", arm.elapsedMs, hit.elapsedMs);
+const hit = await dbg.measure(() => dbg.thread(dbg.pid).withPauseThis(thread => thread.until(address)));
+console.log(dbg.thread(dbg.pid).backtrace(1)[0].pc === address, hit.elapsedMs);
 """
 INSPECT = """
 const Packet = m.fromDwarf("Packet");
@@ -86,11 +81,10 @@ def workload(c, socket, fixture, dump):
     run = c.call("run", "run", path=str(fixture), pause=True)
     pid = run["result"]["pid"]
     assert run["paused_threads"] == [pid] and run["result"]["scratchpad"], run
-    [[kind, arm, hit]] = c.execute("breakpoint", HIT)
-    assert kind == "breakpoint", kind
+    [[at_target, hit]] = c.execute("run_until", HIT)
+    assert at_target
     c.samples["flow.run_to_hit"].append((time.monotonic_ns() - start) / 1e6)
-    c.samples["inner.arm"].append(arm)
-    c.samples["inner.continue"].append(hit)
+    c.samples["inner.until"].append(hit)
     for _ in range(5):
         assert c.call("status", "status")["paused_threads"] == [pid]
         assert "State: paused" in c.text("status")
@@ -164,7 +158,7 @@ def workload(c, socket, fixture, dump):
     c.call("run.steps", "run", path=str(fixture), pause=True, arg=["steps"])
     [[next_ms, source_ms]] = c.execute("step.scenario", STEP_TIMING)
     c.samples["inner.next1024"].append(next_ms)
-    c.samples["inner.source16"].append(source_ms)
+    c.samples["inner.step16"].append(source_ms)
     assert c.execute("exit.steps", """
         await fmt.gdb("continue");
         console.log((await dbg.waitExit(3000)).kind);

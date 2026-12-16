@@ -164,7 +164,7 @@ impl Debugger for Service {
             .await
     }
     async fn gdb(&self, request: Request<GdbRequest>) -> Reply {
-        self.command(request, |args| Command::Gdb(args.command))
+        self.command(request, Command::Gdb)
             .await
     }
     type ScriptCompileStream =

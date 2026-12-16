@@ -265,7 +265,7 @@ impl State {
         if args.generation != self.generation {
             return Err(error("debugger target changed"));
         }
-        self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid)?;
+        self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false)?;
         Ok(())
     }
     pub(super) fn host_selection(&mut self) -> Result<Selection> {

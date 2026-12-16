@@ -63,6 +63,7 @@ struct SessionGdbAdapter<'a> {
     output: &'a mut dyn FnMut(Value),
     detached: bool,
     scoped: bool,
+    interactive: bool,
 }
 impl State {
     pub(super) fn execute_gdb(
@@ -70,6 +71,7 @@ impl State {
         command: &str,
         id: u64,
         callback: Option<i32>,
+        interactive: bool,
     ) -> Result<Value> {
         let saved = (self.shared.tid, self.shared.frame);
         if let Some(tid) = callback {
@@ -78,6 +80,7 @@ impl State {
         }
         let mut adapter = SessionGdbAdapter {
             scoped: self.in_pause(),
+            interactive,
             target: &mut self.target,
             shared: &mut self.shared,
             output: &mut |row| {

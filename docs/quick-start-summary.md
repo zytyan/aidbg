@@ -14,9 +14,10 @@ data already converted with `$toJS()`.
 Connect with `connect({})` when `AIDBG_SERVER` is set, or use
 `connect({socket: "/absolute/path/to/aidbg.sock"})`. Find the PID with `ps`.
 Use **`attach({pid})`**. Leave the service running while you think.
-GDB `interrupt`, step commands and native breakpoints can leave a service
-stopped while you think. If you interrupted it by mistake, check `status`
-and use GDB `continue` promptly. Pending signals need a separate decision.
+The `gdb` tool and `fmt.gdb` disable `interrupt`, stepping and breakpoint
+creation. A watchdog may restart the service if it stays stopped while you
+think. Use short script callbacks for stepping and observing hits. Check
+`status` for existing stops. Pending signals need a separate decision.
 Start with `snapshot` and `snapshot_symbols` or run this script.
 
 ```ts
@@ -36,7 +37,7 @@ console.log(frames);
 `dbg.withPauseAll(fn)` holds every thread. Use the narrowest scope you need.
 Only the callback thread objects have `step()` and `next()`. Await them inside
 the callback. Returning or throwing releases just the pauses you acquired.
-A previous GDB stop stays stopped. Even one paused thread can block progress.
+An existing stop stays stopped. Even one paused thread can block progress.
 
 ## Observe a recurring event
 

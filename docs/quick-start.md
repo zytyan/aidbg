@@ -15,10 +15,10 @@ existing process, or `core_open` for postmortem debugging. Both `run` and
 Leave it running while you think.
 
 Use `status` to check target state and pending requests, `snapshot` to sample
-threads, and `withPauseThis` in scripts for a short inspection. GDB `interrupt`,
-stepping and native breakpoints can leave the target stopped between calls.
-Use GDB `continue` promptly after an accidental interrupt. A pending signal
-requires a separate decision. `passToTarget(false)` leaves its thread stopped. Use `script_run({src: "..."})`
+threads, and `withPauseThis` in scripts for a short inspection. The `gdb`
+tool and `fmt.gdb` disable commands that leave the target stopped while the
+model thinks. A watchdog could restart the service and erase the evidence.
+A pending signal requires a separate decision. `passToTarget(false)` leaves its thread stopped. Use `script_run({src: "..."})`
 for TypeScript. Both `script_run` and `script_wait` default to 90 seconds and
 accept `wait_ms` from 0 through 300000. A script input request returns early
 so you can respond with `send_input`. If the wait expires, pass the returned
@@ -97,9 +97,21 @@ Share declarations using `export const Loop = ...` and read `$.Loop` in later
 scripts on the same target. After `await dbg.kill()` or `await dbg.detach()`,
 the target is released. Use `status` before issuing another target operation.
 
-GDB `interrupt`, execution commands and GDB breakpoints may leave a target
-stopped between tool calls. Use `status` to inspect such stops. GDB `continue`
-resumes an intentional GDB stop immediately. Avoid persistent stops on a service.
+## GDB commands disabled in AI tools
+
+The following restrictions also apply to aliases and unambiguous prefixes.
+If any command is disabled, the entire batch is rejected before it runs.
+
+| Disabled command | Use in `script_run` |
+|---|---|
+| `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
+| `step`, `stepi`, `next`, `nexti` | `await dbg.thread(dbg.pid).withPauseThis(t => t.next())` or `t.step()` for one **instruction** |
+| `finish`, `until` | `await dbg.thread(dbg.pid).withPauseThis(t => t.finish())` or `t.until(address)` |
+| `break`, `tbreak`, `hbreak` | `await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 1000})` or a script breakpoint with a callback |
+
+Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with
+your own low-frequency symbol. For existing stops, check `status`. GDB
+`continue` and `detach` remain available outside callbacks.
 
 ## Short pauses
 
@@ -116,10 +128,9 @@ Acquisition, stepping and asynchronous work share a 750 ms budget. Cleanup
 can take additional time, especially for a thread blocked in the kernel.
 
 Return plain data and let the script finish before thinking. If a script needs
-a reply, call `dbg.ask(data)` **after** the scope returns. `PausedThread.ask`
-is an explicit exception for disposable fixtures. It holds a thread during
-input (default 180 s) and can stall the whole service. Keep waits, timers, sleeps,
-nested pauses and GDB execution control outside pause and hit callbacks.
+a reply, call `dbg.ask(data)` **after** the scope returns. Even one thread can
+hold a lock the whole service needs. Keep input, timers, sleeps, nested pauses
+and GDB execution control outside pause and hit callbacks.
 
 ## Inspect typed memory
 

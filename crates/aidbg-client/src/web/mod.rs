@@ -543,6 +543,7 @@ async fn api_gdb(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         .client
         .clone()
         .gdb(conn.request(GdbRequest {
+            interactive: true,
             command: req.command,
         }))
         .await;
@@ -730,6 +731,7 @@ async fn api_disasm(
         .client
         .clone()
         .gdb(conn.request(GdbRequest {
+            interactive: true,
             command: primary_cmd,
         }))
         .await;
@@ -748,6 +750,7 @@ async fn api_disasm(
             .client
             .clone()
             .gdb(conn.request(GdbRequest {
+                interactive: true,
                 command: fallback_cmd,
             }))
             .await;
@@ -835,6 +838,7 @@ async fn api_control(
         .client
         .clone()
         .gdb(conn.request(GdbRequest {
+            interactive: true,
             command: command.clone(),
         }))
         .await;
@@ -852,6 +856,7 @@ async fn api_control(
                         .client
                         .clone()
                         .gdb(conn.request(GdbRequest {
+                            interactive: true,
                             command: command.clone(),
                         }))
                         .await

@@ -517,7 +517,7 @@ export interface PausedThread extends ControlledThread {
 
 /** 步进默认保留其它线程的运行或暂停状态。通过 fmt.gdb("set scheduler-locking step")
  * 锁住指令步进，on 还会锁住 until 和 finish。软件返回断点生效期间其它线程始终暂停。
- * 回调结束后控制权失效。原生 GDB 步进可能在工具调用结束后仍保持暂停。
+ * 回调结束后控制权失效。AI 工具禁用 GDB 步进，须在回调内调用受控线程的方法。
  */
 export interface ControlledThread extends Thread {
     /** 指令步进，跨过调用并匹配返回地址和栈指针。步进后仍在回调内，回调退出时释放本次暂停。
@@ -1100,7 +1100,8 @@ export interface Format {
     symbols(options: { pattern: string; all: boolean; limit?: number; functionsOnly?: boolean }): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
-    /** GDB 执行控制命令仅能在回调外执行。原生 GDB 停点可用 status 查看、continue 恢复。查询缺失数据时打印错误并继续执行后续命令。 */
+    /** 与 MCP gdb 一样禁用 interrupt、步进和新建断点，包含别名和缩写。请用 withPauseThis 或脚本断点。
+     * continue 和 detach 仅能在回调外执行。查询缺失数据时打印错误并继续执行后续命令。 */
     gdb(command: string): Promise<void>;
 }
 

@@ -77,7 +77,7 @@ MCP 普通文本响应上限为 32 KiB。响应会标明展示截断、还有缓
 
 栈回溯复用已验证调试镜像的 DWARF 数据。源码行号和内联帧按镜像内地址缓存，可在后续回溯中复用。
 
-GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all bt`、`thread TID`、`frame`、`up`、`down`、常用 `info` 查询、`b`、`delete`、`disable`、`enable`、`c`、`si`、`ni`、`finish` 和 `disassemble`。`p` 和 `ptype` 接受当前帧的变量名。`x` 支持默认的十六进制字和显式 `x/16xb`。源代码重映射可通过 `set substitute-path FROM TO` 或 `dbg.substitutePath(from, to)` 注册。用 `show substitute-path [PATH]` 列出全部规则或查询指定路径首个匹配的规则。`list` 读取重映射后的路径。
+GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all bt`、`thread TID`、`frame`、`up`、`down`、常用 `info` 查询、`delete`、`disable`、`enable`、`c`、`detach` 和 `disassemble`。`p` 和 `ptype` 接受当前帧的变量名。`x` 支持默认的十六进制字和显式 `x/16xb`。源代码重映射可通过 `set substitute-path FROM TO` 或 `dbg.substitutePath(from, to)` 注册。用 `show substitute-path [PATH]` 列出全部规则或查询指定路径首个匹配的规则。`list` 读取重映射后的路径。
 
 `info threads` 每行显示 TID、线程名、栈顶 PC，以及可解析的函数和源码行。当前线程以 `*` 标记，线程名缺失时显示 `?`。用 `info locals ^req` 或 `info args ^arg` 按名称正则过滤当前帧的变量或参数。
 
@@ -140,11 +140,11 @@ console.log(frames);
 
 软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 
-GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
+Web 人工调试的 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-MCP 的 `gdb` 与脚本的 `fmt.gdb` 共用原生命令层。`c`、`continue` 和 `resume` 恢复成功即返回。把恢复和步进命令放在最后，通过 `status` 查看状态。
+MCP 的 `gdb` 与脚本的 `fmt.gdb` 都禁用 `interrupt`、`step`、`next`、`stepi`、`nexti`、`finish`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。请用 `withPauseThis` 做短时检查或指令步进，用 `dbg.traceHits` 或脚本断点采集命中。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
 
-GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
+Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
 
 | MODE | `step`、`next`、`si`、`ni` | `continue`、`until`、`finish` |
 |---|---|---|
@@ -152,7 +152,7 @@ GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/
 | `step` | 仅当前线程 | 其它线程可运行 |
 | `on` | 仅当前线程 | 仅当前线程 |
 
-表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。若需要 GDB 的全进程起停行为，可以直接调用 `await fmt.gdb("nexti")`。GDB 执行控制命令只能在回调外使用。
+表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。脚本使用 `await dbg.thread(tid).withPauseThis(t => t.next())` 跨过一条指令。
 
 为防止其它线程误中或错过共享代码上的断点，跨调用使用临时软件断点期间仍暂停其它线程。越过已有软件断点时也会短暂停顿。在这些情况下或锁定调度时，被调函数若依赖暂停线程，仍可能超时。
 

@@ -2,12 +2,35 @@ use super::*;
 fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
     crate::into_model_error(e).into()
 }
+fn ai_command_error(name: &str) -> Option<String> {
+    let sample = match name {
+        "break" | "tbreak" => r#"console.log(await dbg.traceHits("target_fn", {limit: 1, timeoutMs: 1000}));"#,
+        "hbreak" => r#"const bp = dbg.hardwareBreakpoint("target_fn", hit => console.log(hit.thread.backtrace(4))); try { await bp.waitHits(1, 1000); } finally { bp.remove(); }"#,
+        "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",
+        "step" | "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.step(); console.log(t.backtrace(1)); });",
+        "next" | "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.next(); console.log(t.backtrace(1)); });",
+        "finish" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.finish(); console.log(t.backtrace(1)); });",
+        "until" => r#"const dest = await dbg.getSymbol("target_fn"); if (dest) await dbg.thread(dbg.pid).withPauseThis(t => t.until(dest.address));"#,
+        _ => return None,
+    };
+    let note = match name {
+        "step" | "next" => " This example advances by one machine instruction.",
+        "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol in the running target.",
+        "until" => " Replace target_fn with your destination symbol.",
+        _ => "",
+    };
+    Some(format!("aidbg deliberately disables GDB '{name}' in AI tools. A thread left stopped while the model thinks can stall the service and trigger a watchdog restart. You must use script_run with automatic resume.{note}\n{sample}"))
+}
+
 impl GdbHost for SessionGdbAdapter<'_> {
-    fn check_execution(&self) -> g::Result<()> {
-        if self.scoped {
-            return Err(g::Error::Backend("GDB execution control is unavailable in pause and hit callbacks. Use the callback thread for stepping.".into()));
+    fn disabled_command(&self, name: &str) -> Option<String> {
+        if !self.interactive && let Some(message) = ai_command_error(name) {
+            return Some(message);
         }
-        Ok(())
+        if self.scoped && matches!(name, "continue" | "detach" | "interrupt" | "step" | "stepi" | "next" | "nexti" | "finish" | "until") {
+            return Some("GDB execution control is unavailable in pause and hit callbacks. Use the callback thread for stepping.".into());
+        }
+        None
     }
     fn selected_frame(&self) -> usize {
         self.shared.frame

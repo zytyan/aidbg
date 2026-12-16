@@ -234,7 +234,7 @@ pub(super) fn run(
             let result = (|| -> Result<Value> {
                 if wait_ms > 300_000 { return Err(error("wait_ms must be in 0..=300000")); }
                 match command {
-                    Command::Gdb(command) => state.borrow_mut().execute_gdb(&command, 0, None),
+                    Command::Gdb(request) => state.borrow_mut().execute_gdb(&request.command, 0, None, request.interactive),
                     Command::Run(args) => state.borrow_mut().launch(args),
                     Command::Status => unreachable!(),
                     Command::Attach(pid, pause) => {

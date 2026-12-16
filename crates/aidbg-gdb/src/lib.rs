@@ -265,7 +265,9 @@ fn cmd_apropos(ctx: &mut GdbContext<'_>, query: Expr<'_>) -> Result<()> {
         }
     }
     let mut rows = Vec::new();
-    search(ROOT, "", &re, verbose, &mut rows);
+    let available: Vec<_> = ROOT.iter().copied()
+        .filter(|entry| ctx.backend.disabled_command(entry.name).is_none()).collect();
+    search(&available, "", &re, verbose, &mut rows);
     if rows.is_empty() {
         ctx.backend.emit("No matching commands.");
     } else {
@@ -286,13 +288,11 @@ fn cmd_help(ctx: &mut GdbContext<'_>, topic: Option<Expr<'_>>) -> Result<()> {
     while let Some(word) = words.next() {
         let e = match resolve(table, word) {
             Err(Error::AmbiguousCommand { .. }) if words.peek().is_none() => {
-                ctx.backend.emit(&help(
-                    &table
-                        .iter()
-                        .filter(|e| e.name.starts_with(word))
-                        .copied()
-                        .collect::<Vec<_>>(),
-                ));
+                let matches: Vec<_> = table.iter().copied()
+                    .filter(|e| e.name.starts_with(word))
+                    .filter(|e| !path.is_empty() || ctx.backend.disabled_command(e.name).is_none())
+                    .collect();
+                ctx.backend.emit(&help(&matches));
                 return Ok(());
             }
             result => result.map_err(|e| e.at(&path))?,
@@ -302,10 +302,16 @@ fn cmd_help(ctx: &mut GdbContext<'_>, topic: Option<Expr<'_>>) -> Result<()> {
         table = e.subcommands;
     }
     if let Some(e) = selected {
+        if let Some(message) = ctx.backend.disabled_command(path[0]) {
+            ctx.backend.emit(&message);
+            return Ok(());
+        }
         ctx.backend.emit(&help(std::slice::from_ref(e)))
     }
     if !table.is_empty() {
-        ctx.backend.emit(&help(table))
+        let available: Vec<_> = table.iter().copied()
+            .filter(|entry| !path.is_empty() || ctx.backend.disabled_command(entry.name).is_none()).collect();
+        ctx.backend.emit(&help(&available))
     }
     Ok(())
 }
@@ -374,15 +380,18 @@ impl GdbFrontend {
             return Err(syntax("expected a nonempty command"));
         }
         let mut plan = Vec::new();
-        for (i, cmd) in commands.iter().enumerate() {
+        for cmd in &commands {
             let mut cursor = Cursor::new(cmd);
             let (entry, path) = Self::lookup(ROOT, &mut cursor)?;
-            if entry.resumes_target && i + 1 != commands.len() {
-                return Err(syntax(
-                    "Execution control must be last. Wait for a stop before inspecting the target.",
-                ));
+            if let Some(message) = backend.disabled_command(path[0]) {
+                return Err(Error::Backend(message));
             }
             plan.push((entry, cursor, path));
+        }
+        if plan[..plan.len() - 1].iter().any(|(entry, _, _)| entry.resumes_target) {
+            return Err(syntax(
+                "Execution control must be last. Wait for a stop before inspecting the target.",
+            ));
         }
         for (entry, mut cursor, path) in plan {
             let query = entry.query || (entry.name == "frame" && cursor.is_empty());

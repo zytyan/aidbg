@@ -75,7 +75,7 @@ fn append_exit_status(output: &mut Value, exit: Option<crate::trace::LaunchExit>
 }
 
 pub enum Command {
-    Gdb(String),
+    Gdb(GdbRequest),
     Run(RunProcessRequest),
     Attach(i32, bool),
     Status,

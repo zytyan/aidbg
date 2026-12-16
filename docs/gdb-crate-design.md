@@ -1,5 +1,7 @@
 # `aidbg-gdb` 原生 GDB 兼容层设计文档
 
+> 以下为原生命令层能力。MCP `gdb` 和脚本 `fmt.gdb` 通过 `GdbHost::disabled_command` 在执行前按解析后的根命令名检查整批命令。AI 入口禁用 `interrupt`、`step`、`stepi`、`next`、`nexti`、`finish`、`until`、`break`、`tbreak`、`hbreak` 及其别名和无歧义缩写。Web 人工调试保留这些命令。`continue` 和 `detach` 在回调之外仍可用。
+
 > **状态**：设计定稿（待实现）  
 > **参考原型**：`artifacts/gdb-mvp/`（已验证核心宏、词法、前缀缩写与编译速度）  
 > **关联文档**：[子系统规约](subsystem-design.md) · [技术债清单](technical-debt.md) · [脚本声明](debugger.d.ts)
