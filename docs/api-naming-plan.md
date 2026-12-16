@@ -1,6 +1,8 @@
 # AI 调试接口命名与实施计划
 
-本文记录设计决定和待实施的接口。下文标为“拟议”的示例用于评审，当前可执行的写法见 [Quick Start](quick-start.md) 和 [脚本声明](debugger.d.ts)。
+本文记录设计决定和待实施的接口。下文的候选名和示例用于评审，当前可执行的写法见 [Quick Start](quick-start.md) 和 [脚本声明](debugger.d.ts)。
+
+评审时先遮住说明，只看一行调用。能否判断**哪条线程会停、停在哪里、谁负责恢复**？读操作还要能看出返回的是一次查询结果，还是后续会更新的对象。每个行为只选一个公开拼法，文末的备选名仅用于记录取舍。
 
 ## 已实现
 
@@ -11,7 +13,10 @@
 
 ## 启动和附加（拟议）
 
-按 [目标用户画像](../AGENTS.md) 审查每个调用。假设模型熟悉 GDB，只复制帮助里的第一个例子，也不会打开声明文件。只看调用这一行，能否判断操作对象、调用结束后谁还停着、超时后什么仍在运行？
+按[目标用户画像](../AGENTS.md)，模型可能只看工具列表就开始调用。`run` 和 `attach` 的名字本身说不清默认状态，拟把这两句放到对应工具描述的开头。
+
+- `attach` — Attach without leaving the service paused. No `continue` needed. Scratchpad is enabled by default. Set `scratchpad:false` to skip allocation.
+- `run` — Start paused at exec. Set breakpoints, then `continue`. Use `pause:false` to run immediately. Scratchpad is enabled by default. Set `scratchpad:false` to skip allocation.
 
 | MCP 调用 | 回包时的目标状态 | 下一步 |
 |---|---|---|
@@ -33,20 +38,31 @@ await fmt.gdb("continue");
 MCP 在首次 `run` 或 `attach` 拿到 live 目标时默认准备 scratchpad，复用启动或附加已有的停顿。单独的 `connect` 尚无目标，打开 core 也无需准备。重复连接同一目标复用已准备的区域。
 
 - 两个工具都接受 `scratchpad:false`。显式关闭后，启动、附加、预热调试信息和后续普通操作都不自动分配。确实依赖 scratchpad 的操作说明缺少的条件，由调用者显式执行 `await dbg.prepareScratchPad()` 开启并准备。
-- 保留幂等的 `dbg.prepareScratchPad()` 供显式准备或重试。将 `dbg.prepare()` 拆开，`dbg.preloadDebugInfo()` 只预热 DWARF。常规帮助首例无需任何准备调用。
+- 保留幂等的 `dbg.prepareScratchPad()` 供显式准备或重试。将 `dbg.prepare()` 拆开，`dbg.preloadDwarf()` 只预热 DWARF。常规帮助首例无需任何准备调用。
 - 回包区分准备成功、显式跳过和准备失败。失败时给出原因，仍按上表归还临时暂停或保留启动停点，允许继续只读检查。
 
 ## 信号处理（拟议）
 
-在 `dbg.onSignal` 的 `hit` 和回调外的 `dbg.thread(tid)` 上提供同名方法。将“是否投递”和“是否恢复”写进调用名。
+信号回调内只登记决定，回调外才直接执行。原来的 `passToTarget(boolean)` 由以下三种显式决定取代。
 
-| 操作 | 信号 | 接收线程 |
+| 回调内登记，结束时生效 | 回调外，在 `dbg.thread(tid)` 上立即执行 | 结果 |
 |---|---|---|
-| `deliverSignalAndResume()` | 投递给目标 | 恢复执行，默认致命动作可能终止进程。 |
-| `discardSignalAndStayPaused()` | 丢弃 | 保持暂停，便于检查和修复现场。 |
-| `discardSignalAndResume()` | 丢弃 | 在同一次操作中恢复该线程，无需另发全局 `continue`。 |
+| `hit.setSignalDecision("deliverAndResume")` | `t.deliverSignalAndResume()` | 投递给目标并恢复，默认致命动作可能终止进程。 |
+| `hit.setSignalDecision("discardAndStayPaused")` | `t.discardSignalAndStayPaused()` | 丢弃信号，保持接收线程暂停，便于检查和修复现场。 |
+| `hit.setSignalDecision("discardAndResume")` | `t.discardSignalAndResume()` | 丢弃信号并恢复该线程，无需另发全局 `continue`。 |
 
-回调中的决定在回调结束时生效。未作决定时保留待投递信号，`continue` 不替代决策。最后一个致命信号处理完毕后，只恢复被此次全停临时冻结的其它线程，保留原有独立停点。对同步访问故障，直接丢弃并恢复可能在同一条指令上再次触发故障，帮助首例先检查栈和故障地址。
+只想观察目标处理的信号时，把决定放在回调末尾。例如，记录收到子进程状态通知的线程，再让目标照常处理。
+
+```ts
+dbg.onSignal("SIGCHLD", hit => {
+    console.log(hit.thread.tid);
+    hit.setSignalDecision("deliverAndResume");
+});
+```
+
+`setSignalDecision` 返回时，接收线程仍停着。异步回调要等返回的 Promise 结束才应用决定，不能在登记后等待该线程推进。未作决定时保留信号，`continue` 不替代决策。最后一个致命信号处理完毕后，只恢复被此次全停临时冻结的其它线程，保留原有独立停点。
+
+遇到崩溃时，帮助首例先检查栈和故障地址。`Resume` 表示请求恢复执行，无法保证业务恢复。未修复的同步访问故障即使丢弃信号，也可能在原指令立即重现。
 
 ## 耗时操作和交互等待（拟议）
 
@@ -72,10 +88,10 @@ console.log(answer);
 |---|---|
 | 目标运行中、分析 core，或尚未放行新进程的启动停点 | 用 `dbg.ask(payload, timeoutMs)`。普通提问无需危险确认。启动停点仍显示为等待首次 `continue`。 |
 | 已有致命信号等独立停点 | 回包持续显示实际暂停原因和处理方式。回答或取消问题都不处理信号，也不释放已有停点。 |
-| `withPauseThis` 内确实需要保留现场等回复 | 仅回调线程提供 `t.dangerAskWhilePaused(warning, payload, timeoutMs)`，取代 `t.ask`。保留确认字符串 `"I understand this thread will remain paused while I think"`。回包显示 TID 和持锁风险。即使进程有很多线程，也可能只有该线程能推进业务。 |
+| `withPauseThis` 内确实需要保留现场等回复 | 仅回调线程提供 `t.dangerHoldThreadAndAsk(warning, payload, timeoutMs)`，取代 `t.ask`。保留确认字符串 `"I understand this thread will remain paused while I think"`。回包显示 TID 和持锁风险。即使进程有很多线程，也可能只有该线程能推进业务。 |
 | `withPauseSome`、`withPauseAll` 或命中回调内 | 禁止等待输入。提示先返回数据，再在回调外调用 `dbg.ask`。不按线程数量放宽限制。 |
 
-MCP 用 `reply_to_ask` 和 `reject_ask` 替代 `send_input` 和 `interrupt_input`，都按 `handler` 定位问题。回复、拒绝或超时后，单线程回调继续执行或抛错，离开作用域时归还它取得的暂停。普通问题不产生额外暂停。等待过程中若新出现致命信号，后续回包按实际停点提示。
+MCP 用 `reply_to_ask({handler, data})` 和 `reject_ask({handler, msg})` 替代 `send_input` 和 `interrupt_input`。前者让脚本取得回答，后者让等待中的 Promise 被拒绝。两者都不直接恢复线程。单线程回调在收到回复、被拒绝或超时后继续执行或抛错，离开作用域时归还它取得的暂停。等待过程中若新出现致命信号，后续回包按实际停点提示。
 
 ## 减少 GDB 用户容易猜错的名字
 
@@ -83,23 +99,35 @@ MCP 用 `reply_to_ask` 和 `reject_ask` 替代 `send_input` 和 `interrupt_input
 
 | 当前接口 | 候选接口 | 含义 |
 |---|---|---|
-| `t.step(n)` / `t.next(n)` | `t.stepi(n)` / `t.nexti(n)` | 按机器指令步进，后者跨过调用。备选为 `stepInstruction` / `stepOverInstruction`。 |
-| `t.nextCall(n, false)` / `t.nextCall(n, true)` | `t.runToNextCall(n)` / `t.stepIntoNextCall(n)` | 前者停在调用指令前，后者进入被调用函数。 |
-| `t.nextBranch(n)` | `t.runToNextBranch(n)` | 停在分支指令前。保留 `finish()` 和 `until(at)`。 |
-| `bp.tid` | `bp.snapshotTargetTids()` | 每次调用取得当前符合断点线程筛选条件的 TID 快照。安装时仍用 `{tid}`，实际命中用 `hit.thread.tid`。 |
-| `dbg.thread(tid)` | 补充 `dbg.findThread(tid)` 和 `t.exists` | 当前即使线程不存在也会返回对象，`if (!t)` 无效。查找失败返回 `undefined`，已有句柄仍须防止 TID 复用。 |
-| `dbg.waitOutput(tid)` | `dbg.process.waitOutput(timeoutMs)` | 读取进程输出。迁移前确认如何按 PID 读取已经退出的进程的剩余输出。 |
-| `script_run` / `script_wait` 的 `wait_ms` | `reply_wait_ms` | 等待回包超时后脚本仍可运行，保留 `script_id` 继续查询。 |
+| `t.step(n)` / `t.next(n)` | `t.stepi(n)` / `t.nexti(n)` | 按机器指令步进。遇到调用时前者进入，后者跨过。 |
+| `t.nextCall(n, false)` / `t.nextCall(n, true)` | `t.runToCall(n)` / `t.stepIntoCall(n)` | 前者停在匹配的调用指令上，后者执行这条调用并停在被调入口。 |
+| `t.nextBranch(n)` | `t.runToBranch(n)` | 停在匹配的分支指令上。跳转、调用和返回都计数。保留 `finish()` 和 `until(at)`。 |
+| `bp.tid` | `bp.listMatchingTidsNow()` | 每次调用取得当前符合断点线程筛选条件的 TID 快照。安装时仍用 `{tid}`，实际命中用 `hit.thread.tid`。 |
+| `dbg.thread(tid)` | 补充 `dbg.findThread(tid)` 和 `t.existsNow()` | 当前即使线程不存在也会返回对象，`if (!t)` 无效。查找失败返回 `undefined`。每次检查原线程身份，返回后线程仍可能退出。 |
+| `dbg.waitOutput(tid)` | `dbg.process.waitOutput({timeoutMs:1000})` | 等当前进程的 stdout、stderr 或结束状态。迁移前须保留按 PID 读取已释放进程剩余输出的能力。 |
+| `script_run` / `script_wait` 的 `wait_ms` | `result_wait_ms` | 限制本次工具等待脚本结果的时间。`script_run` 在检查和提交后开始计时。到期不取消脚本，用 `script_id` 继续查询。 |
 | `docs({section:"core"})` | `docs({section:"core_dump"})` | 直接指向 core 文件分析。 |
+
+### 用同一条调用指令检查步进名称
+
+从当前 PC 开始匹配，`n` 默认是 1。当前指令如果满足条件，就算第 1 次。假设 PC 正在一条直接调用指令上，以下各行从同一位置独立执行。
+
+| 回调内的调用 | 正常完成后，回调看到的 PC |
+|---|---|
+| `await t.runToCall()` 或 `await t.runToBranch()` | 仍在原调用指令，尚未执行它。 |
+| `await t.stepIntoCall()` 或 `await t.stepi()` | 刚进入被调函数。 |
+| `await t.nexti()` | 这次调用返回后的下一条指令。 |
+
+从普通指令开始，`stepi()` 只走一条，`stepIntoCall()` 会继续找到调用并进入。要在命中后再找下一处，先执行当前指令，或明确指定第 2 次匹配。这些方法都要在受控回调中逐次 `await`。每次调用只完成一次步进请求，不留下持久断点。控制权随回调结束归还。
 
 ### 断点的线程范围
 
-`bp.snapshotTargetTids(): readonly number[]` 中的 `snapshot` 表明读到的是调用时刻的一份副本。只查询线程范围，不暂停目标、不采集栈，也不保证这些线程将来都会命中。断点的启用和地址绑定状态另行判断。
+`bp.listMatchingTidsNow(): readonly number[]` 返回一份只读数组。`Matching` 指线程筛选条件，`Now` 表明每次调用重新查询。只查询线程范围，不暂停目标、不采集栈，也不保证这些线程将来都会命中。断点的启用和地址绑定状态另行判断。
 
 ```ts
-const before = bp.snapshotTargetTids();
+const before = bp.listMatchingTidsNow();
 await sleep(100); // 在回调外等待，目标继续运行。
-const now = bp.snapshotTargetTids();
+const now = bp.listMatchingTidsNow();
 console.log(now.filter(tid => !before.includes(tid)));
 ```
 
@@ -130,6 +158,21 @@ try { await sleep(1000); } finally { bp.remove(); }
 
 迁移时先改 `traceHits` 内部对 `waitHits` 和 `hitCount` 的依赖，再迁移测试、帮助和 GDB 禁用命令的报错示例。单独评估 `traceHits` 的返回字段。保留底层事件序号和审计统计，便于排查漏报与并发问题。
 
+## 候选名的取舍
+
+与 Gemini 4 Neon 做了四轮命名评审。先只给行为征集名字，再用独立会话只看调用猜行为，最后用当前 PC 已在调用指令上、信号回调尚未结束等反例复核。下表记录需要在模型回归中验证的误读风险。备选名不作为兼容别名。
+
+| 备选名 | 容易产生的误读 | 选择依据 |
+|---|---|---|
+| `bp.snapshotTargetTids()`、`bp.getFilterTids()` | 前者与采栈的 `dbg.snapshot()` 撞名，后者像读取安装时的配置。 | `listMatchingTidsNow()` 强调这次查询匹配到的线程。 |
+| `runToNextCall()`、`untilCall()` | 当前 PC 已在调用指令上时，容易猜成会越过它。 | `runToCall()` 到达调用指令，`stepIntoCall()` 执行调用并进入。 |
+| `stopBeforeCall()`、`stepBeforeCall()` | 前者像设置长期拦截规则，后者可能被读成停在调用的前一条指令。 | 用 `runTo` 表达一次运行到指定指令的动作，在帮助中给出 PC 对照。 |
+| `hit.deliverSignalAndResume()`、`hit.onExitDeliverSignalAndResume()` | 前者像立即恢复，后者像等目标进程退出。 | `setSignalDecision` 表示只登记决定。外部直接执行的方法保留动作名。 |
+| `reply_wait_ms`、`max_block_ms` | 前者像等模型回答问题，后者没说明谁会被阻塞。 | `result_wait_ms` 只限制工具等待结果的时间。提问超时仍由 `ask` 的 `timeoutMs` 控制。 |
+| `askDetached()`、`dangerAskWhilePaused()` | 前者像要先分离调试器，后者只描述提问时的状态，没说等回答时仍然持有线程。 | 普通提问保留 `dbg.ask(data)`，危险路径写出 `HoldThread`。 |
+| `dangerHoldForSymbols` | 没说清楚是阻塞 JS、保留符号缓存还是暂停目标。 | `dangerResolveSymbolsWhilePaused` 写清在哪段工作期间停着。 |
+| `preloadDebugInfo()` | 容易预期它会准备所有符号来源和暂存区。 | `preloadDwarf()` 限定到实际预热的调试信息。 |
+
 ## 实施与验收
 
 实现时用以下场景检验默认行为和名称是否一致。
@@ -138,8 +181,10 @@ try { await sleep(1000); } finally { bp.remove(); }
 |---|---|
 | 启动短命程序，构造函数写入标记 | 默认回包时标记尚未写入。此时安装的断点能捕获第一次调用。`pause:false` 无需另发 `continue` 就能退出。 |
 | 附加有心跳的服务 | 在下一次工具调用前心跳持续推进。分别验证 scratchpad 成功、关闭和失败。显式关闭后普通读操作不会触发补分配。 |
-| 三种信号决定 | 用可安全丢弃的测试信号验证处理器执行次数、接收线程进度和独立停点。分别从回调内和回调外决策。 |
+| 三种信号决定 | 用可安全丢弃的测试信号验证处理器执行次数、接收线程进度和独立停点。验证异步回调登记决定后、结束前，接收线程仍暂停。另测回调外立即决策。 |
 | 慢符号解析与等待回复 | 记录解析和等候期间的业务心跳。普通 `dbg.ask` 不增加暂停，单线程危险操作标明 TID。覆盖回复、拒绝、超时和期间发生致命信号。 |
+| 工具等待超时 | 用比脚本执行时间短的 `result_wait_ms` 提交任务，再用 `script_wait` 取得原脚本结果。确认没有取消、重放或提前拒绝 `ask`。 |
+| 从同一条直接调用指令开始步进 | 分别核对原 PC、被调入口和返回地址。另从普通指令起步，确认按指令走一步和查找调用再进入的区别。 |
 | 创建、退出和复用线程 ID | 连续两次查询能看到线程范围变化，旧数组不变。限定线程的断点不跟随复用的 TID。 |
 
 ### 迁移顺序
