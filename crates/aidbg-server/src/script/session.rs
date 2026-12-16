@@ -77,7 +77,7 @@ fn append_exit_status(output: &mut Value, exit: Option<crate::trace::LaunchExit>
 pub enum Command {
     Gdb(GdbRequest),
     Run(RunProcessRequest),
-    Attach(i32, bool),
+    Attach(i32, Option<bool>),
     Status,
     Core(OpenCoreRequest),
     ElfInfo(crate::rpc::ElfInfoRequest),
@@ -243,15 +243,15 @@ impl Worker {
     pub fn request(&self, command: Command) -> Result<Request> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (reply, receive) = oneshot::channel();
-        let (submitted, submission, running_wait, wait_ms) = match &command {
-            Command::Script(request, _) if request.wait_ms <= 300_000 => {
+        let (submitted, submission, running_wait, result_wait_ms) = match &command {
+            Command::Script(request, _) if request.result_wait_ms <= 300_000 => {
                 let (send, receive) = oneshot::channel();
-                (Some(send), Some(receive), None, request.wait_ms)
+                (Some(send), Some(receive), None, request.result_wait_ms)
             }
-            Command::ScriptWait(id, wait_ms)
-                if *wait_ms <= 300_000 && self.running.lock().unwrap().contains(id) =>
+            Command::ScriptWait(id, result_wait_ms)
+                if *result_wait_ms <= 300_000 && self.running.lock().unwrap().contains(id) =>
             {
-                (None, None, Some(*id), *wait_ms)
+                (None, None, Some(*id), *result_wait_ms)
             }
             _ => (None, None, None, 0),
         };
@@ -281,7 +281,7 @@ impl Worker {
             reply: receive,
             submitted: submission,
             running_wait,
-            wait: Duration::from_millis(u64::from(wait_ms)),
+            wait: Duration::from_millis(u64::from(result_wait_ms)),
         })
     }
 
@@ -563,6 +563,22 @@ fn script_hint(message: &str) -> Option<&'static str> {
     } else if ["withPause", "withPauseThis", "withPauseAll", "withPauseSome", "pauseThread", "pauseAll", "resume", "resumeAll", "resumeThread"]
         .iter().any(|name| message.contains(&format!("'{name}' does not exist"))) {
         Some(" Use dbg.thread(tid).withPauseThis(fn), dbg.withPauseSome(tids, fn) or dbg.withPauseAll(fn). The callback releases its own pauses automatically.")
+    } else if message.contains("'passToTarget'") && message.contains("SignalHit") {
+        Some(" Register the action with hit.setDecisionForCallbackEnd(\"deliverAndResume\"), \"discardAndStayPaused\" or \"discardAndResume\". It takes effect after the callback returns.")
+    } else if message.contains("'passToTarget'") && message.contains("Thread") {
+        Some(" Inspect t.backtrace(8) first. Outside callbacks use t.deliverSignalAndResume(), t.discardSignalAndStayPaused() or t.discardSignalAndResume(). Delivery may terminate the target.")
+    } else if message.contains("'tid'") && message.contains("Breakpoint") {
+        Some(" Use bp.listMatchingThreadIdsNow() for the current scope, or hit.thread.tid for a hit.")
+    } else if message.contains("'waitOutput'") && message.contains("Debugger") {
+        Some(" Use await dbg.process.waitOutput({timeoutMs:1000}). Pass pid in the options for retained output.")
+    } else if message.contains("'prepare'") && message.contains("Debugger") {
+        Some(" Scratchpad is prepared by default. Use await dbg.preloadDwarf() for DWARF, or await dbg.prepareScratchPad() to explicitly enable scratchpad.")
+    } else if message.contains("'ask'") && message.contains("Thread") {
+        Some(" Return plain data and use await dbg.ask(data) outside the pause. Only withPauseThis allows dangerHoldThreadAndAsk, which keeps that thread paused while you think.")
+    } else if message.contains("'nextCall'") && message.contains("Thread") {
+        Some(" Use await t.runToCall() to stop on the call or await t.runToAndEnterCall() to enter it.")
+    } else if message.contains("'nextBranch'") && message.contains("Thread") {
+        Some(" Use await t.runToBranch(). The current PC counts if it matches.")
     } else if message.contains("'condition'") && message.contains("BreakpointOptions") {
         Some(" Filter inside the callback, e.g. hit => { if (hit.thread.tid !== dbg.pid) return; console.log(hit.thread.tid); }.")
     } else if message.contains("'hitCount' does not exist") && (message.contains("BreakpointHit") || message.contains("WatchpointHit") || message.contains("readonly tid: number")) {
@@ -581,11 +597,11 @@ fn script_hint(message: &str) -> Option<&'static str> {
     } else if message.contains("MemoryMapping") && message.contains("base") {
         Some(" Use mapping.start and mapping.end for this address range.")
     } else if message.contains("Thread")
-        && ["step", "next", "resume"]
+        && ["step", "next", "resume", "runToCall", "runToBranch", "runToAndEnterCall", "until", "finish"]
             .iter()
             .any(|name| message.contains(name))
     {
-        Some(" Use await dbg.thread(tid).withPauseThis(async t => { await t.step(); }).")
+        Some(" Use await dbg.thread(tid).withPauseThis(t => t.stepi()) to enter a call, or t.nexti() to step over one machine instruction.")
     } else if message.contains("Cannot find name 'BreakpointHit'") {
         Some(
             " Use import type { BreakpointHit } from 'aidbg', or let the callback infer its parameter.",
@@ -634,7 +650,7 @@ fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> Str
             {
                 message.push_str(" Use dbg.stringify(value) to serialize debugger addresses, or console.log(value) to inspect them.");
             } else if name == "TypeError" && message == "not a function" {
-                message.push_str(". Check the receiver in docs. Step inside dbg.thread(tid).withPauseThis(async t => { await t.step(); }).");
+                message.push_str(". Check the receiver in docs. Step inside dbg.thread(tid).withPauseThis(async t => { await t.stepi(); }).");
             }
             if name == "Error" {
                 message

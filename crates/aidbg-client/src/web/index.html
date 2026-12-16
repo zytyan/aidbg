@@ -1763,7 +1763,11 @@
 
     async function captureSnapshot(opts = {}) {
       try {
-        const res = await apiPost('/api/snapshot', { sync_symbols: true, context: true });
+        let res = await apiPost('/api/snapshot', { context: true });
+        const raw = res.reply?.result;
+        if (raw?.symbolStatus === 'deferred') {
+          res = await apiPost('/api/snapshot_symbols', { snapshot_id: raw.snapshotId });
+        }
         if (res.reply && res.reply.error) {
           showToast(res.reply.error, true);
           return false;
@@ -1835,7 +1839,7 @@
       const input = document.getElementById(customInputId);
       const data = input ? input.value : '';
       try {
-        await apiPost('/api/send_input', { handler, data });
+        await apiPost('/api/reply_to_ask', { handler, data });
         showToast(`已回复 ${handler}`);
       } catch {}
     }
@@ -1844,7 +1848,7 @@
       const msg = window.prompt(`中断 ${handler} 的错误消息（可选）：`, 'interrupted from web UI');
       if (msg === null) return;
       try {
-        await apiPost('/api/interrupt_input', { handler, msg: msg || undefined });
+        await apiPost('/api/reject_ask', { handler, msg: msg || undefined });
         showToast(`已中断 ${handler}`);
       } catch {}
     }
@@ -1883,7 +1887,7 @@
       const rec = (ui.data?.scripts || []).find(s => s.id === id);
       if (!rec || !rec.code) return;
       try {
-        const res = await apiPost('/api/script_run', { src: rec.code, wait_ms: 30000 });
+        const res = await apiPost('/api/script_run', { src: rec.code, result_wait_ms: 30000 });
         if (res.reply && res.reply.error) showToast(res.reply.error, true);
         else showToast(`已重新执行脚本`);
       } catch {}
@@ -1907,7 +1911,7 @@
       renderConsoleLogsOnly();
       try {
         const path = ui.consoleMode === 'gdb' ? '/api/gdb' : '/api/script_run';
-        const payload = ui.consoleMode === 'gdb' ? { command: text } : { src: text, wait_ms: 30000 };
+        const payload = ui.consoleMode === 'gdb' ? { command: text } : { src: text, result_wait_ms: 30000 };
         const res = await apiPost(path, payload);
         const reply = res.reply || {};
         if (reply.error) ui.consoleLogs.push({ cls: 'err', text: reply.error });
@@ -1959,6 +1963,7 @@
           <div class="field"><label>服务端程序绝对路径</label><input id="f-run-path" class="mono" placeholder="/bin/sleep" /></div>
           <div class="field"><label>参数（按空格分隔）</label><input id="f-run-arg" class="mono" placeholder="30" /></div>
           <div class="row" style="justify-content: space-between; margin-top: 8px;">
+            <label class="row"><input type="checkbox" id="f-run-scratchpad" checked /> <span>准备 scratchpad</span></label>
             <label class="row"><input type="checkbox" id="f-run-pause" checked /> <span>启动后暂停 (pause)</span></label>
             <button class="primary" onclick="doRun()">启动 Run</button>
           </div>
@@ -1967,7 +1972,7 @@
         body.innerHTML = `
           <div class="field"><label>目标进程 PID</label><input id="f-attach-pid" type="number" class="mono" placeholder="12345" /></div>
           <div class="row" style="justify-content: space-between; margin-top: 8px;">
-            <label class="row"><input type="checkbox" id="f-attach-pause" checked /> <span>附加后暂停 (pause)</span></label>
+            <label class="row"><input type="checkbox" id="f-attach-scratchpad" checked /> <span>准备 scratchpad</span></label>
             <button class="primary" onclick="doAttach()">附加 Attach</button>
           </div>
         `;
@@ -2003,7 +2008,7 @@
       const pause = document.getElementById('f-run-pause').checked;
       if (!path) return showToast('请填写程序路径', true);
       try {
-        await apiPost('/api/run', { path, arg, pause });
+        await apiPost('/api/run', { path, arg, pause, scratchpad: document.getElementById('f-run-scratchpad').checked });
         closeModal();
         showToast(`已启动 ${path}`);
         if (pause) await captureSnapshot({ silent: true });
@@ -2012,13 +2017,12 @@
 
     async function doAttach() {
       const pid = Number(document.getElementById('f-attach-pid').value);
-      const pause = document.getElementById('f-attach-pause').checked;
+      const scratchpad = document.getElementById('f-attach-scratchpad').checked;
       if (!Number.isInteger(pid) || pid <= 0) return showToast('请输入有效 PID', true);
       try {
-        await apiPost('/api/attach', { pid, pause });
+        await apiPost('/api/attach', { pid, scratchpad });
         closeModal();
         showToast(`已附加 PID ${pid}`);
-        if (pause) await captureSnapshot({ silent: true });
       } catch {}
     }
 
@@ -2255,12 +2259,14 @@
       return esc(code);
     }
 
-    async function handleSignalStop(tid, deliver) {
-      const src = `dbg.thread(${tid}).passToTarget(${deliver ? 'true' : 'false'});`;
+    async function handleSignalStop(tid, action) {
+      if (!Number.isInteger(tid) || !['deliverSignalAndResume', 'discardSignalAndStayPaused', 'discardSignalAndResume'].includes(action)) return;
+      const src = `dbg.thread(${tid}).${action}();`;
       try {
-        const res = await apiPost('/api/script_run', { src, wait_ms: 5000 });
+        const res = await apiPost('/api/script_run', { src, result_wait_ms: 5000 });
         if (res.reply && res.reply.error) showToast(res.reply.error, true);
-        else showToast(deliver ? `已将信号投递给 TID ${tid}` : `已丢弃 TID ${tid} 的待投递信号`);
+        else if (res.reply?.result?.status === 'completed') showToast(`已处理 TID ${tid} 的待投递信号`);
+        else showToast('信号处理尚未确认，请检查脚本结果和线程状态', true);
         await refreshNow();
       } catch {}
     }
@@ -2392,7 +2398,7 @@
             </div>
             <pre style="max-height:80px;">${esc(payload)}</pre>
             <div class="row">
-              <input id="${inputId}" style="flex:1;min-width:140px;" placeholder="输入回复字符串给 send_input()..." />
+              <input id="${inputId}" style="flex:1;min-width:140px;" placeholder="输入回复字符串给 reply_to_ask()..." />
               <button class="primary" ${!isWritable() ? 'disabled' : ''} onclick="replyAsk('${esc(item.handler)}', '${inputId}')">回复</button>
               <button class="danger" ${!isWritable() ? 'disabled' : ''} onclick="interruptAsk('${esc(item.handler)}')">中断</button>
             </div>
@@ -2414,8 +2420,9 @@
             <span><strong>TID ${p.tid}</strong> · ${esc(p.reason)}${p.signalName ? ` (${esc(p.signalName)})` : ''}</span>
             ${p.signalName && isWritable() ? `
               <span class="row" style="gap:4px;">
-                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, false)" title="丢弃待投递信号并保持暂停">丢弃信号</button>
-                <button class="danger" style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, true)" title="将信号投递给目标并恢复线程">投递</button>
+                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, 'discardSignalAndStayPaused')" title="丢弃待投递信号并保持暂停">丢弃并暂停</button>
+                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, 'discardSignalAndResume')" title="故障指令可能立即再次触发信号">丢弃并恢复</button>
+                <button class="danger" style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, 'deliverSignalAndResume')" title="将信号投递给目标，致命信号可能终止进程">投递并恢复</button>
               </span>
             ` : ''}
           </div>

@@ -48,16 +48,16 @@ class BenchClient(Client):
         assert not reply.get("target_error") and not reply.get("error"), (label, reply)
         self.samples[label].append(elapsed / 1e6)
         if name not in ("connect", "docs"):
-            op = "input" if name == "send_input" else name
+            op = "input" if name == "reply_to_ask" else name
             script = reply["result"]["script_id"] if op in ("script_run", "script_wait") else None
             self.requests.append((label, op, script))
-        if name in ("script_run", "gdb", "script_wait") and args.get("wait_ms") != 0:
+        if name in ("script_run", "gdb", "script_wait") and args.get("result_wait_ms") != 0:
             assert reply["result"]["status"] == "completed", (label, reply)
             assert not any(r["value"]["kind"] == "script_error" for r in reply["output"]), reply
         return reply
 
     def execute(self, label, src):
-        return logs(self.call(label, "script_run", src=src, wait_ms=10000))
+        return logs(self.call(label, "script_run", src=src, result_wait_ms=10000))
 
     def text(self, name):
         start = time.monotonic_ns()
@@ -129,19 +129,19 @@ def workload(c, socket, fixture, dump):
         """
         await dbg.thread(dbg.pid).withPauseThis(async t => {
             const pc = t.backtrace(1)[0].pc;
-            await t.step();
+            await t.stepi();
             console.log(t.backtrace(1)[0].pc !== pc);
         });
     """,
     ) == [[True]]
 
     start = time.monotonic_ns()
-    question = c.call("ask", "script_run", src="console.log(await dbg.ask({},5000));", wait_ms=0)
+    question = c.call("ask", "script_run", src="console.log(await dbg.ask({},5000));", result_wait_ms=0)
     inputs = question["waiting_inputs"]
     while not inputs and time.monotonic_ns() - start < 3_000_000_000:
         inputs = c.call("poll", "ps", limit=1)["waiting_inputs"]
-    answer = c.call("send_input", "send_input", handler=inputs[0]["handler"], data="ok")
-    done = c.call("script_wait", "script_wait", script_id=question["result"]["script_id"], wait_ms=5000)
+    answer = c.call("reply_to_ask", "reply_to_ask", handler=inputs[0]["handler"], data="ok")
+    done = c.call("script_wait", "script_wait", script_id=question["result"]["script_id"], result_wait_ms=5000)
     assert logs(answer) + logs(done) == [["ok"]], (answer, done)
     c.samples["flow.ask_answer"].append((time.monotonic_ns() - start) / 1e6)
     c.samples.pop("poll", None)
@@ -151,7 +151,7 @@ def workload(c, socket, fixture, dump):
     c.execute("kill", "await dbg.kill();")
     core = c.call("core.open", "core_open", path=str(dump), executable=str(fixture))
     assert core["result"]["dwarf_available"]
-    frames = c.call("core.snapshot", "snapshot", sync_symbols=True)["result"]["threads"][0]["frames"]
+    frames = c.call("core.snapshot", "snapshot", danger_resolve_symbols_while_paused=True)["result"]["threads"][0]["frames"]
     assert any(f.get("symbol") == "fixture_stop" for f in frames), frames
     c.samples["flow.save_to_inspect"].append((time.monotonic_ns() - start) / 1e6)
 
@@ -177,8 +177,8 @@ def workload(c, socket, fixture, dump):
     with subprocess.Popen([fixture, "attach"], stdout=subprocess.PIPE) as target:
         try:
             assert select.select([target.stdout], [], [], 5)[0] and target.stdout.readline() == b"ready\n"
-            attached = c.call("attach", "attach", pid=target.pid, pause=True)
-            assert attached["paused_threads"] == [target.pid]
+            attached = c.call("attach", "attach", pid=target.pid)
+            assert not attached["paused_threads"]
             c.execute("detach", "await dbg.detach();")
         finally:
             target.kill()

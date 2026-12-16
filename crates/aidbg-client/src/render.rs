@@ -163,7 +163,7 @@ impl Presentation {
                 ""
             };
             blocks.push(format!(
-                "* {heading}\n  Request {handler}: {excerpt}{note}\n  Reply with send_input."
+                "* {heading}\n  Request {handler}: {excerpt}{note}\n  Reply with reply_to_ask."
             ));
         }
         for wait in &data.waiting_events {

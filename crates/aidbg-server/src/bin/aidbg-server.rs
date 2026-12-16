@@ -160,7 +160,7 @@ impl Debugger for Service {
         self.command(request, |_| Command::Status).await
     }
     async fn attach(&self, request: Request<AttachRequest>) -> Reply {
-        self.command(request, |args| Command::Attach(args.pid, args.pause))
+        self.command(request, |args| Command::Attach(args.pid, args.scratchpad))
             .await
     }
     async fn gdb(&self, request: Request<GdbRequest>) -> Reply {
@@ -212,7 +212,7 @@ impl Debugger for Service {
     }
     async fn script_wait(&self, request: Request<WaitScriptRequest>) -> Reply {
         self.command(request, |args| {
-            Command::ScriptWait(args.script_id, args.wait_ms)
+            Command::ScriptWait(args.script_id, args.result_wait_ms)
         })
         .await
     }
@@ -222,11 +222,11 @@ impl Debugger for Service {
     async fn core_open(&self, request: Request<OpenCoreRequest>) -> Reply {
         self.command(request, Command::Core).await
     }
-    async fn send_input(&self, request: Request<SendInputRequest>) -> Reply {
+    async fn reply_to_ask(&self, request: Request<ReplyToAskRequest>) -> Reply {
         self.command(request, |args| Command::Input(args.handler, Ok(args.data)))
             .await
     }
-    async fn interrupt_input(&self, request: Request<InterruptInputRequest>) -> Reply {
+    async fn reject_ask(&self, request: Request<RejectAskRequest>) -> Reply {
         self.command(request, |args| {
             Command::Input(
                 args.handler,

@@ -201,7 +201,7 @@ def validate_core_scripts(client, directory, core):
     """)
     assert probe_values(failed_attach) == [[16]], failed_attach
 
-    submitted = client.tool("script_run", wait_ms=10, src="""
+    submitted = client.tool("script_run", result_wait_ms=10, src="""
         const until = Date.now() + 2200;
         while (Date.now() < until) {}
         console.log("finished synchronous core script");
@@ -209,13 +209,13 @@ def validate_core_scripts(client, directory, core):
     assert submitted["status"] == "wait_timeout", submitted
     script_id = submitted["script_id"]
     for _ in range(40):
-        assert client.tool("script_wait", script_id=script_id, wait_ms=10)["result"]["status"] == "wait_timeout"
-    completed = client.tool("script_wait", script_id=script_id, wait_ms=5000)
+        assert client.tool("script_wait", script_id=script_id, result_wait_ms=10)["result"]["status"] == "wait_timeout"
+    completed = client.tool("script_wait", script_id=script_id, result_wait_ms=5000)
     assert completed["result"]["status"] == "completed", completed
     assert probe_values(completed) == [["finished synchronous core script"]], completed
 
     client.script("dbg.setScriptHeapLimit(8 * 1024 * 1024);")
-    failed = client.tool("script_run", wait_ms=5000, src=f"console.log(dbg.memory.readBytes({marker}n - 16n * 1024n * 1024n, 16 * 1024 * 1024).length);")
+    failed = client.tool("script_run", result_wait_ms=5000, src=f"console.log(dbg.memory.readBytes({marker}n - 16n * 1024n * 1024n, 16 * 1024 * 1024).length);")
     detail = next(row["value"]["diagnostic"] for row in failed["output"] if row["value"]["kind"] == "script_error")
     assert detail["code"] == "SCRIPT_OUT_OF_MEMORY" and detail["limit_bytes"] == 8 * 1024 * 1024, failed
     assert "server_available_bytes" in detail and "additional_bytes" in detail, detail
@@ -225,7 +225,7 @@ def validate_core_scripts(client, directory, core):
 
 def validate_watchdog(client):
     for code, phase in [("", "top_level"), ("await Promise.resolve();", "continuation")]:
-        reply = client.tool("script_run", wait_ms=5000, src=code + """
+        reply = client.tool("script_run", result_wait_ms=5000, src=code + """
             const until = Date.now() + 3000;
             while (Date.now() < until) {}
         """)
@@ -307,7 +307,7 @@ def validate(client, directory):
     file_location = client.tool("elf_info", view="address",
                                 address=hex(HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET))["result"]
     assert file_location["items"][0]["file_offset"] == hex(HIGH_OFFSET + 16), file_location
-    snapshot = client.tool("snapshot", sync_symbols=True)["result"]
+    snapshot = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
     assert snapshot["threads"] == [] and len(snapshot["mappings"]) == 2, snapshot
 
     read_probe = f"""
@@ -329,7 +329,7 @@ def validate(client, directory):
     issues = [warning["message"] for warning in info["warnings"]
               if warning["code"] == "CORE_NOTE_UNAVAILABLE"]
     assert len(issues) == 2 and any("NT_PRSTATUS" in issue for issue in issues), info
-    reply = client.tool("script_run", wait_ms=5000, src=f"""
+    reply = client.tool("script_run", result_wait_ms=5000, src=f"""
         const main = await dbg.getSymbol("sparse_main");
         const external = await dbg.getSymbol("sparse_external");
         console.log(dbg.pid, main?.address === {ENTRY}n, external?.address === {ENTRY}n);
@@ -365,7 +365,7 @@ def validate(client, directory):
     decoded = client.script(f"""
         const rows = dbg.disassemble({BASE}n, 1024);
         console.log(rows.length, rows.every(row => row.mnemonic === "nop" && row.byteSource === "core"));
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert probe_values(decoded) == [[1024, True]], decoded
 
     empty = directory / "header-only.core"

@@ -95,7 +95,7 @@ impl From<SessionSnapshotRequest> for aidbg_model::native::SessionSnapshotReques
             tid: r.tid,
             context: r.context,
             stop_timeout_ms: r.stop_timeout_ms,
-            sync_symbols: r.sync_symbols,
+            danger_resolve_symbols_while_paused: r.danger_resolve_symbols_while_paused,
             frame_limit: r.frame_limit,
             thread_limit: r.thread_limit,
         }
@@ -106,7 +106,7 @@ impl From<RunProcessRequest> for aidbg_model::native::RunProcessRequest {
         Self {
             path: r.path,
             arg: r.arg,
-            pause: r.pause,
+            pause: r.pause.unwrap_or(true),
         }
     }
 }

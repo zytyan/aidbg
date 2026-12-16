@@ -18,7 +18,21 @@ The `gdb` tool and `fmt.gdb` disable `interrupt`, stepping and breakpoint
 creation. A watchdog may restart the service if it stays stopped while you
 think. Use short script callbacks for stepping and observing hits. Check
 `status` for existing stops. Pending signals need a separate decision.
-Start with `snapshot` and `snapshot_symbols` or run this script.
+Read a known global without pausing. Replace the symbol, type and field with
+names from the target source.
+
+```ts
+const symbol = await dbg.getSymbol("packet");
+if (symbol) {
+    const packet = m.fromDwarf("Packet").at(symbol.address);
+    console.log(packet.length.$read());
+}
+```
+
+For a new program, `run({path})` stops at exec. Set probes, then use
+`await fmt.gdb("continue")`. Use `run({path, pause:false})` to start immediately.
+
+For stacks, use `snapshot` and `snapshot_symbols` or run this script.
 
 ```ts
 const sample = await dbg.snapshot();
@@ -35,7 +49,7 @@ console.log(frames);
 
 `dbg.withPauseSome([tid1, tid2], fn)` passes threads in that order.
 `dbg.withPauseAll(fn)` holds every thread. Use the narrowest scope you need.
-Only the callback thread objects have `step()` and `next()`. Await them inside
+Only controlled threads have `stepi()` and `nexti()`. Await them inside
 the callback. Returning or throwing releases just the pauses you acquired.
 An existing stop stays stopped. Even one paused thread can block progress.
 
@@ -65,14 +79,16 @@ if you call `wait` later. Create a new one for the next observation.
 
 Pause and hit callbacks have a shared 750 ms budget per scope, including
 time across awaits. Keep timers, sleeps, event waits, `dbg.ask` and GDB execution
-commands outside. Return plain data before asking for input.
+commands outside. Return plain data before asking for input. Answer with
+`reply_to_ask({handler, data})` or `reject_ask({handler, msg})`.
 
 Signals caught or ignored by the target pass through automatically.
 An unhandled fatal signal freezes all threads. Check `status` and inspect
 `dbg.thread(tid).backtrace(8)` using the reported faulting TID.
-`continue` cannot resolve it. `passToTarget(true)` on that thread or detach
-delivers the signal and may terminate the target. `passToTarget(false)`
-discards it and keeps that thread paused. Fix the fault before resuming.
+`continue` cannot resolve it. `deliverSignalAndResume()` on that thread or detach
+delivers the signal and may terminate the target. `discardSignalAndStayPaused()`
+discards it and keeps that thread paused. `discardSignalAndResume()` discards
+and resumes. An unchanged fault can recur immediately.
 
 ## When the first path stalls
 
@@ -84,11 +100,11 @@ discards it and keeps that thread paused. Fix the fault before resuming.
   `await fmt.symbols({pattern: "open", all: true})` and use a qualified name
   such as `"libapp.so!app::open(int)"`. For an expected library that has yet
   to load, keep the handle from `dbg.pendingBreakpoint("open", null, {module: "libapp.so"})` and remove it in `finally`.
-- Script tools wait up to 90 seconds by default. If a wait expires, use
+- `result_wait_ms` limits tool waiting (default 90000 ms). It never cancels the script. If a wait expires, use
   the returned `script_id` with `script_wait`.
   If a call loses its response, check `status` before retrying. Use
   `tools/list` to discover actual MCP tools and their arguments.
 
 See `docs({section: "guide"})` for more examples and the topic index,
-`docs({section: "core"})` for core analysis, or `docs({section: "all"})` for
+`docs({section: "core_dump"})` for core analysis, or `docs({section: "all"})` for
 the full declarations.

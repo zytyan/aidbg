@@ -44,7 +44,7 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 
 - 工具发现与连接包括 `docs`、`debug_args`、`connect`。
 - 目标与执行控制包括 `run`、`attach`、`status`、`gdb`、`set_fork_policy`。
-- 脚本与交互包括 `script_run`、`script_wait`、`send_input`、`interrupt_input`。
+- 脚本与交互包括 `script_run`、`script_wait`、`reply_to_ask`、`reject_ask`。
 - 离线与快照检查包括 `core_open`、`elf_info`、`snapshot`、`snapshot_symbols`。
 - 系统观测与查询包括 `ps`、`perf`、`syscall_table`。
 

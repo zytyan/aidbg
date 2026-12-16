@@ -152,8 +152,12 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             sse1.wait_for(lambda ev: ev.get("watchers", 0) >= 2)
             sse2.wait_for(lambda ev: ev.get("watchers", 0) >= 2)
 
+            # A stale attach option must be rejected before touching a target.
+            code, body = http_req(base, "POST", "/api/attach", {"pid": 0, "pause": True})
+            assert code == 400 and "pause" in body, (code, body)
+
             # Launch paused target
-            code, body = http_req(base, "POST", "/api/run", {"path": "/bin/sleep", "arg": ["30"], "pause": True})
+            code, body = http_req(base, "POST", "/api/run", {"path": "/bin/sleep", "arg": ["30"]})
             assert code == 200, body
             run_res = json.loads(body)
             assert run_res["ok"] is True, run_res
@@ -162,8 +166,16 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             sse1.wait_for(lambda ev: (ev.get("status") or {}).get("target", {}).get("state") == "paused")
             sse2.wait_for(lambda ev: (ev.get("status") or {}).get("target", {}).get("state") == "paused")
 
-            # Capture snapshot
-            code, body = http_req(base, "POST", "/api/snapshot", {"sync_symbols": True})
+            # Resolve the UI snapshot only after the temporary capture stop ends.
+            code, body = http_req(base, "POST", "/api/snapshot", {"context": True})
+            assert code == 200, body
+            raw = json.loads(body)["reply"]["result"]
+            assert raw["symbolStatus"] == "deferred", raw
+            code, body = http_req(base, "POST", "/api/snapshot_symbols", {"snapshot_id": raw["snapshotId"]})
+            assert code == 200 and json.loads(body)["reply"]["result"]["threads"], body
+
+            # Explicitly request resolution while paused.
+            code, body = http_req(base, "POST", "/api/snapshot", {"danger_resolve_symbols_while_paused": True})
             assert code == 200, body
             snap_res = json.loads(body)
             assert snap_res["ok"] is True, snap_res
@@ -195,7 +207,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             # Run TypeScript script compiled on client via tsrs
             code, body = http_req(base, "POST", "/api/script_run", {
                 "src": 'console.log("web-ts-ok", 40 + 2);',
-                "wait_ms": 15000,
+                "result_wait_ms": 15000,
             })
             assert code == 200, body
             ts_res = json.loads(body)
@@ -204,10 +216,10 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert any("web-ts-ok" in o["text"] and "42" in o["text"] for o in state_after["outputs"]), state_after["outputs"]
             assert any("web-ts-ok" in (s.get("code") or "") and s["status"] == "completed" for s in state_after["scripts"]), state_after["scripts"]
 
-            # Test ask() + send_input() round-trip via Web API
+            # Test ask() + reply_to_ask() round-trip via Web API
             code, body = http_req(base, "POST", "/api/script_run", {
                 "src": 'const ans = await dbg.ask({ prompt: "go?" }, 15000); console.log("ask-got:", ans);',
-                "wait_ms": 0,
+                "result_wait_ms": 0,
             })
             assert code == 200, body
             waiting = None
@@ -222,7 +234,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
                     break
                 time.sleep(0.05)
             assert waiting is not None, "waiting ask() handler did not appear"
-            code, body = http_req(base, "POST", "/api/send_input", {
+            code, body = http_req(base, "POST", "/api/reply_to_ask", {
                 "handler": waiting["handler"],
                 "data": "yes-from-web",
             })
@@ -236,7 +248,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             server.terminate()
             web.wait(timeout=5)
             server.wait(timeout=5)
-    print("PASS: standalone web (multi-watcher SSE, run, snapshot, gdb, ts script, ask/send_input)")
+    print("PASS: standalone web (multi-watcher SSE, run, snapshot, gdb, ts script, ask/reply_to_ask)")
 
 
 def test_readonly_and_token(client_bin: Path, server_bin: Path):
@@ -322,7 +334,7 @@ def test_mcp_companion(client_bin: Path, server_bin: Path):
             res = rpc(2, "tools/call", {"name": "connect", "arguments": {"socket": str(sock)}})
             assert not res["result"].get("isError"), res
 
-            res = rpc(3, "tools/call", {"name": "run", "arguments": {"path": "/bin/sleep", "arg": ["30"], "pause": True}})
+            res = rpc(3, "tools/call", {"name": "run", "arguments": {"path": "/bin/sleep", "arg": ["30"]}})
             assert not res["result"].get("isError"), res
 
             res = rpc(4, "tools/call", {

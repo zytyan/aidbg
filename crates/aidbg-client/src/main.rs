@@ -120,17 +120,19 @@ struct RunArgs {
     path: String,
     #[serde(default)]
     arg: Vec<String>,
-    /// Keep the target paused after launch.
-    #[serde(default)]
+    /// Stop at exec by default. Set false to start running immediately.
+    #[serde(default = "enabled_by_default")]
     pause: bool,
+    /// Set false to disable automatic scratchpad allocation.
+    #[serde(default = "enabled_by_default")]
+    scratchpad: bool,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AttachArgs {
     pid: i32,
-    /// Leave every thread stopped across tool calls. Omit for running services.
-    #[serde(default)]
-    pause: bool,
+    /// Defaults to true on first attach. Omit on reattach to keep the current setting.
+    scratchpad: Option<bool>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -155,8 +157,8 @@ struct ScriptArgs {
     /// Path to a UTF-8 .ts file on the debugger server. Its source is sent to the client for compilation. Relative paths use the server's working directory.
     server: Option<String>,
     /// Wait after checking and submitting the script, from 0 to 300000 ms. Defaults to 90000. A timeout leaves it running.
-    wait_ms: Option<u32>,
-    /// Optionally launch a new target before checking and executing the script.
+    result_wait_ms: Option<u32>,
+    /// Launch before checking the script. Defaults to paused at exec. Set run.pause=false to run immediately.
     run: Option<RunArgs>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -164,7 +166,7 @@ struct ScriptArgs {
 struct ScriptWaitArgs {
     script_id: u64,
     /// Completion wait in milliseconds, up to 300000. Defaults to 90000.
-    wait_ms: Option<u32>,
+    result_wait_ms: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -199,9 +201,9 @@ struct SnapshotArgs {
     frame_limit: Option<u32>,
     /// Maximum threads collected (positive, default all).
     thread_limit: Option<u32>,
-    /// Resolve modules, symbols and locals during capture.
+    /// Danger: keep threads paused during symbol and local variable lookup. May trigger a watchdog.
     #[serde(default)]
-    sync_symbols: bool,
+    danger_resolve_symbols_while_paused: bool,
     tid: Option<i32>,
     /// Pause budget in milliseconds, 0 through 1000. Zero samples existing stops.
     stop_timeout_ms: Option<u32>,
@@ -394,7 +396,7 @@ impl rmcp::ServerHandler for Mcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(rmcp::model::Implementation::new("aidbg", aidbg::BUILD_VERSION))
-            .with_instructions("Call docs for a worked debugging flow and connect to select a debugger server. Use run and attach to debug programs, and use a shell tool for shell commands. In script_run, use fmt for readable backtraces, variables, memory, and disassembly. Use structured values when TypeScript needs to process them. Only top-level script code runs automatically. Tool results are plain text by default. Follow any reported script waits or debugger events and use status to inspect the current session.")
+            .with_instructions("Call docs for a worked debugging flow and connect to select a debugger server. Use attach({pid}) to inspect a running service. run({path}) starts paused at exec. Set probes, then continue. Use a shell tool for shell commands. In script_run, use fmt for readable backtraces, variables, memory, and disassembly. Use structured values when TypeScript needs to process them. Only top-level script code runs automatically. Tool results are plain text by default. Follow any reported script waits or debugger events and use status to inspect the current session.")
     }
 
     async fn list_tools(
@@ -490,6 +492,10 @@ impl rmcp::ServerHandler for Mcp {
             }
         };
         let name = request.name.clone();
+        if name == "attach" && request.arguments.as_ref().is_some_and(|args| args.contains_key("pause")) {
+            let hint = "attach has no pause option. Use attach({pid}) to leave the service running. For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)).";
+            return Ok(if structured { mcp_text::document_error(error_document(hint)) } else { mcp_text::error(hint) }.into());
+        }
         if !Self::router().has_route(&name) && !Connection::router().has_route(&name) {
             return Err(rmcp::ErrorData::invalid_params(
                 format!(
@@ -797,17 +803,17 @@ fn summarize_mcp_call(
             ),
             None,
         ),
-        "send_input" => (
+        "reply_to_ask" => (
             format!(
-                "send_input {} → {}",
+                "reply_to_ask {} → {}",
                 args.get("handler").and_then(Value::as_str).unwrap_or(""),
                 args.get("data").and_then(Value::as_str).unwrap_or("")
             ),
             None,
         ),
-        "interrupt_input" => (
+        "reject_ask" => (
             format!(
-                "interrupt_input {}",
+                "reject_ask {}",
                 args.get("handler").and_then(Value::as_str).unwrap_or("")
             ),
             None,
@@ -1026,3 +1032,5 @@ fn error_document(message: &str) -> serde_json::Value {
     }
     serde_json::to_value(Failure { error: message }).expect("string error")
 }
+
+fn enabled_by_default() -> bool { true }

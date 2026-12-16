@@ -268,7 +268,7 @@ impl Live {
         std::mem::take(&mut self.branches)
     }
 
-    pub fn finish_callback(&mut self, tid: i32, pass: Option<bool>) -> Result<()> {
+    pub fn finish_callback(&mut self, tid: i32, decision: Option<SignalDecision>) -> Result<()> {
         self.cancel_step(tid)?;
         self.callbacks.remove(&tid);
         self.suppress.remove(&tid);
@@ -277,11 +277,13 @@ impl Live {
         if self.handled_stops.contains(&tid)
             && let Some(number) = self.trace.threads.get(&tid).and_then(|t| t.stop).and_then(delivery_number)
         {
-            match pass {
-                Some(true) => {}
-                Some(false) => {
+            match decision {
+                Some(SignalDecision::DeliverAndResume) => {}
+                Some(action) => {
                     self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
-                    self.paused.insert(tid);
+                    if action == SignalDecision::DiscardAndStayPaused {
+                        self.paused.insert(tid);
+                    }
                 }
                 None if self.default_delivery(tid, number) == Delivery::HoldProcess => {
                     self.hold_fault(tid)?;

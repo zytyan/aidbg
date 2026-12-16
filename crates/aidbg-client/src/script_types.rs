@@ -10,7 +10,7 @@ pub fn section_index() -> String {
         .map(|(name, title, _)| format!("- `{name}` — {title}"))
         .collect::<Vec<_>>();
     entries.push("- `guide` — Full Quick Start and worked examples".into());
-    entries.push("- `core` — Inspect a core without symbols and load BTF".into());
+    entries.push("- `core_dump` — Inspect a core without symbols and load BTF".into());
     entries.push("- `all` — Complete TypeScript declarations and module APIs".into());
     format!(
         "## More documentation\n\n{}\n\nCall docs({{section: \"...\"}}).",
@@ -22,7 +22,7 @@ pub fn section(name: &str) -> Option<String> {
     if name == "guide" {
         return Some(format!("{}\n\n{}", GUIDE.trim_end(), section_index()));
     }
-    if name == "core" {
+    if name == "core_dump" {
         return Some(CORE_WORKFLOW.into());
     }
     let (_, title, body) = HELP.iter().find(|(key, _, _)| *key == name)?;

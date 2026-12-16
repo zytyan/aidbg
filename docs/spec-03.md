@@ -306,7 +306,7 @@ attach 静默暂停是历史遗留问题。每次 stop 都应带 reason: attach|
  8. 输出生命周期（正确性问题，优先级高）
 现在 resumeThread 返回时 process_output 为空，要下一次调用才拿到；目标退出还可能丢。建议：
 - resumeThread 同步返回本次 flush 的 output；
-- 或提供 waitOutput(tid, timeout)；
+- 使用 `await dbg.process.waitOutput({timeoutMs:1000})`，按 `timedOut` 判断超时。
 - 输出按 target 分桶、保留 ring buffer，target 退出后仍可读，并带 exitCode。
 否则 run + resume 做任何自动化都不可靠。
  9. SIGCHLD 默认策略

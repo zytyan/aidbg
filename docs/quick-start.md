@@ -10,9 +10,21 @@ With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
 returned `session` token after a client restart. A stale token returns a
 session error. Use `connect({new_session: true})` to start a fresh session.
 Use `ps` to find a PID, `run` to launch a program, `attach` to inspect an
-existing process, or `core_open` for postmortem debugging. Both `run` and
-`attach` leave the live target running by default. Use `attach({pid})` for a running service.
-Leave it running while you think.
+existing process, or `core_open` for postmortem debugging.
+
+- Use `attach({pid})` for an existing service. No `continue` needed.
+  Use `dbg.findThread(tid)` to look up a worker. Check `t.existsNow()` before
+  reusing a saved thread. A reused TID does not revive an old handle.
+- `run({path})` and `script_run({run:{path}, src})` start paused at exec.
+  Set probes, then call `await fmt.gdb("continue")`. Set `pause:false` in the
+  launch options to start running immediately. A failed script check can
+  leave the new target at exec. Inspect `status` before retrying.
+- Both tools prepare scratchpad by default. `scratchpad:false` skips automatic
+  allocation. `await dbg.preloadDwarf()` warms debug info only. Explicitly
+  enable scratchpad with `await dbg.prepareScratchPad()` when needed.
+- For output use `const out = await dbg.process.waitOutput({timeoutMs:1000})`.
+  Check `out.timedOut` before using `out.stdout` or `out.stderr`. Supply `pid`
+  in the same object to read retained output from a released process.
 
 Use `status` to check target state and pending requests, `snapshot` to sample
 threads, and `withPauseThis` in scripts for a short inspection. The `gdb`
@@ -20,8 +32,8 @@ tool and `fmt.gdb` disable commands that leave the target stopped while the
 model thinks. A watchdog could restart the service and erase the evidence.
 Use `script_run({src: "..."})`
 for TypeScript. Both `script_run` and `script_wait` default to 90 seconds and
-accept `wait_ms` from 0 through 300000. A script input request returns early
-so you can respond with `send_input`. If the wait expires, pass the returned
+accept `result_wait_ms` from 0 through 300000. A script input request returns early
+so you can use `reply_to_ask({handler, data})` or `reject_ask({handler, msg})`. If the wait expires, pass the returned
 `script_id` to `script_wait`. Each continuous JS turn has a wall-clock limit of 180 seconds
 on a core and 2 seconds on a live target. Follow reported stops and requests.
 Snapshot sampling can temporarily stop threads and may report partial results.
@@ -29,17 +41,20 @@ Snapshot sampling can temporarily stop threads and may report partial results.
 Signals caught or explicitly ignored by the target pass through silently.
 Job control, normal shutdown (`SIGTERM`, `SIGINT`, `SIGHUP`) and signals ignored
 by default also pass through. `SIGKILL` cannot be intercepted.
-Use `dbg.onSignal("SIGUSR1", hit => { console.log(hit.thread.tid); hit.passToTarget(true); })`
-to observe a signal and forward it. Remove the override with `dbg.onSignal("SIGUSR1", null)`.
+Use `dbg.onSignal("SIGUSR1", hit => { console.log(hit.thread.tid); hit.setDecisionForCallbackEnd("deliverAndResume"); })`
+to observe a signal and forward it. The decision takes effect when the callback
+ends. Other actions are `"discardAndStayPaused"` and `"discardAndResume"`.
+Remove the override with `dbg.onSignal("SIGUSR1", null)`.
 
 Other signals whose default action would terminate the process freeze all
 threads until a decision. If the disposition cannot be read, only the
 receiving thread is held. Check `status` and inspect `dbg.thread(tid).backtrace(8)`
 using the reported TID. A watchdog can still kill a frozen service.
-`continue` leaves the signal pending. `dbg.thread(tid).passToTarget(true)`
+`continue` leaves the signal pending. `dbg.thread(tid).deliverSignalAndResume()`
 or detach delivers it and may terminate the process.
-`dbg.thread(tid).passToTarget(false)` discards it and keeps that thread
-stopped. Previously running peers resume after the last decision. Resuming
+`dbg.thread(tid).discardSignalAndStayPaused()` discards it and keeps that thread
+stopped. `dbg.thread(tid).discardSignalAndResume()` discards it and resumes
+that thread. Previously running peers resume after the last decision. Resuming
 at an unchanged faulting instruction can immediately repeat the fault.
 
 For a quick sample, call `snapshot` and keep its `snapshotId`. Call
@@ -47,10 +62,11 @@ For a quick sample, call `snapshot` and keep its `snapshotId`. Call
 and available variables. In scripts `await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. Use `dbg.snapshotSync()` to block the script until the same result is ready. Both accept the same options. The saved registers and stack
 belong to the original capture. Live module mappings are read when resolving,
 so a library loaded or unloaded in between can change the result. Capture with
-`sync_symbols: true` (script option `syncSymbols: true`) when both must come
+`danger_resolve_symbols_while_paused: true` (script option `dangerResolveSymbolsWhilePaused: true`) when both must come
 from the same stop. This keeps temporary stops through symbol resolution.
-On a live service prefer the default deferred lookup over `syncSymbols: true`
-or `dbg.backtraceAll()`, which requests synchronous resolution. A new quick capture replaces the previous ID.
+On a live service prefer `await dbg.backtraceAll()` or `fmt.backtraceAll()`.
+Both release temporary stops before resolving symbols. A new quick capture
+replaces the previous ID.
 
 Scripts execute as TypeScript modules at the top level. A function executes
 when called. Await Promise-returning operations at the top level when the
@@ -107,7 +123,7 @@ Find type candidates with `m.findTypes("Header")` and select one with
 Script results can contain bigint addresses. Print them with `console.log(value)`
 or serialize them with `dbg.stringify(value)`. Mapping bounds are `start` and
 `end`. Check nullable symbol lookups, then use the address inside the guard.
-Step inside `await dbg.thread(tid).withPauseThis(async t => { await t.step(); })`.
+Step inside `await dbg.thread(tid).withPauseThis(async t => { await t.stepi(); })`.
 Use `import type { BreakpointHit } from "aidbg"` for explicit annotations.
 Share declarations using `export const Loop = ...` and read `$.Loop` in later
 scripts on the same target. After `await dbg.kill()` or `await dbg.detach()`,
@@ -121,13 +137,18 @@ If any command is disabled, the entire batch is rejected before it runs.
 | Disabled command | Use in `script_run` |
 |---|---|
 | `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
-| `step`, `stepi`, `next`, `nexti` | `await dbg.thread(dbg.pid).withPauseThis(t => t.next())` or `t.step()` for one **instruction** |
+| `step`, `stepi`, `next`, `nexti` | `await dbg.thread(dbg.pid).withPauseThis(t => t.nexti())` or `t.stepi()` for one **instruction** |
 | `finish`, `until` | `await dbg.thread(dbg.pid).withPauseThis(t => t.finish())` or `t.until(address)` |
 | `break`, `tbreak`, `hbreak` | `await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 1000})` or a script breakpoint with a callback |
 
 Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with
 your own low-frequency symbol. For existing stops, check `status`. GDB
 `continue` and `detach` remain available outside callbacks.
+
+Inside a controlled callback, `await t.runToCall()` stops on the call instruction.
+`await t.runToAndEnterCall()` finds the call and enters the callee.
+`await t.runToBranch()` counts jumps, calls and returns. The current PC counts
+if it matches. Pass `2` to find the second match.
 
 ## Short pauses
 
@@ -148,7 +169,9 @@ for a thread blocked in the kernel.
 Return plain data and let the script finish before thinking. If a script needs
 a reply, call `dbg.ask(data)` **after** the scope returns. Even one thread can
 hold a lock the whole service needs. Keep input, timers, sleeps, nested pauses
-and GDB execution control outside pause and hit callbacks.
+and GDB execution control outside pause and hit callbacks. Only `withPauseThis`
+exposes `t.dangerHoldThreadAndAsk(warning, data, timeoutMs)`. This explicitly
+keeps that thread stopped while waiting for input. Avoid it on live services.
 
 ## Inspect typed memory
 
@@ -242,7 +265,7 @@ rule and save that identity as a literal. On replay call
 `m.refineType(original, savedIdentity, fields)`. The identity includes the
 ELF build ID and the DWARF type record. The session checks field layout before
 applying the refinement. Load the reviewed module explicitly with
-`script_run({client:"./rules.ts", wait_ms:5000})` after selecting the target.
+`script_run({client:"./rules.ts", result_wait_ms:5000})` after selecting the target.
 Use `server` for a file on the debugger server or `src` for inline TypeScript.
 Supply one of these arguments. Relative paths use the working directory of
 the process that reads the file. The client checks and compiles TypeScript, including source sent from a server file. QuickJS executes the resulting JavaScript on the debugger server.
@@ -283,7 +306,8 @@ promises propagate to the caller.
 ## Collect breakpoint results
 
 Replace `fixture_stop` with a low-frequency function that the service will call again.
-Use `{tid}` to select a thread. Filter calls in the callback and keep the
+Use `{tid}` to select a thread. `point.listMatchingThreadIdsNow()` returns a
+fresh snapshot of matching thread IDs. Read `hit.thread.tid` for the actual hit. Filter calls in the callback and keep the
 counter outside it. This example captures the second call on the main thread.
 
 ```ts
@@ -307,7 +331,7 @@ Each entry in `hits` contains the thread ID (`tid`). Read `hits.length` for the
 count and `limitReached` to distinguish a full sample from a partial one.
 A timeout or target exit ends the sample. Repeated hits can starve a busy service.
 
-For a disposable fixture launched with `run({path, pause: true})`, install
+For a disposable fixture launched with `run({path})`, install
 the point and use `await fmt.gdb("continue")` before waiting, in the same
 script. Use `await dbg.detach()` to release a target. Only use `await dbg.kill()`
 to terminate a disposable process you intend to destroy.
@@ -351,7 +375,7 @@ breakpoint on the stepping thread can interrupt its step.
 
 ## Inspect a core without symbols
 
-Call `docs({section: "core"})` for custom layouts, bulk reads and BTF.
+Call `docs({section: "core_dump"})` for custom layouts, bulk reads and BTF.
 
 ## Reuse declarations across scripts
 

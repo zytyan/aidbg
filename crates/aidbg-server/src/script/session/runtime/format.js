@@ -125,7 +125,7 @@ function makeFormat(id, generation) {
         status() { print(jsState.inspect.status()); },
         snapshot:snapshotText,
         backtrace(tid = currentTid()) { print(["Thread " + tid,...frames(trace(tid))].join("\n")); },
-        backtraceAll:() => snapshotText({syncSymbols:true}),
+        backtraceAll:() => snapshotText({}),
         locals() { print(variables("Locals:",localsOf(currentFrame())).join("\n")); },
         args() { print(variables("Arguments:",parametersOf(currentFrame())).join("\n")); },
         frame() {

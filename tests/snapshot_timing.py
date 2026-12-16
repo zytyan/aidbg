@@ -19,7 +19,7 @@ PREFIX = "aidbg snapshot timing "
 
 
 def run_target(client, fixture):
-    pid = client.tool("run", path=str(fixture))["result"]["pid"]
+    pid = client.tool("run", path=str(fixture), pause=False)["result"]["pid"]
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         if "Threads: 3" in client.tool("status")["result"]:
@@ -44,7 +44,7 @@ def memory_kib(pid):
 
 def snapshot(client, round_number, kind, symbols):
     start = time.monotonic_ns()
-    reply = client.tool("snapshot", **({"sync_symbols": True} if symbols == "sync" else {}))
+    reply = client.tool("snapshot", **({"danger_resolve_symbols_while_paused": True} if symbols == "sync" else {}))
     received = time.monotonic_ns()
     captured = reply["result"]
     assert not reply["paused_threads"], reply
@@ -101,10 +101,10 @@ def run_round(args, round_number, mode, symbols, *, emit=True):
                         return row
                     rows = [sample("cold")]
                     rows.extend(sample("warm") for _ in range(4))
-                    client.tool("script_run", src="await dbg.kill();", wait_ms=5000)
+                    client.tool("script_run", src="await dbg.kill();", result_wait_ms=5000)
                     pid = run_target(client, args.fixture)
                     rows.append(sample("new_target"))
-                    client.tool("script_run", src="await dbg.kill();", wait_ms=5000)
+                    client.tool("script_run", src="await dbg.kill();", result_wait_ms=5000)
                 finally:
                     client.close()
             finally:

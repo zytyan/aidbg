@@ -75,14 +75,14 @@ pub(super) struct CallbackDoneArgs {
     pub generation: u64,
     pub tid: i32,
     pub token: u64,
-    pub pass: Option<bool>,
+    pub decision: Option<target::SignalDecision>,
 }
 #[derive(serde::Deserialize)]
-pub(super) struct PassSignalArgs {
+pub(super) struct SignalDecisionArgs {
     pub generation: u64,
     pub tid: i32,
     pub sequence: Option<u64>,
-    pub pass: bool,
+    pub decision: target::SignalDecision,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct DetachArgs {
@@ -190,7 +190,7 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "free", |s, a| s.target_mut()?.inspect_free(a))?;
     bind(&api, state, "protect", |s, a| s.target_mut()?.inspect_protect(a))?;
     bind(&api, state, "call", |s, a| s.target_mut()?.inspect_call(a))?;
-    bind0(&api, state, "prepare", |s| s.target_mut()?.inspect_prepare())?;
+    bind0(&api, state, "preloadDwarf", |s| s.target_mut()?.inspect_preload_dwarf())?;
     bind2(&api, state, "lineToAddr", |s, file: String, line| s.target_mut()?.inspect_line_to_addr(&file, line))?;
     bind(&api, state, "listSource", |s, a| s.target_mut()?.inspect_list_source(a))?;
     bind(&api, state, "address", |s, at| s.target_mut()?.inspect_address(at))?;
@@ -235,7 +235,7 @@ pub(super) fn bindings<'js>(
     bind2(&api, state, "signal", State::host_signal)?;
     bind(&api, state, "ownsReleasedOutput", State::host_owns_released_output)?;
     bind(&api, state, "callbackDone", State::host_callback_done)?;
-    bind(&api, state, "passSignal", State::host_pass_signal)?;
+    bind(&api, state, "decideSignal", State::host_decide_signal)?;
     bind2(&api, state, "log", State::host_log)?;
     bind(&api, state, "setForkPolicy", |s, mode: String| s.host_set_fork_policy(&mode))?;
     bind(&api, state, "kill", State::host_kill)?;
@@ -332,10 +332,10 @@ impl State {
         }
         self.register_event(args)
     }
-    pub(super) fn host_wait_output(&mut self, tid: i32) -> Result<Output> {
+    pub(super) fn host_wait_output(&mut self, requested_pid: i32) -> Result<Output> {
         let (stdio, exit, released, ended) = match self.target.as_mut() {
             Some(Target::Live(live))
-                if live.pid == tid || live.trace.threads.contains_key(&tid) =>
+                if live.pid == requested_pid =>
             {
                 (
                     live.trace
@@ -350,7 +350,7 @@ impl State {
             _ => self
                 .released_output
                 .iter_mut()
-                .find(|(pid, _, _)| *pid == tid)
+                .find(|(pid, _, _)| *pid == requested_pid)
                 .map(|(_, stdio, exit)| (stdio, *exit, true, exit.is_some()))
                 .ok_or_else(|| error("target has no captured output"))?,
         };
@@ -449,11 +449,11 @@ impl State {
     }
     pub(super) fn host_callback_done(&mut self, args: CallbackDoneArgs) -> Result<()> {
         if args.generation == self.generation {
-            self.complete_callback(args.tid, args.token, args.pass)
+            self.complete_callback(args.tid, args.token, args.decision)
         }
         Ok(())
     }
-    pub(super) fn host_pass_signal(&mut self, args: PassSignalArgs) -> Result<()> {
+    pub(super) fn host_decide_signal(&mut self, args: SignalDecisionArgs) -> Result<()> {
         self.require_outside_pause()?;
         if args.generation != self.generation {
             return Err(error("this signal stop is no longer pending"));
@@ -462,7 +462,7 @@ impl State {
             .as_mut()
             .ok_or_else(no_target)?
             .live()?
-            .pass_signal(args.tid, args.sequence, args.pass)
+            .decide_signal(args.tid, args.sequence, args.decision)
     }
     pub(super) fn host_log(&mut self, id: u64, value: serde_json::Value) -> Result<()> {
         self.log(id, value);

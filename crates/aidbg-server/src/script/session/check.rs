@@ -211,7 +211,7 @@ mod tests {
             worker.request(Command::Script(
                 RunScriptRequest {
                     source: Some(crate::rpc::run_script_request::Source::Src(src)),
-                    wait_ms: 5000,
+                    result_wait_ms: 5000,
                     ..Default::default()
                 },
                 Some(Box::new(move |_| {

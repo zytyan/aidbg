@@ -189,8 +189,8 @@ pub(super) fn run(
                 continue;
             }
             execution.begin(false, "callback");
-            let wait_ms = match &command {
-                Command::Script(request, _) => request.wait_ms,
+            let result_wait_ms = match &command {
+                Command::Script(request, _) => request.result_wait_ms,
                 Command::ScriptWait(_,ms) => *ms,
                 _ => 0,
             };
@@ -215,7 +215,7 @@ pub(super) fn run(
                 None => crate::snapshot_timing::begin(operation,script_id),
             };
             if let Command::Script(request, exchange) = &mut command
-                && checked.is_none() && wait_ms <= 300_000
+                && checked.is_none() && result_wait_ms <= 300_000
             {
                 let job = (|| {
                     let run = request.run.take();
@@ -252,25 +252,28 @@ pub(super) fn run(
                 continue;
             }
             let result = (|| -> Result<Value> {
-                if wait_ms > 300_000 { return Err(error("wait_ms must be in 0..=300000")); }
+                if result_wait_ms > 300_000 { return Err(error("result_wait_ms must be in 0..=300000")); }
                 match command {
                     Command::Gdb(request) => state.borrow_mut().execute_gdb(&request.command, 0, None, request.interactive),
                     Command::Run(args) => state.borrow_mut().launch(args),
                     Command::Status => unreachable!(),
-                    Command::Attach(pid, pause) => {
-                        let existing = matches!(&state.borrow().target, Some(Target::Live(live)) if live.pid == pid && live.verify().is_ok());
-                        if !existing {
-                            let mut target = crate::snapshot_timing::measure("attach", || Live::attach(pid))?;
-                            let scratchpad = crate::snapshot_timing::measure("scratchpad", || target.prepare_scratch(None));
-                            if !pause { target.resume_initial()?; }
-                            let current = target.execution_state();
-                            let released = state.borrow_mut().replace(Some(Target::Live(target)));
-                            return Ok(serde_json::to_value(AttachStatus{pid,state:current,attached:true,reason:pause.then_some("attach"),released,scratchpad:scratchpad.is_ok(),scratchpad_error:scratchpad.err().map(|err|err.to_string())}).expect("serializable AttachStatus"));
-                        }
-                        let mut state = state.borrow_mut();
-                        let Some(Target::Live(live)) = &mut state.target else { unreachable!() };
-                        if pause { live.pause(None)?; } else { live.resume_attach_stops()?; }
-                        Ok(serde_json::to_value(Attached{pid,state:(live.execution_state()),attached:true,released:[]}).expect("serializable Attached"))
+                    Command::Attach(pid, scratchpad) => {
+                        let mut session = state.borrow_mut();
+                        let (current, scratchpad, released) = if let Some(Target::Live(live)) = &mut session.target
+                            && live.pid == pid && live.verify().is_ok()
+                        {
+                            // Reattaching never releases an existing exec, signal or manual stop.
+                            if let Some(enabled) = scratchpad { live.auto_scratch = enabled; }
+                            let status = state::ScratchpadStatus::prepare(live, false);
+                            (live.execution_state(), status, Vec::new())
+                        } else {
+                            let mut live = crate::snapshot_timing::measure("attach", || Live::attach(pid))?;
+                            live.auto_scratch = scratchpad.unwrap_or(true);
+                            let status = state::ScratchpadStatus::prepare(&mut live, false);
+                            live.resume_initial()?;
+                            (live.execution_state(), status, session.replace(Some(Target::Live(live))))
+                        };
+                        Ok(serde_json::to_value(AttachStatus {pid, state: current, attached: true, released, scratchpad})?)
                     }
                     Command::ElfInfo(args) => Target::elf_info(state.borrow().target.as_ref(), &args.into(),&cancel).and_then(|r|Ok(serde_json::to_value(r)?)),
                     Command::Core(_) => unreachable!(),
@@ -370,7 +373,7 @@ pub(super) fn run(
                         let status = if let Some(status) = state.script_outcomes.get(&id) {
                             *status
                         } else if pending.iter().any(|script| script.id == id) {
-                            if wait_ms == 0 { "wait_timeout" } else { "accepted" }
+                            if result_wait_ms == 0 { "wait_timeout" } else { "accepted" }
                         } else {
                             return Err(error("unknown or expired script ID"));
                         };
@@ -393,11 +396,11 @@ pub(super) fn run(
             pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
             match result {
-                Ok(response) if !reply.is_closed() && wait_ms > 0 && response["status"] == "accepted" => {
+                Ok(response) if !reply.is_closed() && result_wait_ms > 0 && response["status"] == "accepted" => {
                     let id = response["script_id"].as_u64().unwrap();
                     state.borrow_mut().script_waiting.insert(id);
                     script_waits.insert(id, ScriptWait {
-                        until: Instant::now() + Duration::from_millis(u64::from(wait_ms)),
+                        until: Instant::now() + Duration::from_millis(u64::from(result_wait_ms)),
                         response,
                         reply,
                     });
@@ -415,18 +418,9 @@ struct AttachStatus<'a> {
     pid: i32,
     state: &'a str,
     attached: bool,
-    reason: Option<&'static str>,
     released: Vec<i32>,
-    scratchpad: bool,
-    scratchpad_error: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-struct Attached<'a> {
-    pid: i32,
-    state: &'a str,
-    attached: bool,
-    released: [i32; 0],
+    #[serde(flatten)]
+    scratchpad: state::ScratchpadStatus,
 }
 
 #[derive(serde::Serialize)]

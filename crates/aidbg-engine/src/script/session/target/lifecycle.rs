@@ -39,6 +39,7 @@ impl Live {
             last_software_tid: 0,
             linked: Vec::new(),
             dwarf: Vec::new(),
+            auto_scratch: true,
             scratch: None,
         }
     }
@@ -235,25 +236,6 @@ impl Live {
                 self.paused.remove(&tid);
             } else {
                 // Let the normal event loop apply the policy for real stops.
-                self.paused.remove(&tid);
-            }
-        }
-        self.trace.poll()?;
-        Ok(())
-    }
-
-    pub fn resume_attach_stops(&mut self) -> Result<()> {
-        if self.fatal_pending() { return Ok(()); }
-        for tid in self.tids() {
-            if self.paused.contains(&tid)
-                && !self.callbacks.contains(&tid)
-                && !self.stop_sequences.contains_key(&tid)
-                && matches!(
-                    self.trace.threads.get(&tid).and_then(|t| t.stop),
-                    Some(Stop::Interrupt | Stop::ExecBoundary)
-                )
-            {
-                self.resume(tid)?;
                 self.paused.remove(&tid);
             }
         }
@@ -707,7 +689,7 @@ impl Target {
             stop_timeout_ms,
             frame_limit,
             thread_limit,
-            sync_symbols,
+            danger_resolve_symbols_while_paused,
         } = request;
         let limit = frame_limit.unwrap_or(64) as usize;
         let thread_limit = thread_limit.map(|n| n as usize);
@@ -720,7 +702,7 @@ impl Target {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
-        if !sync_symbols && let Self::Live(live) = self {
+        if !danger_resolve_symbols_while_paused && let Self::Live(live) = self {
             return live.snapshot_raw(&id, tid, context, stop_timeout_ms, limit, thread_limit);
         }
         let mut snapshot = match self {
@@ -728,8 +710,8 @@ impl Target {
                 live.snapshot(tid, context, stop_timeout_ms, limit, thread_limit)?
             }
             Self::Core(core) => {
-                let snapshot = Self::core_snapshot(core, tid, limit, thread_limit, sync_symbols)?;
-                if !sync_symbols {
+                let snapshot = Self::core_snapshot(core, tid, limit, thread_limit, danger_resolve_symbols_while_paused)?;
+                if !danger_resolve_symbols_while_paused {
                     *core.last_snapshot.lock().unwrap() = Some(core::SnapshotSelection {
                         id: id.clone(),
                         timestamp: snapshot.timestamp,
@@ -743,7 +725,7 @@ impl Target {
         };
         snapshot.snapshot_id = Some(id);
         snapshot.symbol_status = Some(
-            if sync_symbols {
+            if danger_resolve_symbols_while_paused {
                 "synchronized"
             } else {
                 "deferred"

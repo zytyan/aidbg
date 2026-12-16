@@ -129,7 +129,7 @@ impl Live {
         )
     }
 
-    pub fn pass_signal(&mut self, tid: i32, sequence: Option<u64>, pass: bool) -> Result<()> {
+    pub fn decide_signal(&mut self, tid: i32, sequence: Option<u64>, decision: SignalDecision) -> Result<()> {
         if !self.paused.contains(&tid)
             || self.callbacks.contains(&tid)
             || !self.pending_signal(tid)
@@ -138,14 +138,19 @@ impl Live {
             return Err(error("this signal stop is no longer pending"));
         }
         let held = self.fatal_stops.remove(&tid);
-        if pass {
+        let original = self.trace.threads[&tid].stop;
+        if decision != SignalDecision::DeliverAndResume {
+            self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
+        }
+        if decision != SignalDecision::DiscardAndStayPaused {
             if let Err(issue) = self.resume(tid) {
+                if let Some(thread) = self.trace.threads.get_mut(&tid) {
+                    thread.stop = original;
+                }
                 if let Some(identity) = held { self.fatal_stops.insert(tid, identity); }
                 return Err(issue);
             }
             self.paused.remove(&tid);
-        } else {
-            self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
         }
         if !self.fatal_pending() { self.freeze_error = None; }
         Ok(())
@@ -564,6 +569,7 @@ impl Live {
                 let parent = self.pid;
                 let old_threads = self.tids();
                 let mut child = Self::new(pid, root, start, trace, false);
+                child.auto_scratch = self.auto_scratch;
                 child.paused.insert(pid);
                 if let Some(io) = self.trace.take_output()? {
                     child.trace.watch_output(io)?;

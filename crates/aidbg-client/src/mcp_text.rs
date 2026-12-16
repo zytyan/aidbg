@@ -182,7 +182,7 @@ fn fatal_signal_prompt(data: &SessionReply) -> Option<String> {
     } else {
         format!("All threads paused ({}).", data.paused_threads.len())
     };
-    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with dbg.thread({tid}).backtrace(8). Decide with dbg.thread({tid}).passToTarget(pass). true or detach delivers the signal and may terminate the process. false discards it and keeps this thread paused."))
+    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with dbg.thread({tid}).backtrace(8). dbg.thread({tid}).deliverSignalAndResume() or detach may terminate the process. Use discardSignalAndStayPaused() to discard and inspect, or discardSignalAndResume() to discard and resume. An unchanged fault may recur."))
 }
 
 fn structured_reply(
@@ -194,13 +194,15 @@ fn structured_reply(
     let fatal = fatal_signal_prompt(result);
     if let Some(prompt) = fatal.as_deref() {
         prompts.push(prompt);
+    } else if result.paused_stops.iter().any(|stop| stop.reason == "exec") {
+        prompts.push("Paused at exec. Set probes, then run gdb continue or await fmt.gdb(\"continue\").");
     } else if !result.paused_threads.is_empty() {
         prompts.push(
-            "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or dbg.thread(tid).passToTarget(...) to handle a pending signal.",
+            "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or inspect dbg.thread(tid).backtrace(8) before choosing deliverSignalAndResume(), discardSignalAndStayPaused() or discardSignalAndResume().",
         );
     }
     if !result.waiting_inputs.is_empty() {
-        prompts.push("Scripts are waiting for input. Use send_input or interrupt_input with the listed handler.");
+        prompts.push("Scripts are waiting for input. Use reply_to_ask or reject_ask with the listed handler.");
     }
     if !result.running_scripts.is_empty() {
         prompts.push("Scripts are still running. Each tool call reports their current state and any new output.");
@@ -318,6 +320,10 @@ impl Presentation {
                 "Started process {pid}{path}\nState: {}",
                 state(target, launch)
             ));
+            if launch["reason"] == "exec" && data.paused_stops.iter().any(|stop| stop.reason == "exec") {
+                blocks.push("Paused at exec. Set probes, then use continue.".into());
+            }
+            if launch["scratchpad_skipped"] == true { blocks.push("Scratchpad preparation skipped.".into()); }
             if let Some(warning) = launch["scratchpad_error"].as_str() {
                 blocks.push(format!("* Scratchpad unavailable: {warning}"));
             }
@@ -328,6 +334,7 @@ impl Presentation {
                 "Attached to PID {pid}.\nState: {}",
                 state(target, result)
             ));
+            if result["scratchpad_skipped"] == true { blocks.push("Scratchpad preparation skipped.".into()); }
             if let Some(warning) = result["scratchpad_error"].as_str() {
                 blocks.push(format!("* Scratchpad unavailable: {warning}"));
             }
@@ -350,8 +357,8 @@ impl Presentation {
         match tool {
             "script_run" | "script_wait" | "gdb" => {}
             "run" | "attach" => {}
-            "send_input" | "interrupt_input" if result["handler"].is_string() => {
-                let verb = if tool == "send_input" {
+            "reply_to_ask" | "reject_ask" if result["handler"].is_string() => {
+                let verb = if tool == "reply_to_ask" {
                     "Answered"
                 } else {
                     "Interrupted"

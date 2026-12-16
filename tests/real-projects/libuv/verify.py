@@ -45,7 +45,7 @@ def verify(bin_dir, service):
         try:
             wait_for_socket(server, sock)
             client = Client(str(bin_dir / "aidbg"), str(sock), os.urandom(20).hex())
-            pid = client.tool("run", path=str(service), arg=["B"])["result"]["pid"]
+            pid = client.tool("run", path=str(service), arg=["B"], pause=False)["result"]["pid"]
             pidfd = os.pidfd_open(pid)
             for _ in range(200):
                 if "ep" in Path(f"/proc/{pid}/wchan").read_text():
@@ -53,7 +53,7 @@ def verify(bin_dir, service):
                 time.sleep(0.025)
             else:
                 raise RuntimeError("service did not reach epoll wait")
-            result = client.tool("script_run", src=PROBE, wait_ms=10000)
+            result = client.tool("script_run", src=PROBE, result_wait_ms=10000)
             values = logs(result)
             if not values:
                 raise AssertionError(result)
@@ -73,7 +73,7 @@ def verify(bin_dir, service):
                         if (m.typeOfVar("service_loop")) { console.log(true); break; }
                     }
                 """,
-                    wait_ms=12000,
+                    result_wait_ms=12000,
                 )
                 data["loopType"] = logs(retry) == [[True]]
                 if not data["loopType"]:

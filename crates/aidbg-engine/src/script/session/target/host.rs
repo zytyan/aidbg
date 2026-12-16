@@ -357,7 +357,9 @@ impl Target {
         })
     }
     pub fn inspect_prepare_scratch_pad(&mut self) -> Result<()> {
-        self.live()?.prepare_scratch(None)?;
+        let live = self.live()?;
+        live.auto_scratch = true;
+        live.prepare_scratch(None)?;
         Ok(())
     }
     pub fn inspect_allocate(&mut self, args: AllocateArgs) -> Result<VAddr> {
@@ -379,11 +381,10 @@ impl Target {
     pub fn inspect_call(&mut self, args: CallArgs) -> Result<Bytes> {
         self.live()?.call(args.tid, &args)
     }
-    pub fn inspect_prepare(&mut self) -> Result<()> {
+    pub fn inspect_preload_dwarf(&mut self) -> Result<()> {
         if let Self::Live(live) = self {
             live.verify()?;
             symbols::inspect::warm_dwarf(live.pid);
-            live.prepare_scratch(None)?;
         }
         Ok(())
     }

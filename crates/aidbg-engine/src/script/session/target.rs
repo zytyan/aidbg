@@ -52,6 +52,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SignalDecision {
+    DeliverAndResume,
+    DiscardAndStayPaused,
+    DiscardAndResume,
+}
+
 pub const DEADLINE: Duration = Duration::from_millis(750);
 const MAX_MEMORY: usize = 16 * 1024 * 1024;
 
@@ -259,6 +267,7 @@ pub struct Live {
     last_software_tid: i32,
     linked: Vec<LinkedSymbols>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
+    pub auto_scratch: bool,
     pub scratch: Option<super::inferior::Scratch>,
 }
 

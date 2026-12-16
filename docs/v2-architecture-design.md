@@ -145,7 +145,7 @@ flowchart TD
 - `proto/aidbg.proto` + `build.rs`：
   - 删除废弃的 `proto/backend.proto`；
   - 彻底移除 `aidbg-presentation: text` metadata 和 `script_id: 0, kind: "session_presentation"` 假脚本输出行；服务端完全 presentation-agnostic；
-  - `RunScriptRequest` 改用 `oneof source`、`Heartbeat` 用独立 `HeartbeatReply`、`GdbRequest { string command = 1; }` 无 `wait_ms`。
+  - `RunScriptRequest` 改用 `oneof source`、`Heartbeat` 用独立 `HeartbeatReply`、`GdbRequest { string command = 1; }` 无 `result_wait_ms`。
 - `reply.rs`（强类型 `SessionReply`）：
   - 完整纳入现有回复所需的结构化字段：目标及执行状态、待处理事件（含渲染所需详细字段）、**输入处理器到脚本 ID 的映射**（同一脚本可同时存在多个输入请求，禁止仅传脚本 ID 列表）、脚本执行结果、输出丢弃计数、`has_more_output` 标志、`PausedStop`、`SignalReport`、`ProcessOutputChunk`、`ElfSummary`、`ModelError`；
   - 复杂载荷在 `aidbg-protocol` 内部用 `serde_json` 编解码为强类型 `aidbg_model::*`，对外**绝不暴露 `serde_json::Value`**；仅用户脚本 `console.log` / `ask()` 保留动态 JSON 载荷。

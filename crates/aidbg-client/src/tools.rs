@@ -81,7 +81,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Launch a program under the debugger. Set pause to true to stop at exec. Use a shell tool for shell commands."
+        description = "Start paused at exec. Set breakpoints, then use continue. Set pause:false to run immediately. Set scratchpad:false to skip allocation."
     )]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> CallToolResult {
         self.finish_reply(
@@ -90,7 +90,8 @@ impl Connection {
                 .run(self.request(RunProcessRequest {
                     path: args.path,
                     arg: args.arg,
-                    pause: args.pause,
+                    pause: Some(args.pause),
+                    scratchpad: Some(args.scratchpad),
                 }))
                 .await,
         )
@@ -111,7 +112,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Use attach({pid}) on an existing service. It stays running by default. Start with snapshot. Fork tracing follows the parent."
+        description = "Use attach({pid}) on an existing service. Leave the service running. No continue needed. Set scratchpad:false to skip allocation. Fork tracing follows the parent."
     )]
     async fn attach(&self, Parameters(args): Parameters<AttachArgs>) -> CallToolResult {
         self.finish_reply(
@@ -119,7 +120,7 @@ impl Connection {
                 .clone()
                 .attach(self.request(AttachRequest {
                     pid: args.pid,
-                    pause: args.pause,
+                    scratchpad: args.scratchpad,
                 }))
                 .await,
         )
@@ -180,11 +181,12 @@ impl Connection {
                 source: src
                     .map(run_script_request::Source::Src)
                     .or_else(|| server.map(run_script_request::Source::Server)),
-                wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
+                result_wait_ms: args.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                 run: args.run.map(|run| RunProcessRequest {
                     path: run.path,
                     arg: run.arg,
-                    pause: run.pause,
+                    pause: Some(run.pause),
+                    scratchpad: Some(run.scratchpad),
                 }),
             })
             .await,
@@ -201,7 +203,7 @@ impl Connection {
                 .clone()
                 .script_wait(self.request(WaitScriptRequest {
                     script_id: args.script_id,
-                    wait_ms: args.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
+                    result_wait_ms: args.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                 }))
                 .await,
         )
@@ -251,11 +253,11 @@ impl Connection {
     }
 
     #[tool(description = "Deliver data to a handler waiting for an ask response.")]
-    async fn send_input(&self, Parameters(args): Parameters<InputArgs>) -> CallToolResult {
+    async fn reply_to_ask(&self, Parameters(args): Parameters<InputArgs>) -> CallToolResult {
         self.finish_reply(
             self.client
                 .clone()
-                .send_input(self.request(SendInputRequest {
+                .reply_to_ask(self.request(ReplyToAskRequest {
                     handler: args.handler,
                     data: args.data,
                 }))
@@ -265,11 +267,11 @@ impl Connection {
     }
 
     #[tool(description = "Reject a handler's ask promise with a message.")]
-    async fn interrupt_input(&self, Parameters(args): Parameters<InterruptArgs>) -> CallToolResult {
+    async fn reject_ask(&self, Parameters(args): Parameters<InterruptArgs>) -> CallToolResult {
         self.finish_reply(
             self.client
                 .clone()
-                .interrupt_input(self.request(InterruptInputRequest {
+                .reject_ask(self.request(RejectAskRequest {
                     handler: args.handler,
                     msg: args.msg,
                 }))
@@ -279,7 +281,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Capture registers and raw stack frames. Use snapshot_symbols with the returned ID for later symbol lookup, or sync_symbols for synchronized symbols, locals and mappings."
+        description = "Capture registers and raw stack frames. Use snapshot_symbols with the returned ID for later symbol lookup, or explicitly opt into danger_resolve_symbols_while_paused to hold threads during lookup (watchdog risk)."
     )]
     async fn snapshot(&self, Parameters(args): Parameters<SnapshotArgs>) -> CallToolResult {
         self.finish_reply(
@@ -290,7 +292,7 @@ impl Connection {
                     thread_limit: args.thread_limit,
                     tid: args.tid,
                     stop_timeout_ms: args.stop_timeout_ms,
-                    sync_symbols: args.sync_symbols,
+                    danger_resolve_symbols_while_paused: args.danger_resolve_symbols_while_paused,
                     context: args.context,
                 }))
                 .await,

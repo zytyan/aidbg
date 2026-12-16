@@ -80,11 +80,12 @@ fn router(state: AppState) -> Router {
         .route("/api/attach", post(api_attach))
         .route("/api/core_open", post(api_core_open))
         .route("/api/snapshot", post(api_snapshot))
+        .route("/api/snapshot_symbols", post(api_snapshot_symbols))
         .route("/api/gdb", post(api_gdb))
         .route("/api/disasm", post(api_disasm))
         .route("/api/script_run", post(api_script_run))
-        .route("/api/send_input", post(api_send_input))
-        .route("/api/interrupt_input", post(api_interrupt_input))
+        .route("/api/reply_to_ask", post(api_reply_to_ask))
+        .route("/api/reject_ask", post(api_reject_ask))
         .route("/api/control", post(api_control))
         .with_state(state)
 }
@@ -356,11 +357,11 @@ async fn api_connect(
 
 #[derive(Deserialize)]
 struct WebRunReq {
+    pause: Option<bool>,
     path: String,
     #[serde(default)]
     arg: Vec<String>,
-    #[serde(default)]
-    pause: bool,
+    scratchpad: Option<bool>,
 }
 
 async fn api_run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -383,16 +384,17 @@ async fn api_run(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
             path: req.path,
             arg: req.arg,
             pause: req.pause,
+            scratchpad: req.scratchpad,
         }))
         .await;
     handle_reply(&state.hub, "run", summary, None, resp).await
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebAttachReq {
     pid: i32,
-    #[serde(default)]
-    pause: bool,
+    scratchpad: Option<bool>,
 }
 
 async fn api_attach(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -413,7 +415,7 @@ async fn api_attach(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .clone()
         .attach(conn.request(AttachRequest {
             pid: req.pid,
-            pause: req.pause,
+            scratchpad: req.scratchpad,
         }))
         .await;
     handle_reply(&state.hub, "attach", summary, None, resp).await
@@ -458,10 +460,11 @@ async fn api_core_open(
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct WebSnapshotReq {
     tid: Option<i32>,
-    #[serde(default = "default_true")]
-    sync_symbols: bool,
+    #[serde(default)]
+    danger_resolve_symbols_while_paused: bool,
     #[serde(default)]
     context: bool,
     frame_limit: Option<u32>,
@@ -490,8 +493,8 @@ async fn api_snapshot(
         Err(resp) => return *resp,
     };
     let summary = format!(
-        "snapshot (sync_symbols={}{})",
-        req.sync_symbols,
+        "snapshot (danger_resolve_symbols_while_paused={}{})",
+        req.danger_resolve_symbols_while_paused,
         req.tid.map(|t| format!(", tid={t}")).unwrap_or_default()
     );
     let resp = conn
@@ -501,12 +504,29 @@ async fn api_snapshot(
             tid: req.tid,
             context: req.context,
             stop_timeout_ms: req.stop_timeout_ms,
-            sync_symbols: req.sync_symbols,
+            danger_resolve_symbols_while_paused: req.danger_resolve_symbols_while_paused,
             frame_limit: req.frame_limit,
             thread_limit: req.thread_limit,
         }))
         .await;
     handle_reply(&state.hub, "snapshot", summary, None, resp).await
+}
+
+async fn api_snapshot_symbols(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(resp) = check_write(&state.hub, &headers) { return *resp; }
+    let req: super::SnapshotSymbolsArgs = match parse_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let conn = match require_connection(&state.mcp).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let summary = format!("snapshot_symbols {}", req.snapshot_id);
+    let resp = conn.client.clone().snapshot_symbols(conn.request(SessionSnapshotSymbolsRequest {
+        snapshot_id: req.snapshot_id,
+    })).await;
+    handle_reply(&state.hub, "snapshot_symbols", summary, None, resp).await
 }
 
 #[derive(Deserialize)]
@@ -551,9 +571,10 @@ async fn api_gdb(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WebScriptReq {
     src: String,
-    wait_ms: Option<u32>,
+    result_wait_ms: Option<u32>,
 }
 
 async fn api_script_run(
@@ -586,7 +607,7 @@ async fn api_script_run(
     let resp = conn
         .compile_script(RunScriptRequest {
             source: Some(run_script_request::Source::Src(req.src)),
-            wait_ms: req.wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS).min(300_000),
+            result_wait_ms: req.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS).min(300_000),
             run: None,
         })
         .await;
@@ -594,12 +615,12 @@ async fn api_script_run(
 }
 
 #[derive(Deserialize)]
-struct WebSendInputReq {
+struct WebReplyToAskReq {
     handler: String,
     data: String,
 }
 
-async fn api_send_input(
+async fn api_reply_to_ask(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
@@ -607,7 +628,7 @@ async fn api_send_input(
     if let Err(resp) = check_write(&state.hub, &headers) {
         return *resp;
     }
-    let req: WebSendInputReq = match parse_json(&body) {
+    let req: WebReplyToAskReq = match parse_json(&body) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -615,25 +636,25 @@ async fn api_send_input(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let summary = format!("send_input {} → {}", req.handler, req.data);
+    let summary = format!("reply_to_ask {} → {}", req.handler, req.data);
     let resp = conn
         .client
         .clone()
-        .send_input(conn.request(SendInputRequest {
+        .reply_to_ask(conn.request(ReplyToAskRequest {
             handler: req.handler,
             data: req.data,
         }))
         .await;
-    handle_reply(&state.hub, "send_input", summary, None, resp).await
+    handle_reply(&state.hub, "reply_to_ask", summary, None, resp).await
 }
 
 #[derive(Deserialize)]
-struct WebInterruptInputReq {
+struct WebRejectAskReq {
     handler: String,
     msg: Option<String>,
 }
 
-async fn api_interrupt_input(
+async fn api_reject_ask(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
@@ -641,7 +662,7 @@ async fn api_interrupt_input(
     if let Err(resp) = check_write(&state.hub, &headers) {
         return *resp;
     }
-    let req: WebInterruptInputReq = match parse_json(&body) {
+    let req: WebRejectAskReq = match parse_json(&body) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -649,16 +670,16 @@ async fn api_interrupt_input(
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let summary = format!("interrupt_input {}", req.handler);
+    let summary = format!("reject_ask {}", req.handler);
     let resp = conn
         .client
         .clone()
-        .interrupt_input(conn.request(InterruptInputRequest {
+        .reject_ask(conn.request(RejectAskRequest {
             handler: req.handler,
             msg: req.msg,
         }))
         .await;
-    handle_reply(&state.hub, "interrupt_input", summary, None, resp).await
+    handle_reply(&state.hub, "reject_ask", summary, None, resp).await
 }
 
 #[derive(Deserialize, Default)]

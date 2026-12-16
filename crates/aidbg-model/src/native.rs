@@ -20,7 +20,7 @@ pub struct SessionSnapshotRequest {
     pub tid: Option<i32>,
     pub context: bool,
     pub stop_timeout_ms: Option<u32>,
-    pub sync_symbols: bool,
+    pub danger_resolve_symbols_while_paused: bool,
     pub frame_limit: Option<u32>,
     pub thread_limit: Option<u32>,
 }

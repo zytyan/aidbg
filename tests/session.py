@@ -20,7 +20,7 @@ from server_fixture import wait_for_socket
 from sparse_elf import elf_header, validate as validate_sparse_elf
 from transport_mock import TransportMock, validate_transport_recovery
 
-TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "elf_info", "send_input", "interrupt_input",
+TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "elf_info", "reply_to_ask", "reject_ask",
          "snapshot", "snapshot_symbols", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "debug_args", "syscall_table"}
 
 
@@ -61,7 +61,7 @@ class Client:
             assert declaration in docs_section["content"][0]["text"], docs_section
             if section == "events":
                 assert "function createCompletion()" in docs_section["content"][0]["text"], docs_section
-        workflow = self.rpc("tools/call", name="docs", arguments={"section": "core"})["content"][0]["text"]
+        workflow = self.rpc("tools/call", name="docs", arguments={"section": "core_dump"})["content"][0]["text"]
         assert "export const someCustomVar" in workflow and "dbg.attachBtf" in workflow, workflow
         unknown = self.rpc("tools/call", name="docs", arguments={"section": "invalid"})
         assert unknown["isError"] and "Unknown docs section" in unknown["content"][0]["text"], unknown
@@ -103,8 +103,8 @@ class Client:
             assert result["error"] is None and result["target_error"] is None, result
         return result
 
-    def script(self, source, *, invalid=False, wait_ms=None):
-        options = {} if wait_ms is None else {"wait_ms": wait_ms}
+    def script(self, source, *, invalid=False, result_wait_ms=None):
+        options = {} if result_wait_ms is None else {"result_wait_ms": result_wait_ms}
         result = self.tool("script_run", src=source, **options)
         if invalid:
             assert result["result"]["status"] == "check_failed", result
@@ -276,7 +276,7 @@ def validate_live_elf(client, fixture, owned):
                 reject(() => Reflect.apply(dbg.elfInfo, dbg, [{module:"main", view:"address", address:bad}]));
             reject(() => Reflect.apply(dbg.elfInfo, dbg, [{module:"main", instance:base.toString()}]));
             console.log("restored and verified");
-        """, wait_ms=5000)
+        """, result_wait_ms=5000)
         rows = logs(checked)
         assert len(rows) == 2 and rows[0][1:] == ["bigint", "42"] and rows[1] == ["restored and verified"], checked
         print(f"Verified live {rows[0][0]} = 42n, restored it and checked ELF inputs", flush=True)
@@ -303,6 +303,20 @@ def validate_live_elf(client, fixture, owned):
 def validate_types_and_input(client):
     tools = {tool["name"]: tool for tool in client.rpc("tools/list")["tools"]}
     assert set(tools) == TOOLS
+    schema = {name: tool["inputSchema"]["properties"] for name, tool in tools.items()}
+    assert set(schema["attach"]) == {"pid", "scratchpad", "output_format"}
+    assert schema["run"]["pause"]["default"] is True and schema["run"]["scratchpad"]["default"] is True
+    for name in ("script_run", "script_wait"):
+        assert "result_wait_ms" in schema[name] and "wait_ms" not in schema[name]
+    assert "danger_resolve_symbols_while_paused" in schema["snapshot"] and "sync_symbols" not in schema["snapshot"]
+    for old, replacement in (
+        ("dbg.thread(1).passToTarget(false);", "discardSignalAndStayPaused"),
+        ("dbg.softwareBreakpoint('main').tid;", "listMatchingThreadIdsNow"),
+        ("await dbg.thread(1).withPauseThis(t => t.nextCall());", "runToAndEnterCall"),
+        ("await dbg.waitOutput(1);", "dbg.process.waitOutput"),
+    ):
+        reply = client.script(old, invalid=True)
+        assert any(replacement in item["message"] for item in reply["result"]["diagnostics"]), reply
     assert set(tools["gdb"]["inputSchema"]["properties"]) == {"command", "output_format"}
     assert "return immediately" in tools["gdb"]["description"]
     api = client.rpc("resources/read", uri="aidbg://debugger.d.ts")
@@ -317,7 +331,7 @@ def validate_types_and_input(client):
     assert published["result"]["status"] == "completed", published
     assert logs(published) == [['{"value":"7"}']], published
     assert logs(client.script("console.log($.probe());")) == [["7"]]
-    pending = client.tool("script_run", wait_ms=1, src="await sleep(100); console.log('finished');")
+    pending = client.tool("script_run", result_wait_ms=1, src="await sleep(100); console.log('finished');")
     assert pending["result"]["status"] == "wait_timeout", pending
     completed = client.tool("script_wait", script_id=pending["result"]["script_id"])
     assert completed["result"]["status"] == "completed" and logs(completed) == [["finished"]], completed
@@ -342,7 +356,7 @@ def validate_types_and_input(client):
         }
     """)
     assert logs(wide) == [[True, True], [True], [True], [True]], wide
-    timed = client.tool("script_run",wait_ms=5000,src="""
+    timed = client.tool("script_run",result_wait_ms=5000,src="""
         const a = dbg.measure(() => 7);
         const b = await dbg.measure(async () => { await sleep(5); return 9; });
         console.log(a.value, b.value, a.elapsedMs >= 0, b.elapsedMs >= 1);
@@ -350,7 +364,7 @@ def validate_types_and_input(client):
     assert logs(timed) == [[7,9,True,True]], timed
     # Each continuation is well inside the two-second uninterrupted-JS limit.
     # The whole chain exceeds it without using timers or debugger RPCs to yield.
-    slices = client.tool("script_run", wait_ms=8000, src="""
+    slices = client.tool("script_run", result_wait_ms=8000, src="""
         for (let i=0; i<8; ++i) {
             await Promise.resolve();
             const end = Date.now() + 300;
@@ -421,7 +435,7 @@ def validate_types_and_input(client):
             try { await done.wait(ms); } catch (e) { if (e instanceof RangeError) continue; }
             throw Error("invalid completion timeout accepted");
         }
-    """, wait_ms=3000)
+    """, result_wait_ms=3000)
     assert logs(reply) == [[False, False], [True, True, True, False], [True, False, True]], reply
     client.script("await createCompletion().wait();", invalid=True)
     thrown = client.tool("script_run", src="const label: string = 'mapped';\nthrow new Error(label);")
@@ -435,11 +449,11 @@ def validate_types_and_input(client):
     assert "Active scripts:" in status["result"], status
     assert status["waiting_inputs"] == reply["waiting_inputs"]
     assert status["running_scripts"] == reply["running_scripts"]
-    reply = client.tool("send_input", handler=handler, data="first response")
+    reply = client.tool("reply_to_ask", handler=handler, data="first response")
     assert not reply["waiting_inputs"] and logs(reply) == [["first response"]], reply
     reply = client.script("try { await dbg.ask({}); } catch (error) { console.log((error as Error).message); }")
     handler = reply["waiting_inputs"][0]["handler"]
-    reply = client.tool("interrupt_input", handler=handler, msg="interrupt message")
+    reply = client.tool("reject_ask", handler=handler, msg="interrupt message")
     assert logs(reply) == [["interrupt message"]], reply
     reply = client.script("try { await dbg.ask({}, 10); } catch (error) { console.log((error as Error).message); }")
     if reply["waiting_inputs"]:
@@ -478,7 +492,7 @@ def validate_text_output(client, fixture, owned):
     runtime = script('throw new Error("runtime evidence");', error=True)
     assert "runtime evidence" in runtime and ".ts:1:" in runtime, runtime
     assert "dbg.stringify" in script("console.log(JSON.stringify({a:1n}));", error=True)
-    assert "withPauseThis" in script("await dbg.thread(1).step();", error=True)
+    assert "withPauseThis" in script("await dbg.thread(1).stepi();", error=True)
     assert "select a target" in script("await dbg.kill();", error=True)
     values = script("""
         const row = { wide: 18446744073709551615n, empty: [], no: false,
@@ -499,7 +513,7 @@ def validate_text_output(client, fixture, owned):
     assert "68 more elements" in limited and "truncated string" in limited, limited
     deep = script('let row: unknown = 0; for (let i=0; i<10; i++) row = {child:row}; console.log(row);')
     assert "truncated at depth limit" in deep, deep
-    huge = script('console.log("é".repeat(1100000));', wait_ms=3000)
+    huge = script('console.log("é".repeat(1100000));', result_wait_ms=3000)
     assert "Output truncated for display" in huge and "dropped" not in huge, huge[-200:]
     assert len(huge.encode()) <= 32768
 
@@ -511,26 +525,26 @@ def validate_text_output(client, fixture, owned):
 
     # The second type check can take longer than a fixed sleep on debug ARM.
     script('"I know this is a no-op script"; export const outputGate = { open: false };')
-    first = running_id(script('console.log("first"); while (!$.outputGate.open) await sleep(5); console.log("last");', wait_ms=0))
-    second = running_id(script('await sleep(60); fmt.print("second"); $.outputGate.open = true;', wait_ms=0))
-    done = tool("script_wait", script_id=first, wait_ms=2000)
+    first = running_id(script('console.log("first"); while (!$.outputGate.open) await sleep(5); console.log("last");', result_wait_ms=0))
+    second = running_id(script('await sleep(60); fmt.print("second"); $.outputGate.open = true;', result_wait_ms=0))
+    done = tool("script_wait", script_id=first, result_wait_ms=2000)
     assert f"Script #{first} completed" in done and f"Script #{second} completed" in done, done
     assert done.index("second") < done.index("last"), done
     assert f"[Script #{first}]" in done and f"[Script #{second}]" in done, done
 
-    failure_id = running_id(script('await sleep(60); throw new Error("async evidence");', wait_ms=0))
+    failure_id = running_id(script('await sleep(60); throw new Error("async evidence");', result_wait_ms=0))
     failed = tool("script_wait", script_id=failure_id, error=True)
     assert f"Script #{failure_id} failed" in failed and "async evidence" in failed, failed
     asking = script('console.log(await dbg.ask({question: "Which thread?"}));')
     assert "Which thread?" in asking and "awaiting input" in asking, asking
     handler = asking.split("Request ", 1)[1].split(":", 1)[0]
     assert handler in tool("status")
-    answered = tool("send_input", handler=handler, data="thread answer")
+    answered = tool("reply_to_ask", handler=handler, data="thread answer")
     assert "thread answer" in answered and "completed" in answered, answered
 
-    pending = running_id(script("await sleep(10000);", wait_ms=0))
-    waiting = running_id(script("await createCompletion().wait(10000);", wait_ms=0))
-    started = tool("run", path=fixture, arg=["output"])
+    pending = running_id(script("await sleep(10000);", result_wait_ms=0))
+    waiting = running_id(script("await createCompletion().wait(10000);", result_wait_ms=0))
+    started = tool("run", path=fixture, arg=["output"], pause=False)
     assert "Started process" in started and f"Script #{pending} cancelled" in started, started
     assert f"Script #{waiting} cancelled" in started, started
     deadline = time.monotonic() + 3
@@ -546,8 +560,9 @@ def validate_text_output(client, fixture, owned):
             assert target.stdout.readline().strip() == "ready"
             attached = tool("attach", pid=target.pid)
             assert attached.startswith(f"Attached to PID {target.pid}.\nState: running"), attached
-            attached = tool("attach", pid=target.pid, pause=True)
-            assert "State: paused" in attached and f"Stopped threads: {target.pid}" in attached, attached
+            for pause in (True, False):
+                rejected = tool("attach", pid=target.pid, pause=pause, error=True)
+                assert "withPauseThis" in rejected and "attach({pid})" in rejected, rejected
             resumed = tool("attach", pid=target.pid)
             assert "State: running" in resumed, resumed
             assert script("await dbg.detach();") == f"Detached from PID {target.pid}."
@@ -564,13 +579,13 @@ def validate_text_output(client, fixture, owned):
         console.log("é".repeat(40000));
         await fmt.gdb("continue");
         await sleep(100);
-    """, wait_ms=3000)
+    """, result_wait_ms=3000)
     assert len(stopped.encode()) <= 32768 and "Output truncated for display" in stopped, stopped[-200:]
     assert "SIGSEGV" in stopped and "Fault address:" in stopped, stopped[-500:]
     remainder = tool("syscall_table", name="read")
     assert "é" in remainder and "dropped" not in remainder, remainder[-200:]
     for text in (stopped, remainder, tool("status")):
-        assert "Fatal SIGSEGV" in text and f"dbg.thread({pid}).passToTarget" in text, text[-500:]
+        assert "Fatal SIGSEGV" in text and f"dbg.thread({pid}).deliverSignalAndResume" in text, text[-500:]
     killed = script("await dbg.kill();")
     assert killed == f"Killed process {pid}.", killed
     owned.remove(pid)
@@ -582,7 +597,7 @@ def validate_text_output(client, fixture, owned):
         const sample = dbg.traceHits("fixture_stop", {limit:1, timeoutMs:2000});
         await fmt.gdb("continue");
         console.log("hits", (await sample).hits.length);
-    """, wait_ms=3000)
+    """, result_wait_ms=3000)
     assert "hits 1" in waiting and "paused" not in waiting.lower(), waiting
     killed = script("await dbg.kill();")
     assert f"Killed process {pid}." in killed, killed
@@ -594,7 +609,7 @@ def validate_quick_start(client, fixture, owned):
     pid = launched["result"]["pid"]
     owned.add(pid)
     for snippet in re.findall(r"```ts\n(.*?)```", client.quick_start, re.S):
-        reply = client.tool("script_run", src=snippet, wait_ms=6000)
+        reply = client.tool("script_run", src=snippet, result_wait_ms=6000)
         assert reply["result"]["status"] == "completed", (snippet, reply)
 
     for command in ("bt", "thread apply all bt", "info registers", "info locals", "info args",
@@ -610,16 +625,16 @@ def validate_quick_start(client, fixture, owned):
 
     pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
     owned.add(pid)
-    reply = client.tool("script_run", src="const hits = " + trace.removeprefix("await ") + "; await fmt.gdb('continue'); console.log(await hits);", wait_ms=6000)
+    reply = client.tool("script_run", src="const hits = " + trace.removeprefix("await ") + "; await fmt.gdb('continue'); console.log(await hits);", result_wait_ms=6000)
     assert reply["result"]["status"] == "completed" and logs(reply)[0][0]["limitReached"], reply
-    reply = client.tool("script_run", src=detach + ";", wait_ms=6000)
+    reply = client.tool("script_run", src=detach + ";", result_wait_ms=6000)
     assert reply["result"]["status"] == "completed", reply
     owned.remove(pid)
 
-    pid = client.tool("run", path=fixture, arg=["attach-threads"])["result"]["pid"]
+    pid = client.tool("run", path=fixture, arg=["attach-threads"], pause=False)["result"]["pid"]
     owned.add(pid)
     for snippet in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S):
-        reply = client.tool("script_run", src=snippet, wait_ms=6000)
+        reply = client.tool("script_run", src=snippet, result_wait_ms=6000)
         assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
     client.script("await dbg.kill();")
     owned.remove(pid)
@@ -702,8 +717,8 @@ def validate_native_gdb(client, fixture, owned):
 def validate_disabled_gdb(client):
     groups = {
         "backtrace": ["interrupt", "interr"],
-        "t.step()": ["step", "s", "stepi 2", "si"],
-        "t.next()": ["next", "n", "nexti", "ni 2"],
+        "t.stepi()": ["step", "s", "stepi 2", "si"],
+        "t.nexti()": ["next", "n", "nexti", "ni 2"],
         "t.until(": ["until missing_symbol", "u", "unt"],
         "t.finish()": ["finish", "fini"],
         "dbg.traceHits": ["break", "b main", "br main", "tbreak missing_symbol", "tb"],
@@ -726,19 +741,19 @@ def validate_disabled_gdb(client):
         assert hint in logs(script)[0][0] and not script["paused_threads"], script
     # A rejected batch must not change settings or run a preceding command.
     result = client.tool("gdb", command="set scheduler-locking on; info threads\nni; bt", error=True)
-    assert "t.next()" in result["error"] and not result["output"], result
+    assert "t.nexti()" in result["error"] and not result["output"], result
     assert '"replay"' in str(client.tool("gdb", command="show scheduler-locking")["output"])
-    assert "t.step()" in client.tool("gdb", command="c; si", error=True)["error"]
+    assert "t.stepi()" in client.tool("gdb", command="c; si", error=True)["error"]
     assert "No matching commands" in str(client.tool("gdb", command="apropos ^stepi$")["output"])
     help_text = client.tool("gdb", command="help si")["output"][0]["value"]["text"]
-    assert "AI tools" in help_text and "t.step()" in help_text, help_text
+    assert "AI tools" in help_text and "t.stepi()" in help_text, help_text
     assert not client.tool("gdb", command="set scheduler-locking step; show scheduler-locking")["paused_threads"]
     client.tool("gdb", command="set scheduler-locking replay")
     assert not client.tool("status")["paused_threads"]
 
 
 def validate_presentation(client, fixture, owned):
-    result = client.tool("run", path="/bin/sleep", arg=["30"])
+    result = client.tool("run", path="/bin/sleep", arg=["30"], pause=False)
     pid = result["result"]["pid"]
     owned.add(pid)
     assert result["result"]["state"] == "running" and not result["paused_threads"], result
@@ -760,7 +775,7 @@ def validate_presentation(client, fixture, owned):
             assert attached["result"]["state"] == "running" and not attached["paused_threads"], attached
             status = client.tool("status")
             assert "Attached: true" in status["result"] and "State: running" in status["result"], status
-            relocated = client.tool("script_run", wait_ms=3000, src="""
+            relocated = client.tool("script_run", result_wait_ms=3000, src="""
                 const rows = dbg.disassemble("event_fixture",128);
                 const row = rows.find(row => row.references.some(ref =>
                     ref.plt && ref.kind === "branch_target" && ref.requested === "puts"));
@@ -801,7 +816,7 @@ def validate_presentation(client, fixture, owned):
     """)
     formatted = next(row["value"]["text"] for row in unresolved["output"] if row["value"]["kind"] == "fmt")
     assert "<puts@plt>" in formatted and "resolved:" not in formatted, unresolved
-    reply = client.tool("script_run", wait_ms=3000, src="""
+    reply = client.tool("script_run", result_wait_ms=3000, src="""
         const Packet = m.fromDwarf("Packet");
         const packetSymbol = await dbg.getSymbol("packet");
         if (Packet !== m.fromDwarf("Packet") || packetSymbol === null) throw new Error("DWARF identity");
@@ -929,7 +944,7 @@ def validate_session_extensions(client, fixture, owned):
 def validate_inline_frames(client, fixture, owned):
     pid = client.tool("run", pause=True, path=fixture, arg=["inline"])["result"]["pid"]
     owned.add(pid)
-    reply = client.tool("script_run", wait_ms=5000, src=RUN_TO + """
+    reply = client.tool("script_run", result_wait_ms=5000, src=RUN_TO + """
         await runTo("fixture_stop");
         const frames = dbg.thread(dbg.pid).backtrace();
         const inline = frames.flatMap(frame => frame.inlineFrames ?? [])
@@ -1055,11 +1070,11 @@ def validate_spec03(client, fixture, owned):
     owned.add(pid)
     reply = client.script("""
         const pid = dbg.pid;
-        if (!(await dbg.waitOutput(pid, 0)).timedOut) throw new Error("output timeout");
+        if (!(await dbg.process.waitOutput({pid, timeoutMs:0})).timedOut) throw new Error("output timeout");
         await fmt.gdb("continue");
         let stdout = "", stderr = "";
         for (;;) {
-            const chunk = await dbg.waitOutput(pid, 2000);
+            const chunk = await dbg.process.waitOutput({timeoutMs:2000});
             if (chunk.timedOut) throw new Error("output timeout");
             stdout += chunk.stdout;
             stderr += chunk.stderr;
@@ -1092,7 +1107,7 @@ def validate_spec03(client, fixture, owned):
     owned.add(switched["pid"])
     assert switched["released"] == [previous], switched
     archived = client.script(f"""
-        const result = await dbg.waitOutput({previous}, 0);
+        const result = await dbg.process.waitOutput({{pid:{previous}, timeoutMs:0}});
         console.log(result.released, result.stdout, result.stderr, result.exitCode);
     """)
     assert logs(archived) == [[True, "stdout tail\n", "stderr tail\n", 39]], archived
@@ -1123,7 +1138,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         const hit = dbg.symbolAt(moduleStart);
         console.log(m.typeOfVar("spec03_packet") === undefined,
                     hit?.match, hit?.offset, hit?.name, dbg.symbolAt(address)?.match);
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(no_dwarf) == [[True, "module", "0", None, "exact"]], no_dwarf
     attached = client.script(f"""
         const address = (await dbg.getSymbol("fixture_stop"))!.address;
@@ -1131,13 +1146,13 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         console.log((await dbg.addrToLine(address))?.file.endsWith("session_fixture.c"),
             m.findTypes("Spec03Packet").some(row => row.module.endsWith("manual.debug")),
             m.typeOfVar("spec03_packet") !== undefined);
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(attached) == [[True, True, True]], attached
     dwarf = client.script("""
         const Packet = m.fromDwarf("struct Spec03Packet");
         const packet = Packet.at((await dbg.getSymbol("spec03_packet"))!.address);
         console.log(Packet.$size, Packet.offsetOf("ipv4"), packet.ipv4.$read());
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(dwarf) == [[48, 4, 0x12345678]], dwarf
     symbols = subprocess.check_output(["nm", "-D", binary], text=True).splitlines()
     link_symbol = next(int(line.split()[0], 16) for line in symbols if line.endswith(" fixture_stop"))
@@ -1151,7 +1166,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         const byBias = (await dbg.addrToLine(address))?.line;
         dbg.attachDwarf({json.dumps(debug_image)}, {{".text": bias + {link_text}n}});
         console.log(byBias !== undefined && (await dbg.addrToLine(address))?.line === byBias);
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(relocated) == [[True]], relocated
     client.script("await dbg.kill();")
     owned.remove(pid)
@@ -1167,7 +1182,7 @@ def validate_automatic_dwarf(client, binaries, debug_image, directory, owned):
     for path, expected in [(with_symtab, False), (with_debuglink, True)]:
         pid = client.tool("run", pause=True, path=str(path), arg=["child"])["result"]["pid"]
         owned.add(pid)
-        result = client.tool("script_run", wait_ms=6000, src=RUN_TO + """
+        result = client.tool("script_run", result_wait_ms=6000, src=RUN_TO + """
             await runTo("fixture_stop");
             const address = (await dbg.getSymbol("fixture_stop"))!.address;
             const [resolved, repeated, missing] = await Promise.all(
@@ -1201,7 +1216,7 @@ def validate_variable_query_budget(client, binary, directory, owned):
                     "--add-section", f".debug_abbrev={abbrev}", binary, large], check=True)
     pid = client.tool("run", pause=True, path=str(large), arg=["child"])["result"]["pid"]
     owned.add(pid)
-    result = client.tool("script_run", wait_ms=6000, src=RUN_TO + """
+    result = client.tool("script_run", result_wait_ms=6000, src=RUN_TO + """
         await runTo("fixture_stop");
         const start = Date.now();
         console.log(m.typeOfVar("absent") === undefined, Date.now() - start, "continued");
@@ -1229,7 +1244,7 @@ def validate_xref(client):
         const first = page.matches[0], second = next.matches[0];
         console.log(page.kind, first.kind, first.function, first.sourceLine?.line !== undefined,
                     first.instruction < second.instruction, next.nextAddress);
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(reply) == [["pointer_value", True],
                            ["instruction_reference", "branch_target", "main", True, True, None]], reply
 
@@ -1258,7 +1273,7 @@ def assert_resolved_capture(raw, resolved):
 def validate_deferred_snapshot(client, fixture, owned):
     pid = client.tool("run", pause=True, path=fixture, arg=["memory"])["result"]["pid"]
     owned.add(pid)
-    stop = client.tool("script_run", wait_ms=10000, src=RUN_TO + '''
+    stop = client.tool("script_run", result_wait_ms=10000, src=RUN_TO + '''
         await runTo("fixture_stop");
     ''')
     assert stop["result"]["status"] == "completed" and stop["paused_threads"] == [pid], stop
@@ -1266,14 +1281,14 @@ def validate_deferred_snapshot(client, fixture, owned):
     text = client.rpc("tools/call", name="snapshot", arguments={"frame_limit": 2, "thread_limit": 1})["content"][0]["text"]
     snap_id = re.search(r"Deferred snapshot ID: (\d+)", text).group(1)
     shown = client.tool("snapshot_symbols", snapshot_id=snap_id)["result"]
-    limited = client.tool("snapshot", frame_limit=2, thread_limit=1, sync_symbols=True)["result"]
+    limited = client.tool("snapshot", frame_limit=2, thread_limit=1, danger_resolve_symbols_while_paused=True)["result"]
     assert logs(client.script('console.log(dbg.disassemble("fixture_stop", 1)[0].byteSource);')) == [["live"]]
     def frames(snap):
         return [f["pc"] for f in snap["threads"][0]["frames"]]
 
     assert len(frames(shown)) == 2 and frames(shown) == frames(limited)
     probe = client.script("""
-        const snapshot = dbg.snapshotSync({frameLimit:2,threadLimit:1,syncSymbols:true});
+        const snapshot = dbg.snapshotSync({frameLimit:2,threadLimit:1,dangerResolveSymbolsWhilePaused:true});
         const thread = dbg.threads().find(t => t.tid === dbg.pid)!;
         console.log(snapshot.threads[0].frames.map(f => f.pc.toString(16)),
             thread.backtrace(2).map(f => f.pc.toString(16)));
@@ -1286,19 +1301,19 @@ def validate_deferred_snapshot(client, fixture, owned):
     raw = client.tool("snapshot")["result"]
     assert_raw_snapshot(raw)
     snapshot_id = raw["snapshotId"]
-    synced = client.tool("snapshot", sync_symbols=True)["result"]
+    synced = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
     assert synced["symbolStatus"] == "synchronized", synced
     rich = synced["threads"][0]["frames"]
     caller = next(f for f in rich if f.get("symbol") == "memory_fixture")
     assert "storage" in caller["locals"], caller
     page = caller["locals"]["page"]
     address = int(page["address"], 0)
-    moved = client.tool("script_run", wait_ms=10000, src=f"""
+    moved = client.tool("script_run", result_wait_ms=10000, src=f"""
         const slot = {address}n;
         const old = dbg.memory.readUint64(slot);
         dbg.memory.writeUint64(slot,old+1n);
         await dbg.thread(dbg.pid).withPauseThis(async thread => {{
-            await thread.step();
+            await thread.stepi();
             console.log(String(thread.backtrace(1)[0].pc),String(old));
         }});
     """)
@@ -1314,7 +1329,7 @@ def validate_deferred_snapshot(client, fixture, owned):
                             f"dbg.memory.writeUint64({address}n,{original}n);")
     assert logs(restore) == [[str(original + 1)]], restore
 
-    script = client.tool("script_run", wait_ms=10000, src='''
+    script = client.tool("script_run", result_wait_ms=10000, src='''
         "I intentionally allow unawaited Promises";
         let timerRan = false;
         setTimeout(() => {timerRan = true;},0);
@@ -1331,7 +1346,7 @@ def validate_deferred_snapshot(client, fixture, owned):
         const module = after.threads[0].frames[0].module;
         console.log(capture.symbolStatus, after.symbolStatus, other.timestamp === after.timestamp,
                     capture.threads[0].frames[0].pc === after.threads[0].frames[0].pc,
-                    dbg.snapshotSync({syncSymbols:true}).symbolStatus === "synchronized",
+                    dbg.snapshotSync({dangerResolveSymbolsWhilePaused:true}).symbolStatus === "synchronized",
                     typeof module?.base === "bigint" && typeof module?.size === "number" &&
                     Boolean(module?.name && module.path));
     ''')
@@ -1361,7 +1376,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     pid = reply["result"]["pid"]
     owned.add(pid)
     assert reply["paused_threads"] == [pid], reply
-    snapshot = client.tool("snapshot", tid=pid, sync_symbols=True)["result"]
+    snapshot = client.tool("snapshot", tid=pid, danger_resolve_symbols_while_paused=True)["result"]
     assert snapshot["consistency"] == "thread" and snapshot["threads"][0]["tid"] == pid
     assert snapshot["threads"][0]["registers"] and snapshot["mappings"]
     symbols = client.script("""
@@ -1371,7 +1386,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     """)
     assert logs(symbols) == [[["fixture_sum"]]], symbols
     validate_xref(client)
-    reply = client.tool("script_run", wait_ms=5000, src="""
+    reply = client.tool("script_run", result_wait_ms=5000, src="""
         function lookup(name: string) { return m.fromDwarf(name); }
         console.log(lookup("Packet") === m.fromDwarf("Packet"));
         try {
@@ -1401,7 +1416,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
             fmt.bytesFromHex("11 22 33 44"), address, address + 4096n)[0] === address);
         await thread.free(address, 4096);
         });
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(reply) == [[8, 22, 6, 0x12345678, 0x78], [str(pid)], [0x44332211, True]], reply
     # Preserve the launch stop across independent RPCs.
     hit = client.script(RUN_TO + 'await runTo("fixture_stop");')
@@ -1413,7 +1428,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), thread.eval("fixture_sum(30, -1)").value);
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
         console.log(packet.node.$deref().next.$deref().value.$read());
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(reply) == [[19, 29], [29]], reply
     if object_file:
         reply = client.script(f"""
@@ -1426,7 +1441,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
             console.log((await fn(8)).$read());
             await t.free(addr,4096);
             }});
-        """, wait_ms=5000)
+        """, result_wait_ms=5000)
         assert logs(reply) == [[17]], reply
     reply = client.script("""
         import type { Value } from "aidbg";
@@ -1441,7 +1456,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         }, {length:4, access:"write"});
         dbg.onSignal("SIGUSR1", async hit => {
             console.log(hit.signalName, hit.thread.tid);
-            hit.passToTarget(false);
+            hit.setDecisionForCallbackEnd("discardAndStayPaused");
             hit.removeThisHandler();
 
         });
@@ -1462,7 +1477,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     live_frames = logs(client.script(frame_probe))
     assert len(live_frames) == 2 and live_frames[0][3] == "registers", live_frames
     # Instruction xref needs captured code bytes across all pages of main.
-    saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', wait_ms=15000)
+    saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', result_wait_ms=15000)
     assert saved["result"]["status"] == "completed" and Path(dump).is_file(), saved
     reply = client.tool("core_open", path=dump, executable=fixture)
     core_threads = client.tool("gdb", command="info threads; bt 2; x/i $pc")
@@ -1475,14 +1490,14 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     raw_core = client.tool("snapshot")["result"]
     assert_raw_snapshot(raw_core)
     assert raw_core["threads"][0]["tid"] == pid
-    rich_core = client.tool("snapshot", sync_symbols=True)["result"]
+    rich_core = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
     assert rich_core["symbolStatus"] == "synchronized"
     resolved_core = client.tool("snapshot_symbols", snapshot_id=raw_core["snapshotId"])["result"]
     assert_resolved_capture(raw_core, resolved_core)
     rich_symbols = {f["symbol"] for f in rich_core["threads"][0]["frames"] if f.get("symbol")}
     derived_symbols = {f["symbol"] for f in resolved_core["threads"][0]["frames"] if f.get("symbol")}
     assert rich_symbols & derived_symbols, (rich_core["threads"], resolved_core["threads"])
-    capture = client.tool("script_run", wait_ms=10000, src="""
+    capture = client.tool("script_run", result_wait_ms=10000, src="""
         const a = await dbg.snapshot();
         const b = dbg.snapshotSync();
         const {address} = (await dbg.getSymbol("fixture_stop"))!;
@@ -1501,11 +1516,11 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         const loc = m.storageLocation(symbol.address);
         if (!m.storageAt(symbol.address)?.$format().includes("42")) throw Error("core global storage");
         console.log(loc.buildId, String(loc.offset));
-    """, wait_ms=5000))[0]
+    """, result_wait_ms=5000))[0]
     rule_file.write_text(f'm.annotate({{buildId:{json.dumps(location[0])},offset:{int(location[1])}n}},m.u32());')
-    load = client.tool("script_run",server=str(rule_file),wait_ms=5000)
+    load = client.tool("script_run",server=str(rule_file),result_wait_ms=5000)
     assert load["result"]["status"] == "completed", load
-    assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());', wait_ms=5000)) == [["42"]]
+    assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());', result_wait_ms=5000)) == [["42"]]
     validate_xref(client)
     reply = client.script("""
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
@@ -1519,7 +1534,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         console.log(instructions[0].address === symbol.address &&
                     last.address + BigInt(last.bytes.length) === symbol.address + BigInt(symbol.size!));
         try { await dbg.withPauseAll(() => 0); } catch(error) { console.log((error as Error).name); }
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(reply) == [["18446744073709551615"], [8, 6, 29], [True], [True], ["NotSupport"]], reply
     os.kill(pid, signal.SIGKILL)
     owned.remove(pid)
@@ -1533,11 +1548,11 @@ def validate_saturated_exit(client, fixture, owned):
     result = client.script("""
         const exit = await dbg.waitExit(180000);
         console.log(exit.kind, exit.kind === "exit" && exit.reason === "code" && exit.code);
-    """, wait_ms=100)
+    """, result_wait_ms=100)
     script_id = result["result"]["script_id"]
     deadline = time.monotonic() + 190
     while not logs(result) and time.monotonic() < deadline:
-        result = client.tool("script_wait", script_id=script_id, wait_ms=2000)
+        result = client.tool("script_wait", script_id=script_id, result_wait_ms=2000)
     assert logs(result) == [["exit", 23]], result
     assert result["dropped_events"] > 0 and result["pending_events"] <= 4096, result
     assert client.tool("status")["pending_events"] == result["pending_events"]
@@ -1581,7 +1596,7 @@ def validate_event_queue(client, fixture, owned):
         for (const point of points) point.remove();
         workers.remove();
         console.log("hit both numeric symbols");
-    """, wait_ms=10000)
+    """, result_wait_ms=10000)
     assert logs(numeric)[-1:] == [["hit both numeric symbols"]], numeric
     rendered = [row["value"]["text"] for row in numeric["output"] if row["value"]["kind"] == "fmt"]
     assert len(rendered) == 12 and rendered[:3] == rendered[3:6] and rendered[6:9] == rendered[9:], numeric
@@ -1598,7 +1613,7 @@ def validate_event_queue(client, fixture, owned):
             if (!rejected) throw Error("accepted invalid line");
         }
         console.log((await dbg.addrToLine(roundtrip))?.line === line.line);
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(reply) == [[True]] and not reply["waiting_events"], reply
     chunks = [numeric, reply]
     deadline = time.monotonic() + 5
@@ -1641,20 +1656,20 @@ def validate_event_queue(client, fixture, owned):
 
 def validate_next_call(client, fixture, owned):
     checks = {
-        "await thread.next();": "pc + BigInt(call.bytes.length)",
-        "await thread.step();": "callee.address",
-        "await thread.nextCall(1, true);": "callee.address",
+        "await thread.nexti();": "pc + BigInt(call.bytes.length)",
+        "await thread.stepi();": "callee.address",
+        "await thread.runToAndEnterCall(1);": "callee.address",
     }
     for action, expected in checks.items():
         launched = client.tool("run", pause=True, path=fixture, arg=["child"])
         pid = launched["result"]["pid"]
         owned.add(pid)
-        result = client.tool("script_run", wait_ms=5000, src=RUN_TO + f"""
+        result = client.tool("script_run", result_wait_ms=5000, src=RUN_TO + f"""
             await runTo("child_fixture");
             await dbg.thread(dbg.pid).withPauseThis(async thread => {{
-            await thread.nextBranch();
+            await thread.runToBranch();
             const pc = thread.backtrace(1)[0].pc;
-            await thread.nextCall();
+            await thread.runToCall();
             if (thread.backtrace(1)[0].pc !== pc) throw new Error("passed the call");
             const [call] = dbg.disassemble(pc, 1);
             const callee = (await dbg.getSymbol("fixture_stop"))!;
@@ -1672,7 +1687,7 @@ def stop_on_call(name):
     return RUN_TO + f"""
         await runTo("{name}");
         const t = dbg.thread(dbg.pid);
-        await t.withPauseThis(thread => thread.nextCall());
+        await t.withPauseThis(thread => thread.runToCall());
         const frame = () => t.backtrace(1)[0];
         const before = frame();
         const call = dbg.disassemble(before.pc, 1)[0];
@@ -1686,18 +1701,18 @@ def stop_on_call(name):
 
 
 STEP_TIMING = stop_on_call("step_driver") + """
-    const next = await dbg.measure(() => t.withPauseThis(thread => thread.next()));
+    const next = await dbg.measure(() => t.withPauseThis(thread => thread.nexti()));
     checkReturn();
     const nop = dbg.disassemble("step_line").find(i => i.mnemonic === "nop")!;
     await runTo(nop.address);
-    const line = await dbg.measure(() => t.withPauseThis(thread => thread.step(16)));
+    const line = await dbg.measure(() => t.withPauseThis(thread => thread.stepi(16)));
     if (frame().pc !== nop.address + 16n * BigInt(nop.bytes.length)) throw Error("wrong source line");
     console.log(next.elapsedMs, line.elapsedMs);
 """
 
 STEP_CATCH_TIMING = stop_on_call("step_driver") + """
     dbg.catchSyscall(dbg.pid, "both");
-    const next = await dbg.measure(() => t.withPauseThis(thread => thread.next()));
+    const next = await dbg.measure(() => t.withPauseThis(thread => thread.nexti()));
     checkReturn();
     dbg.catchSyscall(dbg.pid, null);
     console.log(next.elapsedMs);
@@ -1719,7 +1734,7 @@ FULL_BANK = """
 """
 
 STEP_FULL_TIMING = stop_on_call("step_driver") + FULL_BANK + """
-    const next = await dbg.measure(() => t.withPauseThis(thread => thread.next()));
+    const next = await dbg.measure(() => t.withPauseThis(thread => thread.nexti()));
     checkReturn(); checkCode();
     console.log(next.elapsedMs);
 """
@@ -1753,7 +1768,7 @@ def validate_tail_frames(client, directory, owned):
         reply = client.script(RUN_TO + """
             await runTo("tail_c");
             console.log(dbg.thread(dbg.pid).backtrace(4).map(f => f.symbol ?? "?"));
-        """, wait_ms=8000)
+        """, result_wait_ms=8000)
         assert reply["result"]["status"] == "completed", reply
         [[frames]] = logs(reply)
         assert frames[:3] == physical or (binary == full and frames == logical), frames
@@ -1773,7 +1788,7 @@ def validate_tail_frames(client, directory, owned):
 
 
 def validate_parallel_steps(client, fixture, owned):
-    cases = list(product(("finish", "next", "until"), (False, True), ("step-parallel", "step-staggered")))
+    cases = list(product(("finish", "nexti", "until"), (False, True), ("step-parallel", "step-staggered")))
     # A call longer than the pause budget is fine while all threads run.
     cases.append(("finish", True, "step-long"))
     cases.append(("finish", True, "step-exit"))
@@ -1819,7 +1834,7 @@ def validate_parallel_steps(client, fixture, owned):
                 console.log(threads.size, peak, results.sort(), dbg.memory.readUint32(patched));
             """ + ("checkCode();" if full else "") + """
             } finally { bp.remove(); }
-        """, wait_ms=6500)
+        """, result_wait_ms=6500)
         expected = [-1 if arg == "step-exit" else 100, 101, 102, 103]
         assert logs(reply) == [[4, 4, expected, int(full)]], (mode, full, arg, reply)
         assert not reply["paused_threads"], reply
@@ -1831,7 +1846,7 @@ def validate_stepping(client, fixture, owned):
     def check(arg, src):
         pid = client.tool("run", path=fixture, arg=[arg], pause=True)["result"]["pid"]
         owned.add(pid)
-        reply = client.script(src, wait_ms=8000)
+        reply = client.script(src, result_wait_ms=8000)
         assert reply["result"]["status"] == "completed", reply
         assert len(reply["paused_threads"]) <= 1, reply
         if reply["paused_threads"]:
@@ -1847,7 +1862,7 @@ def validate_stepping(client, fixture, owned):
         const peer = dbg.threads().find(row => row.tid !== dbg.pid)!.tid;
         const ack = (await dbg.getSymbol("step_ack"))!.address;
     """
-    check("step-schedule", start + "await t.withPauseThis(thread => thread.next()); checkReturn();")
+    check("step-schedule", start + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
     chain = """
         checkReturn();
         const read = async (name: string) => dbg.memory.readUint64((await dbg.getSymbol(name))!.address);
@@ -1858,12 +1873,12 @@ def validate_stepping(client, fixture, owned):
         if ((dbg.arch === "aarch64" ? (r as {x30: bigint}).x30 : dbg.memory.readUint64(await read("step_saved_slot"))) !== dest)
             throw Error("return link not restored");
     """
-    check("step-schedule", start + 'await t.withPauseThis(thread => thread.next(1, "scratchpad"));' + chain + """
+    check("step-schedule", start + 'await t.withPauseThis(thread => thread.nexti(1, "scratchpad"));' + chain + """
         if (seen !== dest) throw Error("hardware must take precedence");
     """)
     for gdb in (False, True):
-        run = ('await fmt.gdb("set next-fallback scratchpad"); await t.withPauseThis(thread => thread.next());' if gdb
-               else 'await t.withPauseThis(thread => thread.next(1, "scratchpad"));')
+        run = ('await fmt.gdb("set next-fallback scratchpad"); await t.withPauseThis(thread => thread.nexti());' if gdb
+               else 'await t.withPauseThis(thread => thread.nexti(1, "scratchpad"));')
         check("step-reenter", start + FULL_BANK + run + chain + """
             checkCode();
             if (seen === dest) throw Error("scratchpad was not used");
@@ -1871,7 +1886,7 @@ def validate_stepping(client, fixture, owned):
         """)
     bare = stop_on_call("step_bare_call") + FULL_BANK
     check("step-bare", bare + """
-        await t.withPauseThis(thread => thread.next(1, "scratchpad"));
+        await t.withPauseThis(thread => thread.nexti(1, "scratchpad"));
         checkReturn(); checkCode();
         const r = t.registers;
         const seen = dbg.arch === "aarch64" ? (r as {x0: bigint}).x0 : (r as {rax: bigint}).rax;
@@ -1881,7 +1896,7 @@ def validate_stepping(client, fixture, owned):
     for arg in ("step-tail", "step-tail-jump"):
         for method in ("hardware", "software", "scratchpad"):
             check(arg, tail + (FULL_BANK if method != "hardware" else "") + f"""
-                await t.withPauseThis(thread => thread.next(1, "{'software' if method == 'software' else 'scratchpad'}"));
+                await t.withPauseThis(thread => thread.nexti(1, "{'software' if method == 'software' else 'scratchpad'}"));
                 checkReturn();
                 {"checkCode();" if method != "hardware" else ""}
                 const r = t.registers;
@@ -1890,20 +1905,20 @@ def validate_stepping(client, fixture, owned):
                     throw Error("wrong inherited return address");
             """)
     check("step-tail", tail + """
-        await t.withPauseThis(thread => thread.step());
+        await t.withPauseThis(thread => thread.stepi());
         for (const name of ["step_tail_head", "step_tail_hop"]) {
             if (frame().pc !== (await dbg.getSymbol(name))!.address) throw Error("skipped " + name);
-            await t.withPauseThis(thread => thread.next());
+            await t.withPauseThis(thread => thread.nexti());
         }
         if (frame().pc !== (await dbg.getSymbol("step_bare"))!.address) throw Error("missed tail target");
         await t.withPauseThis(thread => thread.finish()); checkReturn();
     """)
-    check("step-tail-jump", tail + "await t.withPauseThis(thread => thread.step()); await t.withPauseThis(thread => thread.finish()); checkReturn();")
+    check("step-tail-jump", tail + "await t.withPauseThis(thread => thread.stepi()); await t.withPauseThis(thread => thread.finish()); checkReturn();")
     inner_stop = """
         const inside = dbg.disassemble("step_bare", 4).find(i => i.mnemonic === "nop")!;
         const arrived = createCompletion();
         const bp = dbg.softwareBreakpoint(inside.address, arrived.complete);
-        try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missed frameless stop"); }
+        try { await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); throw Error("missed frameless stop"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
         if (!await arrived.wait(1000) || t.backtrace(3)[1]?.pc !== dest)
             throw Error("missing caller at frameless stop");
@@ -1922,7 +1937,7 @@ def validate_stepping(client, fixture, owned):
         marker = Path(directory) / "returned"
         pid = client.tool("run", path=fixture, arg=["step-bare", str(marker)], pause=True)["result"]["pid"]
         owned.add(pid)
-        reply = client.script(interrupted, wait_ms=8000)
+        reply = client.script(interrupted, result_wait_ms=8000)
         assert reply["result"]["status"] == "completed", reply
         client.tool("gdb", command="detach")
         deadline = time.monotonic() + 3
@@ -1931,7 +1946,7 @@ def validate_stepping(client, fixture, owned):
         assert marker.exists(), "interrupted call did not return after detach"
         owned.remove(pid)
     check("step-fork", stop_on_call("step_fork") + FULL_BANK + """
-        try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missing fork"); }
+        try { await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); throw Error("missing fork"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
         const arrived = createCompletion();
         dbg.softwareBreakpoint("step_line", arrived.complete);
@@ -1944,23 +1959,23 @@ def validate_stepping(client, fixture, owned):
             if (dbg.memory.readUint32(ack)) throw Error("late peer callback");
             observed = hit.thread.tid;
         });
-        await t.withPauseThis(thread => thread.next(1, "scratchpad"));
+        await t.withPauseThis(thread => thread.nexti(1, "scratchpad"));
         if (observed !== peer || !dbg.memory.readUint32(ack)) throw Error("peer failed to progress");
         bp.remove();
         checkReturn();
     """)
     check("step-reenter", start + FULL_BANK + """
-        await t.withPauseThis(thread => thread.next());
+        await t.withPauseThis(thread => thread.nexti());
         checkReturn(); checkCode();
         if (!dbg.memory.readUint32(ack)) throw Error("bystander could not cross return point");
     """)
     check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
-        await t.withPauseThis(thread => thread.next(1, "scratchpad")); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); checkReturn(); checkCode();
     """)
     check("step-schedule", start + FULL_BANK + """
         const arrived = createCompletion();
         dbg.softwareBreakpoint("step_walk_chain", arrived.complete);
-        try { await t.withPauseThis(thread => thread.next(1, "scratchpad")); throw Error("missed inner stop"); }
+        try { await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); throw Error("missed inner stop"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
         if (!await arrived.wait(1000) || !t.backtrace(6).some(f => f.pc === dest))
             throw Error("missing true caller at inner stop");
@@ -1973,21 +1988,21 @@ def validate_stepping(client, fixture, owned):
     """)
     check("step-schedule", start + """
         await fmt.gdb("set scheduler-locking step");
-        await t.withPauseThis(async thread => { await thread.step(); await thread.finish(); });
+        await t.withPauseThis(async thread => { await thread.stepi(); await thread.finish(); });
         checkReturn();
         await fmt.gdb("set scheduler-locking replay");
     """)
-    check("step-spawn", stop_on_call("step_spawn") + "await t.withPauseThis(thread => thread.next()); checkReturn();")
+    check("step-spawn", stop_on_call("step_spawn") + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
     check("step-threads", stop_on_call("step_driver") + """
         await dbg.withPauseAll(async ts => {
             if (ts.length !== 2) throw Error("missing peer");
-            await ts.find(thread => thread.tid === dbg.pid)!.next();
+            await ts.find(thread => thread.tid === dbg.pid)!.nexti();
             checkReturn();
         });
     """)
     for mode in ("replay", "off"):
         check("step-schedule", start + f'await fmt.gdb("set scheduler-locking {mode}");' + """
-            await t.withPauseThis(thread => thread.next());
+            await t.withPauseThis(thread => thread.nexti());
             checkReturn();
             if (!dbg.memory.readUint32(ack)) throw Error("peer remained paused");
         """)
@@ -1997,14 +2012,14 @@ def validate_stepping(client, fixture, owned):
             if (dbg.memory.readUint32(ack)) throw Error("late peer callback");
             observed = hit.thread.tid;
         });
-        await t.withPauseThis(thread => thread.next());
+        await t.withPauseThis(thread => thread.nexti());
         if (observed !== peer || !dbg.memory.readUint32(ack)) throw Error("peer failed to progress");
         bp.remove();
         checkReturn();
     """)
     for mode in ("on", "step"):
         check("step-schedule", start + f'await fmt.gdb("set scheduler-locking {mode}");' + """
-            try { await t.withPauseThis(thread => thread.next()); throw Error("peer ran despite scheduler lock"); }
+            try { await t.withPauseThis(thread => thread.nexti()); throw Error("peer ran despite scheduler lock"); }
             catch (e) { if (!/deadline|PAUSE_TIMEOUT/.test(String(e))) throw e; }
             // Peers resume as soon as the scoped step times out.
             await fmt.gdb("set scheduler-locking step");
@@ -2013,23 +2028,23 @@ def validate_stepping(client, fixture, owned):
             if (!dbg.memory.readUint32(ack)) throw Error("peer failed to resume after timeout");
             await fmt.gdb("set scheduler-locking replay");
         """)
-    check("step-recursion", stop_on_call("step_recursive") + "await t.withPauseThis(thread => thread.next()); checkReturn();")
+    check("step-recursion", stop_on_call("step_recursive") + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
     check("steps", STEP_CATCH_TIMING)
     check("step-threads", STEP_FULL_TIMING)
     check("step-identity", stop_on_call("step_identity") + FULL_BANK + """
-        await t.withPauseThis(thread => thread.next()); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.nexti()); checkReturn(); checkCode();
         const seen = dbg.memory.readUint64((await dbg.getSymbol("step_caller"))!.address);
         if (seen !== dest) throw Error("changed callee's return address");
     """)
     check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
         dbg.catchSyscall(dbg.pid, "both");
-        await t.withPauseThis(thread => thread.next()); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.nexti()); checkReturn(); checkCode();
         dbg.catchSyscall(dbg.pid, null);
     """)
     check("step-syscall", stop_on_call("step_syscall") + FULL_BANK + """
         const catches: import("aidbg").SyscallCaught[] = [];
         dbg.catchSyscall(dbg.pid, "exit", hit => { catches.push(hit); });
-        try { await t.withPauseThis(thread => thread.next()); throw Error("missed catch"); }
+        try { await t.withPauseThis(thread => thread.nexti()); throw Error("missed catch"); }
         catch (e) { if (!String(e).includes("syscall catch")) throw e; }
         await sleep(10); const hit = catches[0];
         if (hit.kind !== "syscall" || hit.name !== "getpid" || hit.phase !== "exit") throw Error("wrong stop");
@@ -2041,11 +2056,11 @@ def validate_stepping(client, fixture, owned):
     check("steps", stop_on_call("step_driver") + """
         const user = dbg.hardwareBreakpoint(dest);
         dbg.catchSyscall(dbg.pid, "both");
-        try { await t.withPauseThis(thread => thread.next()); throw Error("unexpected success"); }
+        try { await t.withPauseThis(thread => thread.nexti()); throw Error("unexpected success"); }
         catch (e) { if (!String(e).includes("cannot preserve syscall capture")) throw e; }
         if (frame().pc !== before.pc) throw Error("advanced despite conflicting slot");
         user.remove();
-        await t.withPauseThis(thread => thread.next()); checkReturn();
+        await t.withPauseThis(thread => thread.nexti()); checkReturn();
         dbg.catchSyscall(dbg.pid, null);
     """)
     for scope, phase in (("dbg.pid", "both"), ('"all"', "exit"), ("dbg.pid", "entry")):
@@ -2056,7 +2071,7 @@ def validate_stepping(client, fixture, owned):
             const expected = {json.dumps(phases)};
             for (let i = 0; i < expected.length; i++) {{
                 try {{
-                    if (i === 0) await t.withPauseThis(thread => thread.next());
+                    if (i === 0) await t.withPauseThis(thread => thread.nexti());
                     else await t.withPauseThis(thread => thread.until(dest));
                     throw Error("missed catch");
                 }} catch (e) {{
@@ -2078,10 +2093,10 @@ def validate_stepping(client, fixture, owned):
                 try {
                     hit.preventOtherBreakpointOnThisThread();
                     const t = hit.thread;
-                    await t.nextCall();
+                    await t.runToCall();
                     const pc = t.backtrace(1)[0].pc;
                     const dest = pc + BigInt(dbg.disassemble(pc, 1)[0].bytes.length);
-                    await t.next();
+                    await t.nexti();
                     if (t.backtrace(1)[0].pc !== dest) throw Error("suppressed breakpoint");
                     if (typeof (hit as any).pause !== "undefined") throw Error("stop escaped");
                     resolve();
@@ -2097,17 +2112,17 @@ def validate_stepping(client, fixture, owned):
             const arrived = createCompletion();
             dbg.hardwareBreakpoint("step_line", arrived.complete);
             for (const name of {json.dumps(extra)} as string[]) dbg.hardwareBreakpoint(name);
-            await t.withPauseThis(thread => thread.next());
+            await t.withPauseThis(thread => thread.nexti());
             checkReturn();
             await fmt.gdb("continue");
             if (!await arrived.wait(1000)) throw Error("lost hardware slot");
         """)
     for op in ("await t.withPauseThis(thread => thread.finish());", "await t.withPauseThis(thread => thread.until(dest));"):
-        check("steps", stop_on_call("step_driver") + "await t.withPauseThis(thread => thread.step());" + op + "checkReturn();")
+        check("steps", stop_on_call("step_driver") + "await t.withPauseThis(thread => thread.stepi());" + op + "checkReturn();")
     check("steps", stop_on_call("step_driver") + """
         const arrived = createCompletion();
         dbg.softwareBreakpoint(dest, arrived.complete);
-        await t.withPauseThis(thread => thread.next());
+        await t.withPauseThis(thread => thread.nexti());
         checkReturn();
         await fmt.gdb("continue");
         if (!await arrived.wait(1000)) throw Error("lost breakpoint");
@@ -2119,7 +2134,7 @@ def validate_stepping(client, fixture, owned):
             checkCode();
             arrived.complete();
         });
-        await t.withPauseThis(thread => thread.next());
+        await t.withPauseThis(thread => thread.nexti());
         checkReturn();
         await fmt.gdb("continue");
         if (!await arrived.wait(1000)) throw Error("shared user breakpoint lost");
@@ -2127,11 +2142,11 @@ def validate_stepping(client, fixture, owned):
     check("steps", stop_on_call("step_driver") + FULL_BANK + """
         let cancelled = false;
         await t.withPauseThis(thread => {
-            void thread.next().catch(() => { cancelled = true; });
+            void thread.nexti().catch(() => { cancelled = true; });
         });
         if (!cancelled) throw Error("unfinished step outlived scope");
         checkCode();
-        await t.withPauseThis(thread => thread.next());
+        await t.withPauseThis(thread => thread.nexti());
         checkReturn(); checkCode();
     """)
     for bank in ("", FULL_BANK):
@@ -2139,7 +2154,7 @@ def validate_stepping(client, fixture, owned):
             const arrived = createCompletion();
             dbg.softwareBreakpoint("fixture_disassembly", arrived.complete);
             let interrupted = false;
-            try { await t.withPauseThis(thread => thread.next()); } catch { interrupted = true; }
+            try { await t.withPauseThis(thread => thread.nexti()); } catch { interrupted = true; }
             if (!interrupted) throw Error("missed inner breakpoint");
             if (!await arrived.wait(1000)) throw Error("wrong breakpoint");
             if (t.backtrace(2)[1].pc !== dest) throw Error("wrong caller");
@@ -2147,7 +2162,7 @@ def validate_stepping(client, fixture, owned):
     stops = (("step-timeout", "deadline"), ("step-signal", "interrupted"))
     for (arg, reason), bank in product(stops, ("", FULL_BANK, FULL_BANK + 'await fmt.gdb("set next-fallback scratchpad");')):
         reply = check(arg, stop_on_call("step_blocked") + bank + """
-            try { await t.withPauseThis(thread => thread.next()); throw Error("unexpected success"); }
+            try { await t.withPauseThis(thread => thread.nexti()); throw Error("unexpected success"); }
             catch (e) { console.log(String(e)); }
         """ + ("checkCode();" if bank else "") + ("""
             if (!t.backtrace(4).some(f => f.pc === dest)) throw Error("missing caller after timeout");
@@ -2163,7 +2178,7 @@ def validate_stepping(client, fixture, owned):
 
 
 def validate_pause_scopes(client, fixture, owned):
-    pid = client.tool("run", path=fixture, arg=["attach-threads"])["result"]["pid"]
+    pid = client.tool("run", path=fixture, arg=["attach-threads"], pause=False)["result"]["pid"]
     owned.add(pid)
     reply = client.script("""
         const end = Date.now() + 2000;
@@ -2182,16 +2197,16 @@ def validate_pause_scopes(client, fixture, owned):
             try { await fn(); } catch { return; }
             throw Error("unexpectedly allowed " + fn);
         }
-        await blocked(() => stale.step());
+        await blocked(() => stale.stepi());
         await blocked(() => dbg.withPauseSome([], () => {}));
         await blocked(() => dbg.withPauseSome([ids[0],ids[0]], () => {}));
         await blocked(() => dbg.withPauseSome([ids[0],2147483647], () => {}));
         await blocked(() => dbg.withPauseAll(() => { throw Error("release on throw"); }));
         await dbg.withPauseAll(async ts => {
-            if ("ask" in ts[0]) throw Error("all-stop ask");
+            if ("dangerHoldThreadAndAsk" in ts[0]) throw Error("all-stop ask");
             await blocked(() => dbg.ask({}, 10));
             await blocked(() => dbg.waitExit(10));
-            await blocked(() => dbg.waitOutput(dbg.pid, 10));
+            await blocked(() => dbg.process.waitOutput({timeoutMs:10}));
             await blocked(() => sleep(10));
             await blocked(() => createCompletion().wait(10));
             await blocked(() => setTimeout(() => {}, 10));
@@ -2201,11 +2216,11 @@ def validate_pause_scopes(client, fixture, owned):
             await blocked(() => dbg.kill());
         });
         await thread.withPauseThis(async t => {
-            await blocked(() => (t as any).ask("yes", {}, 10));
+            await blocked(() => (t as any).dangerHoldThreadAndAsk("yes", {}, 10));
             await blocked(() => dbg.ask({}, 10));
         });
-        if ("step" in thread || "pauseThread" in dbg || "waitStops" in dbg) throw Error("external control");
-    """, wait_ms=5000)
+        if ("stepi" in thread || "pauseThread" in dbg || "waitStops" in dbg) throw Error("external control");
+    """, result_wait_ms=5000)
     first, some, all_threads = logs(reply)
     assert first == [[pid, True, 1]] and len(some[0]) == 2 and some[0] == some[1], reply
     assert all_threads == [2] and not reply["paused_threads"] and not reply["waiting_inputs"], reply
@@ -2220,14 +2235,14 @@ def validate_pause_scopes(client, fixture, owned):
     reply = client.script("""
         try { await dbg.withPauseAll(() => new Promise<void>(() => {})); }
         catch (e) { console.log(String(e)); }
-    """, wait_ms=0)
+    """, result_wait_ms=0)
     assert time.monotonic() - started >= .65 and not reply["paused_threads"], reply
     running()
     if not logs(reply):
         reply = await_state(client, lambda r: bool(logs(r)))
     assert "PAUSE_TIMEOUT" in logs(reply)[0][0], reply
 
-    reply = client.tool("script_run", wait_ms=3000, src="""
+    reply = client.tool("script_run", result_wait_ms=3000, src="""
         await dbg.withPauseAll(async () => {
             await Promise.resolve();
             while (true) {}
@@ -2240,11 +2255,11 @@ def validate_pause_scopes(client, fixture, owned):
     question = """
         try {
             console.log(await dbg.thread(dbg.pid).withPauseThis(t =>
-                t.ask("I understand this thread will remain paused while I think", {sample:1}, TIMEOUT)));
+                t.dangerHoldThreadAndAsk("I understand this thread will remain paused while I think", {sample:1}, TIMEOUT)));
         } catch (e) { console.log((e as Error).message); }
     """
-    for method, args, expected in (("send_input", {"data":"ok"}, "ok"),
-                                    ("interrupt_input", {"msg":"stop"}, "stop")):
+    for method, args, expected in (("reply_to_ask", {"data":"ok"}, "ok"),
+                                    ("reject_ask", {"msg":"stop"}, "stop")):
         reply = client.script(question.replace("TIMEOUT", "3000"))
         [request] = reply["waiting_inputs"]
         assert reply["paused_threads"] == [pid] and request["tid"] == pid, reply
@@ -2272,7 +2287,7 @@ def validate_pause_scopes(client, fixture, owned):
         });
         await fmt.gdb("continue");
         console.log(await done.wait(2000), (await dbg.waitExit(2000)).kind);
-    """, wait_ms=5000)
+    """, result_wait_ms=5000)
     assert logs(reply) == [[1], ["blocked"], [True, "exit"]] and not reply["paused_threads"], reply
     owned.remove(pid)
 
@@ -2301,7 +2316,7 @@ def validate_callback_filtering(client, fixture, owned):
     assert logs(reply) == [[True], [False, 0]], reply
     assert "fixture_stop" not in client.tool("status")["result"]
     reply = client.script("""
-        dbg.onSignal("SIGUSR1", hit => hit.passToTarget(true));
+        dbg.onSignal("SIGUSR1", hit => hit.setDecisionForCallbackEnd("deliverAndResume"));
         let hits = 0;
         const second = createCompletion(), third = createCompletion();
         const point = dbg.softwareBreakpoint("fixture_stop", async hit => {
@@ -2337,8 +2352,34 @@ def validate_callback_filtering(client, fixture, owned):
         await fmt.gdb("continue");
         const trace = await sample;
         console.log(trace.limitReached, trace.hits.map(hit => hit.tid));
-    """, wait_ms=4000)
+    """, result_wait_ms=4000)
     assert reply["result"]["status"] == "completed" and logs(reply) == [[False, [pid]]], reply
+    owned.remove(pid)
+
+
+def validate_start_options(client, fixture, owned):
+    result = client.tool("script_run", run={"path":fixture, "arg":["child"], "scratchpad":False},
+                         src="await dbg.preloadDwarf(); console.log(dbg.thread(dbg.pid).existsNow());")
+    launch = result["result"]["run"]
+    pid = launch["pid"]
+    owned.add(pid)
+    assert launch["reason"] == "exec" and result["paused_threads"] == [pid], result
+    assert any("Paused at exec" in prompt for prompt in result["prompts"]), result
+    assert launch["scratchpad_skipped"] and not launch["scratchpad"] and not launch["scratchpad_error"], result
+    assert logs(result) == [[True]], result
+    same = client.tool("attach", pid=pid)
+    assert same["paused_threads"] == [pid] and same["result"]["scratchpad_skipped"], same
+    assert not same["result"]["scratchpad"], same
+    client.script("await dbg.prepareScratchPad(); await dbg.prepareScratchPad();")
+    same = client.tool("attach", pid=pid)
+    assert same["result"]["scratchpad"] and not same["result"]["scratchpad_skipped"], same
+    reply = client.script("""
+        const hit = createCompletion();
+        const bp = dbg.softwareBreakpoint("fixture_stop", hit.complete);
+        await fmt.gdb("continue");
+        console.log(await hit.wait(2000), (await dbg.waitExit(2000)).kind);
+    """, result_wait_ms=5000)
+    assert logs(reply) == [[True, "exit"]], reply
     owned.remove(pid)
 
 
@@ -2375,8 +2416,53 @@ def validate_signal_policy(client, fixture, owned):
             console.log("returned");
         });
         await fmt.gdb("continue");
-    """ + wait_exit, wait_ms=5000)
+    """ + wait_exit, result_wait_ms=5000)
     assert logs(result) == [["returned"], [38]] and not result["signals"], result
+    owned.remove(pid)
+
+    # The handler must not run if we discard SIGUSR1 at the end of the callback.
+    pid = launch("signal-handled")
+    result = client.script("""
+        dbg.onSignal("SIGUSR1", async hit => {
+            hit.setDecisionForCallbackEnd("discardAndResume");
+            await Promise.resolve();
+            console.log(hit.thread.backtrace(1).length);
+        });
+        await fmt.gdb("continue");
+    """ + wait_exit, result_wait_ms=5000)
+    assert logs(result) == [[1], [94]] and not result["paused_threads"], result
+    owned.remove(pid)
+
+    # The selected worker exits after its signal is discarded. A saved snapshot
+    # must not change and the thread-specific point must not match another TID.
+    pid = launch("signal-reset")
+    client.script("""
+        dbg.onSignal("SIGUSR2", hit => { console.log(hit.thread.tid); });
+        await fmt.gdb("continue");
+    """)
+    stopped = await_state(client, lambda row: len(row["paused_threads"]) == 3)
+    worker, = [s["tid"] for s in stopped["paused_stops"] if s.get("signalName") == "SIGUSR2"]
+    reply = client.script(f"const tid = {worker};" + """
+        const t = dbg.findThread(tid)!;
+        const point = dbg.softwareBreakpoint("fixture_stop", null, {tid});
+        const all = dbg.softwareBreakpoint("fixture_sum");
+        const before = all.listMatchingThreadIdsNow();
+        try {
+            console.log(t.existsNow(), point.listMatchingThreadIdsNow(), before.includes(tid));
+            t.discardSignalAndResume();
+            const end = Date.now() + 2000;
+            while (t.existsNow() && Date.now() < end) await sleep(5);
+            console.log(t.existsNow(), dbg.findThread(tid) === undefined, point.listMatchingThreadIdsNow(),
+                all.listMatchingThreadIdsNow().includes(tid), before.includes(tid), Object.isFrozen(before));
+        } finally { point.remove(); all.remove(); }
+        console.log(all.listMatchingThreadIdsNow());
+        dbg.memory.writeUint32((await dbg.getSymbol("signal_go"))!.address, 1);
+    """, result_wait_ms=4000)
+    assert logs(reply) == [[True, [worker], True], [False, True, [], False, True, True], [[]]], reply
+    stopped = await_state(client, lambda r: len(r["paused_threads"]) == 2)
+    assert any(s["reason"] == "fatal_signal" for s in stopped["paused_stops"]), stopped
+    result = client.script("dbg.thread(dbg.pid).discardSignalAndResume();" + wait_exit, result_wait_ms=5000)
+    assert logs(result) == [[39]] and not result["paused_threads"], result
     owned.remove(pid)
 
     # A genuine access fault must stop a concurrently running heartbeat.
@@ -2390,7 +2476,7 @@ def validate_signal_policy(client, fixture, owned):
     held = client.tool("gdb", command="continue")
     time.sleep(.06)
     assert before > 0 and heartbeat() == before and held["paused_threads"] == stopped["paused_threads"], held
-    result = client.script("dbg.thread(dbg.pid).passToTarget(true);" + wait_exit, wait_ms=5000)
+    result = client.script("dbg.thread(dbg.pid).deliverSignalAndResume();" + wait_exit, result_wait_ms=5000)
     assert logs(result) == [[-signal.SIGSEGV]] and not result["paused_threads"], result
     owned.remove(pid)
 
@@ -2398,7 +2484,7 @@ def validate_signal_policy(client, fixture, owned):
     # previously running peers and preserves both independent stops.
     pid = launch("signal-reset")
     client.script("""
-        dbg.onSignal("SIGUSR2", hit => hit.passToTarget(false));
+        dbg.onSignal("SIGUSR2", hit => hit.setDecisionForCallbackEnd("discardAndStayPaused"));
         await fmt.gdb("continue");
     """)
     previous = await_state(client, lambda r: len(r["paused_threads"]) == 1)
@@ -2409,10 +2495,10 @@ def validate_signal_policy(client, fixture, owned):
     stopped = await_state(client, lambda r: len(r["paused_threads"]) == 3)
     assert any(s["reason"] == "fatal_signal" and s.get("signalName") == "SIGSEGV"
                for s in stopped["paused_stops"]), stopped
-    held = client.script("dbg.thread(dbg.pid).passToTarget(false);")
+    held = client.script("dbg.thread(dbg.pid).discardSignalAndStayPaused();")
     assert set(held["paused_threads"]) == {pid, peer}, held
     check_progress()
-    result = client.script('await fmt.gdb("continue");' + wait_exit, wait_ms=5000)
+    result = client.script('await fmt.gdb("continue");' + wait_exit, result_wait_ms=5000)
     assert logs(result) == [[39]], result
     owned.remove(pid)
 
@@ -2430,7 +2516,7 @@ def validate_signal_policy(client, fixture, owned):
     state = client.tool("ps")
     assert not state["paused_threads"] and not state["signals"], state
     os.kill(pid, signal.SIGTERM)
-    result = client.script(wait_exit, wait_ms=5000)
+    result = client.script(wait_exit, result_wait_ms=5000)
     assert logs(result) == [[-signal.SIGTERM]], result
     owned.remove(pid)
 
@@ -2448,7 +2534,7 @@ def validate_signal_policy(client, fixture, owned):
             stopped = await_state(client, lambda r: bool(r["paused_threads"]))
             assert stopped["paused_stops"][0]["reason"] == "fatal_signal", stopped
             os.kill(target.pid, signal.SIGKILL)
-            result = client.script(wait_exit, wait_ms=5000)
+            result = client.script(wait_exit, result_wait_ms=5000)
             assert logs(result) == [[-signal.SIGKILL]] and not result["paused_threads"], result
             assert target.wait(timeout=3) == -signal.SIGKILL
         finally:
@@ -2477,7 +2563,7 @@ def validate_fault_and_kill(client, fixture, owned):
     still = client.tool("ps")
     assert still["paused_threads"] == [pid] and not still["signals"] and still["pending_events"] == 1, still
     assert still["paused_stops"][0]["reason"] == "fatal_signal", still
-    suppressed = client.script("dbg.thread(dbg.pid).passToTarget(false);")
+    suppressed = client.script("dbg.thread(dbg.pid).discardSignalAndStayPaused();")
     assert suppressed["paused_threads"] == [pid] and not suppressed["signals"], suppressed
     killed = client.script("await dbg.kill();")
     assert not killed["paused_threads"] and not killed["signals"], killed
@@ -2491,11 +2577,9 @@ def validate_fault_and_kill(client, fixture, owned):
     with subprocess.Popen([fixture, "attach"], stdout=subprocess.PIPE, text=True) as target:
         try:
             assert target.stdout.readline().strip() == "ready"
-            client.tool("attach", pause=True, pid=target.pid)
+            client.tool("attach", pid=target.pid)
             os.kill(target.pid, signal.SIGUSR1)
-            waiting = client.tool("gdb", command="continue")
-            if not waiting["signals"]:
-                waiting = await_state(client, lambda row: bool(row["signals"]))
+            waiting = await_state(client, lambda row: bool(row["signals"]))
             assert waiting["signals"][0]["signalName"] == "SIGUSR1" and waiting["paused_threads"] == [target.pid], waiting
             untraced = client.script("await dbg.kill(15);")
             assert not untraced["paused_threads"], untraced
@@ -2539,7 +2623,7 @@ def validate_simultaneous_stops(client_exe, socket, fixture, server_pid, directo
             sessions.append((client, pid, *pipes))
 
         for count in range(1, 9):
-            waits = [pool.submit(client.tool, "script_run", wait_ms=12000, src=f"""
+            waits = [pool.submit(client.tool, "script_run", result_wait_ms=12000, src=f"""
                 {'await fmt.gdb("continue");' if count == 1 else ""}
                 if (!await $.gates[{count - 1}].wait(10000)) throw Error("gate timeout");
                 console.log($.state.count);
@@ -2563,9 +2647,9 @@ def validate_simultaneous_stops(client_exe, socket, fixture, server_pid, directo
                 assert logs(reply) == [[count]], reply
         # No target stop or subsequent command will wake these scripts. Only
         # the target's stdout pipe becomes readable, well before its deadline.
-        outputs = [pool.submit(client.tool, "script_run", wait_ms=12000, src="""
+        outputs = [pool.submit(client.tool, "script_run", result_wait_ms=12000, src="""
 
-            const output = await dbg.waitOutput(dbg.pid, 10000);
+            const output = await dbg.process.waitOutput({timeoutMs:10000});
             console.log(output.stdout, output.timedOut);
         """) for client, _, _, _ in sessions]
         for _, _, _, ready in sessions:
@@ -2593,23 +2677,25 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
         try:
             assert service.stdout.readline() == b"ready\n"
             request(b"a")
-            reply = client.tool("attach", pid=service.pid)
-            assert not reply["paused_threads"], reply
+            reply = client.tool("attach", pid=service.pid, scratchpad=False)
+            assert not reply["paused_threads"] and reply["result"]["scratchpad_skipped"], reply
+            client.script("await dbg.preloadDwarf();")
+            assert not client.tool("attach", pid=service.pid)["result"]["scratchpad"]
             request(b"b")
             for snippet in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S):
-                reply = client.script(snippet, wait_ms=4000)
+                reply = client.script(snippet, result_wait_ms=4000)
                 assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
                 request(b"c")
             # Run the guide verbatim against a live service, including its success path.
             section = client.quick_start.split("## Collect breakpoint results\n", 1)[1]
             snippet = section.split("```ts\n", 1)[1].split("```", 1)[0]
-            reply = client.script(snippet, wait_ms=20)
+            reply = client.script(snippet, result_wait_ms=20)
             script_id = reply["result"]["script_id"]
             request(b"1")
-            pending = client.tool("script_wait", script_id=script_id, wait_ms=10)
+            pending = client.tool("script_wait", script_id=script_id, result_wait_ms=10)
             assert pending["running_scripts"] and not logs(pending), pending
             request(b"2")
-            reply = client.tool("script_wait", script_id=script_id, wait_ms=2000)
+            reply = client.tool("script_wait", script_id=script_id, result_wait_ms=2000)
             assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
             assert len(logs(reply)) == 1 and "fixture_stop" in str(logs(reply)), reply
             request(b"3")
@@ -2643,10 +2729,10 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
                         await sleep(1);
                         console.log("released");
                     } finally { point.remove(); }
-                """, wait_ms=20)
+                """, result_wait_ms=20)
                 assert reply["running_scripts"], reply
                 request(b"h")
-                reply = client.tool("script_wait", script_id=reply["result"]["script_id"], wait_ms=3000)
+                reply = client.tool("script_wait", script_id=reply["result"]["script_id"], result_wait_ms=3000)
                 assert reply["result"]["status"] == "completed" and logs(reply) == [["released"]], reply
                 assert not reply["paused_threads"] and not reply["running_scripts"], reply
                 request(b"i")
@@ -2663,11 +2749,11 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             request(b"e")
             reply = client.script("""
                 await dbg.thread(dbg.pid).withPauseThis(t =>
-                    t.ask("I understand this thread will remain paused while I think", {}, 3000));
+                    t.dangerHoldThreadAndAsk("I understand this thread will remain paused while I think", {}, 3000));
             """)
             assert reply["paused_threads"] == [service.pid], reply
             handler = reply["waiting_inputs"][0]["handler"]
-            assert not client.tool("send_input", handler=handler, data="ok")["paused_threads"]
+            assert not client.tool("reply_to_ask", handler=handler, data="ok")["paused_threads"]
             request(b"f")
             client.script("await dbg.detach();")
             request(b"g")
@@ -2677,8 +2763,8 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
     with subprocess.Popen([fixture, "attach"], stdout=subprocess.PIPE, text=True) as target:
         try:
             assert target.stdout.readline().strip() == "ready"
-            reply = client.tool("attach", pause=True, pid=target.pid)
-            assert reply["paused_threads"] == [target.pid], reply
+            reply = client.tool("attach", pid=target.pid)
+            assert not reply["paused_threads"], reply
             if lease:
                 previous_status = client.tool("status")["result"]
                 time.sleep(31)
@@ -2687,7 +2773,7 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
                 client = Client(client_exe, socket, token, resume=True)
                 assert client.tool("status")["result"] == previous_status
                 reply = client.tool("snapshot")
-                assert reply["paused_threads"] == [target.pid], reply
+                assert not reply["paused_threads"], reply
                 client.close()
                 start = time.monotonic()
                 while time.monotonic() - start < 34:
@@ -2730,7 +2816,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     def launch(*paths):
         pid = client.tool("run", path=fixture, arg=["storage", *map(str, paths)], pause=True)["result"]["pid"]
         owned.add(pid)
-        reply = client.tool("script_run", wait_ms=15000, src=RUN_TO + '''
+        reply = client.tool("script_run", result_wait_ms=15000, src=RUN_TO + '''
             await runTo("fixture_stop");
             const slots = (await dbg.getSymbol("storage_words"))!.address;
             const firstWord = dbg.memory.readPointer(slots);
@@ -2753,7 +2839,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     pid, stripped, build2, offset2 = launch(second)
     assert (build, offset) == (build2, offset2)
     # This test also runs on hosts where ASLR is disabled.
-    replay = client.tool("script_run", server=str(rule), wait_ms=5000)
+    replay = client.tool("script_run", server=str(rule), result_wait_ms=5000)
     assert logs(replay) == [[str(stripped), "305419896"]], replay
     finish(pid)
     multi_probe = '''
@@ -2774,13 +2860,13 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     '''
     expected = [[True, True, True, True, "305419896", "121", "1"]]
     pid, _, _, _ = launch(first, second)
-    reply = client.tool("script_run", src=multi_probe, wait_ms=10000)
+    reply = client.tool("script_run", src=multi_probe, result_wait_ms=10000)
     assert logs(reply) == expected, reply
     finish(pid)
     # glibc can map the very same file twice in separate link namespaces.
     if "CS_GNU_LIBC_VERSION" in os.confstr_names and os.confstr("CS_GNU_LIBC_VERSION"):
         pid, _, _, _ = launch(second, second)
-        reply = client.tool("script_run", src=multi_probe, wait_ms=10000)
+        reply = client.tool("script_run", src=multi_probe, result_wait_ms=10000)
         assert logs(reply) == expected, reply
         ambiguous = client.tool("elf_info", module=str(second), error=True)
         bases = re.findall(r"0x[0-9a-f]+", ambiguous["error"])
@@ -2793,10 +2879,10 @@ def validate_storage_rules(client, fixture, library, directory, owned):
             locations.append(result["items"][0]["runtime_address"])
         assert None not in locations and len(set(locations)) == 2, locations
         dump = str(directory / "storage-instances.zst")
-        client.tool("script_run", src=f'dbg.coredump({json.dumps(dump)},"full");', wait_ms=15000)
+        client.tool("script_run", src=f'dbg.coredump({json.dumps(dump)},"full");', result_wait_ms=15000)
         finish(pid)
         client.tool("core_open", path=dump, executable=fixture)
-        replay = client.tool("script_run", src=multi_probe, wait_ms=10000)
+        replay = client.tool("script_run", src=multi_probe, result_wait_ms=10000)
         assert logs(replay) == expected, replay
     print(f"verified storage rule replay: module relocated={original != stripped}, two instances", flush=True)
 
@@ -2817,7 +2903,7 @@ def validate_known_issues(client, fixture, owned, directory):
     script = directory / "script.ts"
     script.write_text('console.log(fmt.log === fmt.print); fmt.log("源码文件", 42);', encoding="utf-8")
     for location in ({"client": os.path.relpath(script)}, {"server": str(script)}):
-        loaded = client.tool("script_run", wait_ms=5000, **location)
+        loaded = client.tool("script_run", result_wait_ms=5000, **location)
         assert loaded["result"]["status"] == "completed" and logs(loaded) == [[True]], loaded
         assert any(row["value"].get("text") == "源码文件 42" and row["value"]["kind"] == "fmt"
                    for row in loaded["output"]), loaded
@@ -2831,7 +2917,7 @@ def validate_known_issues(client, fixture, owned, directory):
     launched = client.tool("run", pause=True, path=fixture, arg=["child"])
     pid = launched["result"]["pid"]
     owned.add(pid)
-    large = client.tool("script_run", wait_ms=5000, src="""
+    large = client.tool("script_run", result_wait_ms=5000, src="""
         const at = (await dbg.getSymbol("fixture_disassembly"))!.address;
         const rows = dbg.disassemble(at, 1024);
         let rejected = false;
@@ -2845,7 +2931,7 @@ def validate_known_issues(client, fixture, owned, directory):
     output = collect_pages(client, large)
     formatted = "\n".join(row["value"]["text"] for row in output if row["value"]["kind"] == "fmt")
     assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
-    whole = client.tool("script_run", wait_ms=5000, src="""
+    whole = client.tool("script_run", result_wait_ms=5000, src="""
         const symbol = (await dbg.getSymbol("fixture_disassembly"))!;
         const rows = dbg.disassemble("fixture_disassembly");
         const last = rows[rows.length - 1];
@@ -2880,11 +2966,11 @@ def validate_known_issues(client, fixture, owned, directory):
                 catch (error) {{ console.log(error instanceof RangeError && error.message.includes(limit)); }}
             }}
             console.log(dbg.disassemble(name, 1).length);
-        """, wait_ms=5000)
+        """, result_wait_ms=5000)
         assert logs(bounded) == [[True], [True], [1]], bounded
         rejected = client.rpc("tools/call", name="gdb", arguments={"command": f"disassemble /m {name}"})
         assert rejected["content"][0]["text"].startswith("Error: ") and limit in rejected["content"][0]["text"], rejected
-    reply = client.tool("script_run", wait_ms=5000, src="""
+    reply = client.tool("script_run", result_wait_ms=5000, src="""
         const at = (await dbg.getSymbol("fixture_sum"))!.address;
         const instructions = dbg.disassemble(at, 3);
         console.log(instructions.map(row => "0x" + row.address.toString(16)));
@@ -2925,9 +3011,9 @@ def validate_known_issues(client, fixture, owned, directory):
 
     failing_line = '\tthrow new Error("runtime evidence");'
     source = "await sleep(20);\r\n" + failing_line
-    accepted = client.tool("script_run", wait_ms=0, src=source)
+    accepted = client.tool("script_run", result_wait_ms=0, src=source)
     script_id = accepted["result"]["script_id"]
-    failed = client.rpc("tools/call", name="script_wait", arguments={"script_id": script_id, "wait_ms": 5000})
+    failed = client.rpc("tools/call", name="script_wait", arguments={"script_id": script_id, "result_wait_ms": 5000})
     output = failed["content"][0]["text"]
     assert failed["isError"] and "runtime evidence" in output, failed
     column = failing_line.index("Error") + 1
@@ -2937,7 +3023,7 @@ def validate_known_issues(client, fixture, owned, directory):
     launched = client.tool("run", pause=True, path=fixture, arg=["frame-fields"])
     pid = launched["result"]["pid"]
     owned.add(pid)
-    reply = client.tool("script_run", wait_ms=5000, src=RUN_TO + """
+    reply = client.tool("script_run", result_wait_ms=5000, src=RUN_TO + """
         await runTo("fixture_stop");
         const thread = dbg.thread(dbg.pid);
         console.log(thread.eval("local.length", {frame:1}).value, thread.eval("local.length", {frame:2}).value);
@@ -2956,8 +3042,8 @@ def validate_known_issues(client, fixture, owned, directory):
 
 
 def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_values=True):
-    def launch(*args):
-        result = client.tool("run", pause=True, path=fixture, arg=list(args))
+    def launch(*args, scratchpad=True):
+        result = client.tool("run", scratchpad=scratchpad, path=fixture, arg=list(args))
         pid = result["result"]["pid"]
         owned.add(pid)
         return pid
@@ -2970,7 +3056,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         assert logs(reply) == expected, reply
         return reply
 
-    parent = launch("kid")
+    parent = launch("kid", scratchpad=False)
     check(WAIT_FOR_STOP + """
         const parent = dbg.pid;
         const bound = createCompletion();
@@ -2990,6 +3076,14 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         await fmt.gdb("continue");
         await waitForNativeStop(() => stale(childView));
         if (!stale(childView)) throw Error("child view survived exec");
+        const sum = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
+        const address = (await dbg.getSymbol("fixture_sum"))!.address;
+        try {
+            await sum.at(address, dbg.pid)(7, 12);
+            throw Error("scratchpad opt-out lost across fork/exec");
+        } catch (error) {
+            if (!String(error).includes("prepareScratchPad")) throw error;
+        }
         console.log(dbg.resources.thread(dbg.pid).state?.startsWith("t"), pending.address !== null);
         await fmt.gdb("continue");
         console.log(await bound.wait(3000));
@@ -3069,7 +3163,7 @@ def validate_debug_cases(client, fixtures, owned):
             result["output"] += tail["output"]
         assert logs(result) == expected, result
 
-    reply = client.tool("script_run", run={"path": str(fixtures / "D02"), "pause": True}, wait_ms=5000, src="""
+    reply = client.tool("script_run", run={"path": str(fixtures / "D02"), "pause": True}, result_wait_ms=5000, src="""
         const tid = dbg.pid;
         const pending = dbg.traceHits("push", {limit:4, timeoutMs:3000});
         await fmt.gdb("continue");
@@ -3082,11 +3176,11 @@ def validate_debug_cases(client, fixtures, owned):
     assert reply["process_output"]["stdout"] == "10 20 30 10\n", reply
 
     pid = launch("D04")
-    reply = client.tool("script_run", wait_ms=5000, src="""
+    reply = client.tool("script_run", result_wait_ms=5000, src="""
         await fmt.gdb("continue");
         let output = "";
         for (let attempt = 0; attempt < 4; attempt++) {
-            output += (await dbg.waitOutput(dbg.pid, 500)).stdout;
+            output += (await dbg.process.waitOutput({timeoutMs:500})).stdout;
             if (output.includes("refresh started") && output.includes("reconcile started")) break;
         }
         if (!output.includes("refresh started") || !output.includes("reconcile started")) throw new Error(output);
@@ -3141,7 +3235,7 @@ def validate_debug_cases(client, fixtures, owned):
     owned.remove(pid)
 
     pid = launch("D02")
-    reply = client.tool("script_run", wait_ms=5000, src="""
+    reply = client.tool("script_run", result_wait_ms=5000, src="""
         const at = (await dbg.getSymbol("push"))!.address;
         const done = createCompletion();
         let count = 0;
@@ -3187,7 +3281,7 @@ def validate_debug_cases(client, fixtures, owned):
             throw new Error("stack frame and symbolAt disagree");
         }
         if (thread.locals().length !== 0) throw new Error("unreadable locals at entry");
-        await thread.next(1);
+        await thread.nexti(1);
         });
         await fmt.gdb("continue");
         if (!await done.wait(3000)) throw Error("second read missed");
@@ -3225,7 +3319,7 @@ def validate_debug_cases(client, fixtures, owned):
         const controlled = hit.thread;
         let parameter: import("aidbg").Variable["value"] = null;
         for (let i = 0; i < 5; ++i) {
-            await controlled.next(1);
+            await controlled.nexti(1);
             parameter = controlled.backtrace(1)[0].parameters?.bytes?.value ?? null;
             if (parameter === 4464) break;
         }
@@ -3244,7 +3338,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
     owned.add(pid)
     disas = client.tool("gdb", command="disassemble gdb_signature(int, int), +4")
     assert any("0x" in row["value"].get("text", "") for row in disas["output"]), disas
-    reply = client.tool("script_run", wait_ms=15000, src=RUN_TO + """
+    reply = client.tool("script_run", result_wait_ms=15000, src=RUN_TO + """
         import type { Value } from "aidbg";
         await runTo("main");
         async function preview(type: string, symbol: string, maxStringLength = 256) {
@@ -3307,7 +3401,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
     output = list(reply["output"])
     deadline = time.monotonic() + 120
     while reply["result"]["status"] == "wait_timeout" and time.monotonic() < deadline:
-        reply = client.tool("script_wait", script_id=reply["result"]["script_id"], wait_ms=10000)
+        reply = client.tool("script_wait", script_id=reply["result"]["script_id"], result_wait_ms=10000)
         output.extend(reply["output"])
     reply["output"] = output
     assert reply["result"]["status"] == "completed", reply
@@ -3315,7 +3409,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
                            [True, True, True, True]], reply
     # Capture test-oracle offsets while symbols exist. Only the harness gets these
     # addresses. The stripped RTTI lookup receives just a subobject address.
-    oracle = client.tool("script_run", wait_ms=10000, src="""
+    oracle = client.tool("script_run", result_wait_ms=10000, src="""
         const values = [];
         for (const symbol of ["main","stdlib_poly","stdlib_secondary"]) {
             const row = (await dbg.getSymbol(symbol))!;
@@ -3326,7 +3420,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
     assert oracle["result"]["status"] == "completed", oracle
     offsets = logs(oracle)[0][0]
     if other_fixture is not None:
-        ambiguity = client.tool("script_run", wait_ms=5000, src=f"""
+        ambiguity = client.tool("script_run", result_wait_ms=5000, src=f"""
             dbg.attachDwarf({json.dumps(other_fixture)}, 0n);
             try {{
                 m.fromDwarf("std::vector<app::MyType>");
@@ -3345,7 +3439,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
         assert b".symtab" not in sections and b".debug_info" not in sections
         pid = client.tool("run",pause=True,path=str(derived),arg=[])["result"]["pid"]
         owned.add(pid)
-        probe = client.tool("script_run",wait_ms=12000,src=RUN_TO + f"""
+        probe = client.tool("script_run",result_wait_ms=12000,src=RUN_TO + f"""
             const base = dbg.mappings().find(map=>map.offset === 0n && map.name === {json.dumps(str(derived))})!.start;
             const [entry,object,slot] = {json.dumps(offsets)}.map(s=>base+BigInt(s));
             await runTo(entry);
@@ -3455,6 +3549,7 @@ def main():
                 validate_tail_frames(client, directory, owned)
                 validate_pause_scopes(client, fixtures[0], owned)
                 validate_callback_filtering(client, fixtures[0], owned)
+                validate_start_options(client, fixtures[0], owned)
                 validate_signal_policy(client, fixtures[0], owned)
                 validate_fault_and_kill(client, fixtures[0], owned)
                 validate_known_issues(client, fixtures[0], owned, directory)

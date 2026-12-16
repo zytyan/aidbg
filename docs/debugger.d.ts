@@ -334,7 +334,7 @@ export interface SnapshotOptions {
     tid?: number;
     context?: boolean;
     stopTimeoutMs?: number;
-    syncSymbols?: boolean;
+    dangerResolveSymbolsWhilePaused?: boolean;
 }
 
 export interface DebugSnapshot {
@@ -419,7 +419,8 @@ export interface BreakpointOptions {
 
 export interface Breakpoint {
     readonly id: number;
-    readonly tid: readonly number[];
+    /** 当前匹配线程的只读快照。原线程退出或断点已删除时返回空数组。 */
+    listMatchingThreadIdsNow(): readonly number[];
     readonly address: bigint;
     readonly type: BreakpointType;
 
@@ -463,8 +464,8 @@ export interface SignalHit {
     /** 导致崩溃的内存地址（从 siginfo_t 提取） */
     readonly faultAddress?: bigint;
 
-    /** 回调结束后放行并恢复线程，或丢弃信号并保持暂停。省略调用时保留待投递信号。 */
-    passToTarget(pass: boolean): void;
+    /** 只登记决定，回调结束时生效。省略调用时保留待投递信号。 */
+    setDecisionForCallbackEnd(action: "deliverAndResume" | "discardAndStayPaused" | "discardAndResume"): void;
     /** 取消本信号处理器 */
     removeThisHandler(): void;
 }
@@ -477,8 +478,14 @@ export interface SignalHit {
 export interface Thread {
     readonly tid: number;
     readonly status: ThreadStatus;
-    /** 处理本线程待投递的信号。true 投递，可能导致进程退出。false 丢弃并保持本线程暂停。最后一个致命信号处理完后，其它线程恢复到原有状态。 */
-    passToTarget(pass: boolean): void;
+    /** 验证原线程身份，即使 TID 被复用也返回 false。 */
+    existsNow(): boolean;
+    /** 在回调外立即投递待处理信号并恢复。致命信号可能终止目标。 */
+    deliverSignalAndResume(): void;
+    /** 在回调外丢弃信号，保留接收线程的暂停。 */
+    discardSignalAndStayPaused(): void;
+    /** 在回调外丢弃信号并恢复。同步故障可能在原指令重现。 */
+    discardSignalAndResume(): void;
 
     /**
      * 类似 gdb 的 print / inferior call，自动计算作用域；
@@ -507,7 +514,7 @@ export interface Thread {
 
 /** 仅限可销毁夹具。等待模型期间该线程持续暂停，可能阻塞整个服务。请显式指定短超时，优先在恢复后用 dbg.ask。 */
 export interface PausedThread extends ControlledThread {
-    ask(warning: "I understand this thread will remain paused while I think", payload: object, timeoutMs?: number): Promise<string>;
+    dangerHoldThreadAndAsk(warning: "I understand this thread will remain paused while I think", payload: object, timeoutMs?: number): Promise<string>;
 }
 
 /** 在回调内 await 每次步进。同一线程一次执行一个请求，默认允许其它线程并发命中和步进。
@@ -519,11 +526,15 @@ export interface ControlledThread extends Thread {
     /** 指令步进，跨过调用并匹配返回地址和栈指针。步进后仍在回调内，回调退出时释放本次暂停。
      * 硬件槽位不足时使用所选后备策略。省略时使用目标的 next-fallback 设置。
      * scratchpad 在函数入口替换返回地址。中断后目标可能经 scratchpad 返回，回溯显示真实调用者。 */
-    next(n?: number, fallback?: "software" | "scratchpad"): Promise<void>;
-    /** 走到下 n 个分支指令时断住 */
-    nextBranch(n?: number): Promise<void>;
-    nextCall(n?: number, followCall?: boolean): Promise<void>;
-    step(n?: number): Promise<void>;
+    nexti(n?: number, fallback?: "software" | "scratchpad"): Promise<void>;
+    /** 从当前 PC 起匹配第 n 条分支，尚未执行它。调用、跳转和返回都计数。 */
+    runToBranch(n?: number): Promise<void>;
+    /** 从当前 PC 起匹配第 n 条调用，停在调用指令上。 */
+    runToCall(n?: number): Promise<void>;
+    /** 从当前 PC 起匹配第 n 条调用，执行它并停在被调入口。 */
+    runToAndEnterCall(n?: number): Promise<void>;
+    /** 单步执行 n 条机器指令，遇到调用进入被调函数。 */
+    stepi(n?: number): Promise<void>;
     /** 运行至当前函数返回。本线程的其它断点或信号可中断等待。 */
     finish(): Promise<void>;
     /** 运行至指定指令地址。硬件槽位耗尽时可能临时写入软件断点。 */
@@ -749,7 +760,7 @@ export interface Debugger {
     attachBtf(file: string): { path: string; type_count: number; size_bytes: number };
     /** 分离调试器并丢弃待投递信号，再发送指定信号。默认 SIGKILL。 */
     kill(signal?: number): Promise<void>;
-    /** 在 MCP 回包中携带 payload 和 handler，等待 send_input 提供字符串。默认 180 秒。 */
+    /** 在 MCP 回包中携带 payload 和 handler，等待 reply_to_ask 提供字符串。默认 180 秒。 */
     ask(payload: object, timeoutMs?: number): Promise<string>;
     readonly process: Process;
     readonly arch: Arch;
@@ -757,21 +768,23 @@ export interface Debugger {
     readonly pid: number;
 
     thread(tid: number): Thread;
+    /** 当前没有这个 TID 时返回 undefined。 */
+    findThread(tid: number): Thread | undefined;
     threads(): readonly Thread[];
     readonly memory: MemoryView;
 
     /**
-     * 默认在 run / attach 时执行，也可在脚本中调用（幂等）。
+     * 默认在 run / attach 时执行。scratchpad:false 关闭自动分配，本方法显式开启并幂等准备。
      * 已有 scratchpad 时可仅令当前线程执行 eval 与 injectSyscall；否则需暂停所有其他线程。
      */
     prepareScratchPad(): Promise<void>;
     /**
      * 返回 Promise。默认恢复临时暂停的线程后，在后台解析保存的栈；等待期间其他 JS 任务可执行。
-     * syncSymbols 为 true 时，在调试会话线程内保持采集停点并完成解析，然后兑现 Promise。
+     * dangerResolveSymbolsWhilePaused 为 true 时，在调试会话线程内保持采集停点并完成解析，然后兑现 Promise。
      * Live 栈从 SP 起每线程最多 64 KiB，总预算 8 MiB；stopTimeoutMs 为 0 时仅采样已暂停线程。
      */
     snapshot(options?: number | SnapshotOptions): Promise<DebugSnapshot>;
-    /** 同步返回，采集和符号解析期间均占用 JS 会话线程。默认先恢复临时停点再解析，syncSymbols 为 true 时在停点内解析。 */
+    /** 同步返回，采集和符号解析期间均占用 JS 会话线程。默认先恢复临时停点再解析，dangerResolveSymbolsWhilePaused 为 true 时在停点内解析。 */
     snapshotSync(options?: number | SnapshotOptions): DebugSnapshot;
     /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
@@ -781,10 +794,9 @@ export interface Debugger {
         readonly hits: readonly { readonly tid: number }[];
         readonly limitReached: boolean;
     }>;
-    /** 从脚本专用游标读取进程输出，可传进程 PID。默认等 180 秒，通过 timedOut 判断超时。 */
-    waitOutput(tid: number, timeoutMs?: number): Promise<WaitOutputResult>;
     mappings(): readonly MemoryMapping[];
-    prepare(): Promise<void>;
+    /** 仅预热 DWARF，不分配 scratchpad。 */
+    preloadDwarf(): Promise<void>;
 
     /**
      * Look up an ELF name or full C++ signature such as "app::open(int)".
@@ -855,7 +867,7 @@ export interface Debugger {
 }
 
 export interface Debugger {
-    /** 优先于默认策略。回调内用 hit.passToTarget(true) 放行。省略决定时保留信号，未处理的致命信号会全停。传 null 恢复默认策略。 */
+    /** 优先于默认策略。回调内用 hit.setDecisionForCallbackEnd("deliverAndResume") 放行。省略决定时保留信号，未处理的致命信号会全停。传 null 恢复默认策略。 */
     onSignal(signal: number | string, cb: SignalCallback | null): void;
 }
 
@@ -906,6 +918,8 @@ export interface Writable {
 
 /** 仅适用于 run 启动的进程。每个读取端与 MCP 输出各自保存游标。 */
 export interface Process {
+    /** 默认读取当前进程。可传已释放进程的 pid 读取剩余输出。默认等 180 秒，检查 timedOut。 */
+    waitOutput(options?: {pid?: number; timeoutMs?: number}): Promise<WaitOutputResult>;
     readonly stdin: Writable;
     readonly stdout: Readable;
     readonly stderr: Readable;

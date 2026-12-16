@@ -25,7 +25,7 @@ expectType<Type.EndianInteger<number>>(m.u32());
 expectType<Type.EndianInteger<number>>(m.u32().be().le());
 expectType<bigint>(m.i64().value(-1n).$read());
 expectError(m.u64().value(1));
-expectType<Promise<DebugSnapshot>>(dbg.snapshot({ syncSymbols: true }));
+expectType<Promise<DebugSnapshot>>(dbg.snapshot({ dangerResolveSymbolsWhilePaused: true }));
 {
     const sample = dbg.snapshotSync();
     expectType<"deferred" | "synchronized" | "resolved">(sample.symbolStatus);
@@ -33,8 +33,23 @@ expectType<Promise<DebugSnapshot>>(dbg.snapshot({ syncSymbols: true }));
     expectType<Promise<DebugSnapshot>>(dbg.snapshotSymbols(sample.snapshotId));
 }
 expectType<Thread>(dbg.thread(17));
+expectType<Thread | undefined>(dbg.findThread(17));
+expectType<boolean>(dbg.thread(17).existsNow());
+expectType<readonly number[]>(dbg.softwareBreakpoint("main").listMatchingThreadIdsNow());
+expectError(dbg.softwareBreakpoint("main").tid);
+expectError(dbg.thread(17).passToTarget(true));
+expectError(dbg.waitOutput(17));
+expectError(dbg.prepare());
+expectError(dbg.snapshot({syncSymbols:true}));
+expectType<Promise<void>>(dbg.preloadDwarf());
+dbg.onSignal("SIGUSR1", hit => {
+    expectError(hit.passToTarget(false));
+    expectError(hit.setDecisionForCallbackEnd("discard"));
+    expectType<void>(hit.setDecisionForCallbackEnd("discardAndResume"));
+});
+
 expectType<Promise<number>>(dbg.thread(17).withPauseThis(t => t.tid));
-expectType<Promise<void>>(dbg.withPauseSome([17, 19], async ([t]) => { await t.step(); }));
+expectType<Promise<void>>(dbg.withPauseSome([17, 19], async ([t]) => { await t.stepi(); }));
 expectType<Promise<readonly ControlledThread[]>>(dbg.withPauseAll(threads => threads));
 expectType<Promise<{ readonly hits: readonly { readonly tid: number }[]; readonly limitReached: boolean }>>(dbg.traceHits("main"));
 expectError(dbg.softwareBreakpoint("main").waitHits(2));
@@ -46,17 +61,25 @@ expectError(dbg.pauseAll());
 expectError(dbg.thread(1).withPause(() => 0));
 expectError(dbg.waitStops());
 expectError(dbg.continueForStop());
-expectError(dbg.thread(1).next());
-expectError(dbg.thread(1).ask);
+expectError(dbg.thread(1).nexti());
+expectError(dbg.thread(1).dangerHoldThreadAndAsk);
 dbg.thread(1).withPauseThis(t => {
-    expectError(t.ask("yes", {}));
-    expectType<Promise<string>>(t.ask("I understand this thread will remain paused while I think", {}, 100));
+    expectError(t.step());
+    expectError(t.next());
+    expectError(t.nextCall(1, true));
+    expectError(t.nextBranch());
+    expectError(t.ask);
+    expectType<Promise<void>>(t.runToCall());
+    expectType<Promise<void>>(t.runToAndEnterCall());
+    expectType<Promise<void>>(t.runToBranch());
+    expectError(t.dangerHoldThreadAndAsk("yes", {}));
+    expectType<Promise<string>>(t.dangerHoldThreadAndAsk("I understand this thread will remain paused while I think", {}, 100));
 });
-dbg.withPauseAll(([t]) => { expectError(t.ask); });
-dbg.withPauseSome([1], ([t]) => { expectError(t.ask); });
+dbg.withPauseAll(([t]) => { expectError(t.dangerHoldThreadAndAsk); });
+dbg.withPauseSome([1], ([t]) => { expectError(t.dangerHoldThreadAndAsk); });
 dbg.softwareBreakpoint("main", hit => {
     expectError(hit.pause);
-    expectError(hit.thread.ask);
+    expectError(hit.thread.dangerHoldThreadAndAsk);
     expectError(hit.breakpoint.nextHit);
 });
 expectType<bigint>(dbg.memory.readPointer(1n));

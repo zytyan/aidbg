@@ -45,7 +45,7 @@ def check(bin_dir, fixture):
                     str(bin_dir / "aidbg"), str(socket), os.urandom(20).hex()
                 )
                 launched = client.tool(
-                    "run", path=str(fixture.resolve()), pause=True, arg=["child"]
+                    "run", path=str(fixture.resolve()), arg=["child"]
                 )
                 pid = launched["result"]["pid"]
                 assert launched["paused_threads"] == [pid] and not launched["signals"], launched
@@ -55,7 +55,7 @@ def check(bin_dir, fixture):
                 reply = client.tool(
                     "script_run",
                     src='await dbg.waitExit(60); await dbg.ask({kind:"test"},3000);',
-                    wait_ms=0,
+                    result_wait_ms=0,
                 )
                 script_id = reply["result"]["script_id"]
                 for _ in range(200):
@@ -64,8 +64,8 @@ def check(bin_dir, fixture):
                         break
                     time.sleep(0.01)
                 assert len(inputs) == 1, inputs
-                client.tool("send_input", handler=inputs[0]["handler"], data="ok")
-                client.tool("script_wait", script_id=script_id, wait_ms=1000)
+                client.tool("reply_to_ask", handler=inputs[0]["handler"], data="ok")
+                client.tool("script_wait", script_id=script_id, result_wait_ms=1000)
                 client.script("await dbg.kill();")
             finally:
                 try:

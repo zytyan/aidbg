@@ -124,6 +124,9 @@ impl Live {
         if self.scratch.is_some() {
             return Ok(());
         }
+        if !self.auto_scratch {
+            return Err(error("scratchpad disabled. Call await dbg.prepareScratchPad() before this operation."));
+        }
         let tid = selected
             .or_else(|| self.tids().first().copied())
             .ok_or_else(|| error("target process no longer exists"))?;

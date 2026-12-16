@@ -52,18 +52,18 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
 | `docs` | 默认返回 6 KiB 以内的 Quick Start 定位流程。用 `section: "guide"` 查看更多示例和主题索引，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
 | `debug_args` | 回显收到的 JSON 参数和键名，可在连接前调用。 |
-| `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。启动时等 exec 系统调用退出后准备 scratchpad。目标默认继续运行，`pause: true` 停在新映像的首条用户态指令前。结果包含当前目标状态。 |
-| `attach` | `pid` 是进程 ID。线程默认继续运行，`pause: true` 保持暂停。结果包含当前目标状态。 |
+| `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。默认停在 exec 后首条用户态指令前，布置断点后用 `continue` 放行。传 `pause:false` 立即运行。 |
+| `attach` | 用 `attach({pid})` 检查运行中的服务。只归还附加取得的暂停，保留独立停点。短暂采样用 `withPauseThis`。 |
 | `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
-| `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。可通过 `run: {path, arg, pause}` 先启动目标，默认等待完成并收集输出，最长 90 秒。`wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
+| `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。可通过 `run: {path, arg, pause, scratchpad}` 在检查脚本前启动目标，默认停在 exec。脚本提交后默认等 90 秒收集结果。`result_wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
 | `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 90 秒。超时后脚本继续执行。 |
 | `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。停点历史和信号报告各保留至多 4096 条已完成记录，溢出计数见 `dropped_events` 和 `dropped_signals`。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
-| `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。默认采集全部选定线程、每线程最多 64 帧。可用 `tid` 选择线程，`thread_limit` 和 `frame_limit` 限制采集范围，`context: true` 附加进程状态。文本展示截断后仍可按原快照 ID 补符号。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `sync_symbols: true`。 |
+| `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。默认采集全部选定线程、每线程最多 64 帧。可用 `tid` 选择线程，`thread_limit` 和 `frame_limit` 限制采集范围，`context: true` 附加进程状态。文本展示截断后仍可按原快照 ID 补符号。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `danger_resolve_symbols_while_paused: true`。 |
 | `snapshot_symbols` | 传入 `snapshot_id`，用采集时的寄存器和栈、解析时的模块映射补全符号。目标可继续运行，期间装卸模块可能影响归属。每个目标保留最近一次快速采集，新的快速采集会替换它。 |
-| `send_input` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
-| `interrupt_input` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
+| `reply_to_ask` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
+| `reject_ask` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
 | `perf` | 传入 `pid`，选择 `hotspot` 或 `stack`。可选 `tid`、`duration_ms`、`frequency_hz`。 |
 | `ps` | 列出进程，默认省略命令行参数并隐藏内核线程。支持 `threads`、`pattern`、`fields`、`limit`、`offset`。结构化 `name` 保留内核的进程名，`fields` 可加 `argv0` 查看完整启动名称。 |
 | `syscall_table` | 列出服务端原生架构的 Linux syscall ID、名称和六个顺序固定的参数槽。可按 `id` 或 `name` 筛选。 |
@@ -97,13 +97,17 @@ GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all
 
 调试器用 `*` 标记事件和警告。异步脚本报告脚本 ID 和运行或等待状态，完成时会通知。断点回调结束后自动放行。先返回采样数据，再用 `dbg.ask()` 等待输入。使用 `status` 可重新查看待处理事件，该查询保留事件和未收集的输出。
 
-`run` 捕获 stdout 和 stderr，工具收集到新输出时会按捕获顺序标注所属流。缓冲区溢出和分批返回会有各自的提示。脚本可用 `await dbg.waitOutput(pid, timeoutMs)` 从独立游标读取输出及退出或超时信息。目标切换后，仍可按旧 PID 查询保留的输出。live 和 core 共用 TypeScript 声明，core 中的执行控制和写入操作会抛出 `NotSupport`。
+`run` 捕获 stdout 和 stderr，工具收集到新输出时会按捕获顺序标注所属流。缓冲区溢出和分批返回会有各自的提示。脚本可用 `await dbg.process.waitOutput({timeoutMs:1000})` 从独立游标读取输出及退出或超时信息。目标切换后，可用 `await dbg.process.waitOutput({pid, timeoutMs:0})` 按旧 PID 查询保留的输出。live 和 core 共用 TypeScript 声明，core 中的执行控制和写入操作会抛出 `NotSupport`。
+
+`run` 和 `attach` 首次取得目标时默认准备 scratchpad。传 `scratchpad:false` 跳过自动分配，重复附加同一目标时省略该选项会保持原设置。回包以 `scratchpad`、`scratchpad_skipped` 和 `scratchpad_error` 表示可用性、主动跳过和失败原因。`await dbg.preloadDwarf()` 只预热调试信息，`await dbg.prepareScratchPad()` 可显式启用并重试。
 
 `run` 和 `attach` 用于调试。一般 shell 命令请使用 shell 工具。普通 fork 默认跟踪父进程。
 
+`dbg.findThread(tid)` 未找到时返回 `undefined`。`t.existsNow()` 检查原线程身份。`bp.listMatchingThreadIdsNow()` 返回当前符合断点筛选条件的线程 ID 快照，实际命中线程由 `hit.thread.tid` 给出。
+
 `dbg.onSignal` 优先于默认策略。aidbg 在信号到达时读取目标当前的 `SigCgt` 和 `SigIgn`，自动放行有处理函数或被显式忽略的信号。默认忽略的信号、作业控制信号与正常关闭请求（`SIGTERM`、`SIGINT`、`SIGHUP`）也交给系统处理。`SIGKILL` 无法拦截。
 
-其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).passToTarget(true)` 或分离会投递信号，可能终止进程。`false` 丢弃信号并保持该线程暂停，最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
+其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).deliverSignalAndResume()` 或分离会投递信号，可能终止进程。`t.discardSignalAndStayPaused()` 丢弃信号并保持暂停，`t.discardSignalAndResume()` 丢弃并恢复。信号回调内用 `hit.setDecisionForCallbackEnd(action)` 登记 `"deliverAndResume"`、`"discardAndStayPaused"` 或 `"discardAndResume"`，回调结束时才生效。最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
 
 ## TypeScript
 
@@ -128,7 +132,7 @@ console.log(frames);
 
 `dbg.withPauseSome([tid1, tid2], fn)` 按传入顺序提供线程数组，`dbg.withPauseAll(fn)` 提供全部线程。只有回调里的受控线程可以步进。回调结束或失败时恢复本次暂停的线程，保留原有停点。禁止嵌套、定时器、睡眠、等待事件以及 GDB 执行控制。暂停预算为 750 ms，跨 `await` 累计，底层清理可能额外耗时。
 
-优先在回调外调用 `dbg.ask(data)`。只有 `withPauseThis` 提供需要显式确认风险的 `PausedThread.ask`。输入等待单独计时，期间保持该线程暂停，可能阻塞整个服务。带 watchdog 的现场请避免此操作。
+优先在回调外调用 `dbg.ask(data)`。只有 `withPauseThis` 提供需要显式确认风险的 `PausedThread.dangerHoldThreadAndAsk`。输入等待单独计时，期间保持该线程暂停，可能阻塞整个服务。带 watchdog 的现场请避免此操作。
 
 顶层脚本至少要有一项执行操作，例如调用函数或读取可能触发 getter 的属性。仅声明或导出的脚本可在开头使用 `"I know this is a no-op script"`。顶层 Promise 调用应使用 `await` 或 `.then()` 处理，可用 `"I intentionally allow unawaited Promises"` 显式豁免。
 
@@ -156,13 +160,13 @@ Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb
 | `step` | 仅当前线程 | 其它线程可运行 |
 | `on` | 仅当前线程 | 仅当前线程 |
 
-表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。脚本使用 `await dbg.thread(tid).withPauseThis(t => t.next())` 跨过一条指令。
+表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。脚本使用 `await dbg.thread(tid).withPauseThis(t => t.nexti())` 跨过一条指令。
 
-脚本里的 `step`、`next`、`nextCall`、`nextBranch`、`finish` 和 `until` 按线程异步执行。同一线程一次只能有一个请求。默认调度下，其它线程命中断点时照常执行回调。当前线程遇到其它断点或信号仍可中断步进。所有受控线程都在运行并等待临时断点时，等待时间不计入 750 ms 暂停预算。每次脚本步进另有 3 秒执行上限。
+脚本里的 `stepi`、`nexti`、`runToCall`、`runToAndEnterCall`、`runToBranch`、`finish` 和 `until` 按线程异步执行。同一线程一次只能有一个请求。默认调度下，其它线程命中断点时照常执行回调。当前线程遇到其它断点或信号仍可中断步进。所有受控线程都在运行并等待临时断点时，等待时间不计入 750 ms 暂停预算。每次脚本步进另有 3 秒执行上限。
 
-脚本的 `finish`、跨调用的 `next` 和 `until` 优先用线程硬件断点。槽位耗尽时默认尝试在私有、不可写的文件代码页上设置临时软件断点，`until` 请传入准确的指令地址。相同地址共享一处补丁，装卸和跨过原指令时短暂冻结其它线程。Web 原生 GDB 跨调用使用临时软件断点时仍暂停其它线程。
+脚本的 `finish`、跨调用的 `nexti` 和 `until` 优先用线程硬件断点。槽位耗尽时默认尝试在私有、不可写的文件代码页上设置临时软件断点，`until` 请传入准确的指令地址。相同地址共享一处补丁，装卸和跨过原指令时短暂冻结其它线程。Web 原生 GDB 跨调用使用临时软件断点时仍暂停其它线程。
 
-多线程竞争严重时，可以为当前目标设置 aidbg 扩展命令 `set next-fallback scratchpad`。用 `show next-fallback` 查看，用 `set next-fallback software` 恢复默认。切换目标后恢复默认。它只影响 `next`、`nexti` 和脚本 `thread.next()`。也可用 `await thread.next(1, "scratchpad")` 仅覆盖本次调用。硬件断点仍优先，线程调度仍遵循上表。
+多线程竞争严重时，可以为当前目标设置 aidbg 扩展命令 `set next-fallback scratchpad`。用 `show next-fallback` 查看，用 `set next-fallback software` 恢复默认。切换目标后恢复默认。它只影响 `next`、`nexti` 和脚本 `thread.nexti()`。也可用 `await thread.nexti(1, "scratchpad")` 仅覆盖本次调用。硬件断点仍优先，线程调度仍遵循上表。
 
 scratchpad 后备路径单步执行调用，在被调函数第一条指令前核对返回地址。Linux x86-64 SysV 替换 `call` 压入的 `[RSP]`，AArch64 替换 `BL` 或 `BLR` 写入的 `LR`。无需解析序言、建立额外栈帧或修改共享调用点。正常返回命中陷阱后，aidbg 将 PC 恢复到真实返回地址。
 
@@ -176,7 +180,7 @@ scratchpad 后备路径单步执行调用，在被调函数第一条指令前核
 
 每个会话使用独立线程检查和编译 TypeScript。检查期间，运行中的目标可继续执行，QuickJS 继续处理已有脚本、回调和输入。新脚本与切换目标的请求按提交顺序处理。若检查期间目标、调试类型来源或已导出的类型声明发生变化，脚本会报错，可在状态稳定后重新提交。脚本自身的同步操作仍占用会话线程。
 
-脚本每次连续执行按墙钟计时，core 默认 180 秒，live 默认 2 秒。`wait_ms` 单独控制工具响应等待时间，范围为 0–300000 毫秒。更多示例见 [Quick Start](docs/quick-start.md)。
+脚本每次连续执行按墙钟计时，core 默认 180 秒，live 默认 2 秒。`result_wait_ms` 单独控制工具响应等待时间，范围为 0–300000 毫秒。更多示例见 [Quick Start](docs/quick-start.md)。
 
 ## 测试
 

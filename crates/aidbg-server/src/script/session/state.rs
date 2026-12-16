@@ -92,18 +92,12 @@ impl State {
     }
 
     pub(super) fn launch(&mut self, args: RunProcessRequest) -> Result<Value> {
-        let pause = args.pause;
+        let pause = args.pause.unwrap_or(true);
+        let enabled = args.scratchpad.unwrap_or(true);
         let mut target =
             crate::snapshot_timing::measure("launch_to_exec", || Live::launch(args.into()))?;
-        let scratchpad =
-            crate::snapshot_timing::measure("scratchpad", || target.prepare_scratch(None)).or_else(
-                |_| {
-                    crate::snapshot_timing::count("scratchpad_retry");
-                    crate::snapshot_timing::measure("scratchpad_retry", || {
-                        target.prepare_scratch(None)
-                    })
-                },
-            );
+        target.auto_scratch = enabled;
+        let scratchpad = ScratchpadStatus::prepare(&mut target, true);
         if !pause {
             target.resume_initial()?;
         }
@@ -115,8 +109,7 @@ impl State {
             state: current,
             reason: pause.then_some("exec"),
             released,
-            scratchpad: scratchpad.is_ok(),
-            scratchpad_error: scratchpad.err().map(|err| err.to_string()),
+            scratchpad,
         })
         .expect("serializable LaunchStatus"))
     }
@@ -220,7 +213,7 @@ impl State {
         &mut self,
         tid: i32,
         token: u64,
-        pass: Option<bool>,
+        decision: Option<target::SignalDecision>,
     ) {
         if self.dispatches.get(&tid).and_then(|seq| seq.first()) != Some(&token) {
             return;
@@ -228,7 +221,7 @@ impl State {
         let Some(Target::Live(live)) = &mut self.target else {
             return;
         };
-        if let Err(err) = live.finish_callback(tid, pass) {
+        if let Err(err) = live.finish_callback(tid, decision) {
             self.target_error = Some(err.to_string());
         }
         let held = live.paused.contains(&tid);
@@ -370,8 +363,8 @@ struct LaunchStatus<'a> {
     state: &'a str,
     reason: Option<&'static str>,
     released: Vec<i32>,
-    scratchpad: bool,
-    scratchpad_error: Option<String>,
+    #[serde(flatten)]
+    scratchpad: ScratchpadStatus,
 }
 
 #[derive(serde::Serialize)]
@@ -387,4 +380,32 @@ struct ScriptError<'a> {
     kind: &'a str,
     error: &'a str,
     message: &'a str,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct ScratchpadStatus {
+    scratchpad: bool,
+    scratchpad_skipped: bool,
+    scratchpad_error: Option<String>,
+}
+
+impl ScratchpadStatus {
+    pub(super) fn prepare(live: &mut Live, retry: bool) -> Self {
+        let skipped = !live.auto_scratch;
+        let result = if skipped || live.scratch.is_some() {
+            Ok(())
+        } else {
+            crate::snapshot_timing::measure("scratchpad", || live.prepare_scratch(None))
+                .or_else(|err| {
+                    if !retry { return Err(err); }
+                    crate::snapshot_timing::count("scratchpad_retry");
+                    crate::snapshot_timing::measure("scratchpad_retry", || live.prepare_scratch(None))
+                })
+        };
+        Self {
+            scratchpad: live.scratch.is_some(),
+            scratchpad_skipped: skipped,
+            scratchpad_error: result.err().map(|err| err.to_string()),
+        }
+    }
 }

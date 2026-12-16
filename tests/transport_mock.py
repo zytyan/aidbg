@@ -101,13 +101,13 @@ def validate_transport_recovery(client_factory, mock, server_socket, client_path
     try:
         opened = client.tool("core_open", path=str(core_path))["result"]
         assert "elf" in opened, opened
-        initialized = client.tool("script_run", wait_ms=5000, src="export const state = {counter: 0}; console.log(state.counter);")
+        initialized = client.tool("script_run", result_wait_ms=5000, src="export const state = {counter: 0}; console.log(state.counter);")
         assert initialized["result"]["status"] == "completed", initialized
         direct = client_factory(client_path, server_socket, token, resume=True)
 
         # Let the compilation exchange finish before cutting the pending reply.
         with ThreadPoolExecutor(max_workers=1) as executor:
-            submitted = executor.submit(client.tool, "script_run", error=True, wait_ms=5000,
+            submitted = executor.submit(client.tool, "script_run", error=True, result_wait_ms=5000,
                                         src="$.state.counter++; console.log('incremented'); await sleep(4000);")
             try:
                 until = time.monotonic() + 5

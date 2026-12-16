@@ -261,7 +261,7 @@ pub const MAX_HELP_ITEMS: usize = 16;
 遵循 [`AGENTS.md`](../AGENTS.md) 约定（常规接口不保留旧别名，同步更新文档、参数与测试）：
 
 1. **新增原生 `Gdb` RPC（[`proto/aidbg.proto`](../proto/aidbg.proto)）**：
-   - 新增 `message GdbRequest { string command = 1; }`（不设 `wait_ms` 超时）与 `rpc Gdb (GdbRequest) returns (ToolReply);`。
+   - 新增 `message GdbRequest { string command = 1; }`（不设 `result_wait_ms` 超时）与 `rpc Gdb (GdbRequest) returns (ToolReply);`。
    - [`src/main.rs`](../src/main.rs) 的 MCP `gdb` 工具直接调用 `self.client.gdb(...)`，彻底移除 `format!("await fmt.gdb({});", ...)` 绕道 `ScriptRun` 和 `tsrs` 的逻辑，并同步更新工具说明（明确 `c`/`continue`/`resume` 均为恢复后立即返回）。
    - [`src/bin/aidbg-server.rs`](../src/bin/aidbg-server.rs) 与 [`src/script/session.rs`](../src/script/session.rs) 新增 `Command::Gdb`，直接调用 `Session::execute_gdb`。
 2. **清理 [`src/script/session/runtime.js`](../src/script/session/runtime.js)**：
