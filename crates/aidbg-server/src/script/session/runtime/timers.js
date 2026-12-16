@@ -1,5 +1,5 @@
 // @ts-check
-import { abortSignals, host, timers } from "aidbg:runtime/index";
+import { abortSignals, host, jsState, timers } from "aidbg:runtime/index";
 
 function reportError(error, kind = "callback_error") {
     host.reportError({kind, message:error instanceof Error && error.name === "Error" ? error.message : String(error),
@@ -37,4 +37,51 @@ function sleep(ms, signal) {
     });
 }
 
-export { clearTimeout, queueMicrotask, reportError, setTimeout, sleep };
+// Resolving a Promise inside a hit can run its waiter before callbackDone.
+// Deliver notifications alongside timers, after the worker drains stop callbacks.
+const ready = new Set();
+function flushCompletions() {
+    for (const finish of ready) finish();
+}
+
+/** @returns {import("aidbg:contract").Completion} */
+function createCompletion() {
+    const generation = jsState.targetGeneration();
+    const waiters = new Set();
+    let completedAt = Infinity;
+    function checkTarget() {
+        if (generation !== jsState.targetGeneration()) throw new Error("target changed");
+    }
+    return Object.freeze({
+        complete() {
+            checkTarget();
+            if (completedAt !== Infinity) return;
+            completedAt = host.monotonic();
+            for (const finish of waiters) ready.add(finish);
+        },
+        wait(timeoutMs) {
+            checkTarget();
+            host.requireRunning();
+            if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000)
+                throw new RangeError("invalid timeoutMs");
+            if (completedAt !== Infinity || timeoutMs === 0) return Promise.resolve(completedAt !== Infinity);
+            const deadline = host.monotonic() + timeoutMs;
+            return new Promise((resolve, reject) => {
+                const remove = () => {
+                    ready.delete(finish);
+                    waiters.delete(finish);
+                };
+                const finish = () => {
+                    remove();
+                    clearTimeout(timer);
+                    resolve(completedAt <= deadline);
+                };
+                const timer = setTimeout(finish, timeoutMs);
+                timers.get(timer).cancel = () => { remove(); reject(new Error("target changed")); };
+                waiters.add(finish);
+            });
+        },
+    });
+}
+
+export { clearTimeout, createCompletion, flushCompletions, queueMicrotask, reportError, setTimeout, sleep };

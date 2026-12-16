@@ -142,6 +142,7 @@ console.log(now.filter(tid => !before.includes(tid)));
 ```ts
 import type { ARM64Registers } from "aidbg";
 
+const done = createCompletion();
 let completed = 0;
 const bp = dbg.softwareBreakpoint("fixture_sum", async hit => {
     const t = hit.thread;
@@ -150,11 +151,16 @@ const bp = dbg.softwareBreakpoint("fixture_sum", async hit => {
     if (arg === 0n) return;
     await t.finish();
     console.log(++completed, t.tid, arg, r.x0);
+    if (completed === 3) done.complete();
 });
-try { await sleep(1000); } finally { bp.remove(); }
+try {
+    if (!await done.wait(1000)) console.log("timeout", completed);
+} finally {
+    bp.remove();
+}
 ```
 
-要等第 N 次处理完成，可以在回调里判断并兑现脚本自己的 Promise。外层负责超时和清理。不增加 `waitRemoved`、`onReturn` 或特殊的 `return false` 约定。
+全局 `createCompletion()` 已实现。要等第 N 次处理完成，在回调里自行判断并调用 `complete()`，外层负责超时和清理。通知保留首次完成时间，等调试器清理停点后再唤醒等待者。直接在回调中兑现普通 Promise 可能让外层在清理前运行。
 
 迁移时先改 `traceHits` 内部对 `waitHits` 和 `hitCount` 的依赖，再迁移测试、帮助和 GDB 禁用命令的报错示例。单独评估 `traceHits` 的返回字段。保留底层事件序号和审计统计，便于排查漏报与并发问题。
 

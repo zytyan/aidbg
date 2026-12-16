@@ -91,7 +91,7 @@ pub(super) fn run(
         let expire: Function = api.get("expirePause")?;
         let step_result: Function = api.get("stepResult")?;
         let event_result: Function = api.get("eventResult")?;
-        let poll_output: Function = api.get("pollOutput")?;
+        let poll_waiters: Function = api.get("pollWaiters")?;
         let fire_timer: Function = api.get("fireTimer")?;
         let forget_points: Function = api.get("forgetPoints")?;
         let input: Function = api.get("input")?;
@@ -108,13 +108,21 @@ pub(super) fn run(
             }
             Ok(true)
         };
+        let dispatch_and_wake = |exports: &mut Exports, pending: &mut _| -> Result<()> {
+            execution.begin(false, "callback");
+            tick(&state, &dispatch, &input, &forget_points, &ctx)?;
+            // A hit can start an async step in the same turn that a timer
+            // expires. Finish stop cleanup before resuming outer waiters.
+            if execution.pause_deadline.get().is_some() {
+                pump(&ctx, &state, &expire, &publish, exports, pending, &progress_steps)?;
+            }
+            poll_waiters.call::<_, ()>(())?;
+            fire_timers(&state, &fire_timer)
+        };
         let mut current_generation = 0;
         while !cancelled.load(Ordering::Relaxed) {
             wake.clear()?;
-            execution.begin(false, "callback");
-            tick(&state, &dispatch, &input, &forget_points, &ctx)?;
-            poll_output.call::<_, ()>(())?;
-            fire_timers(&state,&fire_timer)?;
+            dispatch_and_wake(&mut exports, &mut pending)?;
             files::poll(&ctx)?;
             pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             resolve_events(&state,&event_result)?;
@@ -379,10 +387,7 @@ pub(super) fn run(
             })();
             drop(submitted);
             sync_generation(&state, &input, &reset, &mut exports, &mut current_generation)?;
-            execution.begin(false, "callback");
-            tick(&state, &dispatch, &input, &forget_points, &ctx)?;
-            poll_output.call::<_, ()>(())?;
-            fire_timers(&state,&fire_timer)?;
+            dispatch_and_wake(&mut exports, &mut pending)?;
             pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             resolve_events(&state,&event_result)?;
             pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;

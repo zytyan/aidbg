@@ -1,6 +1,16 @@
 import { expectError, expectType } from "tsd";
-import { __assign, dbg, fmt, m } from "../../docs/debugger";
-import type { ControlledThread, DebugSnapshot, Instruction, Thread, Type, Value } from "../../docs/debugger";
+import { __assign, createCompletion, dbg, fmt, m } from "../../docs/debugger";
+import type { Completion, ControlledThread, DebugSnapshot, Instruction, Thread, Type, Value } from "../../docs/debugger";
+
+const done = createCompletion();
+expectType<Completion>(done);
+expectType<void>(done.complete());
+expectType<Promise<boolean>>(done.wait(1000));
+expectError(done.wait());
+expectError(done.wait("1000"));
+expectError(done.complete(true));
+expectError(done.reset());
+expectError(dbg.createCompletion());
 
 expectType<Instruction[]>(dbg.disassemble("main", 3));
 expectType<void>(fmt.disassemble("main", 3));

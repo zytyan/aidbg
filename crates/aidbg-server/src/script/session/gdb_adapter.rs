@@ -5,7 +5,7 @@ fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
 fn ai_command_error(name: &str) -> Option<String> {
     let sample = match name {
         "break" | "tbreak" => r#"console.log(await dbg.traceHits("target_fn", {limit: 1, timeoutMs: 1000}));"#,
-        "hbreak" => r#"const bp = dbg.hardwareBreakpoint("target_fn", hit => console.log(hit.thread.backtrace(4))); try { await bp.waitHits(1, 1000); } finally { bp.remove(); }"#,
+        "hbreak" => r#"const done = createCompletion(); const bp = dbg.hardwareBreakpoint("target_fn", hit => { console.log(hit.thread.backtrace(4)); done.complete(); }); try { if (!await done.wait(1000)) console.log("timeout"); } finally { bp.remove(); }"#,
         "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",
         "step" | "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.step(); console.log(t.backtrace(1)); });",
         "next" | "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.next(); console.log(t.backtrace(1)); });",

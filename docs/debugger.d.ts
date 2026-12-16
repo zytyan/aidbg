@@ -1526,7 +1526,17 @@ export declare function queueMicrotask(cb: () => void): void;
 /** 等待指定毫秒数。signal 由 aidbg 的 AbortController 创建，取消时以 signal.reason 拒绝。 */
 export declare function sleep(ms: number, signal?: AbortSignal): Promise<void>;
 
+// mcp help: events
+/** 创建独立的一次性完成通知。回调中调用 complete()，回调外 await done.wait(1000)。 */
+export declare function createCompletion(): Completion;
+export interface Completion {
+    /** 记住首次完成时间，通知所有等待者。重复调用无副作用。 */
+    complete(): void;
+    /** 在暂停和命中回调外等待。0 至 86400000 的整数毫秒，0 立即检查。限时内完成返回 true，超时返回 false。 */
+    wait(timeoutMs: number): Promise<boolean>;
+}
 
+// mcp help: debugger
 export interface AbortSignal {
     readonly aborted: boolean;
     readonly reason: unknown;

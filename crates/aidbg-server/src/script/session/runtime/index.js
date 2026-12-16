@@ -6,7 +6,7 @@ import { create_m, create_typeMethods, create_typeProperties, create_valueKeys, 
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
 import { makeFormat } from "aidbg:runtime/format";
-import { clearTimeout, queueMicrotask, setTimeout, sleep } from "aidbg:runtime/timers";
+import { clearTimeout, createCompletion, flushCompletions, queueMicrotask, setTimeout, sleep } from "aidbg:runtime/timers";
 function createJsState() { return Object.create(null); }
 const jsState = createJsState();
 
@@ -323,11 +323,14 @@ export default {
                     : undefined;
             },
         });
-        for (const [name,value] of Object.entries({dbg,m,$:scope,__aidbgOutput(id,generation) { return [makeConsole(id,generation),makeFormat(id,generation)]; },setTimeout,clearTimeout,queueMicrotask,sleep,AbortController})) {
+        for (const [name,value] of Object.entries({dbg,m,$:scope,__aidbgOutput(id,generation) { return [makeConsole(id,generation),makeFormat(id,generation)]; },setTimeout,clearTimeout,queueMicrotask,sleep,createCompletion,AbortController})) {
             Object.defineProperty(globalThis,name,{value});
         }
     },
-    pollOutput() { for (const check of outputWaiters) check(); },
+    pollWaiters() {
+        flushCompletions();
+        for (const check of outputWaiters) check();
+    },
     fireTimer(id) {
         const timer = timers.get(id);
         if (!timer) return;

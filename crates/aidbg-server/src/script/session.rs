@@ -565,7 +565,7 @@ fn script_hint(message: &str) -> Option<&'static str> {
         Some(" Use dbg.thread(tid).withPauseThis(fn), dbg.withPauseSome(tids, fn) or dbg.withPauseAll(fn). The callback releases its own pauses automatically.")
     } else if ["waitStops", "waitThreadStop", "continueForStop", "nextHit", "pause", "continue"]
         .iter().any(|name| message.contains(&format!("'{name}' does not exist"))) {
-        Some(" Read hit.thread inside a breakpoint callback. Await point.waitHits(count, timeoutMs) outside the callback.")
+        Some(" Create const done = createCompletion() before installing the breakpoint. Read hit.thread and call done.complete() in the callback. Check await done.wait(1000) outside it.")
     } else if message.contains("'error' does not exist on type 'Console'") {
         Some(
             " Use console.log(value) for script output. Throw new Error(message) to fail the script.",

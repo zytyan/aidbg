@@ -43,21 +43,24 @@ An existing stop stays stopped. Even one paused thread can block progress.
 
 For counts alone use `await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000})`.
 Pick a low-frequency function and remove probes promptly. Repeated stops in
-a hot loop can starve the service. Replace `fixture_stop` with your symbol. The callback
-captures the stack and releases its thread automatically. `waitHits` waits
-outside it for a cumulative count of completed callbacks. Check for a short
-count on timeout. Remove the point when finished.
+a hot loop can starve the service. Replace `fixture_stop` with your symbol.
+Call `complete()` when you have the data. Wait outside the callback.
 
 ```ts
+const done = createCompletion();
 const point = dbg.softwareBreakpoint("fixture_stop", hit => {
     console.log(hit.thread.tid, hit.thread.backtrace(4));
+    done.complete();
 });
 try {
-    console.log(await point.waitHits(1, 1000));
+    if (!await done.wait(1000)) console.log("timeout");
 } finally {
     point.remove();
 }
 ```
+
+Completion wakes all waiters after stop cleanup. It stays complete even
+if you call `wait` later. Create a new one for the next observation.
 
 Pause and hit callbacks have a shared 750 ms budget per scope, including
 time across awaits. Keep timers, sleeps, event waits, `dbg.ask` and GDB execution

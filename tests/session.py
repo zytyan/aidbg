@@ -43,6 +43,7 @@ class Client:
         assert debugger_types.replace("export declare ", "export ") in docs["declarations"]
         assert 'declare const $: AidbgGlobals & import("aidbg").GlobalScope;' in docs["declarations"]
         assert 'declare const AbortController: typeof import("aidbg").AbortController;' in docs["declarations"]
+        assert 'declare const createCompletion: typeof import("aidbg").createCompletion;' in docs["declarations"]
         assert node_types == docs["modules"]
         text = self.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
         assert "Quick Start" in text and len(text.encode()) <= 6 * 1024 and "guide" in text, text
@@ -58,6 +59,8 @@ class Client:
         }.items():
             docs_section = self.rpc("tools/call", name="docs", arguments={"section": section})
             assert declaration in docs_section["content"][0]["text"], docs_section
+            if section == "events":
+                assert "function createCompletion()" in docs_section["content"][0]["text"], docs_section
         workflow = self.rpc("tools/call", name="docs", arguments={"section": "core"})["content"][0]["text"]
         assert "export const someCustomVar" in workflow and "dbg.attachBtf" in workflow, workflow
         unknown = self.rpc("tools/call", name="docs", arguments={"section": "invalid"})
@@ -396,6 +399,31 @@ def validate_types_and_input(client):
     if reply["running_scripts"]:
         timing += logs(await_state(client, lambda row: not row["running_scripts"]))
     assert timing == [["microtask"],["cancelled"]], reply
+    reply = client.script("""
+        const done = createCompletion(), other = createCompletion();
+        console.log(await done.wait(0), await done.wait(5));
+        const first = done.wait(1000);
+        const second = done.wait(1000);
+        done.complete();
+        done.complete();
+        console.log(await first, await second, await done.wait(0), await other.wait(0));
+        // A late completion cannot turn an expired timeout into success,
+        // even if both are delivered in the same turn of the event loop.
+        const early = createCompletion();
+        const onTime = early.wait(20);
+        early.complete();
+        const late = other.wait(2);
+        const end = dbg.monotonicMs() + 25;
+        while (dbg.monotonicMs() < end) {}
+        other.complete();
+        console.log(await onTime, await late, await other.wait(0));
+        for (const ms of [-1, 0.5, Infinity, 86400001]) {
+            try { await done.wait(ms); } catch (e) { if (e instanceof RangeError) continue; }
+            throw Error("invalid completion timeout accepted");
+        }
+    """, wait_ms=3000)
+    assert logs(reply) == [[False, False], [True, True, True, False], [True, False, True]], reply
+    client.script("await createCompletion().wait();", invalid=True)
     thrown = client.tool("script_run", src="const label: string = 'mapped';\nthrow new Error(label);")
     error = next(row["value"] for row in thrown["output"] if row["value"]["kind"] == "script_error")
     assert error["message"] == "mapped" and error["line"] == 2 and error["file"].endswith(".ts"), error
@@ -501,8 +529,10 @@ def validate_text_output(client, fixture, owned):
     assert "thread answer" in answered and "completed" in answered, answered
 
     pending = running_id(script("await sleep(10000);", wait_ms=0))
+    waiting = running_id(script("await createCompletion().wait(10000);", wait_ms=0))
     started = tool("run", path=fixture, arg=["output"])
     assert "Started process" in started and f"Script #{pending} cancelled" in started, started
+    assert f"Script #{waiting} cancelled" in started, started
     deadline = time.monotonic() + 3
     recorded = started
     while "stdout tail" not in recorded or "stderr tail" not in recorded:
@@ -1752,6 +1782,7 @@ def validate_parallel_steps(client, fixture, owned):
         """ + (FULL_BANK if full else "") + """
             const results: number[] = [];
             const expectExit = """ + str(arg == "step-exit").lower() + """;
+            const finished = createCompletion();
             const threads = new Set<number>();
             let active = 0, peak = 0;
             const bp = dbg.softwareBreakpoint(""" + ('"parallel_body"' if mode == "finish" else 'call.address') + """, async hit => {
@@ -1773,9 +1804,12 @@ def validate_parallel_steps(client, fixture, owned):
                     if (!expectExit || arg !== 0 || !String(e).includes("thread exit")) throw e;
                     results.push(-1);
                 } finally { --active; }
+                if (results.length === 4) finished.complete();
             });
             await fmt.gdb("continue");
             try {
+                if (!await finished.wait(5000)) throw Error("parallel steps did not finish");
+                await sleep(1);
                 await bp.waitHits(""" + ("4" if mode == "finish" else "5") + """, 5000);
                 console.log(threads.size, peak, results.sort(), dbg.memory.readUint32(patched));
             """ + ("checkCode();" if full else "") + """
@@ -2145,6 +2179,7 @@ def validate_pause_scopes(client, fixture, owned):
             await blocked(() => dbg.waitExit(10));
             await blocked(() => dbg.waitOutput(dbg.pid, 10));
             await blocked(() => sleep(10));
+            await blocked(() => createCompletion().wait(10));
             await blocked(() => setTimeout(() => {}, 10));
             await blocked(() => thread.withPauseThis(() => {}));
             await blocked(() => fmt.gdb("bt 1; interrupt"));
@@ -2508,6 +2543,43 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
                 reply = client.script(snippet, wait_ms=4000)
                 assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
                 request(b"c")
+            # Make an outer timer due while a real asynchronous hit still owns
+            # the stop. A timer continuation must not inherit the hit's ban on waits.
+            for wait in (
+                """const end = dbg.monotonicMs() + 2000;
+                   while (!returned && dbg.monotonicMs() < end) await sleep(4);""",
+                """if (!await done.wait(2000)) throw Error("completion timed out");""",
+            ):
+                reply = client.script("""
+                    const done = createCompletion();
+                    let returned = false;
+                    const point = dbg.softwareBreakpoint("fixture_stop", async hit => {
+                        const until = dbg.monotonicMs() + 15;
+                        while (dbg.monotonicMs() < until) {}
+                        done.complete();
+                        await hit.thread.finish();
+                        for (const wait of [() => sleep(1), () => done.wait(0)]) {
+                            try { await wait(); } catch (e) {
+                                if (String(e).includes("finish the pause or hit callback")) continue;
+                                throw e;
+                            }
+                            throw Error("allowed a wait inside an async hit");
+                        }
+                        returned = true;
+                    });
+                    try {
+                        """ + wait + """
+                        if (!returned) throw Error("resumed before the hit finished");
+                        await sleep(1);
+                        console.log("released");
+                    } finally { point.remove(); }
+                """, wait_ms=20)
+                assert reply["running_scripts"], reply
+                request(b"h")
+                reply = client.tool("script_wait", script_id=reply["result"]["script_id"], wait_ms=3000)
+                assert reply["result"]["status"] == "completed" and logs(reply) == [["released"]], reply
+                assert not reply["paused_threads"] and not reply["running_scripts"], reply
+                request(b"i")
             reply = client.script("""
                 export const probe = dbg.softwareBreakpoint("fixture_stop", () => new Promise<void>(() => {}));
             """)

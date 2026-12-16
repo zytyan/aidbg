@@ -18,6 +18,7 @@ declare const setTimeout: typeof import("aidbg").setTimeout;
 declare const clearTimeout: typeof import("aidbg").clearTimeout;
 declare const queueMicrotask: typeof import("aidbg").queueMicrotask;
 declare const sleep: typeof import("aidbg").sleep;
+declare const createCompletion: typeof import("aidbg").createCompletion;
 declare const AbortController: typeof import("aidbg").AbortController;
 type AbortSignal = import("aidbg").AbortSignal;
 "#

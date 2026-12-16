@@ -311,17 +311,34 @@ to terminate a disposable process you intend to destroy.
 
 For an AArch64 function returning a scalar in x0, save the argument before
 `finish()`. Each hit has its own callback and registers are live views.
+This example waits for the first three successful returns.
 
 ```ts
 import type { ARM64Registers } from "aidbg";
+const done = createCompletion();
+let returns = 0;
 const point = dbg.softwareBreakpoint("fixture_sum", async hit => {
+    if (returns >= 3) return;
     const t = hit.thread;
     const arg = (t.registers as ARM64Registers).x0;
     await t.finish();
+    if (returns >= 3) return;
     console.log(t.tid, arg, (t.registers as ARM64Registers).x0);
+    if (++returns === 3) done.complete();
 });
-try { await sleep(1000); } finally { point.remove(); }
+try {
+    if (!await done.wait(1000)) console.log("timeout", returns);
+} finally {
+    point.remove();
+}
 ```
+
+Call the global `createCompletion()` once per observation. The first
+`complete()` wakes all waiters after stop cleanup. Later calls have no
+effect. Use `await done.wait(timeoutMs)` outside pause and hit callbacks.
+It returns `true` for an on-time or earlier completion, `false` on timeout.
+`wait(0)` checks immediately. Timing out leaves the object usable.
+The deadline applies to the notification, so cleanup can delay the reply.
 
 Await one step at a time per thread. With default scheduling, another
 thread hitting the same point gets its own callback. A signal or another
