@@ -402,7 +402,7 @@ impl Builder<'_> {
                 }
                 scalar(size, record.flag, false, false, false, values)
             }
-            FWD => Node::Incomplete { name: name()? },
+            FWD => Node::Incomplete { name: name()?, union: record.flag },
             FUNC_PROTO => {
                 let mut args = Vec::new();
                 let mut variadic = false;

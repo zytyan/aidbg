@@ -35,6 +35,8 @@ pub enum Node {
     Void,
     Incomplete {
         name: Option<String>,
+        #[serde(skip)]
+        union: bool,
     },
     BtfReference {
         id: u32,
@@ -264,7 +266,7 @@ impl offline::DwarfImage {
             .is_some_and(|name| name.contains("::"));
         let dwarf = self.data.borrow();
         let mut units = dwarf.units();
-        let mut results = Vec::new();
+        let mut results: Vec<(String, Graph)> = Vec::new();
         let mut scanned = 0;
         let mut matched = 0;
         while let Some(header) = units.next()? {
@@ -354,9 +356,13 @@ impl offline::DwarfImage {
                     nodes: builder.nodes,
                     module: self.path.clone(),
                 });
-                if let Ok(graph) = graph
-                    && !results.contains(&(name.clone(), graph.clone()))
-                {
+                if let Ok(graph) = graph {
+                    if results.iter().any(|(key, old)| {
+                        *key == name && (old == &graph || old.completes(&graph))
+                    }) {
+                        continue;
+                    }
+                    results.retain(|(key, old)| *key != name || !graph.completes(old));
                     results.push((name, graph));
                     if results.len() >= limit {
                         return Ok((results, matched));
@@ -475,16 +481,9 @@ impl Builder<'_, '_> {
                 "DWARF type graph exceeded its capture budget",
             ));
         }
-        let mut alias = offset;
+        let mut entry = self.unit.entry(offset)?;
         let mut wide_alias = None;
-        for _ in 0..16 {
-            let entry = self.unit.entry(alias)?;
-            if entry.tag() == gimli::DW_TAG_typedef
-                && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("wchar_t")
-            {
-                wide_alias = Some(alias);
-                break;
-            }
+        for hops in 0..16 {
             if !matches!(
                 entry.tag(),
                 gimli::DW_TAG_const_type
@@ -495,9 +494,27 @@ impl Builder<'_, '_> {
             ) {
                 break;
             }
-            alias = typedef_target(self.unit, &entry)?;
+            if hops == 15 {
+                return Err(error("DWARF type alias chain too deep"));
+            }
+            if entry.tag() == gimli::DW_TAG_typedef
+                && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("wchar_t")
+            {
+                wide_alias = Some(entry.offset());
+            }
+            // GCC represents the pointee of const void * with a qualifier DIE
+            // that omits DW_AT_type. Only an absent attribute denotes void,
+            // never a reference that failed to resolve in this unit.
+            let attr = resolved_attr(self.unit, &entry, gimli::DW_AT_type, 0)?;
+            if attr.is_none() && matches!(entry.tag(),
+                gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type | gimli::DW_TAG_typedef)
+            {
+                return Ok(0);
+            }
+            let next = reference(self.unit, attr).ok_or_else(|| failure(
+                "unsupported", "type reference missing or outside compilation unit"))?;
+            entry = self.unit.entry(next)?;
         }
-        let entry = underlying(self.unit, offset)?;
         let offset = wide_alias.unwrap_or(entry.offset());
         if let Some(&known) = self.seen.get(&offset) {
             return Ok(known);
@@ -534,6 +551,7 @@ impl Builder<'_, '_> {
             {
                 Node::Incomplete {
                     name: name(self.dwarf, self.unit, &entry)?,
+                    union: tag == gimli::DW_TAG_union_type,
                 }
             }
             gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
@@ -846,6 +864,67 @@ fn node_layout(nodes: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> 
     None
 }
 impl Graph {
+    // Different translation units may see a forward declaration or a full
+    // definition behind the same pointer. Compare reachable nodes by their
+    // edges, not by allocation order. This is directional: two conflicting
+    // definitions must not become equal via a shared forward declaration.
+    fn completes(&self, partial: &Self) -> bool {
+        if self.module != partial.module
+            || !partial.nodes.iter().any(|n| matches!(n, Node::Incomplete { name: Some(_), .. }))
+        {
+            return false;
+        }
+        let mut mapped = vec![None; partial.nodes.len()];
+        let mut work = vec![(self.root, partial.root)];
+        let mut completed = false;
+        while let Some((full, old)) = work.pop() {
+            if let Some(previous) = mapped[old] {
+                if previous != full { return false; }
+                continue;
+            }
+            mapped[old] = Some(full);
+            match (&self.nodes[full], &partial.nodes[old]) {
+                (Node::Aggregate { name: Some(a), union, .. }, Node::Incomplete { name: Some(b), union: was_union })
+                    if a == b && union == was_union => completed = true,
+                (Node::Pointer { element: a }, Node::Pointer { element: b }) =>
+                    work.push((*a, *b)),
+                (Node::Array { element: a, dimensions: da }, Node::Array { element: b, dimensions: db }) => {
+                    if da != db { return false; }
+                    work.push((*a, *b));
+                }
+                (Node::Function { args: a, returns: ra, variadic: va },
+                 Node::Function { args: b, returns: rb, variadic: vb }) => {
+                    if va != vb || a.len() != b.len() { return false; }
+                    work.push((*ra, *rb));
+                    work.extend(a.iter().copied().zip(b.iter().copied()));
+                }
+                (Node::Aggregate { name, union, size, align, fields, bases, related },
+                 Node::Aggregate { name: n, union: u, size: s, align: a, fields: f, bases: b, related: r }) => {
+                    if (name, union, size, align) != (n, u, s, a)
+                        || fields.len() != f.len() || bases.len() != b.len() || related.len() != r.len()
+                    {
+                        return false;
+                    }
+                    for (x, y) in fields.iter().zip(f) {
+                        if x.name != y.name || x.offset != y.offset || x.bit != y.bit { return false; }
+                        work.push((x.ty, y.ty));
+                    }
+                    for ((x, i), (y, j)) in bases.iter().zip(b) {
+                        if x != y { return false; }
+                        work.push((*i, *j));
+                    }
+                    for ((x, i), (y, j)) in related.iter().zip(r) {
+                        if x != y { return false; }
+                        work.push((*i, *j));
+                    }
+                }
+                (a, b) if a == b => {}
+                _ => return false,
+            }
+        }
+        completed
+    }
+
     pub(crate) fn size(&self) -> Option<usize> {
         node_layout(&self.nodes, self.root)?.0
     }
@@ -1008,7 +1087,7 @@ pub fn type_layout(graph: &Graph, layout: bool) -> String {
             Some(
                 Node::Aggregate { name, .. }
                 | Node::Opaque { name, .. }
-                | Node::Incomplete { name },
+                | Node::Incomplete { name, .. },
             ) => name.clone().unwrap_or_else(|| "<anonymous>".into()),
             Some(Node::Pointer { element }) => format!("{} *", name(g, *element, depth + 1)),
             Some(Node::Array {

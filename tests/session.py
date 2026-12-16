@@ -1069,6 +1069,16 @@ def validate_spec03(client, fixture, owned):
         assert not any(row["value"]["kind"] == "script_error" for row in final["output"]), final
         output += logs(final)
     assert len(output) == 1 and output[0][0][:9] == [48, 16, 1, 4, 20, 32, 5, 1, 1], (reply, output)
+    connection = client.script("""
+        const Conn = m.fromDwarf("fixture_conn");
+        const v = Conn.at((await dbg.getSymbol("fixture_connection"))!.address);
+        console.log(v.rbytes.$read(), v.queue.$deref().count.$read(),
+            m.fromDwarf("struct fixture_conn").offsetOf("rbytes"),
+            m.typeOfVar("fixture_connections")?.$size,
+            m.findTypes("fixture_conn", {exact:true}).length,
+            m.findTypes("fixture_conflict", {exact:true}).length);
+    """)
+    assert logs(connection) == [[36, 4, 16, 8, 1, 2]], connection
     client.script("await dbg.kill();")
     owned.remove(pid)
 

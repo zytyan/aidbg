@@ -18,6 +18,11 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "session_connections.h"
+
+fixture_conn **fixture_connections;
+struct fixture_conflict { struct fixture_queue *queue; int value; };
+struct fixture_conflict partial_conflict;
 
 struct Node {
     struct Node *next;

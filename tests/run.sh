@@ -16,7 +16,7 @@ fixtures=$(mktemp -d)
 trap 'rm -rf -- "$fixtures"' EXIT
 
 flags=(-Wall -Wextra -Werror -g -O0 -fno-omit-frame-pointer -pthread)
-"${CC:-gcc}" "${flags[@]}" -gdwarf-4 tests/session_fixture.c -ldl -o "$fixtures/gcc-fixture"
+"${CC:-gcc}" "${flags[@]}" -gdwarf-4 tests/session_fixture.c tests/session_connections.c -ldl -o "$fixtures/gcc-fixture"
 "${CC:-gcc}" -Wall -Wextra -Werror -pthread -gdwarf-4 -O1 -fomit-frame-pointer \
   -fasynchronous-unwind-tables -rdynamic tests/session_fixture.c -ldl -o "$fixtures/stripped-fixture"
 objcopy --only-keep-debug "$fixtures/stripped-fixture" "$fixtures/manual.debug"
@@ -33,7 +33,8 @@ if command -v clang++ >/dev/null && clang++ -std=c++17 -stdlib=libc++ -E -x c++ 
 fi
 make -C tests/debug-cases OUT="$fixtures/cases" "$fixtures/cases"/{D02,D04,D05,D06,D08,D09,D10}
 if command -v clang >/dev/null; then
-  clang "${flags[@]}" -gdwarf-5 tests/session_fixture.c -ldl -o "$fixtures/clang-fixture"
+  # Exercise both orders of the full definition and its forward declaration.
+  clang "${flags[@]}" -gdwarf-5 tests/session_connections.c tests/session_fixture.c -ldl -o "$fixtures/clang-fixture"
   targets+=("$fixtures/clang-fixture")
 fi
 if [[ $# == 0 || ${1:-} == --lease ]]; then
