@@ -514,3 +514,31 @@ fn method_hints_use_argument_types_and_keep_the_original_error() {
     let r=check("dbg.findSymbol(missingArg)");
     assert_eq!(r.diagnostics.iter().filter(|d|d.code=="2304").count(),1);
 }
+
+#[test]
+fn debugger_expression_permissions_and_writeback() {
+    for src in [
+        r#"dbg.thread(1).eval("f()");"#,
+        r#"const expr="f()"; dbg.thread(1).eval(expr);"#,
+        r#"await fmt.gdb("set $pc=0");"#,
+        r#"dbg.thread(1).eval("flag ? f() : g()");"#,
+        r#"dbg.thread(1).evalAllowTargetCalls("f(i++)");"#,
+        r#"dbg.thread(1).evalAllowTargetCalls("f() + x");"#,
+        r#"await fmt.gdb("set $x = 2; p f()");"#,
+        r#"await fmt.gdb('printf "%n", &x');"#,
+        r#"await fmt.gdb("x/4wx f()");"#,
+    ] { reject(src,"EXPRESSION"); }
+    pass(r#"
+        const vars = {i:1};
+        await fmt.gdb("set $p = conns[$i]; set $i = $p->next",vars);
+        console.log(vars.p.$read(),vars.i.$read());
+        const t=dbg.thread(1);
+        t.eval("0 && f()");
+        t.eval("sizeof(f())");
+        t.eval("flag && f()");
+        t.eval("conns[$i]",{locals:vars});
+        t.evalAllowTargetCalls("f(1)");
+        await fmt.gdb("ptype f(); whatis f()");
+    "#);
+    reject(r#"const a={i:1};dbg.thread(1).eval("$i",{locals:a});console.log(a.unknown);"#,"2339");
+}

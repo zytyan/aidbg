@@ -38,37 +38,43 @@ impl ParseSlash for Spec {
     }
 }
 
-// Split at commas between values, preserving commas and escapes in strings.
-fn operands(input: &str) -> Vec<&str> {
-    let mut quoted = false;
-    let mut escaped = false;
-    input
-        .split(|c| {
-            if escaped {
-                escaped = false;
-                return false;
-            }
-            if quoted && c == '\\' {
-                escaped = true;
-            }
-            if c == '"' {
-                quoted = !quoted;
-            }
-            c == ',' && !quoted
-        })
-        .map(str::trim)
-        .collect()
+pub(crate) fn operands(input:&str)->Result<Vec<&str>>{
+    let nodes=aidbg_expr::arguments(input).map_err(Error::Syntax)?;
+    nodes.into_iter().map(|e|{
+        e.check(aidbg_expr::Access::Read).map_err(Error::Syntax)?;
+        Ok(&input[e.span])
+    }).collect()
 }
 
 pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -> Result<()> {
     let spec = spec.0.unwrap_or_default();
-    let parts = operands(args.0);
+    let parts = operands(args.0)?;
     let [start, end, values @ ..] = parts.as_slice() else {
         return Err(syntax("expected range and values"));
     };
     if values.is_empty() || parts.contains(&"") {
         return Err(syntax("expected range and values"));
     }
+    // Evaluate every non-literal operand in one read scope.
+    let mut input=vec![];
+    for &addr in [start,end] {
+        if !addr.starts_with('+') && (addr.starts_with(['&','$','('])||addr.contains(['[','>'])) { input.push(addr) }
+    }
+    for &value in values{
+        if !value.starts_with('"')&&integer(value).is_err(){
+            if spec.width.is_none(){return Err(syntax("specify b/h/w/g to search for an integer expression"))}
+            input.push(value)
+        }
+    }
+    let mut results=if input.is_empty(){vec![]}else{ctx.backend.eval_list(&input)?}.into_iter();
+    let mut next=||results.next().and_then(|r|r.int_value).ok_or_else(||Error::Backend("find expects an integer expression".into()));
+    let mut address=|addr:&str|if addr.starts_with(['&','$','('])||addr.contains(['[','>']){next()}else{Ok(ctx.backend.resolve_address(addr)?.0)};
+    let start=address(start)?;
+    let last=if let Some(length)=end.strip_prefix('+'){
+        let length=VAddr::parse_hex_or_dec(length.trim()).map_err(|_|syntax("invalid search length"))?.0;
+        if length==0{ctx.backend.emit("Pattern not found.");return Ok(())}
+        start.checked_add(length-1).ok_or_else(||syntax("search range overflow"))?
+    }else{address(end)?};
     let mut needle = Vec::new();
     for &value in values {
         if value.starts_with('"') {
@@ -77,17 +83,7 @@ pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -
             needle.extend_from_slice(value.as_bytes());
             needle.push(0);
         } else {
-            let n = match integer(value) {
-                Ok(n) => n,
-                Err(_) if spec.width.is_some() => address::eval(ctx.backend, value)?
-                    .int_value
-                    .ok_or_else(|| Error::Backend("find expects an integer expression".into()))?,
-                Err(_) => {
-                    return Err(syntax(
-                        "specify b/h/w/g to search for an integer expression",
-                    ));
-                }
-            };
+            let n=integer(value).or_else(|_|next())?;
             let width = spec.width.unwrap_or(
                 if n <= u32::MAX as u64 || (value.starts_with('-') && (n as i64) >= i32::MIN as i64)
                 {
@@ -99,21 +95,6 @@ pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -
             needle.extend_from_slice(&n.to_le_bytes()[..width]);
         }
     }
-    let start = ctx.backend.resolve_address(start)?.0;
-    let last = if let Some(length) = end.strip_prefix('+') {
-        let length = VAddr::parse_hex_or_dec(length.trim())
-            .map_err(|_| syntax("invalid search length"))?
-            .0;
-        if length == 0 {
-            ctx.backend.emit("Pattern not found.");
-            return Ok(());
-        }
-        start
-            .checked_add(length - 1)
-            .ok_or_else(|| syntax("search range overflow"))?
-    } else {
-        ctx.backend.resolve_address(end)?.0
-    };
     let span = last
         .checked_sub(start)
         .ok_or_else(|| syntax("END precedes START"))?;

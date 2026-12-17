@@ -18,6 +18,10 @@ pub trait GdbHost {
     /// during preflight, before evaluating arguments or executing any command.
     fn disabled_command(&self, _name: &str) -> Option<String> { None }
     fn view(&mut self) -> Result<&mut dyn m::DebugTarget>;
+    fn eval_expr(&mut self,s:&str)->Result<m::EvalValue>{self.evaluate(s)}
+    fn eval_list(&mut self,src:&[&str])->Result<Vec<m::EvalValue>>{src.iter().map(|s|self.eval_expr(s)).collect()}
+    fn check_binding(&self,_key:&str)->Result<()>{Ok(())}
+    fn assign(&mut self,_key:&str,_s:&str)->Result<()>{Err(syntax("bindings unavailable"))}
     fn selected_tid(&self) -> Option<i32>;
     fn selected_frame(&self) -> usize;
     fn select(&mut self, tid: i32, frame: usize);

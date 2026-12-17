@@ -101,7 +101,32 @@ impl GdbHost for SessionGdbAdapter<'_> {
         self.detached = true;
     }
     fn type_layout(&mut self, expr: &str, layout: bool) -> g::Result<String> {
-        self.layout(expr, layout).map_err(backend)
+        let args=self.args(expr)?;
+        self.target.as_mut().ok_or_else(no_target).map_err(backend)?.expression_type(&args,self.vars,layout).map_err(backend)
+    }
+    fn eval_expr(&mut self,s:&str)->g::Result<aidbg_model::EvalValue>{
+        Ok(self.eval_list(&[s])?.remove(0))
+    }
+    fn eval_list(&mut self,src:&[&str])->g::Result<Vec<aidbg_model::EvalValue>>{
+        let args=self.args("")?;
+        let target=self.target.as_mut().ok_or_else(no_target).map_err(backend)?;
+        let rows=target.eval_many(args.tid,args.frame,self.vars,src).map_err(backend)?;
+        Ok(rows.into_iter().map(|v|{
+            use aidbg_model::VarValue::*;
+            let int_value=match v.value{
+                Pointer(a)=>Some(a.0),Unsigned(n)=>Some(n),Signed(n)=>Some(n as u64),
+                Number(f) if f.fract()==0.=>Some(f as i64 as u64),Bool(b)=>Some(b as u64),_=>None
+            };
+            aidbg_model::EvalValue{text:v.text,int_value}
+        }).collect())
+    }
+    fn check_binding(&self,key:&str)->g::Result<()>{
+        if register(key){return Err(g::Error::Syntax(format!("register ${key} is read-only")))}
+        Ok(())
+    }
+    fn assign(&mut self,key:&str,s:&str)->g::Result<()>{
+        let args=self.args(s)?;
+        self.vars.assign(self.target.as_mut().ok_or_else(no_target).map_err(backend)?,&args,key).map_err(backend)
     }
     fn emit(&mut self, s: &str) {
         // Capture before display chunking. Other scripts and action feedback
@@ -127,34 +152,7 @@ impl SessionGdbAdapter<'_> {
     fn target(&mut self) -> Result<&mut Target> {
         self.target.as_mut().ok_or_else(no_target)
     }
-    fn eval(&mut self, expr: &str) -> Result<Evaluation> {
-        let args = EvalArgs {
-            tid: self.tid()?,
-            expr: expr.into(),
-            frame: self.shared.frame.try_into()?,
-        };
-        self.target()?.inspect_eval(args)
-    }
-    fn layout(&mut self, expr: &str, layout: bool) -> Result<String> {
-        if let Ok(v) = self.eval(expr)
-            && let Some(ty) = v.r#type
-        {
-            if layout && let Ok(graph) = self.target()?.type_source().resolve_dwarf_type(&ty) {
-                return Ok(type_layout(&graph, true));
-            }
-            return Ok(ty);
-        }
-        let args = TypeOfVarArgs {
-            name: expr.into(),
-            tid: Some(self.tid()?),
-            frame: Some(self.shared.frame.try_into()?),
-            local_only: false,
-        };
-        let t = self.target()?;
-        let graph = match t.inspect_type_of_var(args)?.graph {
-            Some(g) => g,
-            None => t.type_source().resolve_dwarf_type(expr)?,
-        };
-        Ok(type_layout(&graph, layout))
+    fn args(&self,expr:&str)->g::Result<EvalArgs>{
+        Ok(EvalArgs{tid:self.tid()?,expr:expr.into(),frame:self.shared.frame.try_into().map_err(|_|g::Error::Syntax("invalid frame".into()))?})
     }
 }

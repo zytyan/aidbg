@@ -1,49 +1,19 @@
 use crate::*;
-fn hex(n: u64) -> String {
-    format!("{n:#x}")
-}
 fn overflow() -> Error {
     Error::Backend("address out of range".into())
 }
 pub fn eval(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<aidbg_model::EvalValue> {
-    let mut expr = String::new();
-    let mut chars = s.chars().peekable();
-    let mut quote = None;
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            expr.push(ch);
-            if ch == '\\' {
-                if let Some(c) = chars.next() {
-                    expr.push(c)
-                }
-            } else if ch == q {
-                quote = None
-            }
-        } else if ch == '$'
-            && !expr.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
-            && chars
-                .peek()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-        {
-            let mut reg = String::from("$");
-            while chars
-                .peek()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                reg.push(chars.next().unwrap())
-            }
-            expr.push_str(&hex(h.resolve_address(&reg)?.0));
-        } else {
-            if matches!(ch, '"' | '\'') {
-                quote = Some(ch)
-            }
-            expr.push(ch);
-        }
-    }
-    h.evaluate(&expr)
+    h.eval_expr(s)
 }
 pub(crate) fn resolve(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<aidbg_model::VAddr> {
     let mut s = s.trim().trim_start_matches('*').trim();
+    if !s.is_empty() && (s.starts_with('$') || s.contains('[') || s.contains("->") || s.starts_with('&')) {
+        match eval(h,s) {
+            Ok(v)=>return Ok(aidbg_model::VAddr(v.int_value.ok_or_else(overflow)?)),
+            Err(e) if !s.starts_with('&') || !aidbg_expr::identifier(&s[1..])=>return Err(e),
+            _=>{}
+        }
+    }
     let mut offsets = vec![];
     while let Some(i) = s.rfind(['+', '-'])
         && i > 0
@@ -103,24 +73,18 @@ pub(crate) fn print(
         Some(PrintFmt::Address) => 'a',
         _ => 'x',
     };
-    if let Ok(n) = integer(s) {
-        return crate::examine::number(h, n, f, 8);
-    }
-    if s.strip_prefix('$')
-        .is_some_and(|r| r.chars().all(|c| c.is_alphanumeric() || c == '_'))
-    {
-        let n = h.resolve_address(s)?.0;
+    if fmt.is_some() && let Ok(n) = integer(s) {
         return crate::examine::number(h, n, f, 8);
     }
     let v = match eval(h, s) {
         Ok(v) => v,
-        Err(_) if s.starts_with('&') => {
+        Err(_) if s.starts_with('&') && aidbg_expr::identifier(s[1..].trim()) => {
             let n = h.resolve_address(s[1..].trim())?.0;
             return crate::examine::number(h, n, f, 8);
         }
         Err(e) => return Err(e),
     };
-    if fmt.is_some() {
+    if fmt.is_some() && !v.text.starts_with('{') {
         Ok(crate::examine::number(
             h,
             v.int_value.ok_or_else(overflow)?,

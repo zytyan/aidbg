@@ -501,13 +501,12 @@ export interface Thread {
     /** 在回调外丢弃信号并恢复。同步故障可能在原指令重现。 */
     discardSignalAndResume(): void;
 
-    /**
-     * 类似 gdb 的 print / inferior call，自动计算作用域；
-     * 所有 C 函数 inferior call 均绑定到特定线程执行。
-     */
-    /** Evaluate in frame 0 by default. Inferior calls require frame 0.
-     * A running thread is temporarily stopped for a read. Repeated calls on the same line warn once. */
-    eval(expr: string, options?: { frame?: number }): EvalResult;
+    /** Read only. t.eval("conns[$i]->rbytes", { locals: { i: 1 } }).value
+     * Uses frame 0 by default. Frame reads can temporarily stop this thread. */
+    eval(expr: string, options?: { frame?: number; locals?: object }): EvalResult;
+    /** t.evalAllowTargetCalls("counted()") runs a target function once on a live thread at frame 0.
+     * Calls can write, block or terminate the process. Never retry an unknown result. */
+    evalAllowTargetCalls(expr: string, options?: { frame?: number; locals?: object }): EvalResult;
 
     /** 通用寄存器 + SP + PC 的代理对象，写入须用无符号 64 位 bigint，拒绝字符串。跨 await 点可能发生变化 */
     registers: X86Registers | ARM64Registers;
@@ -1130,7 +1129,9 @@ export interface Format {
      * 返回文本超过 1 MiB 时附加截断提示。查询缺失数据时输出含 Error 行，继续执行后续命令。
      * 与 MCP gdb 一样禁用 interrupt、步进和新建断点，包含别名和缩写。请用 withPauseThis 或脚本断点。
      * continue 和 detach 仅能在回调外执行。 */
-    gdb(command: string): Promise<string>;
+    /** const vars = {}; await fmt.gdb("set $p = conns[0]; p $p->rbytes", vars);
+     * set $name writes to vars only. Without vars, bindings expire after this batch. */
+    gdb(command: string, vars?: object): Promise<string>;
 }
 
 /**

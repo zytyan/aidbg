@@ -223,28 +223,7 @@ impl Target {
         }
     }
     pub fn inspect_eval(&mut self, args: EvalArgs) -> Result<Evaluation> {
-        let text = args.expr.as_str();
-        let tid = args.tid;
-        let frame = args.frame as usize;
-        if let Some((name, arguments)) = inferior_expression(text) {
-            if frame != 0 {
-                return Err(error(
-                    "Inferior function calls require frame 0. Select frame 0 to call a function.",
-                ));
-            }
-            return self.evaluate_call(tid, name, &arguments);
-        }
-        match self {
-            Self::Live(live) => {
-                live.with_stopped(tid, |live| live.evaluate(tid, text.into(), frame))
-            }
-            Self::Core(core) => core.inspect(
-                text,
-                &format!("session-core:{tid}:{frame}"),
-                Instant::now() + DEADLINE,
-                None,
-            ),
-        }
+        self.eval_bound(&args,&Default::default(),false).map(|r|r.result)
     }
     pub fn inspect_type_of_var(&mut self, args: TypeOfVarArgs) -> Result<VariableType> {
         let name = Some(args.name.as_str())

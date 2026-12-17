@@ -1,7 +1,7 @@
 use crate::*;
 pub(crate) fn cmd_ptype(ctx: &mut GdbContext<'_>, value: Expr<'_>) -> Result<()> {
     ctx.perform(Command::Type {
-        expr: value.0,
+        expr: value.0.strip_prefix("/o ").unwrap_or(value.0).trim(),
         layout: true,
     })
 }
@@ -135,6 +135,10 @@ pub(crate) fn cmd_examine(
         ));
     }
     let at = match addr {
+        Some(l) if l.0.contains('(') => {
+            let value=ctx.backend.eval_expr(l.0)?;
+            aidbg_model::VAddr(value.int_value.ok_or_else(||Error::Backend("expected address expression".into()))?)
+        }
         Some(l) => ctx.backend.resolve_address(l.0)?,
         None => match ctx.examine.next_addr {
             Some(a) => a,
@@ -148,5 +152,28 @@ pub(crate) fn cmd_examine(
         format,
         unit,
     };
+    Ok(())
+}
+
+pub(crate) fn assign(ctx:&mut GdbContext<'_>,args:Expr<'_>)->Result<()>{
+    let (key,rhs)=aidbg_expr::assignment(args.0).map_err(Error::Syntax)?;
+    ctx.backend.assign(key,rhs)
+}
+pub(crate) fn printf(ctx:&mut GdbContext<'_>,args:Expr<'_>)->Result<()>{
+    let plan=aidbg_expr::printf::parse(args.0).map_err(Error::Syntax)?;
+    let src:Vec<_>=plan.args.iter().map(|a|&args.0[a.span.clone()]).collect();
+    let values=ctx.backend.eval_list(&src)?;
+    let text=plan.render(|i,kind,limit|{
+        if matches!(kind,'f'|'e'){return Ok(values[i].text.clone())}
+        let word=values[i].int_value.ok_or("expected integer or pointer")?;
+        if kind!='s'{return Ok(word.to_string())}
+        if word==0{return Ok("(null)".into())}
+        if limit==0{return Ok(String::new())}
+        let bytes=ctx.backend.view().map_err(|e|e.to_string())?.read_prefix(aidbg_model::VAddr(word),limit).map_err(|e|e.to_string())?;
+        let end=bytes.iter().position(|b|*b==0).unwrap_or(bytes.len());
+        if end==0 && bytes.is_empty(){return Err("unreadable printf string".into())}
+        Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }).map_err(Error::Backend)?;
+    ctx.backend.emit(&text);
     Ok(())
 }

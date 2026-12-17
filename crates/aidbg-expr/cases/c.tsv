@@ -1,0 +1,49 @@
+id	mode	command	expected_regex
+C01	read	p settings.reqs_per_event	4
+C02	read	p c->rbytes	9
+C03	read	p c->rcurr-c->rbuf	3
+C04	read	p conns[fd]->state	1
+C05	read	p conns[0x1]->rbytes	9
+C06	read	p conns[fd - 1]->rcurr[0]	115 's'
+C07	read	p (unsigned long)c->rcurr-(unsigned long)c->rbuf	3
+C08	read	p ((ngx_http_upstream_main_conf_t *)((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index])->upstreams.nelts	3
+C09	read	p ((ngx_cycle_t*)ngx_cycle)->conf_ctx == ngx_cycle->conf_ctx	1
+C10	read	p *(void **)ngx_cycle->conf_ctx[7] == main_conf	1
+C11	read	p ngx_cycle->conf_ctx[7][0][10]	\(void \*\) 0x0
+C12	read	p sizeof(struct conn)	32
+C13	read	p sizeof(*c)	32
+C14	read	p (c+1)-c	1
+C15	read	p storage[0]@3	"ver"
+C16	read	p {int}&first	1
+C17	read	p {c->state, c->rbytes}	\{1, 9\}
+C18	read	printf "fd=%d state=%d rbytes=%d text=%.3s\n", fd, c->state, c->rbytes, c->rbuf	fd=1 state=1 rbytes=9 text=ver
+C19	read	printf "number=%ui\n", fd	number=1i
+C20	read	whatis ngx_cycle->conf_ctx[7]	type = void \*\*\*
+C21	read	ptype /o conn	.*int state;.*int rbytes;.*total size.*32.*
+C22	unevaluated	p 0 && counted()	0
+C23	unevaluated	p 1 ? 12 : counted()	12
+C24	unevaluated	p sizeof(counted())	4
+C25	unevaluated	whatis counted()	type = int
+C26	unevaluated	ptype counted()	type = int
+C27	deny	p counted()	ERROR .*may-call-functions.*
+C28	allow	p counted()	1
+C29	allow	p ((int (*)(void))counted)()	1
+C30	read	p (unsigned int)-1	4294967295
+C31	read	p (2 + 3 * 4) << 1	28
+C32	read	p/x ((unsigned long)&first) & 0xf	0x0
+C33	read	p 5 + 2 * 4 == 13 && !0	1
+C34	read	p (1 << 3) | 5	13
+C35	read	printf "a=%d, b=%d; ratio=100%%\n", (1+2), c->rbytes	a=3, b=9; ratio=100%
+C36	read	p $pc != 0	1
+C37	read	p/x c->rbytes	0x9
+C38	read	p &conns[1] - &conns[0]	1
+C39	read	p (int) (unsigned char) -1	255
+C40	read	p c->missing	ERROR .*missing.*
+C41	read	p ((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[7])->main_conf[2] == &upstream	1
+C42	read	p ngx_cycle->conf_ctx[7][0][2] == &upstream	1
+C43	read	p sizeof(large_request)	576
+C44	read	ptype server_config	type = struct .*\{.*handler.*data;.*\}
+C45	read	p big.i15	144
+C46	read	p sizeof(((server_config *)0)->data)	8
+C47	read	p (fd) * 2	2
+C48	read	p (int) *(&fd)	1

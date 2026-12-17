@@ -23,6 +23,10 @@ if (s) {
 
 `const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet");`
 
+`const vars = {}; await fmt.gdb("set $p = &packet; p $p->length", vars);`
+`const r = dbg.thread(dbg.pid).eval("$p->length", {locals: vars});`
+`await fmt.gdb('printf "length=%u", packet.length');`
+
 ## break FUNCTION · p/x $rdi or $x0 · frame 1; p local.length
 
 ```ts

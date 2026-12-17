@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Serialize)]
 pub struct Graph {
+    #[serde(skip)]
+    pub(crate) info: ExprInfo,
     #[serde(serialize_with = "layout_int::index")]
     pub root: usize,
     pub(crate) identity: Option<String>,
@@ -214,6 +216,7 @@ impl offline::DwarfImage {
                         return Ok(None);
                     };
                     let mut builder = Builder {
+                    info: ExprInfo::default(),
                         dwarf,
                         unit,
                         nodes: vec![Node::Void],
@@ -227,6 +230,7 @@ impl offline::DwarfImage {
                         build_id: self.data.build_id.clone(),
                         qualified_name: None,
                         standard_name: None,
+                        info: builder.info,
                         nodes: builder.nodes,
                         module: self.path.clone(),
                     }))
@@ -341,6 +345,7 @@ impl offline::DwarfImage {
                     continue;
                 }
                 let mut builder = Builder {
+                    info: ExprInfo::default(),
                     dwarf: &dwarf,
                     unit: &unit,
                     nodes: vec![Node::Void],
@@ -353,9 +358,13 @@ impl offline::DwarfImage {
                     build_id: self.data.build_id.clone(),
                     qualified_name: qualified.then(|| name.clone()),
                     standard_name: crate::cpp_names::standard_type_alias(&name),
-                    nodes: builder.nodes,
+                    info: builder.info,
+                        nodes: builder.nodes,
                     module: self.path.clone(),
                 });
+                if let Err(e)=&graph && name_match==TypeNameMatch::Exact && results.is_empty() && variable_query_limited(e.as_ref()) {
+                    return Err(failure("limit_reached", format!("cannot expand {name}: {e}")));
+                }
                 if let Ok(graph) = graph {
                     if results.iter().any(|(key, old)| {
                         *key == name && (old == &graph || old.completes(&graph))
@@ -465,7 +474,25 @@ fn graph_identity(image: &str, builder: &Builder<'_, '_>, root: usize) -> Option
     Some(format!("{image}:{:#x}", offset.0))
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ExprInfo {
+    pub aliases: BTreeMap<usize,String>,
+    pub fields: BTreeMap<(usize,String),String>,
+    pub refs: BTreeSet<usize>,
+    pub members: BTreeMap<usize,(usize,usize)>,
+    pub methods: BTreeMap<(usize,String),Vec<(Vec<String>,usize,bool)>>,
+}
+impl ExprInfo {
+    fn truncate(&mut self,n:usize){
+        self.fields.retain(|(i,_),_|*i<n);
+        self.aliases.retain(|&i,_|i<n);
+        self.refs.retain(|&i|i<n);
+        self.members.retain(|&i,_|i<n);
+        self.methods.retain(|(i,_),_|*i<n);
+    }
+}
 struct Builder<'a, 'b> {
+    info: ExprInfo,
     dwarf: &'b Dwarf<Reader<'a>>,
     unit: &'b Unit<Reader<'a>>,
     nodes: Vec<Node>,
@@ -483,6 +510,7 @@ impl Builder<'_, '_> {
         }
         let mut entry = self.unit.entry(offset)?;
         let mut wide_alias = None;
+        let mut alias=None;
         for hops in 0..16 {
             if !matches!(
                 entry.tag(),
@@ -496,6 +524,9 @@ impl Builder<'_, '_> {
             }
             if hops == 15 {
                 return Err(error("DWARF type alias chain too deep"));
+            }
+            if entry.tag()==gimli::DW_TAG_typedef && alias.is_none() {
+                alias=name(self.dwarf,self.unit,&entry)?;
             }
             if entry.tag() == gimli::DW_TAG_typedef
                 && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("wchar_t")
@@ -524,9 +555,20 @@ impl Builder<'_, '_> {
         self.seen.insert(offset, id);
         let offset = entry.offset();
         let tag = entry.tag();
+        if let Some(alias)=alias.filter(|_|depth==0 || matches!(tag,gimli::DW_TAG_reference_type|gimli::DW_TAG_rvalue_reference_type)).or_else(||matches!(tag,gimli::DW_TAG_base_type|gimli::DW_TAG_enumeration_type).then(||name(self.dwarf,self.unit,&entry).ok().flatten()).flatten()){
+            self.info.aliases.insert(id,alias);
+        }
+        if matches!(tag,gimli::DW_TAG_reference_type|gimli::DW_TAG_rvalue_reference_type){self.info.refs.insert(id);}
         let size = type_size(self.unit, &entry, 0).ok();
         let of = |entry: &Die<'_>| reference(self.unit, entry.attr_value(gimli::DW_AT_type));
         let mut node = match tag {
+            gimli::DW_TAG_ptr_to_member_type => {
+                let owner=reference(self.unit,entry.attr_value(gimli::DW_AT_containing_type)).ok_or_else(||error("missing member pointer class"))?;
+                let owner=self.entry(owner,depth+1)?;
+                let field=self.entry(typedef_target(self.unit,&entry)?,depth+1)?;
+                self.info.members.insert(id,(owner,field));
+                Node::Opaque{name:Some("member pointer".into()),size:if matches!(self.nodes[field],Node::Function{..}){16}else{8},align:8}
+            }
             gimli::DW_TAG_pointer_type
             | gimli::DW_TAG_reference_type
             | gimli::DW_TAG_rvalue_reference_type => {
@@ -588,6 +630,37 @@ impl Builder<'_, '_> {
                     if child.depth() <= root_depth {
                         break;
                     }
+                    // Retain the signatures needed for unevaluated member calls.
+                    // No method bodies, vtable dispatch, or recursive class expansion.
+                    if depth<=4 && child.depth()==root_depth+1 && child.tag()==gimli::DW_TAG_subprogram
+                        && let Some(method)=name(self.dwarf,self.unit,child)?
+                        && let Some(ret)=of(child)
+                        && self.info.methods.len()<128
+                    {
+                        let mut args=vec![];
+                        let mut is_const=false;
+                        let mut params=self.unit.entries_at_offset(child.offset())?;
+                        let level=params.next_dfs()?.unwrap().depth();
+                        while let Some(param)=params.next_dfs()? {
+                            if param.depth()<=level {break}
+                            if param.depth()==level+1 && param.tag()==gimli::DW_TAG_formal_parameter && param.attr_value(gimli::DW_AT_artificial).is_some()
+                                && let Some(pointer)=of(param) && let Some(pointee)=of(&self.unit.entry(pointer)?){
+                                is_const=self.unit.entry(pointee)?.tag()==gimli::DW_TAG_const_type;
+                            }
+                            if param.depth()==level+1 && param.tag()==gimli::DW_TAG_formal_parameter && param.attr_value(gimli::DW_AT_artificial).is_none(){
+                                args.push(of(param).and_then(|o|self.unit.entry(o).ok()).and_then(|t|name(self.dwarf,self.unit,&t).ok().flatten()).unwrap_or_default());
+                            }
+                        }
+                        let kind=self.unit.entry(ret)?.tag();
+                        if matches!(kind,gimli::DW_TAG_base_type|gimli::DW_TAG_reference_type|gimli::DW_TAG_typedef|gimli::DW_TAG_pointer_type)
+                           && (method=="operator[]" || !aggregate.contains('<')) {
+                            let old_len=self.nodes.len();
+                            match self.entry(ret,depth+1) {
+                                Ok(return_id)=>self.info.methods.entry((id,method)).or_default().push((args,return_id,is_const)),
+                                Err(_)=>{self.nodes.truncate(old_len);self.seen.retain(|_,i|*i<old_len); self.info.truncate(old_len);}
+                            }
+                        }
+                    }
                     if (node_container || aggregate.starts_with("deque<"))
                         && child.depth() == root_depth + 1
                         && child.tag() == gimli::DW_TAG_typedef
@@ -618,8 +691,15 @@ impl Builder<'_, '_> {
                     if child.depth() != root_depth + 1 || child.tag() != gimli::DW_TAG_member {
                         continue;
                     }
+                    let target=typedef_target(self.unit,child)?;
+                    let ty_entry=self.unit.entry(target)?;
+                    if ty_entry.tag()==gimli::DW_TAG_typedef
+                        && let Some(field)=name(self.dwarf,self.unit,child)?
+                        && let Some(alias)=name(self.dwarf,self.unit,&ty_entry)?{
+                        self.info.fields.insert((id,field),alias);
+                    }
                     let name = name(self.dwarf, self.unit, child)?;
-                    let ty = self.entry(typedef_target(self.unit, child)?, depth + 1)?;
+                    let ty = self.entry(target,depth+1)?;
                     let bit_size = child
                         .attr_value(gimli::DW_AT_bit_size)
                         .and_then(|value| value.udata_value());
@@ -672,7 +752,7 @@ impl Builder<'_, '_> {
                     if offset > size as u64 {
                         return Err(error("DWARF member lies outside its aggregate"));
                     }
-                    if fields.len() >= 128 {
+                    if fields.len() >= 1024 {
                         return Err(error("DWARF aggregate has too many members"));
                     }
                     natural = natural.max(self.align(ty));
@@ -864,6 +944,10 @@ fn node_layout(nodes: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> 
     None
 }
 impl Graph {
+    pub(crate) fn simple(node:Node)->Self {
+        Self{root:0,info:ExprInfo::default(),identity:None,build_id:None,qualified_name:None,standard_name:None,nodes:vec![node],module:Default::default()}
+    }
+
     // Different translation units may see a forward declaration or a full
     // definition behind the same pointer. Compare reachable nodes by their
     // edges, not by allocation order. This is directional: two conflicting

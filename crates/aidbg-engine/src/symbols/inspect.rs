@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 mod cache;
 mod code_scope;
-mod expression;
+pub(crate) mod expression;
 mod source_cache;
 pub(crate) mod type_graph;
 pub(crate) use cache::warm as warm_dwarf;

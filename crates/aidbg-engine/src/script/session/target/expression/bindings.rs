@@ -1,0 +1,184 @@
+use super::*;
+pub use aidbg_expr::register;
+#[derive(Default)]
+pub struct Bindings {
+    values: BTreeMap<String, Val>,
+    changed: BTreeSet<String>,
+}
+#[derive(serde::Deserialize)]
+pub struct Import {
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+    pub address: Option<VAddr>,
+    shape: Option<Vec<Shape>>,
+    bit: Option<(u64, u64)>,
+}
+#[derive(serde::Serialize)]
+pub struct Export {
+    pub name: String,
+    pub value: V,
+    pub graph: Option<Graph>,
+}
+impl Bindings {
+    pub(super) fn get(&self, k: &str) -> Result<Val> {
+        self.values.get(k).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 in this batch")))
+    }
+    pub fn imports(target: &Target, rows: Vec<Import>) -> Result<Self> {
+        let mut vars = Self::default();
+        for row in rows {
+            if register(&row.name) {
+                return Err(error(format!("register ${} is read-only", row.name)));
+            }
+            let v = match row.kind.as_str() {
+                "bool" => Val::number(N::Bool(row.value == "true")),
+                "i32" => Val::number(N::I32(row.value.parse()?)),
+                "i64" => Val::number(N::I64(row.value.parse()?)),
+                "u64" => Val::number(N::U64(row.value.parse()?)),
+                "f64" => Val::number(N::F64(row.value.parse()?)),
+                ty => {
+                    let g = if let Some(shape) = row.shape {
+                        import_shape(shape)?
+                    } else {
+                        resolve_type(target, ty)?
+                    };
+                    if let Some(a) = row.address {
+                        Val {
+                            bit: row.bit,
+                            ..Val::address(g, a.0)
+                        }
+                    } else {
+                        let raw = row.value.parse::<u64>()?;
+                        let n = match node(&g) {
+                            Node::Scalar { scalar, .. } if scalar == "f32" => {
+                                N::F32(f32::from_bits(raw as u32))
+                            }
+                            Node::Scalar { scalar, .. } if scalar == "f64" => {
+                                N::F64(f64::from_bits(raw))
+                            }
+                            _ => convert(&g, N::U64(raw))?,
+                        };
+                        Val::immediate(g, n)
+                    }
+                }
+            };
+            vars.values.insert(row.name, v);
+        }
+        Ok(vars)
+    }
+    pub fn exports(&self) -> Vec<Export> {
+        self.changed
+            .iter()
+            .map(|name| {
+                let v = &self.values[name];
+                let value = match v.n.unwrap() {
+                    N::I32(n) => V::Number(n.into()),
+                    N::U32(n) => V::Number(n.into()),
+                    N::I64(n) => V::Signed(n),
+                    N::U64(n) => V::Unsigned(n),
+                    N::Pointer(p) => V::Pointer(VAddr(p)),
+                    N::Bool(b) => V::Bool(b),
+                    N::F32(n) => V::Number(n.into()),
+                    N::F64(n) => V::Number(n),
+                };
+                Export {
+                    name: name.clone(),
+                    value,
+                    graph: v.is_ptr().then(|| v.g.clone()),
+                }
+            })
+            .collect()
+    }
+    pub fn assign(&mut self, t: &mut Target, a: &EvalArgs, key: &str) -> Result<()> {
+        if register(key) {
+            return Err(error("registers are read-only"));
+        }
+        let e = parse(t, &a.expr)?;
+        e.check(Access::Read)?;
+        let (v, _) = t.read_scope(a.tid, a.frame, self, needs_frame(&e), |r| {
+            let v = r.read(&e)?;
+            if v.aggregate() || v.text.is_some() {
+                return Err(error(
+                    "set requires a scalar or pointer; use set $p = &object",
+                ));
+            }
+            let n = v.read(r.target)?;
+            let g = if matches!(node(&v.g), Node::Array { .. }) {
+                ptr(element(v.g)?)
+            } else {
+                v.g
+            };
+            Ok(Val::immediate(g, n))
+        })?;
+        self.values.insert(key.into(), v);
+        self.changed.insert(key.into());
+        Ok(())
+    }
+}
+
+// A private wire format for TypeSystem descriptors. Never run JavaScript
+// formatters, dynamic length callbacks or lazy type constructors in the reader.
+#[derive(serde::Deserialize)]
+struct Shape {
+    kind: String,
+    name: Option<String>,
+    size: Option<usize>,
+    element: Option<usize>,
+    count: Option<u64>,
+    fields: Option<Vec<(String, u64, usize, Option<(u64, u64)>)>>,
+}
+fn import_shape(nodes: Vec<Shape>) -> Result<Graph> {
+    use symbols::inspect::type_graph::Member;
+    let mut graph = Graph::simple(Node::Void);
+    graph.nodes.clear();
+    let count = nodes.len();
+    if !(1..=1024).contains(&count) {
+        return Err(error("binding type graph exceeds limits"));
+    }
+    for n in nodes {
+        let element = || {
+            n.element
+                .filter(|&i| i < count)
+                .ok_or("invalid binding type reference")
+        };
+        let item = match n.kind.as_str() {
+            "ptr" => Node::Pointer {
+                element: element()?,
+            },
+            "array" => Node::Array {
+                element: element()?,
+                dimensions: vec![n.count.ok_or("expected fixed array length")?],
+            },
+            "struct" | "union" => {
+                let size = n.size.ok_or("missing aggregate size")?;
+                let mut fields = vec![];
+                for (name, offset, ty, bit) in n.fields.unwrap_or_default() {
+                    if ty >= count || offset > size as u64 || fields.len() >= 1024 {
+                        return Err(error("invalid binding field"));
+                    }
+                    fields.push(Member {
+                        name: Some(name),
+                        offset,
+                        ty,
+                        bit,
+                    });
+                }
+                Node::Aggregate {
+                    name: n.name,
+                    union: n.kind == "union",
+                    size,
+                    align: 1,
+                    fields,
+                    bases: vec![],
+                    related: Default::default(),
+                }
+            }
+            "void" => Node::Void,
+            k @ ("i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
+            | "bool") => scalar(k).nodes.remove(0),
+            _ => return Err(error("unsupported TypeSystem binding")),
+        };
+        graph.nodes.push(item)
+    }
+    Ok(graph)
+}

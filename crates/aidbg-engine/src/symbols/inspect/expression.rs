@@ -2,7 +2,7 @@ use super::{Access, Datum, Parser, Type, failure, word};
 use crate::{Result, error, modules::id_hex};
 
 #[derive(Clone, Copy)]
-pub(super) enum Number {
+pub(crate) enum Number {
     I32(i32),
     U32(u32),
     I64(i64),
@@ -33,7 +33,7 @@ impl Number {
         })
     }
 
-    fn truth(self) -> bool {
+    pub(crate) fn truth(self) -> bool {
         match self {
             Self::F32(v) => v != 0.0,
             Self::F64(v) => v != 0.0,
@@ -41,7 +41,7 @@ impl Number {
         }
     }
 
-    fn integer(self) -> Option<i128> {
+    pub(crate) fn integer(self) -> Option<i128> {
         Some(match self {
             Self::I32(v) => v.into(),
             Self::U32(v) => v.into(),
@@ -52,7 +52,7 @@ impl Number {
         })
     }
 
-    fn float(self) -> f64 {
+    pub(crate) fn float(self) -> f64 {
         match self {
             Self::F32(v) => v.into(),
             Self::F64(v) => v,
@@ -409,7 +409,7 @@ impl Expression {
     }
 }
 
-fn literal(text: &str) -> Option<Number> {
+pub(crate) fn literal(text: &str) -> Option<Number> {
     if text == "nullptr" {
         return Some(Number::Pointer(0));
     }
@@ -563,4 +563,15 @@ fn cast_binds_tighter_than_addition() {
     assert!(matches!(*left, Expression::Cast(_, _)));
     assert_eq!(literal("0XFEULL").unwrap().integer(), Some(254));
     assert!(literal("123UU").is_none());
+}
+
+pub(crate) fn arithmetic(op:&str,a:Number,b:Number)->Result<Number>{
+    if let Some((_,_,op))=OPS.iter().find(|row|row.0==op){return binary(*op,a,b)}
+    let shift=matches!(op,"<<"|">>");
+    let ty=if shift{a.ty()}else{a.ty().max(b.ty())}.max(ScalarType::I32);
+    let int=|x:Number|x.integer().ok_or_else(||error("expected integer operand"));
+    let x=int(ty.cast(a)?)?;
+    let y=if shift{int(b)?}else{int(ty.cast(b)?)?};
+    if shift && !(0..if ty<=ScalarType::U32{32}else{64}).contains(&y){return Err(error("shift count out of range"))}
+    Ok(ty.truncate(match op{"&"=>x&y,"|"=>x|y,"^"=>x^y,"<<"=>x<<y,">>"=>x>>y,_=>return Err(error("unsupported operator"))}))
 }

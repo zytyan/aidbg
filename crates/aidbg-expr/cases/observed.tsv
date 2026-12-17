@@ -1,0 +1,486 @@
+id	entry	form	count	models	input
+M001	eval	list,literal	15	DS,Gemini	c->rbytes
+M002	eval	list,literal	10	DS	c->state
+M003	eval	list,literal	8	DS,Gemini	nreqs
+M004	eval	literal	7	DS	account
+M005	eval	list,literal	7	DS,Gemini	c->ev_flags
+M006	eval	list,literal	7	DS	c->resp_head
+M007	eval	list,literal	7	DS,Gemini	c->sfd
+M008	eval	literal	6	Gemini	rrp->peers->peer[0].conns
+M009	eval	literal	6	Gemini	rrp->peers->peer[1].conns
+M010	eval	literal	6	Gemini	rrp->peers->peer[2].conns
+M011	eval	literal	6	Gemini	rrp->peers->peer[2].down
+M012	eval	literal	6	Gemini	rrp->peers->peer[2].fails
+M013	eval	literal	6	Gemini	rrp->peers->peer[2].max_conns
+M014	eval	literal	4	DS	(unsigned long)c->rcurr
+M015	eval	literal	4	DS	bytes
+M016	eval	list	4	DS	c->noreply
+M017	eval	list	4	DS	c->rcurr-c->rbuf
+M018	eval	literal	4	DS	jobs[0].attempts
+M019	eval	list	3	DS	(unsigned long)c->resp_head
+M020	eval	literal	3	Gemini	rrp->peers->peer[0].fails
+M021	eval	literal	3	Gemini	rrp->peers->peer[1].fails
+M022	eval	literal	2	Gemini	&settings
+M023	eval	list	2	DS1017	((unsigned long (*)(unsigned int))0x100000000000)(0x1001)
+M024	eval	list,literal	2	DS,Gemini	c
+M025	eval	literal	2	DS	c->rcurr
+M026	eval	list,literal	2	DS	conns
+M027	eval	list,literal	2	DS	max_fds
+M028	eval	list,literal	2	DS	settings.reqs_per_event
+M029	eval	template	2	DS	threads[${i}].stats.conn_yields
+M030	eval	literal	1	DS	&((ngx_http_upstream_main_conf_t*)0)
+M031	eval	list	1	DS	((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[7])->main_conf[2]
+M032	eval	literal	1	DS	(unsigned long)c->rbuf
+M033	eval	template	1	DS	(unsigned long)conns[${fd}]
+M034	eval	template	1	DS1017	(void*)fixture_fn(${inst})
+M035	eval	list	1	DS	(void*)ngx_cycle->conf_ctx[7]
+M036	eval	literal	1	DS	*rrp->peers
+M037	eval	literal	1	DS	account->id
+M038	eval	literal	1	DS	account->profile
+M039	eval	list	1	DS	c->rbytes > 0
+M040	eval	list	1	DS	c->reqs
+M041	eval	literal	1	Gemini	c->thread->stats.conn_yields
+M042	eval	template	1	DS	conns[${f.fd}]
+M043	eval	template	1	DS	conns[${f.fd}]->${field}
+M044	eval	template	1	DS	conns[${fd}]->ev_flags
+M045	eval	template	1	DS	conns[${fd}]->rbytes
+M046	eval	template	1	DS	conns[${fd}]->rcurr
+M047	eval	template	1	DS	conns[${fd}]->state
+M048	eval	template	1	DS	conns[${fd}]->which
+M049	eval	template	1	DS1017	fixture_fn(${inst})
+M050	eval	literal	1	DS	g
+M051	eval	literal	1	DS	head->id
+M052	eval	literal	1	DS	jobs[2].attempts
+M053	eval	list	1	DS	ngx_cycle->conf_ctx[7]
+M054	eval	literal	1	Gemini	ngx_cycle->modules_n
+M055	eval	literal	1	DS	ngx_time()
+M056	eval	list	1	DS	rrp
+M057	eval	list	1	DS	rrp->peers
+M058	eval	list	1	DS	rrp->peers->peer
+M059	eval	template	1	Gemini	rrp->peers->peer[${i}].conns
+M060	eval	template	1	Gemini	rrp->peers->peer[${i}].current_weight
+M061	eval	template	1	Gemini	rrp->peers->peer[${i}].down
+M062	eval	template	1	Gemini	rrp->peers->peer[${i}].fails
+M063	eval	template	1	Gemini	rrp->peers->peer[${i}].max_conns
+M064	eval	list	1	DS	stats.conn_structs
+M065	eval	list	1	DS	stats.curr_connections
+M066	eval	literal	1	DS	this
+M067	eval	list	1	DS	threads[0].stats.conn_yields
+M068	eval	list	1	DS	threads[1].stats.conn_yields
+M069	fmt.gdb	literal	9	DS	p/x $rsi
+M070	fmt.gdb	list	4	DS	set $p = $p->next
+M071	fmt.gdb	literal	3	DS	p *(ngx_http_upstream_rr_peer_s *) 0x100000000000
+M072	fmt.gdb	literal	3	DS	p *(ngx_http_upstream_rr_peer_s*)0x100000000000
+M073	fmt.gdb	literal	3	DS	p *rrp
+M074	fmt.gdb	literal	3	DS	p *rrp->peers
+M075	fmt.gdb	literal	3	DS	p/x $rdi
+M076	fmt.gdb	literal	3	DS	ptype ngx_http_upstream_rr_peer_t
+M077	fmt.gdb	literal	3	DS	ptype ngx_http_upstream_rr_peers_t
+M078	fmt.gdb	literal	3	Gemini	x/24gx 0x100000000000
+M079	fmt.gdb	list	2	DS	p $d->peers->number
+M080	fmt.gdb	literal	2	DS	p *rrp->peers->peer
+M081	fmt.gdb	literal	2	DS	p *rrp->peers->peer->next
+M082	fmt.gdb	literal	2	DS	p *rrp->peers->peer->next->next
+M083	fmt.gdb	literal	2	DS	p/x ((ngx_http_upstream_rr_peer_data_t*)$rsi)->peers
+M084	fmt.gdb	literal	2	Gemini	p/x (ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index]
+M085	fmt.gdb	list	2	DS	printf "peer0 name=%s conns=%u max_conns=%u fails=%u eff=%d down=%u checked=%ld\n", $p->name.data, $p->conns, $p->max_conns, $p->fails, $p->effective_weight, $p->down, $p->checked
+M086	fmt.gdb	list	2	DS	printf "peer1 name=%s conns=%u max_conns=%u fails=%u eff=%d down=%u checked=%ld\n", $p->name.data, $p->conns, $p->max_conns, $p->fails, $p->effective_weight, $p->down, $p->checked
+M087	fmt.gdb	list	2	DS	printf "peer2 name=%s conns=%u max_conns=%u fails=%u eff=%d down=%u checked=%ld\n", $p->name.data, $p->conns, $p->max_conns, $p->fails, $p->effective_weight, $p->down, $p->checked
+M088	fmt.gdb	literal	2	DS	ptype ngx_http_upstream_rr_peer_data_t
+M089	fmt.gdb	literal	2	DS	ptype ngx_http_upstream_srv_conf_t
+M090	fmt.gdb	template	2	DS	set $d = (ngx_http_upstream_rr_peer_data_t *)${dataAddr}
+M091	fmt.gdb	list	2	DS	set $p = $d->peers->peer
+M092	fmt.gdb	literal	2	Gemini	x/1gx 0x100000000000
+M093	fmt.gdb	literal	2	DS1017	x/2wx $x0
+M094	fmt.gdb	literal	2	DS1017	x/wx $x1
+M095	fmt.gdb	literal	1	Gemini	p $peers->number
+M096	fmt.gdb	literal	1	Gemini	p $peers->peer[0]
+M097	fmt.gdb	literal	1	Gemini	p $peers->peer[1]
+M098	fmt.gdb	literal	1	Gemini	p $peers->peer[2]
+M099	fmt.gdb	literal	1	DS	p ((ngx_http_upstream_rr_peer_data_t*)$rsi)->peers
+M100	fmt.gdb	template	1	Gemini	p ((ngx_http_upstream_rr_peers_t *)${peers})->peer[${i}]
+M101	fmt.gdb	literal	1	Gemini	p ((ngx_http_upstream_rr_peers_t *)(((ngx_http_upstream_srv_conf_t **)((ngx_http_upstream_main_conf_t *)(((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]))->upstreams.elts)[0]->peer.data))->peer[0]
+M102	fmt.gdb	literal	1	Gemini	p ((ngx_http_upstream_rr_peers_t *)(((ngx_http_upstream_srv_conf_t **)((ngx_http_upstream_main_conf_t *)(((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]))->upstreams.elts)[0]->peer.data))->peer[1]
+M103	fmt.gdb	literal	1	Gemini	p ((ngx_http_upstream_rr_peers_t *)(((ngx_http_upstream_srv_conf_t **)((ngx_http_upstream_main_conf_t *)(((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]))->upstreams.elts)[0]->peer.data))->peer[2]
+M104	fmt.gdb	literal	1	Gemini	p ((ngx_http_upstream_srv_conf_t **)(((ngx_http_upstream_main_conf_t *)(((void ***)ngx_cycle->conf_ctx)[ngx_http_module.index][ngx_http_upstream_module.ctx_index]))->upstreams.elts))[0]->peer.data
+M105	fmt.gdb	literal	1	DS	p *$p
+M106	fmt.gdb	literal	1	DS	p *$p->peer
+M107	fmt.gdb	literal	1	DS	p *$p->peer->next
+M108	fmt.gdb	literal	1	DS	p *$p->peer->next->next
+M109	fmt.gdb	literal	1	DS	p *((ngx_http_upstream_rr_peer_data_t*)$rdi)->peers
+M110	fmt.gdb	literal	1	DS	p *((ngx_http_upstream_rr_peer_data_t*)$rdi)->peers->peer
+M111	fmt.gdb	literal	1	DS	p *((ngx_http_upstream_rr_peer_data_t*)$rdi)->peers->peer->next
+M112	fmt.gdb	literal	1	DS	p *((ngx_http_upstream_rr_peer_data_t*)$rdi)->peers->peer->next->next
+M113	fmt.gdb	literal	1	DS	p *(ngx_http_upstream_rr_peer_data_t*)$rdi
+M114	fmt.gdb	literal	1	DS	p *(ngx_http_upstream_rr_peer_t *) 0x100000000000
+M115	fmt.gdb	literal	1	DS	p *ngx_cycle
+M116	fmt.gdb	template	1	DS	p conns[${i}]->ev_flags
+M117	fmt.gdb	template	1	DS	p conns[${i}]->rbytes
+M118	fmt.gdb	template	1	DS	p conns[${i}]->resp
+M119	fmt.gdb	template	1	DS	p conns[${i}]->resp_head
+M120	fmt.gdb	template	1	DS	p conns[${i}]->rlbytes
+M121	fmt.gdb	template	1	DS	p conns[${i}]->rsize
+M122	fmt.gdb	template	1	DS	p conns[${i}]->state
+M123	fmt.gdb	template	1	DS	p conns[${i}]->thread->tid
+M124	fmt.gdb	template	1	DS	p conns[${i}]->which
+M125	fmt.gdb	literal	1	DS	p max_fds
+M126	fmt.gdb	literal	1	DS	p ngx_cycle
+M127	fmt.gdb	literal	1	Gemini	p ngx_http_module.index
+M128	fmt.gdb	literal	1	Gemini	p ngx_http_upstream_module.ctx_index
+M129	fmt.gdb	literal	1	DS	p rrp
+M130	fmt.gdb	literal	1	Gemini	p rrp->peers->peer[0].conns
+M131	fmt.gdb	literal	1	Gemini	p rrp->peers->peer[1].conns
+M132	fmt.gdb	literal	1	Gemini	p rrp->peers->peer[2].conns
+M133	fmt.gdb	literal	1	Gemini	p rrp->peers->peer[2].fails
+M134	fmt.gdb	literal	1	Gemini	p rrp->peers->peer[2].max_conns
+M135	fmt.gdb	literal	1	DS	p settings.reqs_per_event
+M136	fmt.gdb	literal	1	Gemini	p/x ((ngx_http_conf_ctx_t *)0x100000000000)->main_conf[2]
+M137	fmt.gdb	template	1	Gemini	p/x ((ngx_http_upstream_srv_conf_t **)((ngx_http_upstream_main_conf_t *)${umcf})->upstreams.elts)[0]
+M138	fmt.gdb	template	1	Gemini	p/x (ngx_http_upstream_main_conf_t *)((ngx_http_conf_ctx_t *)${ctx})->main_conf[ngx_http_upstream_module.ctx_index]
+M139	fmt.gdb	template	1	Gemini	p/x (ngx_http_upstream_rr_peers_t *)((ngx_http_upstream_srv_conf_t *)${uscf})->peer.data
+M140	fmt.gdb	literal	1	Gemini	p/x ngx_cycle->conf_ctx
+M141	fmt.gdb	literal	1	Gemini	p/x ngx_cycle->conf_ctx[7]
+M142	fmt.gdb	literal	1	Gemini	p/x ngx_cycle->conf_ctx[ngx_http_module.index]
+M143	fmt.gdb	template	1	DS	printf "number=%ui\n", ${D}->peers->number
+M144	fmt.gdb	template	1	DS	printf "peer0 name=%s conns=%u max_conns=%u fails=%u eff=%d down=%u current_weight=%d checked=%ld accessed=%ld\n", ${P0}->name.data, ${P0}->conns, ${P0}->max_conns, ${P0}->fails, ${P0}->effective_weight, ${P0}->down, ${P0}->current_weight, ${P0}->checked, ${P0}->accessed
+M145	fmt.gdb	template	1	DS	printf "peer1 name=%s conns=%u max_conns=%u fails=%u eff=%d down=%u current_weight=%d checked=%ld accessed=%ld\n", ${P1}->name.data, ${P1}->conns, ${P1}->max_conns, ${P1}->fails, ${P1}->effective_weight, ${P1}->down, ${P1}->current_weight, ${P1}->checked, ${P1}->accessed
+M146	fmt.gdb	template	1	DS	printf "peer2 name=%s conns=%u max_conns=%u fails=%u eff=%d down=%u current_weight=%d checked=%ld accessed=%ld\n", ${P2}->name.data, ${P2}->conns, ${P2}->max_conns, ${P2}->fails, ${P2}->effective_weight, ${P2}->down, ${P2}->current_weight, ${P2}->checked, ${P2}->accessed
+M147	fmt.gdb	literal	1	DS	ptype /o ngx_http_upstream_rr_peer_s
+M148	fmt.gdb	literal	1	DS	ptype /o ngx_http_upstream_rr_peers_s
+M149	fmt.gdb	literal	1	DS	ptype ngx_cycle_t
+M150	fmt.gdb	literal	1	DS	ptype ngx_http_conf_ctx_t
+M151	fmt.gdb	literal	1	DS	ptype ngx_http_conf_port_t
+M152	fmt.gdb	literal	1	DS	ptype ngx_http_core_main_conf_s
+M153	fmt.gdb	literal	1	DS	ptype ngx_http_core_main_conf_t
+M154	fmt.gdb	literal	1	DS	ptype ngx_http_core_srv_conf_s
+M155	fmt.gdb	literal	1	DS	ptype ngx_http_upstream_main_conf_t
+M156	fmt.gdb	literal	1	DS	ptype ngx_http_upstream_srv_conf_s
+M157	fmt.gdb	literal	1	DS	ptype ngx_http_upstream_t
+M158	fmt.gdb	literal	1	DS	ptype ngx_module_t
+M159	fmt.gdb	literal	1	DS	ptype ngx_str_t
+M160	fmt.gdb	literal	1	DS	ptype struct ngx_http_upstream_rr_peer_s
+M161	fmt.gdb	literal	1	Gemini	set $ctx = (ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index]
+M162	fmt.gdb	literal	1	DS	set $p = ((ngx_http_upstream_rr_peer_data_t*)$rdi)->peers
+M163	fmt.gdb	literal	1	Gemini	set $peers = (ngx_http_upstream_rr_peers_t *)$uscf->peer.data
+M164	fmt.gdb	literal	1	Gemini	set $umcf = (ngx_http_upstream_main_conf_t *)$ctx->main_conf[ngx_http_upstream_module.ctx_index]
+M165	fmt.gdb	literal	1	Gemini	set $uscf = ((ngx_http_upstream_srv_conf_t **)$umcf->upstreams.elts)[0]
+M166	fmt.gdb	literal	1	Gemini	x/10gx 0x100000000000
+M167	fmt.gdb	literal	1	Gemini	x/12gx 0x100000000000
+M168	fmt.gdb	literal	1	Gemini	x/4gx 0x100000000000
+M169	fmt.gdb	literal	1	Gemini	x/8gx 0x100000000000
+M170	gdb	literal	37	DS,Gemini,Qwen	p settings.reqs_per_event
+M171	gdb	literal	24	DS	p stats_state.curr_conns
+M172	gdb	literal	17	DS,DS1017,Gemini	x/s 0x100000000000
+M173	gdb	literal	15	DS	p stats.total_conns
+M174	gdb	literal	15	DS,Gemini	p threads[1].stats.conn_yields
+M175	gdb	literal	13	DS,Gemini,Qwen	p settings.num_threads
+M176	gdb	literal	13	DS,Gemini	x/6gx 0x100000000000
+M177	gdb	literal	12	DS,Gemini	x/12gx 0x100000000000
+M178	gdb	literal	11	DS	p ngx_cycle->conf_ctx
+M179	gdb	literal	11	DS,Gemini	p ngx_http_module.index
+M180	gdb	literal	11	DS	ptype ngx_http_upstream_rr_peer_t
+M181	gdb	literal	11	DS	ptype ngx_http_upstream_rr_peers_t
+M182	gdb	literal	10	DS,Gemini	p ngx_http_upstream_module.ctx_index
+M183	gdb	literal	9	DS	p conns
+M184	gdb	literal	9	DS	p max_fds
+M185	gdb	literal	9	DS,Gemini	p ngx_cycle
+M186	gdb	literal	9	DS,Qwen	p settings.verbose
+M187	gdb	literal	8	DS,Qwen	p settings.maxconns
+M188	gdb	literal	8	DS	ptype ngx_cycle_t
+M189	gdb	literal	7	DS,Gemini	p threads[0].stats.conn_yields
+M190	gdb	literal	7	DS,Qwen	ptype conn
+M191	gdb	literal	7	DS	ptype ngx_http_conf_ctx_t
+M192	gdb	literal	7	DS	ptype ngx_http_upstream_srv_conf_t
+M193	gdb	literal	7	DS,Gemini	x/10gx 0x100000000000
+M194	gdb	literal	6	DS,Gemini	p &settings
+M195	gdb	literal	6	DS	p ngx_http_upstream_module
+M196	gdb	literal	6	DS	p ngx_http_upstream_module.index
+M197	gdb	literal	6	DS	ptype ngx_http_upstream_main_conf_t
+M198	gdb	literal	6	Gemini	x/gx 0x100000000000
+M199	gdb	literal	5	DS	p current_time
+M200	gdb	literal	5	DS,Gemini	p ngx_cycle->conf_ctx[7]
+M201	gdb	literal	5	DS	p stats.bytes_read
+M202	gdb	literal	5	DS	p stats.bytes_written
+M203	gdb	literal	5	DS,Gemini	p threads[2].stats.conn_yields
+M204	gdb	literal	5	Gemini,Qwen	print settings.num_threads
+M205	gdb	literal	5	Gemini,Qwen	print settings.reqs_per_event
+M206	gdb	literal	4	DS	if conns[$i] != 0
+M207	gdb	literal	4	DS	p &conns
+M208	gdb	literal	4	DS	p ngx_http_module.ctx_index
+M209	gdb	literal	4	DS	p threads[1].stats.bytes_read
+M210	gdb	literal	4	DS,Gemini	p threads[3].stats.conn_yields
+M211	gdb	literal	4	Qwen	ptype settings
+M212	gdb	literal	4	DS,Gemini	x/24gx 0x100000000000
+M213	gdb	literal	3	DS	p &ngx_http_upstream_module
+M214	gdb	literal	3	Gemini	p ((ngx_http_conf_ctx_t *)0x100000000000)->main_conf[2]
+M215	gdb	literal	3	Gemini	p ((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[7])->main_conf[2]
+M216	gdb	literal	3	DS	p *(ngx_http_upstream_rr_peer_t *)0x100000000000
+M217	gdb	literal	3	DS	p *(ngx_http_upstream_rr_peer_t*)0x100000000000
+M218	gdb	literal	3	DS	p conns[0]
+M219	gdb	literal	3	DS	p ngx_http_core_module.ctx_index
+M220	gdb	literal	3	DS,Gemini	p stats.conn_yields
+M221	gdb	literal	3	DS	p stats.total_items
+M222	gdb	literal	3	DS,Gemini	p threads[4].stats.conn_yields
+M223	gdb	literal	3	Qwen	print settings
+M224	gdb	literal	3	DS1017	ptype fixture_name
+M225	gdb	literal	3	DS	ptype ngx_http_upstream_rr_peer_data_t
+M226	gdb	literal	3	DS	set $i = $i + 1
+M227	gdb	literal	3	DS	set $i = 0
+M228	gdb	literal	3	DS,Gemini	x/20gx 0x100000000000
+M229	gdb	literal	3	DS	x/4hx 0x100000000000
+M230	gdb	literal	2	DS	p $ctx
+M231	gdb	literal	2	DS	p &ngx_cycle
+M232	gdb	literal	2	DS	p ((ngx_cycle_t*)ngx_cycle)->conf_ctx
+M233	gdb	literal	2	DS	p ((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf
+M234	gdb	literal	2	DS	p ((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]
+M235	gdb	literal	2	DS1017	p (int) ((int (*)(void*,void*)) fixture_fn)($p, $st)
+M236	gdb	literal	2	Gemini	p *(ngx_http_conf_ctx_t *)0x100000000000
+M237	gdb	literal	2	DS	p *(ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[ngx_http_module.index]
+M238	gdb	literal	2	Gemini	p *(ngx_http_upstream_main_conf_t *)0x100000000000
+M239	gdb	literal	2	DS	p conns[3]
+M240	gdb	literal	2	DS	p conns[5]
+M241	gdb	literal	2	Gemini	p ngx_cycle->conf_ctx[ngx_http_module.index]
+M242	gdb	literal	2	DS	p ngx_cycle->modules
+M243	gdb	literal	2	DS	p ngx_http_proxy_module.ctx_index
+M244	gdb	literal	2	Gemini	p rrp->peers->number
+M245	gdb	literal	2	Gemini	p rrp->peers->peer[0].conns
+M246	gdb	literal	2	Gemini	p rrp->peers->peer[0].down
+M247	gdb	literal	2	Gemini	p rrp->peers->peer[0].effective_weight
+M248	gdb	literal	2	Gemini	p rrp->peers->peer[0].fails
+M249	gdb	literal	2	Gemini	p rrp->peers->peer[1].conns
+M250	gdb	literal	2	Gemini	p rrp->peers->peer[1].down
+M251	gdb	literal	2	Gemini	p rrp->peers->peer[1].effective_weight
+M252	gdb	literal	2	Gemini	p rrp->peers->peer[1].fails
+M253	gdb	literal	2	Gemini	p rrp->peers->peer[2].conns
+M254	gdb	literal	2	Gemini	p rrp->peers->peer[2].down
+M255	gdb	literal	2	Gemini	p rrp->peers->peer[2].effective_weight
+M256	gdb	literal	2	Gemini	p rrp->peers->peer[2].fails
+M257	gdb	literal	2	DS	p settings.maxconns_fast
+M258	gdb	literal	2	DS	p stats.curr_connections
+M259	gdb	literal	2	DS	p stats_state.curr_items
+M260	gdb	literal	2	DS	p stats_state.total_conns
+M261	gdb	literal	2	DS	p threads[1].stats.bytes_written
+M262	gdb	literal	2	DS	p threads[5].stats.conn_yields
+M263	gdb	literal	2	DS	p threads[6].stats.conn_yields
+M264	gdb	literal	2	DS	p threads[7].stats.conn_yields
+M265	gdb	literal	2	Gemini	p {threads[1].stats.conn_yields, threads[2].stats.conn_yields, threads[3].stats.conn_yields, threads[4].stats.conn_yields}
+M266	gdb	literal	2	DS1017	p/x $p
+M267	gdb	literal	2	DS1017	p/x $st
+M268	gdb	literal	2	DS1017	p/x *$st
+M269	gdb	literal	2	DS	p/x conns
+M270	gdb	literal	2	DS	p/x ngx_cycle
+M271	gdb	literal	2	DS	p/x ngx_cycle->conf_ctx
+M272	gdb	literal	2	DS	p/x ngx_cycle->conf_ctx[7]
+M273	gdb	literal	2	Qwen	print settings.port
+M274	gdb	literal	2	Qwen	print settings.verbose
+M275	gdb	literal	2	DS	ptype /o ngx_http_upstream_rr_peer_t
+M276	gdb	literal	2	DS	ptype ngx_array_t
+M277	gdb	literal	2	DS	ptype ngx_http_proxy_loc_conf_t
+M278	gdb	literal	2	DS	ptype ngx_http_upstream_rr_peer_s
+M279	gdb	literal	2	DS,Qwen	ptype struct conn
+M280	gdb	literal	2	DS	set $h = (ngx_http_conf_ctx_t *) ngx_cycle->conf_ctx[7]
+M281	gdb	literal	2	DS	set $i=$i+1
+M282	gdb	literal	2	DS1017	set $p = (char*)malloc(16)
+M283	gdb	literal	2	DS1017	set $st = (unsigned int*)malloc(8)
+M284	gdb	literal	2	DS1017	set *$st = 0x1234
+M285	gdb	literal	2	DS1017	set {int}$p = 2
+M286	gdb	literal	2	DS1017	set {unsigned int}($p+4) = 0x1001
+M287	gdb	literal	2	DS	while $i < max_fds
+M288	gdb	literal	2	DS	x/16gx 0x100000000000
+M289	gdb	literal	2	DS	x/28gx 0x100000000000
+M290	gdb	literal	2	DS	x/40cb 17592186044416
+M291	gdb	literal	2	DS,Gemini	x/4gx 0x100000000000
+M292	gdb	literal	2	DS	x/80gx 0x100000000000
+M293	gdb	literal	2	DS,DS1017	x/8gx 0x100000000000
+M294	gdb	literal	1	DS1017	call (void*)malloc(16)
+M295	gdb	literal	1	DS1017	call (void*)malloc(8)
+M296	gdb	literal	1	DS	if conns[$i]->state != 0
+M297	gdb	literal	1	DS	p $c->conf_ctx
+M298	gdb	literal	1	DS	p $c->conf_ctx[7]
+M299	gdb	literal	1	DS	p $ctx->main_conf
+M300	gdb	literal	1	DS	p $h
+M301	gdb	literal	1	DS	p $h->main_conf
+M302	gdb	literal	1	DS	p $main
+M303	gdb	literal	1	DS	p $main[2]
+M304	gdb	literal	1	DS	p $u
+M305	gdb	literal	1	DS	p $um
+M306	gdb	literal	1	DS	p &((ngx_http_upstream_main_conf_t *)0)->upstreams
+M307	gdb	literal	1	DS	p &((ngx_http_upstream_srv_conf_t *)0)->peer
+M308	gdb	literal	1	DS	p &ngx_core_module
+M309	gdb	literal	1	DS	p &ngx_cycle->conf_ctx
+M310	gdb	literal	1	DS	p &ngx_event_core_module
+M311	gdb	literal	1	DS	p &ngx_http_module
+M312	gdb	literal	1	DS	p &ngx_http_upstream_cycle
+M313	gdb	literal	1	DS	p &ngx_http_upstream_main_conf
+M314	gdb	literal	1	DS	p &ngx_http_upstream_round_robin
+M315	gdb	literal	1	DS	p ((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[10])->main_conf[10]
+M316	gdb	literal	1	Gemini	p ((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]
+M317	gdb	literal	1	DS	p ((ngx_http_conf_ctx_t*)((ngx_cycle_t*)ngx_cycle)->conf_ctx)[0]
+M318	gdb	literal	1	DS	p ((ngx_http_conf_ctx_t*)0x100000000000)->main_conf
+M319	gdb	literal	1	DS	p ((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[ngx_http_module.index])->loc_conf
+M320	gdb	literal	1	DS	p ((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[ngx_http_module.index])->srv_conf
+M321	gdb	literal	1	Gemini	p ((ngx_http_upstream_main_conf_t *)(((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]))->upstreams.nelts
+M322	gdb	literal	1	Gemini	p ((ngx_http_upstream_main_conf_t *)((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index])->upstreams.nelts
+M323	gdb	literal	1	DS	p ((ngx_http_upstream_main_conf_t**)((ngx_http_conf_ctx_t**)(*(void**)((char*)ngx_cycle)))[ngx_http_module.index]->main_conf)[ngx_http_upstream_module.index]
+M324	gdb	literal	1	DS	p ((void **)ngx_cycle->conf_ctx[7])[0]
+M325	gdb	literal	1	DS	p ((void **)ngx_cycle->conf_ctx[7])[1]
+M326	gdb	literal	1	DS	p ((void **)ngx_cycle->conf_ctx[7])[2]
+M327	gdb	literal	1	DS	p (int)settings.maxconns
+M328	gdb	literal	1	DS	p (int)settings.num_threads
+M329	gdb	literal	1	Gemini	p (ngx_http_upstream_main_conf_t *)((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]
+M330	gdb	literal	1	DS	p (void*)ngx_cycle
+M331	gdb	literal	1	DS	p (void*)ngx_http_upstream_cycle
+M332	gdb	literal	1	DS	p *$ctx
+M333	gdb	literal	1	DS	p *$u
+M334	gdb	literal	1	DS	p *$um
+M335	gdb	literal	1	DS	p *((ngx_http_conf_ctx_t*)0x100000000000)->main_conf
+M336	gdb	literal	1	DS	p *(conn*)conns[3]
+M337	gdb	literal	1	DS	p *(ngx_cycle_t *) ngx_cycle
+M338	gdb	literal	1	DS	p *(ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[7]
+M339	gdb	literal	1	DS	p *(ngx_http_conf_ctx_t*)0x100000000000
+M340	gdb	literal	1	DS	p *(ngx_http_upstream_main_conf_t *) $h->main_conf[2]
+M341	gdb	literal	1	Gemini	p *(ngx_http_upstream_main_conf_t *)(((ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index])
+M342	gdb	literal	1	Gemini	p *(ngx_http_upstream_main_conf_t *)ngx_cycle->conf_ctx[ngx_http_module.index][ngx_http_upstream_module.ctx_index]
+M343	gdb	literal	1	DS	p *(ngx_http_upstream_main_conf_t*)$main[2]
+M344	gdb	literal	1	DS	p *(ngx_http_upstream_main_conf_t*)((ngx_http_conf_ctx_t*)ngx_cycle->conf_ctx[ngx_http_module.index])->main_conf[ngx_http_upstream_module.ctx_index]
+M345	gdb	literal	1	DS	p *(struct thread_stats*)0
+M346	gdb	literal	1	DS	p *(void **)0x100000000000
+M347	gdb	literal	1	DS	p *conns[3]
+M348	gdb	literal	1	DS	p *conns[47]
+M349	gdb	literal	1	DS	p *conns[55]
+M350	gdb	literal	1	DS	p *conns[5]
+M351	gdb	literal	1	DS	p *ngx_cycle
+M352	gdb	literal	1	AGY	p catalog
+M353	gdb	literal	1	DS	p conns[0]@20
+M354	gdb	literal	1	DS	p conns[0]@30
+M355	gdb	literal	1	DS	p conns[10]
+M356	gdb	literal	1	DS	p conns[11]
+M357	gdb	literal	1	DS	p conns[12]
+M358	gdb	literal	1	DS	p conns[13]
+M359	gdb	literal	1	DS	p conns[14]
+M360	gdb	literal	1	DS	p conns[15]
+M361	gdb	literal	1	DS	p conns[16]
+M362	gdb	literal	1	DS	p conns[17]
+M363	gdb	literal	1	DS	p conns[18]
+M364	gdb	literal	1	DS	p conns[19]
+M365	gdb	literal	1	DS	p conns[1]
+M366	gdb	literal	1	DS	p conns[20]
+M367	gdb	literal	1	DS	p conns[2]
+M368	gdb	literal	1	DS	p conns[44]
+M369	gdb	literal	1	DS	p conns[46]
+M370	gdb	literal	1	DS	p conns[47]
+M371	gdb	literal	1	DS	p conns[4]
+M372	gdb	literal	1	DS	p conns[55]
+M373	gdb	literal	1	DS	p conns[6]
+M374	gdb	literal	1	DS	p conns[7]
+M375	gdb	literal	1	DS	p conns[8]
+M376	gdb	literal	1	DS	p conns[9]
+M377	gdb	literal	1	DS	p curr_conns
+M378	gdb	literal	1	AGY	p ledger
+M379	gdb	literal	1	DS	p ngx_cycle->conf_ctx[6]
+M380	gdb	literal	1	Gemini	p ngx_cycle->listening.nelts
+M381	gdb	literal	1	DS	p ngx_cycle->modules[0]
+M382	gdb	literal	1	DS	p ngx_cycle->modules[20]@10
+M383	gdb	literal	1	DS	p ngx_http_core_module
+M384	gdb	literal	1	DS	p ngx_http_core_module.index
+M385	gdb	literal	1	DS	p ngx_http_cycle_get_module_main_conf
+M386	gdb	literal	1	DS	p ngx_http_max_module
+M387	gdb	literal	1	DS	p ngx_http_module
+M388	gdb	literal	1	DS	p ngx_http_proxy_module
+M389	gdb	literal	1	DS	p ngx_http_upstream_round_robin
+M390	gdb	literal	1	DS	p ngx_modules[10]
+M391	gdb	literal	1	DS	p ngx_modules[7]
+M392	gdb	literal	1	DS	p ngx_time()
+M393	gdb	literal	1	AGY	p queue
+M394	gdb	literal	1	DS	p settings.noreply
+M395	gdb	literal	1	DS	p sizeof(conn)
+M396	gdb	literal	1	DS	p sizeof(ngx_cycle_t)
+M397	gdb	literal	1	DS	p sizeof(ngx_hash_t)
+M398	gdb	literal	1	DS	p sizeof(ngx_module_t)
+M399	gdb	literal	1	DS	p sizeof(struct conn)
+M400	gdb	literal	1	DS	p stats
+M401	gdb	literal	1	DS	p stats.cmd_get
+M402	gdb	literal	1	DS	p stats_state
+M403	gdb	literal	1	DS	p stats_state.accepting_conns
+M404	gdb	literal	1	DS	p stats_state.rejected_conns
+M405	gdb	literal	1	DS	p thread_stats
+M406	gdb	literal	1	DS	p threads
+M407	gdb	literal	1	DS	p threads[0].stats.bytes_read
+M408	gdb	literal	1	DS	p threads[2].stats.bytes_read
+M409	gdb	literal	1	DS	p threads[3].stats.bytes_read
+M410	gdb	literal	1	DS	p threads[4].stats.bytes_read
+M411	gdb	literal	1	DS	p threads[5].stats.bytes_read
+M412	gdb	literal	1	DS	p threads[6].stats.bytes_read
+M413	gdb	literal	1	DS	p threads[7].stats.bytes_read
+M414	gdb	literal	1	DS	p/x $arr
+M415	gdb	literal	1	DS	p/x $h
+M416	gdb	literal	1	DS	p/x $h->main_conf[2]
+M417	gdb	literal	1	DS	p/x &ngx_http_upstream_get_round_robin_peer
+M418	gdb	literal	1	DS	p/x ((void**)ngx_cycle->conf_ctx[7])[0]
+M419	gdb	literal	1	DS	p/x (unsigned long)ngx_http_upstream_module.ctx_index
+M420	gdb	literal	1	DS	p/x *(long*)&ngx_cycle
+M421	gdb	literal	1	DS1017	p/x fixture_name
+M422	gdb	literal	1	DS	p/x ngx_cycle->modules
+M423	gdb	literal	1	Gemini	print &settings
+M424	gdb	literal	1	Qwen	print settings.chunk_size
+M425	gdb	literal	1	Qwen	print settings.item_size_max
+M426	gdb	literal	1	Qwen	print settings.maxconns
+M427	gdb	literal	1	Gemini	print threads[0].stats.conn_yields
+M428	gdb	literal	1	Gemini	print threads[0].stats.conn_yields + threads[1].stats.conn_yields + threads[2].stats.conn_yields + threads[3].stats.conn_yields + threads[4].stats.conn_yields + threads[5].stats.conn_yields + threads[6].stats.conn_yields + threads[7].stats.conn_yields
+M429	gdb	literal	1	Gemini	print threads[1].stats.conn_yields
+M430	gdb	literal	1	Gemini	print threads[2].stats.conn_yields
+M431	gdb	literal	1	Gemini	print threads[3].stats.conn_yields
+M432	gdb	literal	1	Gemini	print {threads[0].stats.conn_yields, threads[1].stats.conn_yields, threads[2].stats.conn_yields, threads[3].stats.conn_yields, threads[4].stats.conn_yields, threads[5].stats.conn_yields, threads[6].stats.conn_yields, threads[7].stats.conn_yields}
+M433	gdb	literal	1	DS	printf "%d ctx=%d idx=%d %s\n", $i, ngx_cycle->modules[$i]->ctx_index, ngx_cycle->modules[$i]->index, ngx_cycle->modules[$i]->name.data
+M434	gdb	literal	1	DS	printf "fd=%d conn=%p\n", $i, conns[$i]
+M435	gdb	literal	1	DS	printf "fd=%d sfd=%d state=%d rbytes=%d rcurr=%p rbuf=%p resp_head=%p resp=%p last_cmd_time=%u thread=%p\n", $i, conns[$i]->sfd, conns[$i]->state, conns[$i]->rbytes, conns[$i]->rcurr, conns[$i]->rbuf, conns[$i]->resp_head, conns[$i]->resp, conns[$i]->last_cmd_time, conns[$i]->thread
+M436	gdb	literal	1	DS	printf "fd=%d sfd=%d state=%d rbytes=%d rsize=%d ev_flags=%d which=%d resp_head=%p thread=%p\n", $i, conns[$i]->sfd, conns[$i]->state, conns[$i]->rbytes, conns[$i]->rsize, conns[$i]->ev_flags, conns[$i]->which, conns[$i]->resp_head, conns[$i]->thread
+M437	gdb	literal	1	DS	printf "fd=%d state=%d rbytes=%d resp_head=%p\n", $i, conns[$i]->state, conns[$i]->rbytes, conns[$i]->resp_head
+M438	gdb	literal	1	DS	ptype /o ngx_http_upstream_main_conf_t
+M439	gdb	literal	1	DS	ptype /o ngx_http_upstream_rr_peer_s
+M440	gdb	literal	1	DS	ptype /o ngx_http_upstream_rr_peers_t
+M441	gdb	literal	1	DS	ptype /o ngx_http_upstream_srv_conf_s
+M442	gdb	literal	1	Gemini	ptype /o ngx_http_upstream_srv_conf_t
+M443	gdb	literal	1	DS	ptype /o struct conn
+M444	gdb	literal	1	Qwen	ptype LIBEVENT_THREAD
+M445	gdb	literal	1	AGY	ptype catalog
+M446	gdb	literal	1	DS	ptype conns
+M447	gdb	literal	1	DS	ptype enum conn_states
+M448	gdb	literal	1	DS	ptype mc_resp
+M449	gdb	literal	1	DS	ptype ngx_cycle
+M450	gdb	literal	1	DS	ptype ngx_http_core_main_conf_t
+M451	gdb	literal	1	DS	ptype ngx_http_upstream_peer_t
+M452	gdb	literal	1	DS	ptype ngx_http_upstream_srv_conf_s
+M453	gdb	literal	1	DS	ptype ngx_module_s
+M454	gdb	literal	1	AGY	ptype queue
+M455	gdb	literal	1	Qwen	ptype struct _mc_resp
+M456	gdb	literal	1	Qwen	ptype struct conn_s
+M457	gdb	literal	1	Qwen	ptype struct conn_stats
+M458	gdb	literal	1	DS	ptype struct event
+M459	gdb	literal	1	Qwen	ptype struct settings
+M460	gdb	literal	1	DS	set $arr = *(void**)&conns
+M461	gdb	literal	1	DS	set $c = (ngx_cycle_t *) ngx_cycle
+M462	gdb	literal	1	DS	set $ctx = ((ngx_http_conf_ctx_t**)ngx_cycle->conf_ctx)[7]
+M463	gdb	literal	1	DS	set $ctx = ((ngx_http_conf_ctx_t**)ngx_cycle->conf_ctx)[ngx_http_module.index]
+M464	gdb	literal	1	Gemini	set $http_ctx = (ngx_http_conf_ctx_t *)ngx_cycle->conf_ctx[ngx_http_module.index]
+M465	gdb	literal	1	DS	set $i=0
+M466	gdb	literal	1	DS	set $i=3
+M467	gdb	literal	1	DS	set $main = $ctx->main_conf
+M468	gdb	literal	1	DS	set $n = ngx_cycle->modules_n
+M469	gdb	literal	1	DS	set $u = (ngx_http_upstream_main_conf_t *) $h->main_conf[2]
+M470	gdb	literal	1	DS	set $um = ((ngx_http_upstream_main_conf_t**)$ctx->main_conf)[ngx_http_upstream_module.index]
+M471	gdb	literal	1	AGY	whatis pop
+M472	gdb	literal	1	DS	while $i < $n
+M473	gdb	literal	1	DS	while $i < 1024
+M474	gdb	literal	1	DS	while $i<40
+M475	gdb	literal	1	DS	x/128gx 0x100000000000
+M476	gdb	literal	1	DS	x/20gx ngx_cycle->conf_ctx
+M477	gdb	literal	1	DS	x/20i $pc
+M478	gdb	literal	1	DS	x/30gx conns
+M479	gdb	literal	1	DS	x/4gx &conns
+M480	gdb	literal	1	DS	x/4gx *(void**)(0x100000000000+7*8)
+M481	gdb	literal	1	DS	x/64gx $arr
+M482	gdb	literal	1	DS	x/64gx 0x100000000000
+M483	gdb	literal	1	DS	x/64gx conns
+M484	gdb	literal	1	DS	x/gx &ngx_cycle
+M485	gdb	literal	1	DS	x/gx 0x100000000000+7*8

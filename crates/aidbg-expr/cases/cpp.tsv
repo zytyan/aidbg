@@ -1,0 +1,55 @@
+id	mode	command	expected_regex
+P01	read	p code	23
+P02	read	p this->code	17
+P03	read	p lab::object.code	17
+P04	read	p ::lab::ref.code	17
+P05	read	p lab::base->code	9
+P06	read	p lab::object.Left::tag	3
+P07	read	p lab::object.Right::tag	5
+P08	read	p lab::object.tag	ERROR .*ambiguous.*
+P09	read	p lab::boxes.data[1].data[0]	17
+P10	read	p sizeof(lab::Box<lab::Box<int, 2>, 2>)	16
+P11	read	p static_cast<unsigned>(lab::Color::green)	7
+P12	read	p static_cast<lab::Base *>(&lab::object)->code	9
+P13	read	p dynamic_cast<lab::Derived *>(lab::base)->code	17
+P14	read	p const_cast<lab::Derived *>(lab::const_ptr)->code	17
+P15	read	p reinterpret_cast<unsigned long>(&lab::object) != 0	true
+P16	read	p lab::object.*lab::field	17
+P17	read	p (&lab::object)->*lab::field	17
+P18	unevaluated	whatis lab::object.add(1)	type = int
+P19	unevaluated	ptype lab::object.add(1.0)	type = int
+P20	unevaluated	p sizeof(lab::proxy[2])	4
+P21	unevaluated	p false && counted()	false
+P22	unevaluated	p true ? lab::object.code : counted()	17
+P23	deny	p lab::base->value()	ERROR .*may-call-functions.*
+P24	deny	p lab::proxy[2]	ERROR .*may-call-functions.*
+P25	deny	p lab::proxy->code	ERROR .*may-call-functions.*
+P26	deny	p lab::proxy + 2	ERROR .*may-call-functions.*
+P27	allow	p lab::object.add(1)	18
+P28	allow	p lab::object.add(1.0)	19
+P29	allow	p lab::base->value()	20
+P30	allow	p lab::proxy[2]	32
+P31	allow	p lab::proxy->code	17
+P32	allow	p lab::proxy + 2	42
+P33	allow	p (lab::object.*lab::method)(4)	21
+P34	read	p (lab::boxes.data[1].data[1] >> 1)	9
+P35	read	p sizeof(lab::Box<int, 2>) + 1	9
+P36	read	p lab::color	lab::Color::green
+P37	unevaluated	whatis lab::proxy[2]	type = int
+P38	unevaluated	p sizeof(lab::base->value())	4
+P39	deny	p (lab::object.*lab::method)(4)	ERROR .*may-call-functions.*
+P40	read	p static_cast<lab::Base &>(lab::ref).code	9
+P41	read	p lab::ref.Base::code	9
+P42	read	p &lab::ref == &lab::object	true
+P43	read	p (int)lab::Color::green + 1	8
+P44	read	p lab::object.code < 20 && lab::object.code > 0	true
+P45	read	whatis lab::object.code	type = int
+P46	read	p sizeof(lab::boxes.data[0])	8
+P47	read	p lab::numbers._M_impl._M_finish - lab::numbers._M_impl._M_start	3
+P48	unevaluated	whatis lab::numbers[1]	type = std::vector<int, std::allocator<int> >::reference
+P49	deny	p lab::numbers[1]	ERROR .*may-call-functions.*
+P50	unevaluated	p sizeof(lab::numbers[1])	4
+P51	read	p lab::object.Base::code + lab::object.code	26
+P52	read	p lab::bits.signed_value	-3
+P53	read	p lab::bits.flag	5
+P54	read	p lab::variant.as_int	31

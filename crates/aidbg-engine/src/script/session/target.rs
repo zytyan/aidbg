@@ -904,40 +904,6 @@ pub fn parse_address_text(text: &str) -> Result<u64> {
     )?)
 }
 
-fn inferior_expression(expression: &str) -> Option<(&str, Vec<&str>)> {
-    let (name, tail) = expression.trim().split_once('(')?;
-    let name = name.trim();
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':'))
-    {
-        return None;
-    }
-    let parameters = tail.strip_suffix(')')?.trim();
-    let mut depth = 0u32;
-    let mut start = 0;
-    let mut args = Vec::new();
-    for (offset, ch) in parameters.char_indices() {
-        match ch {
-            '(' | '[' => depth = depth.checked_add(1)?,
-            ')' | ']' => depth = depth.checked_sub(1)?,
-            ',' if depth == 0 => {
-                args.push(parameters[start..offset].trim());
-                start = offset + 1;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return None;
-    }
-    if !parameters.is_empty() {
-        args.push(parameters[start..].trim());
-    }
-    Some((name, args))
-}
-
 fn parse_c_integer(text: &str) -> Result<i128> {
     let (negative, number) = text
         .strip_prefix('-')
@@ -1005,3 +971,5 @@ pub mod elf_report;
 mod stepping;
 
 pub mod window;
+
+pub mod expression;

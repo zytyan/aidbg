@@ -11,7 +11,7 @@ impl GdbContext<'_> {
 pub const ROOT: &[CommandEntry] = gdb_table! {
     "print" | "p" [query] (fmt: Slash<PrintFmt>, expr: Expr<'_>) => inspect::cmd_print, "[/xduotac] EXPR";
     "print-object" | "po" (expr: Expr<'_>) => inspect::unsupported, "Unsupported. Use script_run";
-    "printf" (args: Expr<'_>) => inspect::unsupported, "Unsupported. Use fmt.printf in script_run";
+    "printf" (args: Expr<'_>) => inspect::printf, "FORMAT, EXPR...";
     "x" [query] (spec: Slash<ExamineSpec>, addr: Option<Location<'_>>) => inspect::cmd_examine, "[/[COUNT][FMT][UNIT]] [ADDR]";
     "find" [query] (spec: Slash<find::Spec>, args: Expr<'_>) => find::run, "[/[b|h|w|g][COUNT]] START, END|+LEN, VALUE...";
     "clear" (arg: Option<Location<'_>>) => breakpoint::cmd_clear, "[LOCATION]";
@@ -42,7 +42,7 @@ pub const ROOT: &[CommandEntry] = gdb_table! {
     "interrupt" () => exec::cmd_interrupt, "interrupt";
     "detach" [resumes] () => exec::cmd_detach, "detach";
     "until" | "u" [resumes] (arg: Location<'_>) => exec::cmd_until, "LOC";
-    "set" => group(SET), "help set";
+    "set" (args: Expr<'_>) => inspect::assign => group(SET), "$name = EXPR | help set";
     "unset" => group(UNSET), "help unset";
     "show" => group(SHOW), "help show";
 };

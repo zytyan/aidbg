@@ -45,3 +45,7 @@ fi
 python3 tests/session.py "$binaries/aidbg" "$binaries/aidbg-server" \
   "${targets[@]}" "${cpp_targets[@]}" --object "$fixtures/link.o" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \
   --stripped "$fixtures/stripped-fixture" --debug-image "$fixtures/manual.debug" "$@"
+
+if [[ ${AIDBG_TEST_EXPRESSIONS:-0} == 1 ]]; then
+  AIDBG_BIN="$binaries" python3 crates/aidbg-expr/cases/differential.py
+fi

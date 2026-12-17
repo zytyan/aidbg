@@ -198,7 +198,7 @@ impl Target {
         &mut self,
         tid: i32,
         name: &str,
-        expressions: &[&str],
+        expressions: &[api::Evaluation],
     ) -> Result<api::Evaluation> {
         if matches!(self, Self::Core(_)) {
             return Err(crate::unsupported("inferior calls require a live target"));
@@ -232,21 +232,8 @@ impl Target {
         let live = self.live()?;
         let mut arguments = Vec::new();
         for (index, expression) in expressions.iter().enumerate() {
-            let (text, float) = if let Ok(n) = parse_c_integer(expression) {
-                (n.to_string(), false)
-            } else if let Ok(n) = expression.parse::<f64>() {
-                (n.to_string(), true)
-            } else {
-                let v =
-                    live.with_stopped(tid, |live| live.evaluate(tid, (*expression).into(), 0))?;
-                (
-                    v.value.to_string(),
-                    matches!(
-                        v.r#type.as_deref(),
-                        Some("float" | "double" | "f32" | "f64")
-                    ),
-                )
-            };
+            let text=expression.value.to_string();
+            let float=matches!(expression.r#type.as_deref(),Some("float"|"double"|"f32"|"f64"));
             let kind = signature
                 .get(index)
                 .copied()
@@ -257,6 +244,8 @@ impl Target {
                 bytes: aidbg_model::Bytes(bytes),
             });
         }
+        let audit=|state|crate::audit::record(||crate::audit::Event::ExprCall{tid,address:symbol.address.0,state});
+        audit("dispatch");
         let result = live.call(
             tid,
             &api::CallArgs {
@@ -267,7 +256,8 @@ impl Target {
                 fixed: Some(signature.len() as u32),
                 variadic,
             },
-        )?;
+        ).inspect_err(|_|audit("result_unknown"))?;
+        audit("returned");
         let mut bytes = [0; 8];
         let raw = result.0;
         bytes[..raw.len()].copy_from_slice(&raw);

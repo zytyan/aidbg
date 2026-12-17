@@ -17,6 +17,7 @@ pub enum Event {
     Signal { tid:i32, number:i32, policy:&'static str },
     Input { handler:u64, script:Option<u64>, tid:Option<i32>, state:&'static str },
     Step { tid:i32, step:u64, state:&'static str, mode:&'static str, address:Option<u64> },
+    ExprCall {tid:i32, address:u64, state:&'static str},
     Api { name:&'static str, ok:bool },
     Memory { write:bool, address:u64, length:usize, sample:[u8;16], sampled:usize },
     Action { script:u64, line:u64, action:&'static str, tid:Option<i32>, probe:Option<u64>,detail:Option<String> },

@@ -1,4 +1,5 @@
 // @ts-check
+import { batch } from "aidbg:runtime/expressions";
 import { checkedWord, checkedAddress, dbg, instructionCount, integer, jsState, maxFormatBytes, memberOffset, memberType, host, selection, symbolLabel, typeInfo, unsignedBits, valueStore, word } from "aidbg:runtime/index";
 import { boundedText } from "aidbg:runtime/console";
 import { annotationAt, captureSnapshot, frame } from "aidbg:runtime/dbg";
@@ -207,7 +208,7 @@ function makeFormat(id, generation) {
             print(rows.join("\n"));
         },
         diff(before, after) { print(diffData(before,after).join("\n") || "No changes"); },
-        async gdb(command) { return host.gdb({command,id,generation,tid:jsState.callbackTid}); },
+        async gdb(command,vars) { return batch({command,id,generation,tid:jsState.callbackTid},vars); },
     };
     return Object.freeze(fmt);
 }

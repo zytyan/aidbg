@@ -386,6 +386,22 @@ impl GdbFrontend {
             if let Some(message) = backend.disabled_command(path[0]) {
                 return Err(Error::Backend(message));
             }
+            let mut probe=cursor.clone();
+            let rest=probe.take_rest();
+            let expr=if rest.starts_with('/') {rest.split_once(char::is_whitespace).map_or("",|p|p.1.trim())}else{rest};
+            let check=|s:&str|aidbg_expr::parse(s).and_then(|e|e.check(aidbg_expr::Access::Read)).map_err(Error::Syntax);
+            match entry.name {
+                "set"=>{
+                    let (key,rhs)=aidbg_expr::assignment(rest).map_err(Error::Syntax)?;
+                    backend.check_binding(key)?;
+                    check(rhs)?;
+                }
+                "printf"=>{aidbg_expr::printf::parse(rest).map_err(Error::Syntax)?;}
+                "print"=>check(expr)?,
+                "x" if !expr.is_empty()=>check(expr)?,
+                "find"=>{find::operands(expr)?;}
+                _=>{}
+            }
             plan.push((entry, cursor, path));
         }
         if plan[..plan.len() - 1].iter().any(|(entry, _, _)| entry.resumes_target) {
@@ -403,7 +419,7 @@ impl GdbFrontend {
                 },
                 &mut cursor,
             );
-            if query && let Err(err) = &result && err.is_inspection_error() {
+            if query && let Err(err) = &result && err.is_inspection_error() && !err.to_string().contains(aidbg_expr::DENIED) {
                 backend.emit(&format!("Error: {err}"));
                 continue;
             }
@@ -927,12 +943,8 @@ mod tests {
         let mut gdb = GdbFrontend::default();
         let mut backend = FakeBackend::default();
 
-        // `p / x 209`: bare `/` leaves fmt=None and passes `x 209` as expression
-        gdb.execute(&mut backend, "p / x 209").unwrap();
-        assert_eq!(
-            backend.output.last().unwrap(),
-            "PRINT(fmt=None, expr=x 209)"
-        );
+        // After the bare slash, "x 209" is not a valid expression.
+        assert!(gdb.execute(&mut backend,"p / x 209").is_err());
 
         // Both `p /x 209` and `p/x 209` parse fmt=Hex, expr=209
         gdb.execute(&mut backend, "p /x 209").unwrap();
@@ -1097,8 +1109,7 @@ mod tests {
             "define f",
             "commands",
             "python",
-            "set $a = 2",
-            "p $x = 2",
+
         ] {
             assert!(
                 g.execute(&mut b, cmd)
@@ -1113,6 +1124,9 @@ mod tests {
                 .to_string()
                 .contains("Usage")
         );
+        for cmd in ["p $x = 2", "p counted()", "find/w &x,+0,counted()", "printf \"%n\", &x"] {
+            assert!(g.execute(&mut b,cmd).is_err());
+        }
         g.execute(&mut b, "help pr").unwrap();
         assert!(b.output.last().unwrap().contains("printf"));
     }

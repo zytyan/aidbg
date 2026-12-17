@@ -1,55 +1,11 @@
 use crate::{Error, Result};
 
-/// Split a multi-command line by `;` or `\n` without breaking quoted strings.
-pub fn split_commands(line: &str) -> Result<Vec<&str>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == 92 {
-            escaped = true;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b';' | b'\n' => {
-                let part = line[start..i].trim();
-                if !part.is_empty() {
-                    out.push(part);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if quote.is_some() {
-        return Err(Error::Syntax("unterminated string literal".into()));
-    }
-    let tail = line[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    Ok(out)
+pub fn split_commands(line:&str)->Result<Vec<&str>>{
+    aidbg_expr::split_commands(line).map_err(Error::Syntax)
 }
 
 /// Lightweight zero-copy lexer for a single GDB command line.
+#[derive(Clone)]
 pub struct Cursor<'a> {
     rest: &'a str,
     verb_slash: Option<&'a str>,

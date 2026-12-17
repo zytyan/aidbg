@@ -27,6 +27,7 @@ pub struct Checker<'s> {
     layouts:Vec<Ty>,
     template_vars:Vec<String>,
     pub targets: HashMap<u32, Ty>,
+    pub expressions: HashMap<Span,String>,
     env: Env,
     signal_owners: HashMap<SymbolId, SymbolId>,
     returns: Vec<Ty>,
@@ -52,6 +53,7 @@ impl<'s> Checker<'s> {
             out,
             default_export:None,script:0,layouts:vec![],template_vars:vec![],
             targets: HashMap::new(),
+            expressions: HashMap::new(),
             env: Env::default(),
             signal_owners: HashMap::new(),
             returns: vec![],
@@ -140,6 +142,7 @@ impl<'s> Checker<'s> {
             return true;
         }
         match (got, want) {
+            (Object(_),Named(n,_)) if n=="object"=>true,
             (Literal(_), b) if !matches!(b,Union(_)|Literal(_))=> fits(&got.wide(),b),
             (Object(_),Intersection(parts))=>{
                 if let Some((i,arms))=parts.iter().enumerate().map(|(i,v)|(i,self.resolve(v))).find(|(_,v)|matches!(v,Union(_))) {
@@ -388,6 +391,36 @@ impl<'s> Checker<'s> {
         }else if let Expression::StaticMemberExpression(m)=&c.callee {
             let base=self.expr(&m.object);
             let key=m.property.name.as_str();
+            if let Ty::Named(owner,_)=&base && let Some(arg)=c.arguments.first().and_then(|a|a.as_expression()) {
+                let literal=self.expressions.get(&arg.span()).cloned();
+                let text=literal.as_deref();
+                if matches!(owner.as_str(),"Thread"|"ControlledThread") && matches!(key,"eval"|"evalAllowTargetCalls")
+                    && let Some(text)=text {
+                    let access=if key=="eval"{aidbg_expr::Access::Read}else{aidbg_expr::Access::AllowCalls};
+                    let result=aidbg_expr::parse(text).and_then(|e|{
+                        // (T)(x) can be a cast, the session has the typedef table.
+                        if e.any(&|n|matches!(&n.kind,aidbg_expr::Kind::Call(f,_) if text[f.span.clone()].starts_with('(') && matches!(f.kind,aidbg_expr::Kind::Name(_)))){return Ok(())}
+                        e.check(access)
+                    });
+                    if let Err(msg)=result{
+                        self.err(arg.span(),"EXPRESSION",format!("{msg}. Use whatis for a return type. Only an intentional target call uses thread.evalAllowTargetCalls()."));
+                    }
+                }
+                if owner=="Format" && key=="gdb"{
+                    let mut keys=vec![];
+                    if let Some(text)=text{
+                        match aidbg_expr::batch(text) {
+                            Ok(plan)=>keys=plan.writes,
+                            Err(msg)=>{self.err(arg.span(),"EXPRESSION",msg);}
+                        }
+                    }
+                    if let Some(Argument::Identifier(id))=c.arguments.get(1) && let Some(k)=self.symbol(id)
+                        && let Some(ty)=self.env.types.get_mut(&k){
+                        if text.is_none(){*ty=Ty::Any}
+                        else if let Ty::Object(fields)=ty{for key in keys{fields.insert(key,Ty::Any);}}
+                    }
+                }
+            }
             if let Some(result)=self.native_call(&base,key,c,binding) {return result}
             if let Ty::Named(name,_) = &base {usage = hints::usage(name,key);}
             let argument = match c.arguments.first() {

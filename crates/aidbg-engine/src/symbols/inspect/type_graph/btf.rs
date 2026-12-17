@@ -265,6 +265,7 @@ impl Btf {
         let root = builder.entry(id, 0)?;
         builder.finish_layouts()?;
         Ok(Graph {
+            info: Default::default(),
             root,
             identity: Some(format!("btf:{}:{id}", self.digest)),
             build_id: None,

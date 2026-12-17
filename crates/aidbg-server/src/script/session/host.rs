@@ -4,6 +4,9 @@ use super::*;
 use aidbg_model::{JsInt, VAddr};
 use super::serde_qjs::Js;
 use gdb::Selection;
+use target::expression::{Import,Bindings,Export};
+#[derive(serde::Serialize)]
+pub(super) struct Batch {text:String, changes:Vec<Export>,error:Option<String>}
 
 pub(super) fn throw<T>(ctx: &Ctx<'_>, err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rquickjs::Result<T> {
     let err = err.into();
@@ -39,6 +42,7 @@ pub struct Output {
 pub(super) struct GdbArgs {
     pub generation: u64,
     pub command: String,
+    pub locals: Vec<Import>,
     pub id: Option<u64>,
     pub tid: Option<i32>,
 }
@@ -183,10 +187,22 @@ pub(super) fn bindings<'js>(
     bind2(&api, state, "registers", |s, tid, full| s.target_mut()?.inspect_registers(tid, full))?;
     bind2(&api, state, "writeRegisters", |s, tid, values| s.target_mut()?.inspect_write_registers(tid, values))?;
     bind(&api, state, "locals", |s, tid| s.target_mut()?.inspect_locals(tid))?;
-    bind(&api, state, "evalNeedsPause", |s, tid| {
-        Ok(matches!(s.target_mut()?, Target::Live(live) if live.thread_running(tid)))
+    api.set("isProxy", Function::new(ctx.clone(), |v:rquickjs::Value<'js>|v.is_proxy())?)?;
+    bind(&api,state,"bindingKeys",|_,text:String|{
+        let plan=aidbg_expr::batch(&text)?;
+        Ok((plan.reads,plan.writes))
     })?;
-    bind(&api, state, "eval", |s, a| s.target_mut()?.inspect_eval(a))?;
+    for (name,allow) in [("eval",false),("evalAllowTargetCalls",true)]{
+        bind2(&api,state,name,move |s,a:EvalArgs,imports:Vec<Import>|{
+            let target=s.target_mut()?;
+            let vars=Bindings::imports(target,imports)?;
+            match target.eval_bound(&a,&vars,allow){
+                Ok(v)=>Ok((Some(v),None)),
+                Err(err) if err.is::<target::expression::PausedError>()=>Ok((None,Some(err.to_string()))),
+                Err(err)=>Err(err),
+            }
+        })?;
+    }
     bind(&api, state, "typeOfVar", State::host_type_of_var)?;
     bind(&api, state, "beginPause", State::begin_pause)?;
     bind(&api, state, "endPause", State::end_pause)?;
@@ -274,13 +290,16 @@ impl State {
         }
         Ok(result.graph)
     }
-    pub(super) fn host_gdb(&mut self, args: GdbArgs) -> Result<String> {
+    pub(super) fn host_gdb(&mut self, args: GdbArgs) -> Result<Batch> {
         if args.generation != self.generation {
             return Err(error("debugger target changed"));
         }
         let mut text = String::new();
-        self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text))?;
-        Ok(text)
+        let mut vars=if args.locals.is_empty(){Bindings::default()}else{Bindings::imports(self.target_mut()?,args.locals)?};
+        let result=self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text),&mut vars);
+        let changes=vars.exports();
+        if changes.is_empty(){result?;return Ok(Batch{text,changes,error:None})}
+        Ok(Batch{text,changes,error:result.err().map(|e|e.to_string())})
     }
     pub(super) fn host_selection(&mut self) -> Result<Selection> {
         Ok(self.shared.selection())

@@ -1,4 +1,5 @@
 use super::target::api::*;
+use super::target::expression::{Bindings,register};
 use super::{State, Target, no_target};
 use crate::{Result, error};
 use aidbg_gdb::{self as g, GdbHost, NextFallback, SchedulerLocking};
@@ -59,6 +60,7 @@ impl SharedDebugState {
 }
 struct SessionGdbAdapter<'a> {
     target: &'a mut Option<Target>,
+    vars: &'a mut Bindings,
     shared: &'a mut SharedDebugState,
     output: &'a mut dyn FnMut(Value),
     capture: Option<&'a mut String>,
@@ -74,6 +76,7 @@ impl State {
         callback: Option<i32>,
         interactive: bool,
         capture: Option<&mut String>,
+        vars: &mut Bindings,
     ) -> Result<Value> {
         let saved = (self.shared.tid, self.shared.frame);
         if let Some(tid) = callback {
@@ -86,6 +89,7 @@ impl State {
             target: &mut self.target,
             shared: &mut self.shared,
             capture,
+            vars,
             output: &mut |row| {
                 Self::push_output(
                     &mut self.output,
@@ -143,6 +147,7 @@ mod tests {
         let mut rows = Vec::new();
         let mut adapter = SessionGdbAdapter {
             target: &mut None,
+            vars: &mut Bindings::default(),
             shared: &mut SharedDebugState::default(),
             output: &mut |row| rows.push(row),
             capture: Some(&mut text),

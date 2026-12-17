@@ -1,5 +1,6 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
+import { evaluate } from "aidbg:runtime/expressions";
 import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
@@ -231,12 +232,8 @@ function makeThread(tid, controlled = false, callback) {
         set registers(values) { writeRegisters(Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))); },
         get fullRegisters() { check(); return proxy(true); },
         set fullRegisters(values) { this.registers = values; },
-        eval(expr, {frame = 0} = {}) {
-            check();
-            const index = integer(frame, "invalid frame index");
-            if (host.evalNeedsPause(tid)) action("evalRunning", tid);
-            return host.eval({expr, frame:index, tid});
-        },
+        eval(expr, options) { check(); return evaluate(tid,expr,options,false); },
+        evalAllowTargetCalls(expr, options) { check(); return evaluate(tid,expr,options,true); },
         backtrace(limit) {
             check();
             const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;

@@ -12,6 +12,7 @@ function *dwarfRows(pattern, exact = false, typesOnly = false, module) {
     } while (offset != null);
 }
 
+const expressionGraphs=new WeakMap();
 function dwarfType(row) {
     const {nodes,root,identity,module,standardName,buildId} = row.graph;
     const refined = buildId && identity && refinements.get(buildId + ":" + identity);
@@ -74,6 +75,7 @@ function dwarfType(row) {
             type = descriptor({kind:"opaque",name:info.name,size:info.size,align:info.align});
             break;
         }
+        if(type && ["aggregate","pointer","array"].includes(info.kind)) expressionGraphs.set(type,{nodes,root:id});
         cache.set(id,type);
         return type;
     }
@@ -96,4 +98,4 @@ function immediateWatch(length,value) {
     return scalar("u" + length * 8).value(length === 8 ? BigInt(value) : Number(value));
 }
 
-export { dwarfRows, dwarfType, immediateWatch };
+export { expressionGraphs, dwarfRows, dwarfType, immediateWatch };

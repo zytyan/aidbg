@@ -777,7 +777,7 @@ def validate_native_gdb(client, fixture, owned):
     numbers = lambda page: [int(n) for n in re.findall(r"^(\d+)  ", page, re.M)]
     assert numbers(first)[-1] + 1 == numbers(second)[0], (first, second)
     rows = gdb("frame 1; p &local; p $pc == 0")
-    assert rows[1].startswith("0x") and rows[2] == "false", rows
+    assert rows[1].startswith("0x") and rows[2] == "0", rows
     locals_rows = gdb("info locals ^loc; info locals ^missing$")
     assert "local:" in locals_rows[0] and "No matches." in locals_rows[1], locals_rows
     frame = output(client.script('fmt.frame(); await fmt.gdb("p local.length");'))
@@ -1528,7 +1528,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         const thread = dbg.thread(dbg.pid);
         const fn = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
         const addr = (await dbg.getSymbol("fixture_sum"))!.address;
-        console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), thread.eval("fixture_sum(30, -1)").value);
+        console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), thread.evalAllowTargetCalls("fixture_sum(30, -1)").value);
         const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
         console.log(packet.node.$deref().next.$deref().value.$read());
     """, result_wait_ms=5000)
@@ -2866,6 +2866,8 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
 for (let i = 0; i < 3; i++) console.log(t.eval("packet.length").value);
 await t.withPauseThis(() => console.log(t.eval("packet.length").value));
 try { t.eval("missing_aidbg_local"); } catch (e) { console.log("unavailable"); }
+if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
+    throw new Error("unexpected constant result");
 """)
             warnings = [row["value"] for row in reply["output"] if row["value"].get("action") == "evalRunning"]
             assert [(w["line"], w["tid"]) for w in warnings] == [(2, service.pid), (4, service.pid)], reply
@@ -3262,6 +3264,9 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         const pending = dbg.pendingBreakpoint("fixture_stop", bound.complete);
         if (pending.address === null) throw new Error("initial symbol was not bound");
         const parentView = m.u8().at(pending.address);
+        const vars = { parentView };
+        await fmt.gdb("set $ptr = &$parentView", vars);
+        if (vars.ptr.$read() !== pending.address) throw Error("binding lost its address");
         const stale = (view: typeof parentView) => {
             try { view.$read(); } catch (e) { return String(e).includes("previous target"); }
             return false;
@@ -3271,6 +3276,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         await waitForNativeStop(() => dbg.pid !== parent);
         console.log(dbg.pid !== parent, dbg.resources.thread(dbg.pid).state?.startsWith("t"));
         if (!stale(parentView)) throw Error("parent view survived fork");
+        if (!stale(vars.ptr)) throw Error("bound parent pointer survived fork");
         const childView = m.u8().at(pending.address!);
         await fmt.gdb("continue");
         await waitForNativeStop(() => stale(childView));

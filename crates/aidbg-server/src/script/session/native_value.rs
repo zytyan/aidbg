@@ -44,7 +44,7 @@ const PRIVATE_SLOTS: [(Slot, &str); 15] = [
 
 enum Backing {
     Target { address: u64, root: u64 },
-    Inline { bytes: [u8; 8], len: usize },
+    Inline { bytes: [u8; 8], len: usize, root:Option<u64> },
 }
 
 const PUBLIC_SLOTS: [(Slot, &str); 5] = [
@@ -151,13 +151,13 @@ impl<'js> CompactValue<'js> {
                 Backing::Inline { .. } => None,
             },
             Slot::Bytes => match self.backing {
-                Backing::Inline { bytes, len } => {
+                Backing::Inline { bytes, len, .. } => {
                     Some(TypedArray::<u8>::new_copy(ctx.clone(), &bytes[..len])?.into_value())
                 }
                 Backing::Target { .. } => None,
             },
             Slot::Root => match self.backing {
-                Backing::Target { root, .. } => Some(root.into_js(ctx)?),
+                Backing::Target { root, .. } | Backing::Inline { root:Some(root), .. } => Some(root.into_js(ctx)?),
                 Backing::Inline { .. } => None,
             },
             Slot::Tid if self.has_tid => Some(self.tid.into_js(ctx)?),
@@ -248,7 +248,7 @@ impl<'js> JsClass<'js> for CompactValue<'js> {
                 Slot::Bytes => {
                     let typed = TypedArray::<u8>::from_value(value)?;
                     let data = typed.as_bytes().ok_or(Error::Unknown)?;
-                    if let Backing::Inline { bytes, len } = &mut state.backing {
+                    if let Backing::Inline { bytes, len, .. } = &mut state.backing {
                         if data.len() != *len {
                             return Err(Error::Unknown);
                         }
@@ -325,6 +325,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, api: &Object<'js>) -> Result<()> {
                     Backing::Inline {
                         bytes,
                         len: data.len(),
+                        root:store.get(key(Slot::Root))?,
                     }
                 } else {
                     Backing::Target {

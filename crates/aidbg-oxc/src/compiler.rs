@@ -121,6 +121,7 @@ impl Compiler {
         let mut masks = Vec::new();
         let mut queries: Vec<Query> = Vec::new();
         let mut calls = std::collections::HashMap::new();
+        let mut expressions=std::collections::HashMap::new();
         let mut local = Contract::default();
         if !globals.trim().is_empty(){local.parse(globals)?;}
         for comment in &program.comments {
@@ -220,6 +221,11 @@ impl Compiler {
                     let Expression::StaticMemberExpression(m) = &call.callee else {
                         continue;
                     };
+                    if matches!(m.property.name.as_str(),"eval"|"evalAllowTargetCalls"|"gdb")
+                        && let Some(arg)=call.arguments.first().and_then(|arg|arg.as_expression())
+                        && let Some(value)=constant(&sem,arg){
+                        expressions.insert(arg.span(),value);
+                    }
                     let Expression::Identifier(receiver) = &m.object else {
                         continue;
                     };
@@ -275,6 +281,7 @@ impl Compiler {
         }
         let mut checker = Checker::new(src, &self.api, &mut local, sem.scoping(), &mut out);
         checker.script=id;
+        checker.expressions=expressions;
         for (end, i) in calls {
             if let Some(t) = &targets[i] {
                 checker.targets.insert(end, t.clone());

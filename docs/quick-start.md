@@ -154,8 +154,8 @@ the following results.
 | Address in the caller | `t.eval("&local", {frame: 1}).value` | `bigint` |
 
 Import register types with `import type { X86Registers, ARM64Registers } from "aidbg"`.
-`t.eval("local.length")` uses frame 0. Register names such as `$rdi` belong in
-GDB commands. Use `t.registers` to get their values in TypeScript.
+`t.eval("local.length")` uses frame 0. Use `t.eval("$rdi").value` on x86-64 or
+`t.eval("$x0").value` on AArch64 for a single register.
 On a running thread, each `eval` read can pause that thread. The warning appears
 once per source line. Group related reads in one short `withPauseThis` callback.
 
@@ -166,6 +166,27 @@ and returns the same command's text as a string. Multiple results are joined
 with newlines. A silent command returns `""`. A failed query can produce an
 `Error:` line alongside successful results. The return value marks truncation
 after 1 MiB.
+
+### GDB convenience variables · set $p · printf
+
+```ts
+const vars = {};
+await fmt.gdb("set $p = &packet; p $p->length", vars);
+const t = dbg.thread(dbg.pid);
+const r = t.eval("$p->length", {locals: vars});
+console.log(r.type, r.value, r.text);
+await fmt.gdb('printf "length=%u", $p->length', vars);
+```
+
+`set $p` updates `vars.p` only. Without a record, bindings last one batch.
+Pass JS values explicitly, e.g. `await fmt.gdb("p conns[$i]->rbytes", {i: 1})`.
+A failed assignment stops the batch and keeps earlier successful assignments.
+Registers are read-only.
+
+`t.eval` and GDB expressions cannot run target code. Use `whatis counted()`
+to inspect its return type. Only `t.evalAllowTargetCalls("counted()")` can
+execute the function (live frame 0, one supported C call). It can change
+the process or block. Never retry a call whose outcome is unknown.
 
 Use the `gdb` tool with `help` to list supported commands. For instructions use
 `x/80i main` or `disassemble /m main`. Inspect memory with `x/16xb $sp`,

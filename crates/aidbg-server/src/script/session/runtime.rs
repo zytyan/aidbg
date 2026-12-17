@@ -3,6 +3,7 @@ pub(super) const MODULES: &[(&str, &str)] = &[
     ("aidbg:runtime/index", include_str!("runtime/index.js")),
     ("aidbg:runtime/bridge", include_str!("runtime/bridge.js")),
     ("aidbg:runtime/value", include_str!("runtime/value.js")),
+    ("aidbg:runtime/expressions", include_str!("runtime/expressions.js")),
     ("aidbg:runtime/format", include_str!("runtime/format.js")),
     ("aidbg:runtime/timers", include_str!("runtime/timers.js")),
     ("aidbg:runtime/console", include_str!("runtime/console.js")),
