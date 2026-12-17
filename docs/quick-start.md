@@ -137,6 +137,36 @@ await fmt.address("main");
 fmt.disassemble("main", 16);
 ```
 
+### Registers and C expressions in a breakpoint callback
+
+Use `const t = hit.thread` inside the callback. For a caller with a local
+`struct Packet local` whose `uint32_t length` is 17, these expressions give
+the following results.
+
+| GDB | TypeScript | Result |
+|---|---|---|
+| `p/x $rdi` on x86-64 | `(t.registers as X86Registers).rdi` | `bigint` |
+| `p/x $x0` on AArch64 | `(t.registers as ARM64Registers).x0` | `bigint` |
+| `frame 1; p local.length` | `const r = t.eval("local.length", {frame: 1})` | `EvalResult` |
+| C type, when available | `r.type` | `"uint32_t"` |
+| Scalar value | `r.value` | `17` (`number`) |
+| Formatted value | `r.text` | `"17"` (`string`) |
+| Address in the caller | `t.eval("&local", {frame: 1}).value` | `bigint` |
+
+Import register types with `import type { X86Registers, ARM64Registers } from "aidbg"`.
+`t.eval("local.length")` uses frame 0. Register names such as `$rdi` belong in
+GDB commands. Use `t.registers` to get their values in TypeScript.
+On a running thread, each `eval` read can pause that thread. The warning appears
+once per source line. Group related reads in one short `withPauseThis` callback.
+
+### GDB commands and disassembly
+
+`const text = await fmt.gdb("p/x &packet; p packet.length")` prints the output
+and returns the same command's text as a string. Multiple results are joined
+with newlines. A silent command returns `""`. A failed query can produce an
+`Error:` line alongside successful results. The return value marks truncation
+after 1 MiB.
+
 Use the `gdb` tool with `help` to list supported commands. For instructions use
 `x/80i main` or `disassemble /m main`. Inspect memory with `x/16xb $sp`,
 libraries with `info sharedlibrary`, and combine commands with

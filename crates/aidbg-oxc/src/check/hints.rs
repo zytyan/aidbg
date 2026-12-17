@@ -54,7 +54,7 @@ impl<'a> Site<'a> {
                 return format!(" Use {hit}.breakpoint.{key}() inside the callback."),
             ("Thread"|"ControlledThread"|"PausedThread","name") =>
                 " Use await fmt.gdb(\"info threads\") to print thread names. Thread exposes tid and status.",
-            ("Debugger","gdb") => " Use await fmt.gdb(\"info threads\") for printed GDB output. For structured stacks use console.log(await dbg.backtraceAll()).",
+            ("Debugger","gdb") => " Use const text = await fmt.gdb(\"info threads\") to print and return the output. For structured stacks use console.log(await dbg.backtraceAll()).",
             ("Debugger","frames"|"backtrace"|"bt"|"inspect") =>
                 " Use console.log((await dbg.backtraceAll()).threads) for stacks. Temporary stops are released before symbol lookup.",
             ("Debugger","signal") => " To inspect a pending signal use console.log(dbg.thread(tid).pendingSignal()). To observe future deliveries use dbg.onSignal(name, callback) and choose at most one action per hit.",
@@ -129,7 +129,7 @@ pub(super) fn unknown(name:&str, exported:bool)->String {
         "target"|"proc"|"sym" => " For a target symbol use const s = await dbg.getSymbol(name); if (s) console.log(s.address);",
         "process" => " Use dbg.pid for the target PID and await dbg.waitExit(1000) to observe its exit.",
         "BreakpointHit" => " Use import type { BreakpointHit } from 'aidbg', or let the callback infer its parameter.",
-        "gdb" => " Use await fmt.gdb(\"info threads\") to print GDB output.",
+        "gdb" => " Use const text = await fmt.gdb(\"info threads\") to print and return the output.",
         _ => " Declare it in this script. Earlier scripts expose only their exports through $."
     };
     format!("Cannot find name '{name}'.{hint}")

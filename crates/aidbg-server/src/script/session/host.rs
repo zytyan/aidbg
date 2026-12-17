@@ -183,6 +183,9 @@ pub(super) fn bindings<'js>(
     bind2(&api, state, "registers", |s, tid, full| s.target_mut()?.inspect_registers(tid, full))?;
     bind2(&api, state, "writeRegisters", |s, tid, values| s.target_mut()?.inspect_write_registers(tid, values))?;
     bind(&api, state, "locals", |s, tid| s.target_mut()?.inspect_locals(tid))?;
+    bind(&api, state, "evalNeedsPause", |s, tid| {
+        Ok(matches!(s.target_mut()?, Target::Live(live) if live.thread_running(tid)))
+    })?;
     bind(&api, state, "eval", |s, a| s.target_mut()?.inspect_eval(a))?;
     bind(&api, state, "typeOfVar", State::host_type_of_var)?;
     bind(&api, state, "beginPause", State::begin_pause)?;
@@ -271,12 +274,13 @@ impl State {
         }
         Ok(result.graph)
     }
-    pub(super) fn host_gdb(&mut self, args: GdbArgs) -> Result<()> {
+    pub(super) fn host_gdb(&mut self, args: GdbArgs) -> Result<String> {
         if args.generation != self.generation {
             return Err(error("debugger target changed"));
         }
-        self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false)?;
-        Ok(())
+        let mut text = String::new();
+        self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text))?;
+        Ok(text)
     }
     pub(super) fn host_selection(&mut self) -> Result<Selection> {
         Ok(self.shared.selection())

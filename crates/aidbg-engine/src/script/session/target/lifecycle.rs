@@ -499,6 +499,10 @@ impl Live {
             .collect()
     }
 
+    pub fn thread_running(&self, tid: i32) -> bool {
+        self.trace.threads.get(&tid).is_some_and(|thread| thread.stop.is_none())
+    }
+
     pub fn with_stopped<T>(
         &mut self,
         tid: i32,
@@ -514,11 +518,7 @@ impl Live {
         action: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.verify()?;
-        let was_running = self
-            .trace
-            .threads
-            .get(&tid)
-            .is_some_and(|thread| thread.stop.is_none());
+        let was_running = self.thread_running(tid);
         self.trace.stop_thread(tid, deadline)?;
         let result = action(self);
         if was_running

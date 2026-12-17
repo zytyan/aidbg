@@ -19,6 +19,42 @@ if (s) {
 }
 ```
 
+## Use GDB in scripts · prints and returns a string
+
+`const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet");`
+
+## break FUNCTION · p/x $rdi or $x0 · frame 1; p local.length
+
+```ts
+import type { X86Registers, ARM64Registers } from "aidbg";
+
+const done = createCompletion();
+let removed = false;
+const point = dbg.softwareBreakpoint("fixture_stop", hit => {
+    if (removed) return;
+    hit.breakpoint.remove();
+    removed = true;
+    try {
+        const t = hit.thread;
+        const regs = t.registers;
+        const arg = dbg.arch === "x86_64"
+            ? (regs as X86Registers).rdi
+            : (regs as ARM64Registers).x0;
+        console.log(arg, typeof arg); // bigint
+
+        const r = t.eval("local.length", {frame: 1}); // EvalResult, caller's local
+        console.log(r.type, r.value, typeof r.value, r.text); // "uint32_t", 17, "number", "17"
+    } finally {
+        done.complete();
+    }
+});
+try {
+    if (!await done.wait(1000)) console.log("timeout");
+} finally {
+    if (!removed) point.remove();
+}
+```
+
 ## p packet.node->value
 
 ```ts
@@ -97,24 +133,6 @@ console.log(frames);
 const trace = await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000});
 if (!trace.limitReached) console.log("partial", trace.hits.length);
 for (const hit of trace.hits) console.log(hit.tid);
-```
-
-## break FUNCTION · bt on first hit · low-frequency probe · always remove
-
-```ts
-const done = createCompletion();
-let taken = false;
-const point = dbg.softwareBreakpoint("fixture_stop", hit => {
-    if (taken) return;
-    taken = true;
-    console.log(hit.thread.tid, hit.thread.backtrace(4));
-    done.complete();
-});
-try {
-    if (!await done.wait(1000)) console.log("timeout");
-} finally {
-    point.remove();
-}
 ```
 
 ## Short pauses · no sleep, wait or ask inside

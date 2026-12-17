@@ -505,7 +505,8 @@ export interface Thread {
      * 类似 gdb 的 print / inferior call，自动计算作用域；
      * 所有 C 函数 inferior call 均绑定到特定线程执行。
      */
-    /** Evaluate a read-only expression in the selected frame index (default 0). Inferior calls require frame 0. */
+    /** Evaluate in frame 0 by default. Inferior calls require frame 0.
+     * A running thread is temporarily stopped for a read. Repeated calls on the same line warn once. */
     eval(expr: string, options?: { frame?: number }): EvalResult;
 
     /** 通用寄存器 + SP + PC 的代理对象，写入须用无符号 64 位 bigint，拒绝字符串。跨 await 点可能发生变化 */
@@ -1125,9 +1126,11 @@ export interface Format {
     symbols(options: { pattern: string; all: boolean; limit?: number; functionsOnly?: boolean }): Promise<void>;
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
-    /** 与 MCP gdb 一样禁用 interrupt、步进和新建断点，包含别名和缩写。请用 withPauseThis 或脚本断点。
-     * continue 和 detach 仅能在回调外执行。查询缺失数据时打印错误并继续执行后续命令。 */
-    gdb(command: string): Promise<void>;
+    /** 执行一次，打印并返回本次 GDB 输出。多段文本用换行连接，无输出时返回空字符串。
+     * 返回文本超过 1 MiB 时附加截断提示。查询缺失数据时输出含 Error 行，继续执行后续命令。
+     * 与 MCP gdb 一样禁用 interrupt、步进和新建断点，包含别名和缩写。请用 withPauseThis 或脚本断点。
+     * continue 和 detach 仅能在回调外执行。 */
+    gdb(command: string): Promise<string>;
 }
 
 /**

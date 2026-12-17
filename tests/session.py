@@ -666,6 +666,24 @@ def validate_quick_start(client, fixture, owned):
     client.script("await dbg.kill();")
     owned.remove(pid)
 
+    # Exercise the hit path as well as the timeout above. This fixture exits
+    # immediately after fixture_stop returns, so remove the probe on the hit.
+    pid = client.tool("run", path=fixture, arg=["frame-fields"])["result"]["pid"]
+    owned.add(pid)
+    sample = next(src for src in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S)
+                  if 't.eval("local.length"' in src)
+    # This launch has an initial exec stop. The published example assumes a running service.
+    sample = sample.replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
+    reply = client.script('const packet = await dbg.getSymbol("packet");\n' + sample +
+                          '\nconsole.log(String(packet?.address), (await dbg.waitExit(3000)).kind);',
+                          result_wait_ms=6000)
+    assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
+    arg, local, address = logs(reply)
+    assert address[1] == "exit" and arg == [address[0], "bigint"], reply
+    assert local == ["uint32_t", 17, "number", "17"], reply
+    assert not any(row["value"].get("action") == "evalRunning" for row in reply["output"]), reply
+    owned.remove(pid)
+
 
 def validate_native_gdb(client, fixture, owned):
     def output(reply):
@@ -717,6 +735,22 @@ def validate_native_gdb(client, fixture, owned):
     assert '"on"' in state[0] and "disabled" in state[1].lower(), state
     client.script(f'await fmt.gdb("enable {point}; delete {point}");')
     client.script(RUN_TO + 'await runTo("fixture_stop");')
+    stopped = client.script('console.log(dbg.thread(dbg.pid).eval("local.length", {frame: 1}).value);')
+    assert logs(stopped) == [[17]], stopped
+    assert not any(row["value"].get("action") == "evalRunning" for row in stopped["output"]), stopped
+    # A script can parse exactly the register text printed by this call.
+    reply = client.script(r'''
+        const reg = dbg.arch === "x86_64" ? "$rdi" : "$x0";
+        const text: string = await fmt.gdb("p/x " + reg);
+        const address = BigInt(text.trim().split(/\s+/)[0]);
+        const silent = await fmt.gdb("set scheduler-locking replay");
+        const batch = await fmt.gdb("p/d 7; p aidbg_missing_symbol\np/d 9");
+        console.log(String(address), silent, batch);
+    ''')
+    printed = output(reply)
+    assert len(printed) == 4 and int(printed[0], 16) == start, reply
+    assert printed[1] == "7" and printed[2].startswith("Error:") and printed[3] == "9", reply
+    assert logs(reply) == [[str(start), "", "\n".join(printed[1:])]], reply
     threads = gdb("info threads")[0]
     comm = Path(f"/proc/{pid}/comm").read_text().rstrip("\n")
     assert f'* {pid} "{comm}"' in threads and "fixture_stop" in threads and "session_fixture.c:" in threads, threads
@@ -2390,12 +2424,17 @@ def validate_callback_filtering(client, fixture, owned):
     reply = client.script("""
         dbg.onSignal("SIGUSR1", hit => hit.setDecisionForCallbackEnd("deliverAndResume"));
         let hits = 0;
+        const packet = await dbg.getSymbol("packet");
+        if (!packet) throw Error("packet missing");
+        const expected = packet.address;
         const second = createCompletion(), third = createCompletion();
         const point = dbg.softwareBreakpoint("fixture_stop", async hit => {
             if ("hitCount" in hit || "waitHits" in hit.breakpoint) throw Error("legacy hit API");
             const index = ++hits;
             if (index < 2) return;
-            await Promise.resolve();
+            const reg = dbg.arch === "x86_64" ? "$rdi" : "$x0";
+            const text = await fmt.gdb("p/x " + reg);
+            if (BigInt(text.trim()) !== expected) throw Error("wrong callback register");
             (index === 2 ? second : third).complete();
         });
         try {
@@ -2404,6 +2443,8 @@ def validate_callback_filtering(client, fixture, owned):
         } finally { point.remove(); }
     """)
     assert logs(reply) == [[True, False, 2]] and not reply["paused_threads"], reply
+    printed = [row["value"]["text"] for row in reply["output"] if row["value"]["kind"] == "fmt"]
+    assert len(printed) == 1 and printed[0].startswith("0x"), reply
     assert [(s["signalName"],s["paused"]) for s in reply["signals"]] == [("SIGUSR1",False)], reply
     os.kill(pid, signal.SIGKILL)
     reply = client.script("""
@@ -2815,6 +2856,17 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             client.script("await dbg.preloadDwarf();")
             assert not client.tool("attach", pid=service.pid)["result"]["scratchpad"]
             request(b"b")
+            # The service is blocked in read(), but the debugger has not stopped it.
+            # The same thread handle inside withPauseThis must see the actual stop.
+            reply = client.script("""const t = dbg.thread(dbg.pid);
+for (let i = 0; i < 3; i++) console.log(t.eval("packet.length").value);
+await t.withPauseThis(() => console.log(t.eval("packet.length").value));
+try { t.eval("missing_aidbg_local"); } catch (e) { console.log("unavailable"); }
+""")
+            warnings = [row["value"] for row in reply["output"] if row["value"].get("action") == "evalRunning"]
+            assert [(w["line"], w["tid"]) for w in warnings] == [(2, service.pid), (4, service.pid)], reply
+            assert logs(reply) == [[3]] * 4 + [["unavailable"]] and not reply["paused_threads"], reply
+            request(b"v")
             # Run the example visible before docs(), then the default help verbatim.
             tools = client.rpc("tools/list")["tools"]
             description = next(t["description"] for t in tools if t["name"] == "script_run")

@@ -207,7 +207,7 @@ function makeFormat(id, generation) {
             print(rows.join("\n"));
         },
         diff(before, after) { print(diffData(before,after).join("\n") || "No changes"); },
-        async gdb(command) { host.gdb({command,id,generation,tid:jsState.callbackTid}); },
+        async gdb(command) { return host.gdb({command,id,generation,tid:jsState.callbackTid}); },
     };
     return Object.freeze(fmt);
 }

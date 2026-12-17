@@ -90,6 +90,22 @@ impl GdbHost for SessionGdbAdapter<'_> {
         self.layout(expr, layout).map_err(backend)
     }
     fn emit(&mut self, s: &str) {
+        // Capture before display chunking. Other scripts and action feedback
+        // share the output queue, so reading the queue back would mix sources.
+        if let Some(text) = self.capture.as_deref_mut() {
+            if !text.is_empty() && text.len() < super::super::MAX_OUTPUT {
+                text.push('\n');
+            }
+            let line = s.strip_suffix('\n').unwrap_or(s);
+            let remaining = super::super::MAX_OUTPUT.saturating_sub(text.len());
+            if line.len() > remaining {
+                text.push_str(&line[..line.floor_char_boundary(remaining)]);
+                text.push_str("\n* GDB return text truncated at 1 MiB.");
+                self.capture = None;
+            } else {
+                text.push_str(line);
+            }
+        }
         super::super::disassembly_view::emit_chunks(s, &mut self.output);
     }
 }

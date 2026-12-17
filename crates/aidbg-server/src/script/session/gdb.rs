@@ -61,6 +61,7 @@ struct SessionGdbAdapter<'a> {
     target: &'a mut Option<Target>,
     shared: &'a mut SharedDebugState,
     output: &'a mut dyn FnMut(Value),
+    capture: Option<&'a mut String>,
     detached: bool,
     scoped: bool,
     interactive: bool,
@@ -72,6 +73,7 @@ impl State {
         id: u64,
         callback: Option<i32>,
         interactive: bool,
+        capture: Option<&mut String>,
     ) -> Result<Value> {
         let saved = (self.shared.tid, self.shared.frame);
         if let Some(tid) = callback {
@@ -83,6 +85,7 @@ impl State {
             interactive,
             target: &mut self.target,
             shared: &mut self.shared,
+            capture,
             output: &mut |row| {
                 Self::push_output(
                     &mut self.output,
@@ -128,4 +131,32 @@ pub(super) struct Selection {
 #[derive(serde::Serialize)]
 struct Status<'a> {
     status: &'a str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_preserves_raw_text_and_keeps_printing_after_the_limit() {
+        let mut text = String::new();
+        let mut rows = Vec::new();
+        let mut adapter = SessionGdbAdapter {
+            target: &mut None,
+            shared: &mut SharedDebugState::default(),
+            output: &mut |row| rows.push(row),
+            capture: Some(&mut text),
+            detached: false,
+            scoped: false,
+            interactive: false,
+        };
+        adapter.emit("first\n");
+        adapter.emit(&"中".repeat(super::super::MAX_OUTPUT / 3));
+        adapter.emit("last");
+        assert_eq!(rows[0]["text"], "first");
+        assert_eq!(rows.last().unwrap()["text"], "last");
+        assert!(text.starts_with("first\n中"));
+        assert!(text.ends_with("\n* GDB return text truncated at 1 MiB."));
+        assert!(!text.contains("truncated for display"));
+    }
 }

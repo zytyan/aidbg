@@ -32,6 +32,7 @@ impl State {
             "enabled"=>("enabled","Probe enabled."),
             "pauseAll"=>("pauseAll","All threads acquired for this callback. Return promptly to release temporary stops."),
             "pauseSome"=>("pauseSome","Selected threads acquired for this callback. Return promptly to release temporary stops."),
+            "evalRunning"=>("evalRunning","Warning: thread.eval() on a running thread can pause it for each call. Group related reads in one short withPauseThis callback."),
             "write"=>("write","Target memory written. Changes persist after the callback."),
             "registers"=>("registers","Registers written. Resuming uses the new values."),
             "allocate"=>("allocate","Target memory allocated. Free it when no longer needed."),

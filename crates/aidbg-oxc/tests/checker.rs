@@ -397,6 +397,7 @@ fn model_mistakes_lead_to_checked_read_only_examples() {
     pass("const ins=dbg.disassemble(0n,1)[0];console.log(await dbg.addrToLine(ins.address));");
     diagnostic("console.log(dbg.threads().map(t=>t.name))","2339","info threads");
     pass(r#"await fmt.gdb("info threads")"#);
+    pass(r#"const text: string = await fmt.gdb("p/x $rsi"); const address = BigInt(text.trim().split(/\s+/)[0]);"#);
     let start="const regs=dbg.thread(dbg.pid).registers;";
     diagnostic(&format!("{start}console.log(regs.rbp)"),"2339","(regs as X86Registers).rbp");
     pass(&format!(r#"import type {{ X86Registers }} from 'aidbg'; {start} if(dbg.arch==="x86_64") console.log((regs as X86Registers).rbp);"#));

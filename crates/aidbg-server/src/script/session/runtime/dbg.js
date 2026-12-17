@@ -232,8 +232,10 @@ function makeThread(tid, controlled = false, callback) {
         get fullRegisters() { check(); return proxy(true); },
         set fullRegisters(values) { this.registers = values; },
         eval(expr, {frame = 0} = {}) {
-            const result = access(host.eval, {expr, frame:integer(frame, "invalid frame index")});
-            return result;
+            check();
+            const index = integer(frame, "invalid frame index");
+            if (host.evalNeedsPause(tid)) action("evalRunning", tid);
+            return host.eval({expr, frame:index, tid});
         },
         backtrace(limit) {
             check();
