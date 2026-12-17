@@ -6,51 +6,12 @@ pub(super) fn evaluate_variable<'a>(
     operations: &[Access],
     module: PathBuf,
 ) -> Result<Datum> {
-    let location = crate::snapshot_timing::phase("variable_location");
-    let ty = typedef_target(eval.unit, entry)?;
-    let place = if let Some(attr) = resolved_attr(eval.unit, entry, gimli::DW_AT_location, 0)? {
-        let frame_base = frame_base.and_then(|attr| {
-            match eval.locate(eval.location(attr).ok()?, None).ok()? {
-                Place::Address(address) => Some(address),
-                Place::Bytes(bytes) => word(&bytes).ok(),
-            }
-        });
-        eval.locate(eval.location(attr)?, frame_base)?
-    } else if let Some(attr) = resolved_attr(eval.unit, entry, gimli::DW_AT_const_value, 0)? {
-        match attr {
-            AttributeValue::Block(value) => Place::Bytes(value.to_vec()),
-            value => {
-                let word = value
-                    .udata_value()
-                    .or_else(|| value.sdata_value().map(|v| v as u64))
-                    .ok_or_else(|| failure("unsupported", "unsupported DWARF constant value"))?;
-                Place::Bytes(word.to_le_bytes().to_vec())
-            }
-        }
-    } else {
-        return Err(failure(
-            "optimized_out",
-            "DWARF variable has no materialized location or constant",
-        ));
-    };
-    drop(location);
+    let (ty, place) = variable_place(eval, entry, frame_base)?;
     let address_of = matches!(operations.last(), Some(Access::Address));
     let operations = if address_of {
         &operations[..operations.len() - 1]
     } else {
         operations
-    };
-    let ty_entry = underlying(eval.unit, ty)?;
-    let (ty, place) = if matches!(
-        ty_entry.tag(),
-        gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type
-    ) {
-        (
-            typedef_target(eval.unit, &ty_entry)?,
-            Place::Address(pointer(eval, &place, &ty_entry)?),
-        )
-    } else {
-        (ty, place)
     };
     let (ty, place) = access(eval, ty, place, operations)?;
     let entry = underlying(eval.unit, ty)?;
@@ -408,4 +369,51 @@ pub(super) fn load_sections<'a, T, R: object::ReadRef<'a>>(
         total += size;
         Ok(convert(section.uncompressed_data()?))
     })
+}
+
+// Shared by expression bindings and the more general inspection output.
+pub(super) fn variable_place<'a>(
+    eval: &Eval<'a, '_>, entry: &Die<'a>, frame_base: Option<Attr<'a>>,
+) -> Result<(Offset, Place)> {
+    let location = crate::snapshot_timing::phase("variable_location");
+    let ty = typedef_target(eval.unit, entry)?;
+    let place = if let Some(attr) = resolved_attr(eval.unit, entry, gimli::DW_AT_location, 0)? {
+        let frame_base = frame_base.and_then(|attr| {
+            match eval.locate(eval.location(attr).ok()?, None).ok()? {
+                Place::Address(address) => Some(address),
+                Place::Bytes(bytes) => word(&bytes).ok(),
+            }
+        });
+        eval.locate(eval.location(attr)?, frame_base)?
+    } else if let Some(attr) = resolved_attr(eval.unit, entry, gimli::DW_AT_const_value, 0)? {
+        match attr {
+            AttributeValue::Block(value) => Place::Bytes(value.to_vec()),
+            value => {
+                let word = value
+                    .udata_value()
+                    .or_else(|| value.sdata_value().map(|v| v as u64))
+                    .ok_or_else(|| failure("unsupported", "unsupported DWARF constant value"))?;
+                Place::Bytes(word.to_le_bytes().to_vec())
+            }
+        }
+    } else {
+        return Err(failure(
+            "optimized_out",
+            "DWARF variable has no materialized location or constant",
+        ));
+    };
+    drop(location);
+    let ty_entry = underlying(eval.unit, ty)?;
+    let (ty, place) = if matches!(
+        ty_entry.tag(),
+        gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type
+    ) {
+        (
+            typedef_target(eval.unit, &ty_entry)?,
+            Place::Address(pointer(eval, &place, &ty_entry)?),
+        )
+    } else {
+        (ty, place)
+    };
+    Ok((ty, place))
 }

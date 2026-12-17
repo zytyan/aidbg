@@ -228,6 +228,8 @@ impl<'a> Parser<'a> {
         }
         Ok(Expr {
             span: start..self.v[self.i - 1].end,
+            id: self.nodes as u8,
+            plan: Plan::build(&k),
             kind: k,
         })
     }

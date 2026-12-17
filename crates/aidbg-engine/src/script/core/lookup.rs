@@ -110,7 +110,19 @@ impl Target {
     ) -> Result<Vec<(String, crate::symbols::inspect::type_graph::Graph)>> {
         let mut result = Vec::new();
         let mut skip = offset;
-        let images = self.debug_images(module_filter)?;
+        let fresh;
+        let images = if module_filter.is_none()
+            && matches!(name_match, crate::symbols::inspect::type_graph::TypeNameMatch::Expression)
+            && self.attached_dwarf.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            if self.expression_images.get().is_none() {
+                let _ = self.expression_images.set(self.debug_images(None)?);
+            }
+            self.expression_images.get().unwrap()
+        } else {
+            fresh = self.debug_images(module_filter)?;
+            &fresh
+        };
         for dwarf in images {
             if module_filter
                 .is_some_and(|filter| !crate::symbols::matches_module_path(&dwarf.path, filter))

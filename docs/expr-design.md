@@ -83,9 +83,36 @@ aidbg-engine  ── 目标上下文、类型、内存与调用 ─┘
 | 执行层 | 已解析操作与受限能力 → 值或拒绝原因 | 类型查询、只读求值、显式目标调用，错误位置指向原始子表达式 |
 | 展示层 | 值与格式 → GDB 文本或 `EvalResult` | 地址、原始位宽、类型名与显示文本分离，避免二次解析输出 |
 
-[Pratt 解析器](../crates/aidbg-expr/src/parser.rs) 为节点保留字节范围。赋值、自增、自减等直接写操作在词法阶段拒绝。对 `(T)*p` 一类歧义，运行时由类型查询协助区分强转与乘法。[引擎](../crates/aidbg-engine/src/script/session/target/expression.rs) 解析寄存器、绑定、DWARF 名称与字段，既有变量读取接口负责定位根对象。只有顶层显式调用入口可以派发目标函数。
+[Pratt 解析器](../crates/aidbg-expr/src/parser.rs) 为节点保留字节范围。赋值、自增、自减等直接写操作在词法阶段拒绝。对 `(T)*p` 一类歧义，运行时由类型查询协助区分强转与乘法。[引擎](../crates/aidbg-engine/src/script/session/target/expression.rs) 解析寄存器、绑定、DWARF 名称与字段，变量查找同时给出类型和定位信息。只有顶层显式调用入口可以派发目标函数。
 
-[类型图](../crates/aidbg-engine/src/symbols/inspect/type_graph.rs) 保留字段别名、引用和方法签名等元数据，求值期间缓存已查到的根和类型。旧版 N02 的 `ngx_http_upstream_srv_conf_t` 间接涉及 144 字段的 `ngx_http_request_s`，超过原先 128 字段上限。现在字段上限为 1024，仍有图大小和深度限制，尚未实现按字段延迟加载 DIE。C43–C46 覆盖大结构体间接依赖，N02 另查 `info types`、`ptype` 和 `m.fromDwarf`，验证实际结构体大小为 120 字节。
+[类型图](../crates/aidbg-engine/src/symbols/inspect/type_graph.rs) 保留字段别名、引用和方法签名等元数据，求值期间缓存已查到的根和类型。旧版 N02 的 `ngx_http_upstream_srv_conf_t` 间接涉及 144 字段的 `ngx_http_request_s`，超过原先 128 字段上限。现在字段上限为 1024，每次展开仍有图大小和深度限制。C43–C46 覆盖大结构体间接依赖，N02 另查 `info types`、`ptype` 和 `m.fromDwarf`，验证实际结构体大小为 120 字节。
+
+### 类型查询与缓存
+
+[共享语法树](../crates/aidbg-expr/src/syntax.rs) 供 Oxc 的常量表达式检查、GDB 单表达式预检和引擎求值使用。同一进程最多保留最近 64 条成功解析的表达式，按完整源码匹配。语法树记录显式调用的可达性、是否需要栈帧，以及解析时用来区分类型和变量的查询。复用前按顺序核对这些查询，答案有变化时重新解析。每次调用仍按当前权限检查，重新绑定变量并检查 C++ 隐式调用。同一个子表达式的类型推导结果只在本次求值中复用。
+
+[执行计划](../crates/aidbg-expr/src/plan.rs) 随 AST 自底向上生成。各节点分别记录求值和查类型是否依赖栈帧、显式调用是否可达、哪些操作数仍需检查 C++ 重载。常量条件只保留可达分支的调用检查，运行时条件保留分支关系。算术链在各个运算符处检查可能为类的操作数，避免反复推导整个左子树。字段偏移、内存内容、重定位和运行时分支由当前现场决定。
+
+| 表达式 | 执行前已知 | 求值时需要 |
+| --- | --- | --- |
+| `sizeof($pc)` | 只查寄存器类型 | 无需暂停或读取寄存器 |
+| `sizeof(local)` | 只查类型 | 按当前 PC 选择声明，无需读取栈槽 |
+| `0 && obj[0]` | 右侧不可达 | 跳过右侧的类型查询和读取 |
+| `flag ? obj[0] : 1` | 下标操作只在一条分支可达 | 检查重载，实际读取遵循条件，禁止隐式调用 |
+
+附加进程或打开 Core 时，调试器在后台预读主程序的 DWARF。在线附加还会预读最多 8 个可执行映射对应的 ELF 文件，合计不超过 12 MiB。镜像读取和索引构建分别排队，后续读取仍核验映射和文件身份。预读和前台查询同时遇到同一个冷镜像时，后到的读取最多等 3 ms，再查一次缓存。加载失败或等待超时后可以独立读取。ELF 按文件身份和修改状态区分，DWARF 还区分外部调试文件。不同文件的读取互不等待。
+
+[后台索引](../crates/aidbg-engine/src/symbols/inspect/cache.rs) 在同一次遍历里收集普通 C 编译单元的文件级变量、函数和类型。类型名对应编译单元、DIE 偏移和标签。遇到命名空间、外部定义或其他语言时，全局变量仍交给作用域解析器处理。索引跳过无关条目的属性，保留对子条目的遍历。`.debug_info` 达到 512 KiB 时，可按编译单元分组并行处理，最多 4 路，按原顺序合并。精确查名只展开候选项，仍按原顺序合并相同定义、补全前向声明和检查歧义。索引尚未就绪、超出容量或遇到限定名、正则等查询时保留遍历路径。前台扫描在编译单元边界检查新发布的索引。变量选定后才读取现场，避免歧义或切换查找路径时重复读取。
+
+C 表达式解引用结构体或联合体指针时才展开指向的成员。以 `rrp->peers->number` 为例，读取 `peers` 和 `number` 所在的两层结构体时，其余指针只需保存目标的名字、大小和 DIE 位置。按值嵌套的字段仍在当前层展开。递归指针指向已解析的节点时复用该节点。同名定义的指针目标可能大小相同、成员偏移不同，调试器保留各个编译单元的位置，展开时再检查冲突。C++ 需要完整的继承和方法信息来检查隐式调用。导出到 JS 的指针绑定、`m.fromDwarf` 和 `typeOfVar` 也保留完整图。
+
+[变量定位](../crates/aidbg-engine/src/symbols/inspect/binding.rs) 按镜像、链接时 PC 和变量名保存最多 256 条查找结果。仅查询类型时无需取得变量地址。单条 `DW_OP_addr` 使用本次加载偏移，帧基址为 CFA 的简单 `DW_OP_fbreg` 使用当前帧的 CFA。其余位置表达式由 DWARF 求值器解释。函数入口仍检查栈槽是否可用。显式挂载的调试信息可能有分段重定位，保留原来的映射查询路径。
+
+[在线求值](../crates/aidbg-engine/src/symbols/inspect/live.rs) 在一次同步求值内复用已核验的模块、装载布局和当前帧寄存器。获取变量地址时跳过显示用的反向符号查询。下一次求值重新获取现场信息。设置 `AIDBG_REQUEST_TIMING=1` 可以查看镜像命中次数、装载、类型、变量定位、暂停和恢复各阶段耗时。暂停阶段只统计取得停点所需时间。`counts.expression_owned_ns` 累计求值器自己暂停线程后的计算时间，`counts.expression_already_stopped_ns` 累计进入求值前线程已停住时的计算时间。两项都包含求值体内的嵌套阶段，不能与 `phases_ns` 相加。它们不含外层回调的其余工作，排查业务停顿还需测量整个回调或暂停作用域。
+
+类型图缓存在各自的 DWARF 数据上。变量先按当前 PC 和作用域选中定义，再按类型 DIE 查缓存。按名查询仅缓存完整且唯一的精确结果。加载新的调试信息会使用对应数据的缓存。类型索引和类型图各有约 4 MiB 的预算，类型图最多保留 128 项。解析强转和 `sizeof` 时已确认的类型可直接用于本次求值。表达式新增的指针或数组节点单独保存，缓存中不存储现场地址、寄存器或内存内容。
+
+`ptype ngx_cycle` 先试类型名，再按变量求值。试探失败时跳过相似类型的全库搜索，只有需要返回类型诊断时才生成候选。索引和缓存的设计参考了 GDB 16.3 的 [名称查找](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/gdb-16.3-release/gdb/dwarf2/cooked-index.c#443) 、[先登记类型再填充成员](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/gdb-16.3-release/gdb/dwarf2/read.c#12908) 和 [按编译单元、DIE 偏移复用类型](https://gnu.googlesource.com/binutils-gdb/+/refs/tags/gdb-16.3-release/gdb/dwarf2/read.h#733)。
 
 ## 4. 显式绑定与 GDB 便利变量
 
@@ -280,6 +307,6 @@ AIDBG_TEST_EXPRESSIONS=1 AIDBG_TEST_BIN_DIR=target/debug bash tests/run.sh
 python3 crates/aidbg-expr/cases/live.py /path/to/cache
 ```
 
-[现场脚本](../crates/aidbg-expr/cases/live.py) 附加到临时 N02 和 M02 服务，用 watchdog 检查业务响应。N02 实测模块索引 7、上下文索引 2、一个 upstream、三个 peer。M02 在活跃连接上检查指针差和字段转换。
+[现场脚本](../crates/aidbg-expr/cases/live.py) 附加到临时 N02 和 M02 服务，用 watchdog 检查业务响应。N02 实测模块索引 7、上下文索引 2、一个 upstream、三个 peer。M02 在活跃连接上检查指针差和字段转换。两者都覆盖按变量名执行 `ptype`。N02 还沿历史表达式 M103 读取第三个 peer 的 `max_conns`，每次校验结果，输出第一次 `t.eval` 的耗时和后五次的中位数。该计时包含现场读取及临时暂停和恢复，不含 MCP 往返。
 
 本次原生对照仅覆盖 Linux x86-64。C++ 支持限于已有类型信息和可解析的布局，未实现完整的重载决议、任意 RTTI 转换和 C++ 目标调用。未覆盖所有 ABI、优化级别、动态长度数组、调用中途断线与超时组合。历史输入中的控制流和目标写入不作原样回放。

@@ -1,5 +1,37 @@
 use super::*;
 impl Reader<'_> {
+    fn bind(&mut self, name: &str) -> Result<Root> {
+        if name.is_empty() || name.len() > 1024 { return Err(error("expected a variable name")) }
+        let lazy = !self.types.export;
+        let binding = match &*self.target {
+            Target::Core(core) if core.attached_dwarf.read().unwrap_or_else(|e| e.into_inner()).is_empty() =>
+                core.expression_variable(self.tid, self.frame as usize, name, self.deadline, lazy)?,
+            Target::Live(live) if live.dwarf.is_empty() => {
+                let registers = match self.registers {
+                    Some(regs) => regs,
+                    None => {
+                        let regs = live.frame_registers(self.tid, self.frame as usize, self.deadline)?
+                            .ok_or("frame unavailable")?;
+                        self.registers = Some(regs);
+                        regs
+                    }
+                };
+                self.types.images(live, self.deadline)?.variable(name, registers.get(regs::PC)?, self.deadline, lazy)?
+            }
+            _ => {
+                let row = self.target.inspect_type_of_var(TypeOfVarArgs {
+                    name: name.into(), tid: Some(self.tid), frame: Some(self.frame), local_only: false,
+                })?;
+                if let Some(msg) = row.diagnostic { return Err(error(msg)); }
+                return Ok(Root {
+                    graph: row.graph.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?,
+                    binding: None, address: None,
+                });
+            }
+        }.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?;
+        Ok(Root { graph: binding.graph.clone(), binding: Some(binding), address: None })
+    }
+
     fn leaf(&mut self, s: &str) -> Result<Evaluation> {
         match self.target {
             Target::Live(l) => l.evaluate(self.tid, s.to_owned(), self.frame as usize),
@@ -62,46 +94,47 @@ impl Reader<'_> {
         self.cpp |= s.contains("::") || s == "this";
         let name = s.trim_start_matches("::");
         if let Some((ty, label)) = name.rsplit_once("::")
-            && let Ok(g) = resolve_type(self.target, ty)
+            && let Ok(g) = lookup_type(self.target, ty, false, &mut self.types)
             && let Node::Scalar { enumerators, .. } = node(&g)
             && let Some((_, v)) = enumerators.iter().find(|(k, _)| k == label)
         {
             let n = convert(&g, N::I64(v.parse()?))?;
             return Ok(Val::immediate(g, n));
         }
-        let mut g = if let Some(g) = self.roots.get(s) {
-            g.clone()
-        } else {
-            let row = self.target.inspect_type_of_var(TypeOfVarArgs {
-                name: s.into(),
-                tid: Some(self.tid),
-                frame: Some(self.frame),
-                local_only: false,
-            })?;
-            let mut g = row.graph.ok_or_else(|| {
-                error(
-                    row.diagnostic
-                        .unwrap_or_else(|| format!("variable {s:?} not found in this frame")),
-                )
-            })?;
+        if !self.roots.contains_key(s) {
+            let mut root = self.bind(s)?;
+            let g = &mut root.graph;
             if let Some((namespace, _)) = name.rsplit_once("::")
-                && let Node::Scalar { enumerators, .. } = node(&g)
+                && let Node::Scalar { enumerators, .. } = node(g)
                 && !enumerators.is_empty()
-                && let Some(n) = g.info.aliases.get_mut(&g.root)
+                && let Some(n) = Arc::make_mut(&mut g.info).aliases.get_mut(&g.root)
             {
                 *n = format!("{namespace}::{n}")
             }
-            self.roots.insert(s.to_string(), g.clone());
-            g
-        };
-        let reference = g.info.refs.contains(&g.root);
-        // The DWARF location evaluator already follows reference slots for &name.
-        if reference {
-            g = element(g)?
+            if g.info.refs.contains(&g.root) {
+                root.graph = element(root.graph)?;
+            }
+            self.roots.insert(s.to_owned(), root);
         }
-        if types {
-            return Ok(Val::typed(g));
+        let root = self.roots.get_mut(s).unwrap();
+        let g = root.graph.clone();
+        if types { return Ok(Val::typed(g)); }
+        if let Some(addr) = root.address { return Ok(Val::address(g, addr)); }
+        if let Some(binding) = &root.binding {
+            let place = match &*self.target {
+                Target::Core(core) => core.expression_place(self.tid, self.frame as usize, binding)?,
+                Target::Live(live) => self.types.images.as_ref().ok_or("missing expression images")?
+                    .place(binding, &live.trace, self.registers.ok_or("missing frame registers")?)?,
+            };
+            return match place {
+                symbols::inspect::Place::Address(addr) => {
+                    root.address = Some(addr);
+                    Ok(Val::address(g, addr))
+                }
+                symbols::inspect::Place::Bytes(bytes) => Val::from_storage(g, &bytes),
+            };
         }
+        // Explicitly attached debug images can use nonuniform relocations.
         let addr = self
             .leaf(&format!("&{s}"))
             .ok()
@@ -162,7 +195,7 @@ impl Reader<'_> {
                 } else {
                     ""
                 };
-                ret.info
+                Arc::make_mut(&mut ret.info)
                     .aliases
                     .insert(ret.root, format!("{prefix}{owner}::{alias}"));
             }
@@ -170,12 +203,15 @@ impl Reader<'_> {
         Ok(Val::typed(ret))
     }
 }
+// Byte displacement, type node and optional bit-field range.
+type FieldLocation = (u64, usize, Option<(u64, u64)>);
+
 pub(super) fn field(
     g: &Graph,
     id: usize,
     key: &str,
     depth: usize,
-) -> Result<Option<(u64, usize, Option<(u64, u64)>)>> {
+) -> Result<Option<FieldLocation>> {
     if depth > 24 {
         return Err(error("inheritance nesting limit"));
     }

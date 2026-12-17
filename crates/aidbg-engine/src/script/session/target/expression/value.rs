@@ -2,13 +2,16 @@ use super::*;
 use N::*;
 
 pub(super) fn scalar(kind: &str) -> Graph {
-    Graph::simple(Node::Scalar {
+    Graph::simple(scalar_node(kind))
+}
+pub(super) fn scalar_node(kind: &str) -> Node {
+    Node::Scalar {
         scalar: if kind == "bool" { "u8" } else { kind }.into(),
         boolean: kind == "bool",
         character: false,
         wide_character: false,
         enumerators: vec![],
-    })
+    }
 }
 pub(super) fn node(g: &Graph) -> &Node {
     &g.nodes[g.root]
@@ -32,10 +35,11 @@ pub(super) fn element(mut g: Graph) -> Result<Graph> {
             element,
             dimensions,
         } if dimensions.len() > 1 => {
-            g.nodes.push(Node::Array {
+            let inner = Node::Array {
                 element: *element,
                 dimensions: dimensions[1..].to_vec(),
-            });
+            };
+            g.nodes.push(inner);
             g.nodes.len() - 1
         }
         Node::Array { element, .. } => *element,
@@ -53,6 +57,9 @@ pub(super) fn typename(g: &Graph) -> String {
     fn name(g: &Graph, i: usize, d: usize) -> String {
         if d > 32 {
             return "…".into();
+        }
+        if let Some((id, alias)) = &g.display_alias && *id == i {
+            return alias.clone();
         }
         if let Some(alias) = g.info.aliases.get(&i) {
             return alias.clone();
@@ -208,8 +215,18 @@ impl Val {
         if !(1..=64).contains(&bits) || shift > 7 {
             return Err(error("unsupported scalar width"));
         }
-        let raw = target.read(addr, ((shift + bits).div_ceil(8)) as usize)?;
-        self.decode(&raw, shift, bits)
+        let mut storage = [0u8; 9]; // An unaligned 64-bit field can span nine bytes.
+        let raw = &mut storage[..(shift + bits).div_ceil(8) as usize];
+        target.read_into(addr, raw)?;
+        self.decode(raw, shift, bits)
+    }
+    pub(super) fn from_storage(g: Graph, raw: &[u8]) -> Result<Self> {
+        let mut value = Self::typed(g);
+        if !matches!(node(&value.g), Node::Scalar { .. } | Node::Pointer { .. } | Node::Opaque { .. }) {
+            return Err(error("variable has no address or scalar value"));
+        }
+        value.n = Some(value.decode(raw, 0, size(&value.g)?.saturating_mul(8))?);
+        Ok(value)
     }
     fn decode(&self, raw: &[u8], shift: u64, bits: u64) -> Result<N> {
         if !(1..=64).contains(&bits) || shift > 7 {

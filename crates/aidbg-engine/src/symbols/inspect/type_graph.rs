@@ -2,12 +2,21 @@ pub(crate) mod btf;
 
 use super::*;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Clone, Serialize)]
 pub struct Graph {
+    // Only expression graphs retain the source needed for later dereferences.
+    // The cache on Data strips this reference to avoid a reference cycle.
     #[serde(skip)]
-    pub(crate) info: ExprInfo,
+    source: Option<Arc<cache::Data>>,
+    #[serde(skip)]
+    pub(crate) info: Arc<ExprInfo>,
+    // A selected field can have its own typedef spelling. Keep that local
+    // to the expression instead of cloning all shared DWARF metadata.
+    #[serde(skip)]
+    pub(crate) display_alias: Option<(usize, String)>,
     #[serde(serialize_with = "layout_int::index")]
     pub root: usize,
     pub(crate) identity: Option<String>,
@@ -17,7 +26,7 @@ pub struct Graph {
     qualified_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "standardName")]
     standard_name: Option<String>,
-    pub nodes: Vec<Node>,
+    pub nodes: Nodes,
     pub(crate) module: std::path::PathBuf,
 }
 
@@ -30,6 +39,51 @@ impl PartialEq for Graph {
 }
 
 impl Eq for Graph {}
+
+// A cast may add one or more pointer/array nodes. Keep these local to the
+// expression instead of cloning all fields, strings and methods in the image.
+#[derive(Clone)]
+pub struct Nodes {
+    base: Arc<Vec<Node>>,
+    derived: Vec<Node>,
+}
+impl From<Vec<Node>> for Nodes {
+    fn from(nodes: Vec<Node>) -> Self {
+        Self { base: Arc::new(nodes), derived: Vec::new() }
+    }
+}
+impl Nodes {
+    pub fn len(&self) -> usize { self.base.len() + self.derived.len() }
+    pub fn is_empty(&self) -> bool { self.base.is_empty() && self.derived.is_empty() }
+    pub fn get(&self, index: usize) -> Option<&Node> {
+        if index < self.base.len() { self.base.get(index) }
+        else { self.derived.get(index - self.base.len()) }
+    }
+    pub fn iter(&self) -> impl Iterator<Item=&Node> {
+        self.base.iter().chain(&self.derived)
+    }
+    pub(crate) fn push(&mut self, node: Node) {
+        self.derived.push(node);
+    }
+}
+impl std::ops::Index<usize> for Nodes {
+    type Output = Node;
+    fn index(&self, index: usize) -> &Node { self.get(index).expect("type graph index") }
+}
+impl PartialEq for Nodes {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.base, &other.base) {
+            self.derived == other.derived
+        } else {
+            self.len() == other.len() && self.iter().eq(other.iter())
+        }
+    }
+}
+impl Serialize for Nodes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -106,6 +160,7 @@ pub struct Member {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeNameMatch {
+    Expression,
     Exact,
     Glob,
     Regex,
@@ -178,14 +233,215 @@ pub(crate) fn live_type_graphs(
     Ok(result)
 }
 
+// Each cache lives on one immutable set of DWARF sections. A variable lookup
+// still resolves shadowing and location against the selected PC every time.
+#[derive(PartialEq, Eq)]
+enum GraphKey {
+    Type(String, bool, bool),
+    Variable(gimli::DebugInfoOffset, bool),
+    Pointee(Vec<LocationId>),
+}
+struct CachedGraph {
+    key: GraphKey,
+    graph: Graph,
+    matched: usize,
+    bytes: usize,
+}
+#[derive(Default)]
+pub(super) struct GraphCache {
+    entries: VecDeque<CachedGraph>,
+    bytes: usize,
+}
+impl GraphCache {
+    fn get(&mut self, key: &GraphKey, image: &offline::DwarfImage) -> Option<(Graph, usize)> {
+        let i = self.entries.iter().position(|e| &e.key == key)?;
+        let entry = self.entries.remove(i)?;
+        let mut graph = entry.graph.clone();
+        graph.module = image.path.clone();
+        if !graph.info.deferred.is_empty() {
+            graph.source = Some(image.data.clone());
+        }
+        let matched = entry.matched;
+        self.entries.push_front(entry);
+        Some((graph, matched))
+    }
+
+    fn put(&mut self, key: GraphKey, graph: &Graph, matched: usize) {
+        // Charge owned strings and variable-length containers as well as nodes.
+        let bytes = graph.cache_bytes() + match &key {
+            GraphKey::Pointee(items) => items.capacity() * std::mem::size_of::<LocationId>(),
+            GraphKey::Type(name, ..) => name.capacity(),
+            _ => 0,
+        };
+        if bytes > cache::GRAPH_BYTES || self.entries.iter().any(|e| e.key == key) {
+            return;
+        }
+        while self.entries.len() >= 128 || self.bytes + bytes > cache::GRAPH_BYTES {
+            self.bytes -= self.entries.pop_back().unwrap().bytes;
+        }
+        self.bytes += bytes;
+        let mut graph = graph.clone();
+        graph.source = None;
+        self.entries.push_front(CachedGraph { key, graph, matched, bytes });
+    }
+}
+impl Graph {
+    // Identical headers in different translation units do not establish
+    // equality of the pointee. Carry all candidates to the next dereference.
+    fn merge_equivalent(&mut self, other: &Graph) -> bool {
+        if self != other || !self.info.deferred.keys().eq(other.info.deferred.keys()) {
+            return false;
+        }
+        if !other.info.deferred.is_empty() {
+            let info = Arc::make_mut(&mut self.info);
+            for (id, locations) in &other.info.deferred {
+                info.deferred.get_mut(id).unwrap().extend_from_slice(locations);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn expand(self, deadline: Instant) -> Result<Self> {
+        let Some(locations) = self.info.deferred.get(&self.root) else { return Ok(self) };
+        let image = offline::DwarfImage {
+            data: self.source.clone().ok_or("missing DWARF image for deferred type")?,
+            path: self.module.clone(),
+            bias: 0,
+        };
+        let key = GraphKey::Pointee(locations.clone());
+        if let Some((graph, _)) = image.graphs().get(&key, &image) {
+            return Ok(graph);
+        }
+        let dwarf = image.data.borrow();
+        let mut result: Option<Self> = None;
+        for &(id, offset) in locations {
+            let unit = dwarf.unit(dwarf.unit_header(id)?)?;
+            let graph = image.graph_at(&dwarf, &unit, offset, deadline, true)?;
+            if let Some(old) = &mut result {
+                if old.merge_equivalent(&graph) || old.completes(&graph) {
+                    continue;
+                }
+                if !graph.completes(old) {
+                    return Err(failure("ambiguous", "conflicting DWARF pointee definitions"));
+                }
+            }
+            result = Some(graph);
+        }
+        let graph = result.ok_or("missing DWARF pointee definition")?;
+        image.graphs().put(key, &graph, locations.len());
+        Ok(graph)
+    }
+
+    fn cache_bytes(&self) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
+        let mut bytes = 512 + self.module.as_os_str().len() + text(&self.identity)
+            + text(&self.qualified_name) + text(&self.standard_name) + text(&self.build_id)
+            + self.nodes.base.capacity() * std::mem::size_of::<Node>();
+        for node in self.nodes.iter() {
+            bytes += match node {
+                Node::Aggregate { name, fields, bases, related, .. } =>
+                    text(name) + fields.capacity() * std::mem::size_of::<Member>()
+                    + fields.iter().map(|f| text(&f.name)).sum::<usize>()
+                    + bases.capacity() * 16 + related.keys().map(|s| s.capacity() + 96).sum::<usize>(),
+                Node::Array { dimensions, .. } => dimensions.capacity() * 8,
+                Node::Scalar { scalar, enumerators, .. } => scalar.capacity() + enumerators.iter()
+                    .map(|(k, v)| 48 + k.capacity() + v.capacity()).sum::<usize>(),
+                Node::Opaque { name, .. } | Node::Incomplete { name, .. } => text(name),
+                Node::Function { args, .. } => args.capacity() * 8,
+                Node::BtfReference { source, .. } => source.capacity(),
+                _ => 0,
+            };
+        }
+        bytes += self.info.deferred.values()
+            .map(|v| 96 + v.capacity() * std::mem::size_of::<LocationId>()).sum::<usize>();
+        bytes += (self.info.refs.len() + self.info.members.len()) * 80;
+        bytes += self.info.aliases.values().map(|s| 96 + s.capacity()).sum::<usize>();
+        bytes += self.info.fields.iter().map(|((_, k), v)| 128 + k.capacity() + v.capacity()).sum::<usize>();
+        for ((_, key), methods) in &self.info.methods {
+            bytes += 128 + key.capacity() + methods.capacity() * 40;
+            for (args, _, _) in methods {
+                bytes += args.iter().map(|s| 24 + s.capacity()).sum::<usize>();
+            }
+        }
+        bytes
+    }
+}
+
+pub(super) fn definition_tag(tag: gimli::DwTag) -> bool {
+    matches!(tag,
+        gimli::DW_TAG_base_type | gimli::DW_TAG_typedef | gimli::DW_TAG_structure_type
+        | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type | gimli::DW_TAG_enumeration_type
+        | gimli::DW_TAG_subprogram)
+}
+
+pub(super) fn is_definition(entry: &Die<'_>) -> bool {
+    definition_tag(entry.tag()) && !matches!(entry.attr_value(gimli::DW_AT_declaration), Some(AttributeValue::Flag(true)))
+}
+
 impl offline::DwarfImage {
+    fn graph_at<'a>(&self, dwarf: &Dwarf<Reader<'a>>, unit: &Unit<Reader<'a>>,
+                    offset: Offset, deadline: Instant, lazy: bool) -> Result<Graph> {
+        // C++ requires the complete bases and method signatures for effect checks.
+        let _phase = crate::snapshot_timing::phase("dwarf_graph");
+        let defer = lazy && cache::c_unit(unit)?;
+        let mut builder = Builder {
+            defer,
+            pointees: BTreeMap::new(),
+            info: ExprInfo::default(),
+            dwarf,
+            unit,
+            nodes: vec![Node::Void],
+            seen: BTreeMap::new(),
+            resolved: BTreeMap::new(),
+            deadline,
+        };
+        let root = builder.entry(offset, 0)?;
+        Ok(Graph {
+            source: (!builder.info.deferred.is_empty()).then(|| self.data.clone()),
+            root,
+            // Expression graphs never leave this evaluation as TypeSystem
+            // descriptors, so they don't require hashing all debug sections.
+            identity: if lazy { None } else { graph_identity(self.data.id(), &builder, root) },
+            build_id: self.data.build_id.clone(),
+            qualified_name: None,
+            standard_name: None,
+            info: Arc::new(builder.info),
+            display_alias: None,
+            nodes: builder.nodes.into(),
+            module: self.path.clone(),
+        })
+    }
+
+    fn graphs(&self) -> std::sync::MutexGuard<'_, GraphCache> {
+        self.data.graphs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn variable_type_graph(
         &self,
         target: &str,
         link_pc: Option<u64>,
         deadline: Instant,
     ) -> Result<Option<Graph>> {
-        self.scoped_variable_type_graph(target, link_pc, false, deadline)
+        self.scoped_variable_type_graph(target, link_pc, false, deadline, false)
+    }
+
+    pub(super) fn variable_graph_at<'a>(
+        &self, dwarf: &Dwarf<Reader<'a>>, unit: &Unit<Reader<'a>>, offset: Offset,
+        deadline: Instant, lazy: bool,
+    ) -> Result<Graph> {
+        let key = offset.to_debug_info_offset(&unit.header).map(|id| GraphKey::Variable(id, lazy));
+        if let Some(key) = &key && let Some((graph, _)) = self.graphs().get(key, self) {
+            return Ok(graph);
+        }
+        let graph = self.graph_at(dwarf, unit, offset, deadline, lazy)?;
+        if let Some(key) = key {
+            self.graphs().put(key, &graph, 1);
+        }
+        Ok(graph)
+    }
+
+    pub(super) fn cached_variable_graph(&self, id: gimli::DebugInfoOffset, lazy: bool) -> Option<Graph> {
+        self.graphs().get(&GraphKey::Variable(id, lazy), self).map(|(graph, _)| graph)
     }
 
     pub(crate) fn scoped_variable_type_graph(
@@ -194,6 +450,7 @@ impl offline::DwarfImage {
         link_pc: Option<u64>,
         local_only: bool,
         deadline: Instant,
+        lazy: bool,
     ) -> Result<Option<Graph>> {
         if Instant::now() >= deadline {
             return Err(failure(
@@ -215,25 +472,7 @@ impl offline::DwarfImage {
                     let Ok(offset) = typedef_target(unit, &entry) else {
                         return Ok(None);
                     };
-                    let mut builder = Builder {
-                    info: ExprInfo::default(),
-                        dwarf,
-                        unit,
-                        nodes: vec![Node::Void],
-                        seen: BTreeMap::new(),
-                        deadline,
-                    };
-                    let root = builder.entry(offset, 0)?;
-                    Ok(Some(Graph {
-                        root,
-                        identity: graph_identity(self.data.id(), &builder, root),
-                        build_id: self.data.build_id.clone(),
-                        qualified_name: None,
-                        standard_name: None,
-                        info: builder.info,
-                        nodes: builder.nodes,
-                        module: self.path.clone(),
-                    }))
+                    self.variable_graph_at(dwarf, unit, offset, deadline, lazy).map(Some)
                 },
             )?
             .filter(|(priority, _)| !local_only || *priority > 0)
@@ -249,7 +488,13 @@ impl offline::DwarfImage {
         limit: usize,
         deadline: Instant,
     ) -> Result<(Vec<(String, Graph)>, usize)> {
-        let (kind, pattern) = if name_match == TypeNameMatch::Exact {
+        self.data.schedule();
+        let lazy = name_match == TypeNameMatch::Expression;
+        let exact = lazy || name_match == TypeNameMatch::Exact;
+        let key = (exact && offset == 0 && limit > 1)
+            .then(|| GraphKey::Type(pattern.to_owned(), include_functions, lazy));
+        let original = pattern;
+        let (kind, pattern) = if exact {
             match pattern.split_once(' ') {
                 Some(("struct", name)) => (Some(gimli::DW_TAG_structure_type), name),
                 Some(("union", name)) => (Some(gimli::DW_TAG_union_type), name),
@@ -260,6 +505,11 @@ impl offline::DwarfImage {
         } else {
             (None, pattern)
         };
+        if let Some(key) = &key
+            && let Some((graph, matched)) = self.graphs().get(key, self)
+        {
+            return Ok((vec![(pattern.to_owned(), graph)], matched));
+        }
         let matcher = (name_match == TypeNameMatch::Glob)
             .then(|| glob::Pattern::new(pattern))
             .transpose()?;
@@ -269,115 +519,127 @@ impl offline::DwarfImage {
             .next()
             .is_some_and(|name| name.contains("::"));
         let dwarf = self.data.borrow();
-        let mut units = dwarf.units();
         let mut results: Vec<(String, Graph)> = Vec::new();
-        let mut scanned = 0;
         let mut matched = 0;
-        while let Some(header) = units.next()? {
-            let unit = dwarf.unit(header)?;
-            let mut entries = unit.entries();
-            let mut scopes = Vec::new();
-            while let Some(entry) = entries.next_dfs()? {
-                scanned += 1;
-                if scanned > MAX_DIES || (scanned % 128 == 0 && Instant::now() >= deadline) {
-                    return Ok((results, matched));
-                }
-                let depth = entry.depth();
-                while scopes
-                    .last()
-                    .is_some_and(|(scope_depth, _)| *scope_depth >= depth)
-                {
-                    scopes.pop();
-                }
-                if qualified
-                    && matches!(
-                        entry.tag(),
-                        gimli::DW_TAG_namespace
-                            | gimli::DW_TAG_structure_type
-                            | gimli::DW_TAG_class_type
-                            | gimli::DW_TAG_union_type
-                    )
-                    && let Some(scope) = name(&dwarf, &unit, entry)?
-                {
-                    let qualified = scopes
-                        .last()
-                        .map_or_else(|| scope.clone(), |(_, parent)| format!("{parent}::{scope}"));
-                    scopes.push((depth, qualified));
-                }
-                if (!include_functions && entry.tag() == gimli::DW_TAG_subprogram)
-                    || kind.is_some_and(|kind| kind != entry.tag())
-                    || !matches!(
-                        entry.tag(),
-                        gimli::DW_TAG_base_type
-                            | gimli::DW_TAG_typedef
-                            | gimli::DW_TAG_structure_type
-                            | gimli::DW_TAG_class_type
-                            | gimli::DW_TAG_union_type
-                            | gimli::DW_TAG_enumeration_type
-                            | gimli::DW_TAG_subprogram
-                    )
-                    || entry
-                        .attr_value(gimli::DW_AT_declaration)
-                        .is_some_and(|attr| matches!(attr, AttributeValue::Flag(true)))
-                {
-                    continue;
-                }
-                let Some(mut name) = name(&dwarf, &unit, entry)? else {
-                    continue;
-                };
-                if qualified
-                    && let Some((_, parent)) = scopes.iter().rev().find(|(scope, _)| *scope < depth)
-                {
-                    name = format!("{parent}::{name}");
-                }
-                let matches = match name_match {
-                    TypeNameMatch::Regex => regex.as_ref().is_some_and(|re| re.is_match(&name)),
-                    TypeNameMatch::Exact => name == pattern,
-                    TypeNameMatch::Glob => matcher.as_ref().is_some_and(|glob| glob.matches(&name)),
-                    TypeNameMatch::StandardLibrary => standard_alias(&dwarf, &unit, entry, &name)?
-                        .is_some_and(|alias| alias == pattern),
-                };
-                if !matches {
-                    continue;
-                }
-                matched += 1;
-                if matched <= offset {
-                    continue;
-                }
-                let mut builder = Builder {
-                    info: ExprInfo::default(),
-                    dwarf: &dwarf,
-                    unit: &unit,
-                    nodes: vec![Node::Void],
-                    seen: BTreeMap::new(),
-                    deadline,
-                };
-                let graph = builder.entry(entry.offset(), 0).map(|root| Graph {
-                    root,
-                    identity: graph_identity(self.data.id(), &builder, root),
-                    build_id: self.data.build_id.clone(),
-                    qualified_name: qualified.then(|| name.clone()),
-                    standard_name: crate::cpp_names::standard_type_alias(&name),
-                    info: builder.info,
-                        nodes: builder.nodes,
-                    module: self.path.clone(),
-                });
-                if let Err(e)=&graph && name_match==TypeNameMatch::Exact && results.is_empty() && variable_query_limited(e.as_ref()) {
+        let mut complete = true;
+        let matches_tag = |tag| (include_functions || tag != gimli::DW_TAG_subprogram)
+            && kind.is_none_or(|expected| expected == tag);
+        let mut visit = |unit: &Unit<_>, die, name: String| -> Result<bool> {
+            matched += 1;
+            if matched <= offset {
+                return Ok(false);
+            }
+            let mut graph = match self.graph_at(&dwarf, unit, die, deadline, lazy) {
+                Ok(graph) => graph,
+                Err(e) if exact && variable_query_limited(e.as_ref()) => {
                     return Err(failure("limit_reached", format!("cannot expand {name}: {e}")));
                 }
-                if let Ok(graph) = graph {
-                    if results.iter().any(|(key, old)| {
-                        *key == name && (old == &graph || old.completes(&graph))
-                    }) {
+                Err(_) => {
+                    complete = false;
+                    return Ok(false);
+                }
+            };
+            for (key, old) in &mut results {
+                if *key == name && (old.merge_equivalent(&graph) || old.completes(&graph)) {
+                    return Ok(false);
+                }
+            }
+            results.retain(|(key, old)| *key != name || !graph.completes(old));
+            graph.qualified_name = qualified.then(|| name.clone());
+            graph.standard_name = crate::cpp_names::standard_type_alias(&name);
+            results.push((name, graph));
+            Ok(results.len() >= limit)
+        };
+
+        // Preserve DIE order and structural deduplication. A same-name
+        // declaration in another CU can complete or conflict with the first.
+        if !qualified && exact
+            && let Some(locations) = self.data.type_locations(pattern)
+        {
+            for &(id, die, tag) in locations {
+                if !matches_tag(tag) {
+                    continue;
+                }
+                let unit = dwarf.unit(dwarf.unit_header(id)?)?;
+                if visit(&unit, die, pattern.to_owned())? {
+                    return Ok((results, matched));
+                }
+            }
+        } else {
+            let _phase = crate::snapshot_timing::phase("dwarf_type_scan");
+            let mut units = dwarf.units();
+            let mut scanned = 0;
+            while let Some(header) = units.next()? {
+                if exact && !qualified && self.data.type_locations(pattern).is_some() {
+                    // A background index completed while we were scanning.
+                    // Re-run using the original spelling and pagination.
+                    crate::snapshot_timing::count("type_scan_to_index");
+                    drop(_phase);
+                    return self.type_graphs(original, name_match, include_functions, offset, limit, deadline);
+                }
+                let unit = dwarf.unit(header)?;
+                let mut entries = unit.entries();
+                let mut scopes = Vec::new();
+                while let Some(entry) = entries.next_dfs()? {
+                    scanned += 1;
+                    if scanned > MAX_DIES || (scanned % 128 == 0 && Instant::now() >= deadline) {
+                        if exact {
+                            return Err(failure("limit_reached", "DWARF type search exceeded its capture budget"));
+                        }
+                        return Ok((results, matched));
+                    }
+                    let depth = entry.depth();
+                    while scopes
+                        .last()
+                        .is_some_and(|(scope_depth, _)| *scope_depth >= depth)
+                    {
+                        scopes.pop();
+                    }
+                    if qualified
+                        && matches!(
+                            entry.tag(),
+                            gimli::DW_TAG_namespace
+                                | gimli::DW_TAG_structure_type
+                                | gimli::DW_TAG_class_type
+                                | gimli::DW_TAG_union_type
+                        )
+                        && let Some(scope) = name(&dwarf, &unit, entry)?
+                    {
+                        let qualified = scopes
+                            .last()
+                            .map_or_else(|| scope.clone(), |(_, parent)| format!("{parent}::{scope}"));
+                        scopes.push((depth, qualified));
+                    }
+                    if !matches_tag(entry.tag()) || !is_definition(entry) {
                         continue;
                     }
-                    results.retain(|(key, old)| *key != name || !graph.completes(old));
-                    results.push((name, graph));
-                    if results.len() >= limit {
+                    let Some(mut name) = name(&dwarf, &unit, entry)? else {
+                        continue;
+                    };
+                    if qualified
+                        && let Some((_, parent)) = scopes.iter().rev().find(|(scope, _)| *scope < depth)
+                    {
+                        name = format!("{parent}::{name}");
+                    }
+                    let matches = match name_match {
+                        TypeNameMatch::Regex => regex.as_ref().is_some_and(|re| re.is_match(&name)),
+                        TypeNameMatch::Exact | TypeNameMatch::Expression => name == pattern,
+                        TypeNameMatch::Glob => matcher.as_ref().is_some_and(|glob| glob.matches(&name)),
+                        TypeNameMatch::StandardLibrary => standard_alias(&dwarf, &unit, entry, &name)?
+                            .is_some_and(|alias| alias == pattern),
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    if visit(&unit, entry.offset(), name)? {
                         return Ok((results, matched));
                     }
                 }
             }
+        }
+        // Never publish a truncated page, ambiguous type, or failed expansion.
+        if complete && let Some(key) = key && let [(_, graph)] = results.as_slice() {
+            self.graphs().put(key, graph, matched);
         }
         Ok((results, matched))
     }
@@ -474,13 +736,19 @@ fn graph_identity(image: &str, builder: &Builder<'_, '_>, root: usize) -> Option
     Some(format!("{image}:{:#x}", offset.0))
 }
 
+type LocationId = (gimli::DebugInfoOffset, Offset);
+
+// Parameter spellings, result node and const qualification.
+type MethodSignature = (Vec<String>, usize, bool);
+
 #[derive(Clone, Default)]
 pub(crate) struct ExprInfo {
+    deferred: BTreeMap<usize, Vec<LocationId>>,
     pub aliases: BTreeMap<usize,String>,
     pub fields: BTreeMap<(usize,String),String>,
     pub refs: BTreeSet<usize>,
     pub members: BTreeMap<usize,(usize,usize)>,
-    pub methods: BTreeMap<(usize,String),Vec<(Vec<String>,usize,bool)>>,
+    pub methods: BTreeMap<(usize,String),Vec<MethodSignature>>,
 }
 impl ExprInfo {
     fn truncate(&mut self,n:usize){
@@ -492,15 +760,52 @@ impl ExprInfo {
     }
 }
 struct Builder<'a, 'b> {
+    defer: bool,
+    pointees: BTreeMap<Offset, usize>,
     info: ExprInfo,
     dwarf: &'b Dwarf<Reader<'a>>,
     unit: &'b Unit<Reader<'a>>,
     nodes: Vec<Node>,
     seen: BTreeMap<Offset, usize>,
+    // Multiple fields often reference the same typedef. Preserve the incoming
+    // spelling separately from the canonical node used by graph_identity.
+    resolved: BTreeMap<Offset, (usize, Option<String>)>,
     deadline: Instant,
 }
 
 impl Builder<'_, '_> {
+    // The pointer itself needs only a type header. Keep by-value fields inline
+    // so aggregate display, anonymous fields and array layout remain complete.
+    fn pointee(&mut self, offset: Offset, depth: usize) -> Result<usize> {
+        if self.defer && let Ok(entry) = underlying(self.unit, offset)
+            && matches!(entry.tag(), gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type)
+            && let Some(unit) = gimli::UnitOffset(0).to_debug_info_offset(&self.unit.header)
+            && let Some(size) = entry.attr_value(gimli::DW_AT_byte_size).and_then(|a| a.udata_value())
+            && !matches!(entry.attr_value(gimli::DW_AT_declaration), Some(AttributeValue::Flag(true)))
+        {
+            let offset = entry.offset();
+            // Back edges must reuse the original node, including its typedef
+            // spelling. A newly deferred shell would lose that information.
+            if let Some(&id) = self.seen.get(&offset).or_else(|| self.pointees.get(&offset)) {
+                return Ok(id);
+            }
+            if self.nodes.len() >= 512 || Instant::now() >= self.deadline {
+                return Err(failure("limit_reached", "DWARF type graph exceeded its capture budget"));
+            }
+            let id = self.nodes.len();
+            self.nodes.push(Node::Aggregate {
+                name: name(self.dwarf, self.unit, &entry)?,
+                union: entry.tag() == gimli::DW_TAG_union_type,
+                size: usize::try_from(size)?, align: 1,
+                fields: Vec::new(), bases: Vec::new(), related: BTreeMap::new(),
+            });
+            self.pointees.insert(offset, id);
+            self.info.deferred.insert(id, vec![(unit, offset)]);
+            return Ok(id);
+        }
+        self.entry(offset, depth)
+    }
+
     fn entry(&mut self, offset: Offset, depth: usize) -> Result<usize> {
         if depth > 32 || self.nodes.len() >= 512 || Instant::now() >= self.deadline {
             return Err(failure(
@@ -508,7 +813,12 @@ impl Builder<'_, '_> {
                 "DWARF type graph exceeded its capture budget",
             ));
         }
+        if let Some((id, _)) = self.resolved.get(&offset) {
+            return Ok(*id);
+        }
+        let original = offset;
         let mut entry = self.unit.entry(offset)?;
+        let mut field_alias = None;
         let mut wide_alias = None;
         let mut alias=None;
         for hops in 0..16 {
@@ -525,13 +835,17 @@ impl Builder<'_, '_> {
             if hops == 15 {
                 return Err(error("DWARF type alias chain too deep"));
             }
-            if entry.tag()==gimli::DW_TAG_typedef && alias.is_none() {
-                alias=name(self.dwarf,self.unit,&entry)?;
-            }
-            if entry.tag() == gimli::DW_TAG_typedef
-                && name(self.dwarf, self.unit, &entry)?.as_deref() == Some("wchar_t")
-            {
-                wide_alias = Some(entry.offset());
+            if entry.tag() == gimli::DW_TAG_typedef {
+                let spelling = name(self.dwarf, self.unit, &entry)?;
+                if spelling.as_deref() == Some("wchar_t") {
+                    wide_alias = Some(entry.offset());
+                }
+                if hops == 0 {
+                    field_alias = spelling.clone();
+                }
+                if alias.is_none() {
+                    alias = spelling;
+                }
             }
             // GCC represents the pointee of const void * with a qualifier DIE
             // that omits DW_AT_type. Only an absent attribute denotes void,
@@ -548,9 +862,11 @@ impl Builder<'_, '_> {
         }
         let offset = wide_alias.unwrap_or(entry.offset());
         if let Some(&known) = self.seen.get(&offset) {
+            self.resolved.insert(original, (known, field_alias));
             return Ok(known);
         }
         let id = self.nodes.len();
+        self.resolved.insert(original, (id, field_alias));
         self.nodes.push(Node::Void);
         self.seen.insert(offset, id);
         let offset = entry.offset();
@@ -573,7 +889,7 @@ impl Builder<'_, '_> {
             | gimli::DW_TAG_reference_type
             | gimli::DW_TAG_rvalue_reference_type => {
                 let element = of(&entry)
-                    .map(|offset| self.entry(offset, depth + 1))
+                    .map(|offset| self.pointee(offset, depth + 1))
                     .transpose()?
                     .unwrap_or(0);
                 Node::Pointer { element }
@@ -657,7 +973,7 @@ impl Builder<'_, '_> {
                             let old_len=self.nodes.len();
                             match self.entry(ret,depth+1) {
                                 Ok(return_id)=>self.info.methods.entry((id,method)).or_default().push((args,return_id,is_const)),
-                                Err(_)=>{self.nodes.truncate(old_len);self.seen.retain(|_,i|*i<old_len); self.info.truncate(old_len);}
+                                Err(_)=>{self.nodes.truncate(old_len);self.seen.retain(|_,i|*i<old_len); self.resolved.retain(|_,(id,_)|*id<old_len); self.info.truncate(old_len);}
                             }
                         }
                     }
@@ -691,15 +1007,14 @@ impl Builder<'_, '_> {
                     if child.depth() != root_depth + 1 || child.tag() != gimli::DW_TAG_member {
                         continue;
                     }
-                    let target=typedef_target(self.unit,child)?;
-                    let ty_entry=self.unit.entry(target)?;
-                    if ty_entry.tag()==gimli::DW_TAG_typedef
-                        && let Some(field)=name(self.dwarf,self.unit,child)?
-                        && let Some(alias)=name(self.dwarf,self.unit,&ty_entry)?{
-                        self.info.fields.insert((id,field),alias);
-                    }
+                    let target = typedef_target(self.unit, child)?;
                     let name = name(self.dwarf, self.unit, child)?;
-                    let ty = self.entry(target,depth+1)?;
+                    let ty = self.entry(target, depth + 1)?;
+                    if let Some(field) = &name
+                        && let Some((_, Some(alias))) = self.resolved.get(&target)
+                    {
+                        self.info.fields.insert((id, field.clone()), alias.clone());
+                    }
                     let bit_size = child
                         .attr_value(gimli::DW_AT_bit_size)
                         .and_then(|value| value.udata_value());
@@ -906,16 +1221,17 @@ impl Builder<'_, '_> {
     }
 
     fn size(&self, id: usize) -> Option<usize> {
-        node_layout(&self.nodes, id)?.0
+        node_layout(&self.nodes, &[], id)?.0
     }
     fn align(&self, id: usize) -> usize {
-        node_layout(&self.nodes, id).map_or(1, |l| l.1)
+        node_layout(&self.nodes, &[], id).map_or(1, |l| l.1)
     }
 }
-fn node_layout(nodes: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> {
+fn node_layout(nodes: &[Node], derived: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> {
     let mut count = Some(1usize);
-    for _ in 0..nodes.len().min(4096) {
-        let (size, align) = match nodes.get(id)? {
+    for _ in 0..(nodes.len() + derived.len()).min(4096) {
+        let node = if id < nodes.len() { &nodes[id] } else { derived.get(id - nodes.len())? };
+        let (size, align) = match node {
             Node::Array {
                 element,
                 dimensions,
@@ -945,7 +1261,7 @@ fn node_layout(nodes: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> 
 }
 impl Graph {
     pub(crate) fn simple(node:Node)->Self {
-        Self{root:0,info:ExprInfo::default(),identity:None,build_id:None,qualified_name:None,standard_name:None,nodes:vec![node],module:Default::default()}
+        Self{source:None,display_alias:None,root:0,info:Default::default(),identity:None,build_id:None,qualified_name:None,standard_name:None,nodes:vec![node].into(),module:Default::default()}
     }
 
     // Different translation units may see a forward declaration or a full
@@ -1010,7 +1326,7 @@ impl Graph {
     }
 
     pub(crate) fn size(&self) -> Option<usize> {
-        node_layout(&self.nodes, self.root)?.0
+        node_layout(&self.nodes.base, &self.nodes.derived, self.root)?.0
     }
     pub(crate) fn signature(&self) -> Option<(Vec<&str>, &str, bool)> {
         let Node::Function {

@@ -246,6 +246,7 @@ impl Target {
                             Some(link),
                             local_only,
                             deadline,
+                            false,
                         )?
                     {
                         return Ok(Some(graph));
@@ -253,7 +254,7 @@ impl Target {
                 }
                 symbols::inspect::variable_type_at_pc(&live.root, pc, name, local_only, deadline)
             }),
-            Self::Core(core) => core.session_variable_type(tid, index, name, local_only, deadline),
+            Self::Core(core) => core.session_variable_type(tid, index, name, local_only, deadline, false),
         };
         match graph {
             Ok(graph) => Ok(VariableType {

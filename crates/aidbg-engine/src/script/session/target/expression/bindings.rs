@@ -93,10 +93,11 @@ impl Bindings {
         if register(key) {
             return Err(error("registers are read-only"));
         }
-        let e = parse(t, &a.expr)?;
+        let mut types = Types { export: true, ..Default::default() };
+        let e = parse(t, &a.expr, &mut types)?;
         e.check(Access::Read)?;
-        let (v, _) = t.read_scope(a.tid, a.frame, self, needs_frame(&e), |r| {
-            let v = r.read(&e)?;
+        let (v, _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
+            let v = r.read(&e.root)?;
             if v.aggregate() || v.text.is_some() {
                 return Err(error(
                     "set requires a scalar or pointer; use set $p = &object",
@@ -116,6 +117,8 @@ impl Bindings {
     }
 }
 
+type WireField = (String, u64, usize, Option<(u64, u64)>);
+
 // A private wire format for TypeSystem descriptors. Never run JavaScript
 // formatters, dynamic length callbacks or lazy type constructors in the reader.
 #[derive(serde::Deserialize)]
@@ -125,12 +128,12 @@ struct Shape {
     size: Option<usize>,
     element: Option<usize>,
     count: Option<u64>,
-    fields: Option<Vec<(String, u64, usize, Option<(u64, u64)>)>>,
+    fields: Option<Vec<WireField>>,
 }
 fn import_shape(nodes: Vec<Shape>) -> Result<Graph> {
     use symbols::inspect::type_graph::Member;
     let mut graph = Graph::simple(Node::Void);
-    graph.nodes.clear();
+    let mut imported = Vec::with_capacity(nodes.len());
     let count = nodes.len();
     if !(1..=1024).contains(&count) {
         return Err(error("binding type graph exceeds limits"));
@@ -175,10 +178,11 @@ fn import_shape(nodes: Vec<Shape>) -> Result<Graph> {
             }
             "void" => Node::Void,
             k @ ("i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
-            | "bool") => scalar(k).nodes.remove(0),
+            | "bool") => scalar_node(k),
             _ => return Err(error("unsupported TypeSystem binding")),
         };
-        graph.nodes.push(item)
+        imported.push(item)
     }
+    graph.nodes = imported.into();
     Ok(graph)
 }

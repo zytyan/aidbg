@@ -186,6 +186,13 @@ impl Target {
         let Some(frame) = self.frame(handle) else {
             return Err(crate::error("frame is absent from this core target"));
         };
+        let images = self.frame_views(frame, deadline)?;
+        let views: Vec<_> = images.iter().map(|(image, pc)| (image, *pc)).collect();
+        DwarfImage::inspect_images(text, self, frame.regs, frame.cfa, deadline, expand, &views)
+            .evaluation()
+    }
+
+    fn frame_views(&self, frame: &OfflineFrame, deadline: Instant) -> Result<Vec<(DwarfImage, Option<u64>)>> {
         let mut images = Vec::new();
         if let Some((attached, link)) = self.attached_frame(frame.lookup_pc)
             && attached.uniform_bias().is_some()
@@ -231,8 +238,46 @@ impl Target {
                 "No DWARF. Supply matching executable and debug symbols.",
             ));
         }
-        let views: Vec<_> = images.iter().map(|(image, pc)| (image, *pc)).collect();
-        DwarfImage::inspect_images(text, self, frame.regs, frame.cfa, deadline, expand, &views)
-            .evaluation()
+        Ok(images)
+    }
+
+    pub(crate) fn expression_variable(&self, tid: i32, index: usize, name: &str, deadline: Instant,
+                                     lazy: bool) -> Result<Option<VariableBinding>> {
+        let frame = self.frames_for(tid).and_then(|v| v.get(index)).ok_or("frame unavailable")?;
+        let key = frame.lookup_pc;
+        let cached = self.expression_views.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|(pc, _)| *pc == key).map(|(_, v)| v.clone());
+        let images = match cached {
+            Some(images) => images,
+            None => {
+                let images = Arc::new(self.frame_views(frame, deadline)?);
+                let mut views = self.expression_views.lock().unwrap_or_else(|e| e.into_inner());
+                if views.len() == 32 { views.pop_front(); }
+                views.push_back((key, images.clone()));
+                images
+            }
+        };
+        let mut global = None;
+        for (image, pc) in images.iter() {
+            if let Some(binding) = image.bind_variable(name, *pc, image.bias.into(), deadline, lazy)? {
+                if binding.local() { return Ok(Some(binding)) }
+                if global.replace(binding).is_some() {
+                    return Err(error(format!("multiple modules define {name}")));
+                }
+            }
+        }
+        Ok(global)
+    }
+
+    pub(crate) fn expression_place(&self, tid: i32, index: usize, binding: &VariableBinding)
+        -> Result<crate::symbols::inspect::Place>
+    {
+        let frame = self.frames_for(tid).and_then(|v| v.get(index)).ok_or("frame unavailable")?;
+        binding.place(self, frame.regs, || frame.cfa)
     }
 }
+
+// The module mappings and unwound frames belong to this core alone. Targets
+// with extra attached DWARF use the registry-aware lookup instead.
+use crate::symbols::inspect::VariableBinding;
+pub(super) type FrameImages = std::collections::VecDeque<(u64, Arc<Vec<(DwarfImage, Option<u64>)>>)>;

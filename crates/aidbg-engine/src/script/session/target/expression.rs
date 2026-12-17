@@ -2,7 +2,8 @@
 //! dispatch a call. Neither type resolution nor recursive evaluation can do so.
 use super::api::{EvalArgs, Evaluation, Graph, Node, TypeOfVarArgs};
 use super::*;
-use aidbg_expr::{Access, DENIED, Expr, Kind};
+use std::sync::Arc;
+use aidbg_expr::{Access, DENIED, Expr, Kind, Syntax, needs_frame};
 use aidbg_model::{VAddr, VarValue as V};
 use symbols::inspect::expression::{Number as N, arithmetic, literal};
 mod value;
@@ -26,57 +27,89 @@ impl std::fmt::Display for PausedError {
     }
 }
 impl std::error::Error for PausedError {}
+#[derive(Default)]
+struct Types {
+    named: BTreeMap<String, Graph>,
+    images: Option<symbols::inspect::ExpressionImages>,
+    // Bindings exported to JS need a self-contained graph.
+    export: bool,
+}
+
+impl Types {
+    fn images(&mut self, live: &Live, deadline: Instant) -> Result<&symbols::inspect::ExpressionImages> {
+        if self.images.is_none() {
+            live.verify()?;
+            self.images = Some(symbols::inspect::ExpressionImages::capture(&live.root, deadline)?);
+        }
+        Ok(self.images.as_ref().unwrap())
+    }
+
+    fn lookup(&mut self, t: &Target, s: &str, suggest: bool) -> Result<Graph> {
+        use symbols::inspect::type_graph::TypeNameMatch;
+        if !self.export && qualified_name(s).0.is_none() {
+            let _phase = crate::snapshot_timing::phase("expression_type");
+            let mut matches = match t {
+                Target::Live(live) if live.dwarf.is_empty() => {
+                    let deadline = Instant::now() + DEADLINE;
+                    self.images(live, deadline)?.named(s, deadline)?
+                }
+                _ => t.type_source().type_graphs(s, TypeNameMatch::Expression, true, 0, 5, None)?,
+            };
+            if matches.len() == 1 {
+                return Ok(matches.pop().unwrap().1);
+            }
+            if !suggest && crate::cpp_names::standard_type_alias(s).is_none() {
+                return Err(error("no unique DWARF type"));
+            }
+        }
+        t.type_source().lookup_dwarf_type(s, suggest)
+    }
+}
+
+struct Root {
+    graph: Graph,
+    binding: Option<symbols::inspect::VariableBinding>,
+    // Only valid in the current synchronous read scope. Keep the lvalue,
+    // not its contents, so repeated volatile reads still reach the target.
+    address: Option<u64>,
+}
+
 struct Reader<'a> {
     target: &'a mut Target,
     tid: i32,
     frame: u32,
     vars: &'a Bindings,
-    roots: BTreeMap<String, Graph>,
-    types: BTreeMap<String, Graph>,
+    roots: BTreeMap<String, Root>,
+    inferred: BTreeMap<u8, Val>,
+    types: Types,
+    registers: Option<regs::Registers>,
     deadline: Instant,
     cpp: bool,
 }
-fn parse(target: &Target, s: &str) -> Result<Expr> {
+fn parse(target: &Target, s: &str, types: &mut Types) -> Result<Arc<Syntax>> {
     if s.len() > 16384 {
         return Err(error("expression exceeds 16 KiB"));
     }
     // Only the parser knows whether parentheses start an ambiguous cast.
     // Never scan strings or format literals looking for potential type names.
-    let cache = std::cell::RefCell::new(BTreeMap::<String, bool>::new());
-    let tree = aidbg_expr::parse_with_types(s, &|name| {
-        if let Some(&resolved) = cache.borrow().get(name) {
-            return resolved;
+    // Keep successful disambiguations for the reader. A type graph carries
+    // neither an address nor a permission to execute a target call.
+    let resolved = std::cell::RefCell::new(types);
+    let probes = std::cell::RefCell::new(BTreeSet::new());
+    Ok(aidbg_expr::syntax_with_types(s, &|name| {
+        if resolved.borrow().named.contains_key(name) {
+            return true;
         }
-        if name.len() > 256 || cache.borrow().len() >= 8 {
+        if name.len() > 256 || probes.borrow().len() >= 8 || !probes.borrow_mut().insert(name.to_owned()) {
             return false;
         }
-        let found = target
-            .type_source()
-            .resolve_dwarf_type(name)
-            .is_ok_and(|g| !matches!(node(&g), Node::Function { .. }));
-        cache.borrow_mut().insert(name.into(), found);
-        found
-    })?;
-    Ok(tree)
-}
-fn needs_frame(e: &Expr) -> bool {
-    match &e.kind {
-        Kind::Name(n) => n.strip_prefix('$').is_none_or(register),
-        Kind::SizeType(_) | Kind::Literal(_) => false,
-        Kind::Call(f, args) => !matches!(f.kind, Kind::Name(_)) || args.iter().any(needs_frame),
-        Kind::Binary(op, a, b) if op == "&&" || op == "||" => {
-            needs_frame(a) || (a.truth() != Some(op == "||") && needs_frame(b))
+        let Ok(g) = lookup_type(target, name, false, &mut resolved.borrow_mut()) else { return false };
+        if matches!(node(&g), Node::Function { .. }) {
+            return false;
         }
-        Kind::Conditional(a, b, c) => {
-            needs_frame(a)
-                || match a.truth() {
-                    Some(true) => needs_frame(b),
-                    Some(false) => needs_frame(c),
-                    None => needs_frame(b) || needs_frame(c),
-                }
-        }
-        _ => e.children().into_iter().any(needs_frame),
-    }
+        resolved.borrow_mut().named.insert(name.to_owned(), g);
+        true
+    })?)
 }
 impl Target {
     fn read_scope<R>(
@@ -84,6 +117,7 @@ impl Target {
         tid: i32,
         frame: u32,
         vars: &Bindings,
+        types: Types,
         need: bool,
         run: impl FnOnce(&mut Reader<'_>) -> Result<R>,
     ) -> Result<(R, bool)> {
@@ -92,20 +126,34 @@ impl Target {
             && let Target::Live(l) = self
             && l.thread_running(tid)
         {
+            let _phase = crate::snapshot_timing::phase("expression_pause");
             pause = Some(l.pause_scope(Some(vec![tid]), Instant::now() + DEADLINE)?)
         }
+        let timing = crate::snapshot_timing::phase("expression_body");
+        let held = timing.as_ref().and_then(|_| match &*self {
+            Target::Live(l) if !l.thread_running(tid) => Some(Instant::now()),
+            _ => None,
+        });
         let result = run(&mut Reader {
             target: self,
             tid,
             frame,
             vars,
             roots: Default::default(),
-            types: Default::default(),
+            inferred: Default::default(),
+            registers: None,
+            types,
             deadline: Instant::now() + DEADLINE,
             cpp: false,
         });
+        if let Some(start) = held {
+            let counter = if pause.is_some() { "expression_owned_ns" } else { "expression_already_stopped_ns" };
+            crate::snapshot_timing::count_by(counter, start.elapsed().as_nanos() as usize);
+        }
+        drop(timing);
         let paused = pause.is_some();
         if let Some(scope) = pause {
+            let _phase = crate::snapshot_timing::phase("expression_resume");
             self.live()?.release_scope(scope)?;
             return result
                 .map(|v| (v, true))
@@ -114,13 +162,14 @@ impl Target {
         Ok((result?, paused))
     }
     pub fn eval_bound(&mut self, a: &EvalArgs, vars: &Bindings, allow: bool) -> Result<Outcome> {
-        let e = parse(self, &a.expr)?;
+        let mut types = Types::default();
+        let e = parse(self, &a.expr, &mut types)?;
         e.check(if allow {
             Access::AllowCalls
         } else {
             Access::Read
         })?;
-        if allow && let Kind::Call(f, args) = &e.kind {
+        if allow && let Kind::Call(f, args) = &e.root.kind {
             if a.frame != 0 || matches!(self, Self::Core(_)) {
                 return Err(error("target calls require a live thread at frame 0"));
             }
@@ -159,7 +208,7 @@ impl Target {
                 }
             };
             let (values, paused) =
-                self.read_scope(a.tid, a.frame, vars, args.iter().any(needs_frame), |r| {
+                self.read_scope(a.tid, a.frame, vars, types, args.iter().any(needs_frame), |r| {
                     args.iter()
                         .map(|x| {
                             let v = r.read(x)?;
@@ -179,8 +228,8 @@ impl Target {
                 called: true,
             });
         }
-        let (result, paused) = self.read_scope(a.tid, a.frame, vars, needs_frame(&e), |r| {
-            r.read(&e)?.finish(r.target)
+        let (result, paused) = self.read_scope(a.tid, a.frame, vars, types, e.needs_frame, |r| {
+            r.read(&e.root)?.finish(r.target)
         })?;
         Ok(Outcome {
             result,
@@ -190,20 +239,17 @@ impl Target {
     }
     pub fn expression_type(&mut self, a: &EvalArgs, vars: &Bindings, full: bool) -> Result<String> {
         let s = a.expr.trim();
-        match resolve_type(self, s) {
+        let explicit = ["struct ", "class ", "union ", "enum "]
+            .iter().any(|p| s.starts_with(p));
+        let mut types = Types::default();
+        match lookup_type(self, s, explicit, &mut types) {
             Ok(g) => return Ok(layout(&g, full)),
-            Err(err)
-                if ["struct ", "class ", "union ", "enum "]
-                    .iter()
-                    .any(|p| s.starts_with(p)) =>
-            {
-                return Err(err);
-            }
+            Err(err) if explicit => return Err(err),
             Err(_) => {}
         }
-        let e = parse(self, s)?;
+        let e = parse(self, s, &mut types)?;
         let (v, _) =
-            self.read_scope(a.tid, a.frame, vars, needs_frame(&e), |r| r.eval(&e, true))?;
+            self.read_scope(a.tid, a.frame, vars, types, e.root.plan.type_frame, |r| r.eval(&e.root, true))?;
         Ok(layout(&v.g, full))
     }
     pub fn eval_many(
@@ -213,16 +259,17 @@ impl Target {
         vars: &Bindings,
         src: &[&str],
     ) -> Result<Vec<Evaluation>> {
+        let mut types = Types::default();
         let trees = src
             .iter()
             .map(|s| {
-                let e = parse(self, s)?;
+                let e = parse(self, s, &mut types)?;
                 e.check(Access::Read)?;
                 Ok(e)
             })
             .collect::<Result<Vec<_>>>()?;
-        self.read_scope(tid, frame, vars, trees.iter().any(needs_frame), |r| {
-            trees.iter().map(|e| r.read(e)?.display(r.target)).collect()
+        self.read_scope(tid, frame, vars, types, trees.iter().any(|e| e.needs_frame), |r| {
+            trees.iter().map(|e| r.read(&e.root)?.display(r.target)).collect()
         })
         .map(|r| r.0)
     }
@@ -234,6 +281,9 @@ fn return_type(g: Graph) -> Result<Graph> {
     Ok(at(g, returns))
 }
 fn resolve_type(t: &Target, s: &str) -> Result<Graph> {
+    lookup_type(t, s, true, &mut Types { export: true, ..Default::default() })
+}
+fn lookup_type(t: &Target, s: &str, suggest: bool, types: &mut Types) -> Result<Graph> {
     if s.len() > 1024 || s.matches('*').count() > 32 {
         return Err(error("type name exceeds limit"));
     }
@@ -244,7 +294,7 @@ fn resolve_type(t: &Target, s: &str) -> Result<Graph> {
         .trim_end_matches('&')
         .trim();
     if let Some(base) = s.strip_suffix('*') {
-        return Ok(ptr(resolve_type(t, base)?));
+        return Ok(ptr(lookup_type(t, base, suggest, types)?));
     }
     let name = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let k = match name.as_str() {
@@ -268,14 +318,14 @@ fn resolve_type(t: &Target, s: &str) -> Result<Graph> {
             if s.contains(['(', ')', '$', '[', ']', '+', '.', '-']) {
                 return Err(error("expected type name"));
             }
-            let mut g = t.type_source().resolve_dwarf_type(s)?;
+            let mut g = types.lookup(t, s, suggest)?;
             if matches!(node(&g), Node::Scalar { .. }) {
-                g.info.aliases.insert(g.root, s.into());
+                Arc::make_mut(&mut g.info).aliases.insert(g.root, s.into());
             }
             return Ok(g);
         }
     };
     let mut g = scalar(k);
-    g.info.aliases.insert(0, name);
+    Arc::make_mut(&mut g.info).aliases.insert(0, name);
     Ok(g)
 }

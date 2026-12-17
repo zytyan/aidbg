@@ -145,7 +145,7 @@ pub(crate) fn variable_type_at_pc(
         && let Some(local) =
             frame
                 .dwarf
-                .scoped_variable_type_graph(name, Some(frame.link), true, deadline)?
+                .scoped_variable_type_graph(name, Some(frame.link), true, deadline, false)?
     {
         return Ok(Some(local));
     }
@@ -178,7 +178,7 @@ pub(crate) fn variable_type_at_pc(
             bias: 0,
             path: module.path(),
         };
-        collect_global_type(&mut found, &dwarf, name, deadline)?;
+        collect_global_type(&mut found, &dwarf, name, deadline, false)?;
     }
     Ok(found)
 }
@@ -205,8 +205,9 @@ pub(crate) fn collect_global_type(
     dwarf: &offline::DwarfImage,
     name: &str,
     deadline: Instant,
+    lazy: bool,
 ) -> Result<()> {
-    if let Some(graph) = dwarf.variable_type_graph(name, None, deadline)? {
+    if let Some(graph) = dwarf.scoped_variable_type_graph(name, None, false, deadline, lazy)? {
         if let Some(previous) = found {
             return Err(failure(
                 "ambiguous",
@@ -570,4 +571,82 @@ struct Children {
     items: Vec<serde_json::Value>,
     next_offset: Option<u64>,
     warnings: Vec<aidbg_model::DiagnosticInfo>,
+}
+
+// A synchronous expression can inspect many names. Verify the backing files
+// once for this operation, never across script calls, waits or target calls.
+pub(crate) struct ExpressionImages(Vec<ExpressionModule>);
+struct ExpressionModule {
+    module: Module,
+    image: std::sync::Arc<cache::LiveImage>,
+    dwarf: offline::DwarfImage,
+    layout: Layout,
+}
+
+impl ExpressionImages {
+    pub(crate) fn capture(root: &Path, deadline: Instant) -> Result<Self> {
+        let _phase = crate::snapshot_timing::phase("expression_images");
+        let exe = fs::metadata(root.join("exe")).ok();
+        let mut images = Vec::new();
+        for module in modules::read(root)? {
+            if Instant::now() >= deadline {
+                return Err(failure("limit_reached", "DWARF module search exceeded its capture budget"));
+            }
+            let Ok(image) = cache::live_image(root, &module, exe.as_ref()) else { continue };
+            let Some(data) = image.separate.as_ref().or(image.primary.as_ref()) else { continue };
+            let file = object::File::parse(image.bytes.as_slice())?;
+            let layout = Layout::new(&file, &module)?;
+            let dwarf = offline::DwarfImage { data: data.clone(), bias: 0, path: module.path() };
+            images.push(ExpressionModule { module, image, dwarf, layout });
+        }
+        Ok(Self(images))
+    }
+
+    pub(crate) fn named(&self, name: &str, deadline: Instant) -> Result<Vec<(String, type_graph::Graph)>> {
+        let mut found = Vec::new();
+        for item in &self.0 {
+            let (rows, _) = item.dwarf.type_graphs(name, type_graph::TypeNameMatch::Expression,
+                true, 0, 5 - found.len(), deadline)?;
+            for row in rows {
+                if !found.contains(&row) { found.push(row); }
+            }
+            if found.len() >= 5 { break }
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn variable(&self, name: &str, pc: u64, deadline: Instant, lazy: bool)
+        -> Result<Option<VariableBinding>>
+    {
+        let _phase = crate::snapshot_timing::phase("expression_variable");
+        let mut global = None;
+        for active in [true, false] {
+            for item in &self.0 {
+                let current = item.module.executable_at(pc).and_then(|m| item.layout.for_address(m, pc));
+                if current.is_some() != active { continue }
+                for &instance in &item.layout.instances {
+                    let link = current.and_then(|(m, link)| (m.base == instance.base).then_some(link));
+                    if active && link.is_none() { continue }
+                    let Some(binding) = item.dwarf.bind_variable(name, link, instance.bias, deadline, lazy)?
+                        else { continue };
+                    if binding.local() { return Ok(Some(binding)) }
+                    if item.layout.instances.len() > 1 || global.replace(binding).is_some() {
+                        return Err(failure("ambiguous", "multiple globals match; specify the module or load instance"));
+                    }
+                }
+            }
+        }
+        Ok(global)
+    }
+
+    pub(crate) fn place(&self, binding: &VariableBinding, memory: &dyn crate::unwind::UnwindMemory,
+                        registers: Registers) -> Result<Place> {
+        let pc = registers.get(PC)?;
+        binding.place(memory, registers, || {
+            let item = self.0.iter().find(|item| item.module.executable_at(pc).is_some())?;
+            let (_, link) = item.layout.for_address(item.module.executable_at(pc)?, pc)?;
+            crate::unwind::canonical_frame_address(item.image.bytes.clone(), &item.module, link,
+                pc.wrapping_sub(link), memory, registers).ok()
+        })
+    }
 }

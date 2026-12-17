@@ -68,6 +68,7 @@ impl Live {
         let tracing_error = |issue| error(format!("attach: pid {pid}: cannot attach ({issue})"));
         let mut trace = Trace::new(pid, &root, start).map_err(tracing_error)?;
         trace.monitor();
+        symbols::inspect::warm_dwarf(pid);
         trace
             .freeze(Instant::now() + DEADLINE)
             .map_err(tracing_error)?;
@@ -611,7 +612,9 @@ impl Target {
         if let Some(path) = &args.btf {
             info["btf"] = serde_json::to_value(target.attach_btf(Path::new(path))?)?;
         }
-        Ok((Arc::new(target), info))
+        let target = Arc::new(target);
+        symbols::inspect::warm_core(&target);
+        Ok((target, info))
     }
 
     pub fn elf_info(

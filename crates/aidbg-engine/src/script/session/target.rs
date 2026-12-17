@@ -737,6 +737,14 @@ impl TypeSource {
         &self,
         qualified: &str,
     ) -> Result<symbols::inspect::type_graph::Graph> {
+        self.lookup_dwarf_type(qualified, true)
+    }
+
+    fn lookup_dwarf_type(
+        &self,
+        qualified: &str,
+        suggest: bool,
+    ) -> Result<symbols::inspect::type_graph::Graph> {
         use symbols::inspect::type_graph::TypeNameMatch;
         let (module, name) = qualified_name(qualified);
         let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 5, module)?;
@@ -755,6 +763,11 @@ impl TypeSource {
         }
         if matches.len() == 1 {
             return Ok(matches.pop().unwrap().1);
+        }
+        // Speculative expression lookups discard the diagnostic. Building
+        // suggestions would walk every CU and expand unrelated type graphs.
+        if !suggest {
+            return Err(error("no unique DWARF type"));
         }
         let missing = matches.is_empty();
         if missing {

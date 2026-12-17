@@ -29,61 +29,22 @@ fn base_delta(g: &Graph, root: usize, ty: &str, depth: u8) -> Result<Option<u64>
 }
 impl Reader<'_> {
     fn type_named(&mut self, name: &str) -> Result<Graph> {
-        if let Some(g) = self.types.get(name) {
+        if let Some(g) = self.types.named.get(name) {
             return Ok(g.clone());
         }
-        let g = resolve_type(self.target, name)?;
-        self.types.insert(name.into(), g.clone());
+        let g = lookup_type(self.target, name, true, &mut self.types)?;
+        self.types.named.insert(name.into(), g.clone());
         Ok(g)
     }
     // Resolve potential implicit calls against DWARF before any operand is read.
     // An operator on a class is never silently treated as integer arithmetic.
     pub(super) fn read(&mut self, e: &Expr) -> Result<Val> {
-        let mut implicit = BTreeSet::new();
-        self.effects(e, &mut implicit)?;
-        if e.calls(&|n| implicit.contains(&(n.span.start, n.span.end))) == aidbg_expr::Reach::Always
-        {
+        self.inferred.clear();
+        let calls = e.bound_calls(&mut |x| self.eval(x, true).is_ok_and(|v| v.aggregate()));
+        if calls == aidbg_expr::Reach::Always {
             return Err(error(format!("{DENIED}: C++ operator or conversion")));
         }
         self.eval(e, false)
-    }
-    fn effects(&mut self, e: &Expr, implicit: &mut BTreeSet<(usize, usize)>) -> Result<()> {
-        use Kind::*;
-        if matches!(e.kind, Size(_) | SizeType(_)) {
-            return Ok(());
-        }
-        if let Binary(op, a, _) = &e.kind
-            && (op == "&&" && a.truth() == Some(false) || op == "||" && a.truth() == Some(true))
-        {
-            return Ok(());
-        }
-        let mut class = |x: &Expr| {
-            !matches!(x.kind, Literal(..) | Size(..) | SizeType(..) | Call(..))
-                && self.eval(x, true).is_ok_and(|v| v.aggregate())
-        };
-        let call = match &e.kind {
-            Index(x, _) | Member(x, true, _) => class(x),
-            Binary(op, a, b) if !matches!(op.as_str(), ".*" | "->*" | "@") => class(a) || class(b),
-            Conditional(c, ..) => class(c),
-            Cast(mode, t, _) if mode == "static_cast" && t.ends_with('&') => false,
-            Cast(_, _, x) => class(x),
-            Unary(op, x) if op != "&" => class(x),
-            _ => false,
-        };
-        if call {
-            implicit.insert((e.span.start, e.span.end));
-        }
-        match &e.kind {
-            Conditional(a, b, c) if a.truth().is_some() => {
-                self.effects(if a.truth() == Some(true) { b } else { c }, implicit)?
-            }
-            _ => {
-                for child in e.children() {
-                    self.effects(child, implicit)?
-                }
-            }
-        }
-        Ok(())
     }
     fn truth(&self, v: &Val) -> Result<bool> {
         if v.aggregate() {
@@ -102,10 +63,10 @@ impl Reader<'_> {
     }
     fn deref(&self, v: Val, i: i128, types: bool) -> Result<Val> {
         if types {
-            return Ok(Val::typed(element(v.g)?));
+            return Ok(Val::typed(element(v.g)?.expand(self.deadline)?));
         }
         let base = integer(v.read(self.target)?)? as u64;
-        let g = element(v.g)?;
+        let g = element(v.g)?.expand(self.deadline)?;
         let a = if i == 0 {
             base
         } else {
@@ -176,6 +137,21 @@ impl Reader<'_> {
         if Instant::now() >= self.deadline {
             return Err(error("expression read budget exceeded"));
         }
+        // The immutable AST lives for the whole read. Nested effect checks
+        // often ask for the same subtree. Never memoize value evaluation.
+        if types && matches!(e.kind, Member(..) | Binary(..) | Unary(..) | Index(..) | Cast(..)) {
+            let key = e.id;
+            if let Some(value) = self.inferred.get(&key) {
+                return Ok(value.clone());
+            }
+            let value = self.eval_inner(e, true)?;
+            self.inferred.insert(key, value.clone());
+            return Ok(value);
+        }
+        self.eval_inner(e, types)
+    }
+    fn eval_inner(&mut self, e: &Expr, types: bool) -> Result<Val> {
+        use Kind::*;
         match &e.kind {
             Literal(s) => {
                 if s.starts_with('\'') {
@@ -251,11 +227,11 @@ impl Reader<'_> {
                     .addr
                     .map(|a| a.checked_add(delta).ok_or("member address overflow"))
                     .transpose()?;
-                let alias = v.g.info.fields.get(&(v.g.root, key.clone())).cloned();
+                let alias = if v.g.info.fields.is_empty() { None } else {
+                    v.g.info.fields.get(&(v.g.root, key.clone())).cloned()
+                };
                 let mut g = at(v.g, id);
-                if let Some(alias) = alias {
-                    g.info.aliases.insert(id, alias);
-                }
+                g.display_alias = alias.map(|name| (id, name));
                 Ok(Val {
                     addr,
                     bit,

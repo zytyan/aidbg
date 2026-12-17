@@ -107,6 +107,8 @@ pub struct Target {
     entry: Option<u64>,
     use_recorded_symbols: bool,
     shared_images: Mutex<images::SharedImages>,
+    expression_views: Mutex<inspect::FrameImages>,
+    expression_images: OnceLock<Vec<DwarfImage>>,
     pub warnings: Vec<aidbg_model::DiagnosticInfo>,
     pub(crate) elf: Inspection,
     pub elf_summary: super::session::target::elf_report::Summary,

@@ -144,6 +144,7 @@ impl Target {
         name: &str,
         local_only: bool,
         deadline: Instant,
+        lazy: bool,
     ) -> Result<Option<crate::symbols::inspect::type_graph::Graph>> {
         let Some(frame) = self.frames_for(tid).and_then(|frames| frames.get(index)) else {
             return Ok(None);
@@ -152,13 +153,13 @@ impl Target {
             && let Some(graph) =
                 dwarf
                     .image
-                    .scoped_variable_type_graph(name, Some(link), local_only, deadline)?
+                    .scoped_variable_type_graph(name, Some(link), local_only, deadline, lazy)?
         {
             return Ok(Some(graph));
         }
         if let Ok(dwarf) = self.frame_dwarf(frame)
             && let Some(local) =
-                dwarf.scoped_variable_type_graph(name, frame.link, true, deadline)?
+                dwarf.scoped_variable_type_graph(name, frame.link, true, deadline, lazy)?
         {
             return Ok(Some(local));
         }
@@ -167,7 +168,7 @@ impl Target {
         }
         let mut found = None;
         if let Some(main) = self.main_dwarf()? {
-            crate::symbols::inspect::collect_global_type(&mut found, main, name, deadline)?;
+            crate::symbols::inspect::collect_global_type(&mut found, main, name, deadline, lazy)?;
         }
         for module in &self.file_modules {
             let Some(image) = module.maps.first().and_then(|map| self.image_at(map.start)) else {
@@ -177,7 +178,7 @@ impl Target {
                 continue;
             }
             if let Some(dwarf) = image.dwarf(self)? {
-                crate::symbols::inspect::collect_global_type(&mut found, &dwarf, name, deadline)?;
+                crate::symbols::inspect::collect_global_type(&mut found, &dwarf, name, deadline, lazy)?;
             }
         }
         Ok(found)

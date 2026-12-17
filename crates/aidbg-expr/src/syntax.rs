@@ -1,0 +1,69 @@
+//! Share immutable syntax between script checks, command preflight and evaluation.
+//! Type names can change the parse of e.g. (T)*p. Recheck exactly the questions
+//! the parser asked, in order, before using the tree in another context.
+use super::*;
+use std::{cell::RefCell, collections::VecDeque, sync::{Arc, Mutex}};
+
+pub struct Syntax {
+    pub root: Expr,
+    pub needs_frame: bool,
+    probes: Vec<(String, bool)>,
+}
+
+impl Syntax {
+    pub fn check(&self, access: Access) -> Result<(), String> {
+        self.root.check(access)
+    }
+}
+
+// Each tree is bounded by the parser's source, depth, token and node limits.
+// Discarding an entry has no effect on readers already using it.
+static TREES: Mutex<VecDeque<(String, Arc<Syntax>)>> = Mutex::new(VecDeque::new());
+const LIMIT: usize = 64;
+
+pub fn syntax(text: &str) -> Result<Arc<Syntax>, String> {
+    syntax_with_types(text, &|_| false)
+}
+
+pub fn syntax_with_types(text: &str, known: &dyn Fn(&str) -> bool) -> Result<Arc<Syntax>, String> {
+    let cached = {
+        let mut trees = TREES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = trees.iter().position(|(s, _)| s == text) {
+            if i != 0 {
+                let entry = trees.remove(i).unwrap();
+                trees.push_front(entry);
+            }
+            Some(Arc::clone(&trees[0].1))
+        } else { None }
+    };
+    // Never hold the cache lock during a DWARF lookup. If disambiguation
+    // changes, reparsing can still reuse the answers for the common prefix.
+    let probes = RefCell::new(Vec::<(String, bool)>::new());
+    let resolve = |name: &str| {
+        if let Some((_, answer)) = probes.borrow().iter().find(|(n, _)| n == name) {
+            return *answer;
+        }
+        let answer = known(name);
+        probes.borrow_mut().push((name.into(), answer));
+        answer
+    };
+    if let Some(tree) = cached && tree.probes.iter().all(|(n, old)| resolve(n) == *old) {
+        return Ok(tree);
+    }
+    let root = parse_with_types(text, &resolve)?;
+    let tree = Arc::new(Syntax {
+        needs_frame: needs_frame(&root),
+        root,
+        probes: probes.into_inner(),
+    });
+    let mut trees = TREES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = trees.iter().position(|(s, _)| s == text) {
+        trees.remove(i);
+    } else if trees.len() == LIMIT {
+        trees.pop_back();
+    }
+    trees.push_front((text.into(), tree.clone()));
+    Ok(tree)
+}
+
+pub fn needs_frame(e: &Expr) -> bool { e.plan.value_frame }

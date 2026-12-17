@@ -11,11 +11,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 mod cache;
+mod binding;
+pub(crate) use binding::VariableBinding;
 mod code_scope;
 pub(crate) mod expression;
 mod source_cache;
 pub(crate) mod type_graph;
-pub(crate) use cache::warm as warm_dwarf;
+pub(crate) use cache::{warm as warm_dwarf, warm_core};
 pub(crate) mod offline;
 use expression::Number;
 
@@ -142,7 +144,6 @@ impl<'a> SourceBatch<'a> {
 
 pub(crate) use live::variable_type_at_pc;
 
-pub(crate) use live::global_candidate;
 
 pub(crate) use live::collect_global_type;
 
@@ -608,7 +609,7 @@ impl<'a> Eval<'a, '_> {
 }
 
 #[derive(Clone)]
-enum Place {
+pub(crate) enum Place {
     Address(u64),
     Bytes(Vec<u8>),
 }
@@ -799,9 +800,9 @@ impl Query<'_> {
     }
 
     fn read_process(&mut self, root: &Path, selection: LiveModules<'_>) -> Result<Datum> {
-        let (filter, selected_instance) = match selection {
-            LiveModules::Filter { module, instance } => (module, instance),
-            LiveModules::FrameFirst => (None, None),
+        let filter = match selection {
+            LiveModules::Filter { module, .. } => module,
+            LiveModules::FrameFirst => None,
         };
         let pc = self.registers.get(PC)?;
         let exe = fs::metadata(root.join("exe")).ok();
@@ -832,62 +833,80 @@ impl Query<'_> {
                 continue;
             }
             let layout = Layout::new(&image, &module)?;
-            let current = module
-                .executable_at(pc)
-                .and_then(|map| layout.for_address(map, pc));
-            if cached.primary.is_none() && cached.separate.is_none() {
-                continue;
-            }
-            eligible_debug = true;
-            if current.is_none()
-                && matches!(selection, LiveModules::FrameFirst)
-                && !cached
-                    .separate
-                    .iter()
-                    .chain(&cached.primary)
-                    .any(|data| data.may_define_global(self.target))
-                && !global_candidate(cached.bytes.as_slice(), self.target)
-            {
-                continue;
-            }
-            for instance in layout.instances {
-                if selected_instance.is_some_and(|base| base != instance.base) {
-                    continue;
-                }
-                let link_pc = current
-                    .and_then(|(active, link)| (active.base == instance.base).then_some(link));
-                let cfa = link_pc.and_then(|link| {
-                    crate::unwind::canonical_frame_address(
-                        cached.bytes.clone(),
-                        &module,
-                        link,
-                        pc.wrapping_sub(link),
-                        self.memory,
-                        self.registers,
-                    )
-                    .ok()
-                });
-                let mut found = None;
-                for data in cached.separate.iter().chain(&cached.primary) {
-                    found = self.read_image(data, &module, instance, link_pc, cfa)?;
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                if let Some(found) = found {
-                    if found.priority > 0 {
-                        return found.value;
-                    }
-                    if global.is_some() {
-                        return Err(failure(
-                            "ambiguous",
-                            "multiple globals match; specify the module or load instance",
-                        ));
-                    }
-                    global = Some(found.value);
-                }
+            if let Some(local) = self.read_mapped(&module, &cached, &layout, selection,
+                &mut eligible_debug, &mut global)? {
+                return Ok(local);
             }
         }
+        Self::global_result(global, eligible_debug)
+    }
+
+    fn read_mapped(&mut self, module: &Module, cached: &cache::LiveImage, layout: &Layout,
+                   selection: LiveModules<'_>, eligible_debug: &mut bool,
+                   global: &mut Option<Result<Datum>>) -> Result<Option<Datum>> {
+        let pc = self.registers.get(PC)?;
+        let selected_instance = match selection {
+            LiveModules::Filter { instance, .. } => instance,
+            LiveModules::FrameFirst => None,
+        };
+        let current = module
+            .executable_at(pc)
+            .and_then(|map| layout.for_address(map, pc));
+        if cached.primary.is_none() && cached.separate.is_none() {
+            return Ok(None);
+        }
+        *eligible_debug = true;
+        if current.is_none()
+            && matches!(selection, LiveModules::FrameFirst)
+            && !cached
+                .separate
+                .iter()
+                .chain(&cached.primary)
+                .any(|data| data.may_define_global(self.target))
+        {
+            return Ok(None);
+        }
+        for &instance in &layout.instances {
+            if selected_instance.is_some_and(|base| base != instance.base) {
+                continue;
+            }
+            let link_pc = current
+                .and_then(|(active, link)| (active.base == instance.base).then_some(link));
+            let cfa = link_pc.and_then(|link| {
+                crate::unwind::canonical_frame_address(
+                    cached.bytes.clone(),
+                    module,
+                    link,
+                    pc.wrapping_sub(link),
+                    self.memory,
+                    self.registers,
+                )
+                .ok()
+            });
+            let mut found = None;
+            for data in cached.separate.iter().chain(&cached.primary) {
+                found = self.read_image(data, module, instance, link_pc, cfa)?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(found) = found {
+                if found.priority > 0 {
+                    return found.value.map(Some);
+                }
+                if global.is_some() {
+                    return Err(failure(
+                        "ambiguous",
+                        "multiple globals match; specify the module or load instance",
+                    ));
+                }
+                *global = Some(found.value);
+            }
+        }
+        Ok(None)
+    }
+
+    fn global_result(global: Option<Result<Datum>>, eligible_debug: bool) -> Result<Datum> {
         global.unwrap_or_else(|| {
             if eligible_debug {
                 Err(failure(
@@ -906,7 +925,7 @@ impl Query<'_> {
 
 pub use live::inspect;
 
-pub(crate) use live::inspect_stopped;
+pub(crate) use live::{inspect_stopped, ExpressionImages};
 
 use live::inspect_projection;
 

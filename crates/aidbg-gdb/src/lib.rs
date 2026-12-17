@@ -389,7 +389,7 @@ impl GdbFrontend {
             let mut probe=cursor.clone();
             let rest=probe.take_rest();
             let expr=if rest.starts_with('/') {rest.split_once(char::is_whitespace).map_or("",|p|p.1.trim())}else{rest};
-            let check=|s:&str|aidbg_expr::parse(s).and_then(|e|e.check(aidbg_expr::Access::Read)).map_err(Error::Syntax);
+            let check=|s:&str|aidbg_expr::syntax(s).and_then(|e|e.check(aidbg_expr::Access::Read)).map_err(Error::Syntax);
             match entry.name {
                 "set"=>{
                     let (key,rhs)=aidbg_expr::assignment(rest).map_err(Error::Syntax)?;

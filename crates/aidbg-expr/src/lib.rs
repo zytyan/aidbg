@@ -1,6 +1,10 @@
 //! Bounded C/C++ and GDB expression syntax. No target or scripting capabilities.
 use std::ops::Range;
 mod parser;
+mod syntax;
+mod plan;
+pub use plan::Plan;
+pub use syntax::{Syntax, syntax, syntax_with_types, needs_frame};
 pub use parser::{arguments, parse, parse_with_types, unquote};
 pub mod printf;
 
@@ -8,6 +12,9 @@ pub mod printf;
 pub struct Expr {
     pub span: Range<usize>,
     pub kind: Kind,
+    pub plan: Plan,
+    /// Unique within this parse, including parenthesized subexpressions.
+    pub id: u8,
 }
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -44,10 +51,10 @@ pub enum Access {
 }
 pub const DENIED: &str = "target calls are disabled in read-only expressions";
 pub const WRITE: &str = "direct target writes are disabled in expressions";
-impl Expr {
-    pub fn children(&self) -> Vec<&Expr> {
+impl Kind {
+    fn children(&self) -> Vec<&Expr> {
         use Kind::*;
-        match &self.kind {
+        match self {
             Unary(_, x) | Size(x) | Cast(_, _, x) | Member(x, ..) => vec![x],
             Index(a, b) | Binary(_, a, b) => vec![a, b],
             Conditional(a, b, c) => vec![a, b, c],
@@ -56,6 +63,9 @@ impl Expr {
             _ => vec![],
         }
     }
+}
+impl Expr {
+    pub fn children(&self) -> Vec<&Expr> { self.kind.children() }
     pub fn any(&self, f: &impl Fn(&Self) -> bool) -> bool {
         f(self) || self.children().into_iter().any(|x| x.any(f))
     }
@@ -70,43 +80,12 @@ impl Expr {
             _ => None,
         }
     }
-    // Binding can add implicit calls at operators/conversions. Never grant a call
-    // based solely on syntax. An unresolved node still needs semantic checking.
-    pub fn calls(&self, implicit: &impl Fn(&Expr) -> bool) -> Reach {
-        use Kind::*;
-        match &self.kind {
-            Size(_) | SizeType(_) => Never,
-            Call(..) => Always,
-            _ if implicit(self) => Always,
-            Conditional(a, b, c) => a.calls(implicit).max(match a.truth() {
-                Some(true) => b.calls(implicit),
-                Some(false) => c.calls(implicit),
-                None => b.calls(implicit).either(c.calls(implicit)),
-            }),
-            Binary(op, a, b) if op == "&&" || op == "||" => {
-                a.calls(implicit).max(match a.truth() {
-                    Some(t) if t == (op == "&&") => b.calls(implicit),
-                    Some(_) => Never,
-                    None => b.calls(implicit).either(Never),
-                })
-            }
-            _ => self
-                .children()
-                .iter()
-                .map(|x| x.calls(implicit))
-                .max()
-                .unwrap_or(Never),
-        }
-    }
     pub fn check(&self, access: Access) -> Result<(), String> {
-        if access == Access::Type {
-            return Ok(());
-        }
-        if self.calls(&|_| false) == Always {
+        if access != Access::Type && self.plan.explicit == Always {
             if access == Access::Read {
                 return Err(DENIED.into());
             }
-            if !matches!(&self.kind,Kind::Call(fun,args) if fun.calls(&|_|false)==Never && args.iter().all(|a|a.calls(&|_|false)==Never))
+            if !matches!(&self.kind,Kind::Call(fun,args) if fun.plan.explicit==Never && args.iter().all(|a|a.plan.explicit==Never))
             {
                 return Err(
                     "only one explicit top-level target call with read-only arguments is supported"
@@ -176,28 +155,35 @@ pub fn batch(text: &str) -> Result<Batch, String> {
             }
             _ => continue,
         };
-        let nodes = match root {
-            "printf" => printf::parse(rhs)?.args,
-            "find" => arguments(rhs)?,
-            _ if access == Access::Type => parse(rhs).into_iter().collect(),
-            _ if rhs.is_empty() => continue,
-            _ => vec![parse(rhs)?],
-        };
-        for e in nodes {
-            e.check(access)?;
-            fn collect(e: &Expr, out: &mut Batch) {
-                if let Kind::Name(n) = &e.kind
-                    && let Some(key) = n.strip_prefix('$')
-                    && !out.writes.iter().any(|k| k == key)
-                    && !out.reads.iter().any(|k| k == key)
-                {
-                    out.reads.push(key.into())
-                }
-                for x in e.children() {
-                    collect(x, out)
+        fn collect(e: &Expr, out: &mut Batch) {
+            if let Kind::Name(n) = &e.kind
+                && let Some(key) = n.strip_prefix('$')
+                && !out.writes.iter().any(|k| k == key)
+                && !out.reads.iter().any(|k| k == key)
+            {
+                out.reads.push(key.into())
+            }
+            for x in e.children() {
+                collect(x, out)
+            }
+        }
+        match root {
+            "printf" | "find" => {
+                let nodes = if root == "printf" { printf::parse(rhs)?.args } else { arguments(rhs)? };
+                for e in nodes {
+                    e.check(access)?;
+                    collect(&e, &mut out);
                 }
             }
-            collect(&e, &mut out)
+            _ if rhs.is_empty() => continue,
+            _ => match syntax(rhs) {
+                Ok(tree) => {
+                    tree.check(access)?;
+                    collect(&tree.root, &mut out);
+                }
+                Err(_) if access == Access::Type => {}
+                Err(err) => return Err(err),
+            },
         }
         if let Some(key) = key {
             out.writes.push(key.to_string())

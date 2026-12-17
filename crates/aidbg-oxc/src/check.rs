@@ -397,9 +397,9 @@ impl<'s> Checker<'s> {
                 if matches!(owner.as_str(),"Thread"|"ControlledThread") && matches!(key,"eval"|"evalAllowTargetCalls")
                     && let Some(text)=text {
                     let access=if key=="eval"{aidbg_expr::Access::Read}else{aidbg_expr::Access::AllowCalls};
-                    let result=aidbg_expr::parse(text).and_then(|e|{
+                    let result=aidbg_expr::syntax(text).and_then(|e|{
                         // (T)(x) can be a cast, the session has the typedef table.
-                        if e.any(&|n|matches!(&n.kind,aidbg_expr::Kind::Call(f,_) if text[f.span.clone()].starts_with('(') && matches!(f.kind,aidbg_expr::Kind::Name(_)))){return Ok(())}
+                        if e.root.any(&|n|matches!(&n.kind,aidbg_expr::Kind::Call(f,_) if text[f.span.clone()].starts_with('(') && matches!(f.kind,aidbg_expr::Kind::Name(_)))){return Ok(())}
                         e.check(access)
                     });
                     if let Err(msg)=result{

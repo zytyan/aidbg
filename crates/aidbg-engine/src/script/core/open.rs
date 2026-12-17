@@ -41,6 +41,8 @@ impl Target {
             dwarf: None,
             btf: Default::default(),
             attached_dwarf: Default::default(),
+            expression_views: Default::default(),
+            expression_images: OnceLock::new(),
             architecture,
             executable: None,
             debug_image: None,
@@ -405,7 +407,7 @@ impl Target {
         Ok(())
     }
 
-    pub(super) fn main_dwarf(&self) -> Result<Option<&DwarfImage>> {
+    pub(crate) fn main_dwarf(&self) -> Result<Option<&DwarfImage>> {
         let Some(cache) = &self.dwarf else {
             return Ok(None);
         };

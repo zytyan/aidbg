@@ -14,7 +14,7 @@ impl<K, T> Default for Recent<K, T> {
         }
     }
 }
-impl<K: Ord + Copy, T> Recent<K, T> {
+impl<K: Ord + Clone, T> Recent<K, T> {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -34,7 +34,7 @@ impl<K: Ord + Copy, T> Recent<K, T> {
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.0)
-                .map(|(k, _)| *k)
+                .map(|(k, _)| k.clone())
         {
             self.entries.remove(&oldest);
         }
