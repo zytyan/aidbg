@@ -30,9 +30,15 @@ impl Compiler {
     pub fn new(declarations: &str) -> Result<Self> {
         // The session's fallback is another memory FS, so references and imports
         // from submitted scripts cannot access the host's filesystem.
+        // Only the differential reference checker uses a synthetic assignment.
+        let declarations = format!(r#"{declarations}
+declare module "aidbg" {{
+    type AssignArg<T> = T extends (...args: any[]) => unknown ? never : T extends Write<infer P> ? T | P : T;
+    export function __assign<T extends Value.Base, S extends AssignArg<NoInfer<T>>>(dst: T, src: S): S;
+}}"#);
         let lib_dir = bundled::lib_path();
         let mut files = vec![
-            (HOST.to_owned(), declarations.to_owned()),
+            (HOST.to_owned(), declarations),
             (INPUT.to_owned(), String::new()),
             (GLOBALS.to_owned(), String::new()),
         ];

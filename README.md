@@ -2,7 +2,7 @@
 
 aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请求，通过明文 gRPC 访问服务端。服务端支持 Linux x86-64 和 AArch64，调试与服务端架构一致的 64 位目标。客户端也支持 Windows x64。
 
-工作区分为 model、protocol、gdb、engine、ts、client 和 server 七个 crate。根目录的 `cargo build --bins` 构建客户端和服务端。Windows 只需构建 `aidbg-client`。客户端与服务端请使用同一版本，本次 gRPC 变更不兼容旧版。
+客户端、服务端使用 model、protocol、gdb、engine 和 oxc 中各自所需的 crate。旧版 aidbg-ts 保留用于离线对照。根目录的 `cargo build --bins` 构建客户端和服务端。Windows 只需构建 `aidbg-client`。客户端与服务端请使用同一版本，本次 gRPC 变更不兼容旧版。
 
 脚本输出分批返回。结构化回复中的 `session.moreOutput` 为真时，可以继续用 `script_wait` 收取脚本输出。`status` 只查询状态。客户端暂存的余页属于当前连接，超过 16 MiB 或 65536 行会丢弃最旧的行并报告 `output_dropped`。
 
@@ -14,7 +14,7 @@ aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请�
 
 ## 下载
 
-GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 统一使用 `linux-aarch64` 包。服务端不依赖 TypeScript 编译器，客户端需支持 tsrs 默认的压缩指针地址空间。
+GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 统一使用 `linux-aarch64` 包。客户端使用 [aidbg-oxc](crates/aidbg-oxc/README.md) 检查 TypeScript 子集并擦除类型，服务端使用 QuickJS 运行脚本。
 
 ## 启动
 
@@ -32,7 +32,7 @@ target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.
 
 ### Web 界面（客户端侧）
 
-客户端内置轻量 Web 驾驶舱（HTTP + SSE），支持多人同时围观同一个客户端会话，并复用客户端的 `tsrs` TypeScript 编译器，默认监听高位端口 `127.0.0.1:28765`：
+客户端内置轻量 Web 驾驶舱（HTTP + SSE），支持多人同时围观同一个客户端会话，并复用客户端的 Oxc 脚本检查器，默认监听高位端口 `127.0.0.1:28765`：
 
 ```sh
 # 伴随 MCP 启动（不干扰 MCP stdio，自动捕获 AI 调试轨迹并支持 ask() 交互）
@@ -56,7 +56,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | 工具 | 参数和用法 |
 | --- | --- |
 | `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
-| `docs` | 默认返回 6 KiB 以内的 Quick Start 定位流程。用 `section: "guide"` 查看更多示例和主题索引，或用 `section: "all"` 读取完整 TypeScript 声明。可在连接前调用。 |
+| `docs` | MCP 初始化的 `instructions` 和 `docs({})` 共用一份 [Quick Start 示例](docs/quick-start-summary.md)，不超过 6 KiB。工具参数 `section` 列出可选主题。`docs({section: "guide"})` 返回更多示例和主题索引，`docs({section: "all"})` 返回完整 TypeScript 声明。可在连接前调用。 |
 | `debug_args` | 回显收到的 JSON 参数和键名，可在连接前调用。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。默认停在 exec 后首条用户态指令前，布置断点后用 `continue` 放行。传 `pause:false` 立即运行。 |
 | `attach` | 用 `attach({pid})` 检查运行中的服务。只归还附加取得的暂停，保留独立停点。短暂采样用 `withPauseThis`。 |
@@ -75,7 +75,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | `syscall_table` | 列出服务端原生架构的 Linux syscall ID、名称和六个顺序固定的参数槽。可按 `id` 或 `name` 筛选。 |
 | `set_fork_policy` | 传入 `mode: "parent"` 或 `mode: "child"`，设置普通 fork 后跟踪哪一侧。 |
 
-MCP 普通调试文本响应上限为 32 KiB，`docs` 直接返回所选文档。响应会标明展示截断、还有缓冲数据或已发生缓冲区丢失。显式结构化响应的上限为 2 MiB。完整声明可用 `docs({section: "all"})` 或 MCP resource 获取。
+MCP 普通调试文本响应上限为 32 KiB，`docs` 直接返回所选文档。响应会标明展示截断、还有缓冲数据或已发生缓冲区丢失。脚本仍在运行、输出待领取或有待回复的请求时，文本和结构化响应的 `prompts` 会给出带实际 ID 的后续调用。显式结构化响应的上限为 2 MiB。完整声明可用 `docs({section: "all"})` 或 MCP resource 获取。
 
 脚本可用 `fmt.status()`、`fmt.snapshot()`、`fmt.frame()`、`fmt.registers()`、`await fmt.address(addr)` 和 `fmt.disassemble(addr)` 直接输出调试信息。需要继续处理数据时，使用 `dbg.snapshot()`、`dbg.symbolAt(addr)`、`dbg.disassemble(addr, count)` 和 `value.$toJS()`。`fmt.printf`、`fmt.sprintf`、`fmt.hexdump`、`fmt.bytesFromHex` 接管原调试输出辅助方法。
 
@@ -123,9 +123,9 @@ GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all
 - 在线排查先用 `attach({pid})` 和 `snapshot`。用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。`dbg.traceHits("push")` 在运行中的目标上记录命中。
 - `dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
-- `m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。断点选项的 `condition` 可筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
+- `m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
 
-AI 可直接调用 MCP 的 `docs` 工具获取 `script_run` 的完整 TypeScript 声明，包括 `aidbg` 模块、会话全局对象和内置文件及路径模块。调用 `docs` 无需先连接调试服务。编译时，目标的 DWARF 信息和本会话已导出的值可提供额外的类型信息。
+AI 可直接调用 MCP 的 `docs` 工具获取 `script_run` 的完整 TypeScript 声明，包括 `aidbg` 模块、会话全局对象和内置文件及路径模块。调用 `docs` 无需先连接调试服务。编译时，目标的 DWARF 或 BTF 信息和本会话已导出的值可提供额外的类型信息。
 
 MCP 资源 `aidbg://debugger.d.ts` 提供调试器接口，`aidbg://node.d.ts` 提供文件和路径模块接口。脚本以 TypeScript 模块的顶层作用域执行，宿主能力限于声明中的全局对象和模块。文件模块支持同步及 Promise 读操作，二进制读取返回 `Uint8Array`，单次读取上限为 16 MiB。相对路径基于 aidbg 服务端工作目录。源码见 [debugger.d.ts](docs/debugger.d.ts)，设计见 [需求文档](docs/下一代演进调试器需求文档.md)。
 

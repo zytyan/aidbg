@@ -42,8 +42,10 @@ Signals caught or explicitly ignored by the target pass through silently.
 Job control, normal shutdown (`SIGTERM`, `SIGINT`, `SIGHUP`) and signals ignored
 by default also pass through. `SIGKILL` cannot be intercepted.
 Use `dbg.onSignal("SIGUSR1", hit => { console.log(hit.thread.tid); hit.setDecisionForCallbackEnd("deliverAndResume"); })`
-to observe a signal and forward it. The decision takes effect when the callback
-ends. Other actions are `"discardAndStayPaused"` and `"discardAndResume"`.
+to observe a signal and forward it. Choose at most one action per hit.
+The first valid decision takes effect when the callback ends. A second call
+throws and leaves the first decision intact. Other actions are
+`"discardAndStayPaused"` and `"discardAndResume"`.
 Remove the override with `dbg.onSignal("SIGUSR1", null)`.
 
 Other signals whose default action would terminate the process freeze all
@@ -57,6 +59,18 @@ stopped. `dbg.thread(tid).discardSignalAndResume()` discards it and resumes
 that thread. Previously running peers resume after the last decision. Resuming
 at an unchanged faulting instruction can immediately repeat the fault.
 
+To act on the exact signal you inspected, capture it before any asynchronous
+work. This example discards a pending `SIGUSR1` on the main thread and resumes it.
+
+```ts
+const pending = dbg.thread(dbg.pid).pendingSignal();
+if (pending && pending.signalName === "SIGUSR1") pending.discardAndResume();
+```
+
+Only one of `deliverAndResume()`, `discardAndStayPaused()` or
+`discardAndResume()` can succeed for that stop. A saved handle cannot
+resolve a later signal, even on the same thread.
+
 For a quick sample, call `snapshot` and keep its `snapshotId`. Call
 `snapshot_symbols` with that ID in `snapshot_id` for symbols, source locations
 and available variables. In scripts `await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. Use `dbg.snapshotSync()` to block the script until the same result is ready. Both accept the same options. The saved registers and stack
@@ -68,7 +82,10 @@ On a live service prefer `await dbg.backtraceAll()` or `fmt.backtraceAll()`.
 Both release temporary stops before resolving symbols. A new quick capture
 replaces the previous ID.
 
-Scripts execute as TypeScript modules at the top level. A function executes
+The client checks a TypeScript subset and erases types before execution.
+Use plain functions, interfaces, type aliases and `import type` for aidbg types.
+Use `dbg`, `m` and `fmt` directly. Runtime imports support `node:fs`,
+`node:fs/promises` and `node:path`. Scripts execute at the top level. A function executes
 when called. Await Promise-returning operations at the top level when the
 script needs their result. Addresses and 64-bit integers use `bigint`.
 Named exports from successful scripts become available on `$` until the target
@@ -95,8 +112,11 @@ script_wait({script_id, result_wait_ms:0, output_format:"structured"})
 - `waiting_input` means the script asked a question. Use the handler from
   `waiting_inputs` with `reply_to_ask({handler, data:"yes"})` or
   `reject_ask({handler, msg:"cancel"})`.
-- `check_failed` means the module did not run. Read `result.diagnostics`.
-  On `failed`, inspect the error and existing effects before retrying.
+- `check_failed` means this script did not run. Apply the fix in
+  `result.diagnostics` and retry `script_run` in the same session. If threads
+  were paused, check the stop reason in `status`. The rejected script could
+  not resume them. Probes from earlier scripts can still be active.
+- On `failed`, inspect the error and existing effects before retrying.
 - On `completed`, check `running_scripts`, `paused_threads` and active probes.
   Installed probes can outlive their installing script.
 - `output[].value.kind === "action"` describes an operation. Repeated actions
@@ -222,6 +242,14 @@ if (type !== undefined) fmt.pType(type);
 String concatenation uses the same formatter. For example,
 `fmt.print("length = " + header.length)` displays the field. Read a scalar
 with `$read()` before using it in arithmetic.
+
+Only when you intend to change target memory, use `header.length.$write(8)`.
+The debugger also accepts `header.length = 8` and `header.tail[1] = 22` on
+writable C fields and elements. Both write immediately. Assigning to a local
+variable just rebinds it. For a read followed by a write, use explicit
+`$read()` and `$write()` calls. This pair is not atomic. Compound assignments
+and increments on C fields are rejected.
+
 `deref` defaults to 2 pointer hops. `maxElements` limits sequences and
 `maxFields` limits structure and union fields.
 `$read()` and `$toJS()` read strictly. `$toJS()` returns ordinary JS data,

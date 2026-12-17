@@ -405,7 +405,7 @@ impl rmcp::ServerHandler for Mcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(rmcp::model::Implementation::new("aidbg", aidbg::BUILD_VERSION))
-            .with_instructions("Call docs for a worked debugging flow and connect to select a debugger server. Use attach({pid}) to inspect a running service. run({path}) starts paused at exec. Set probes, then continue. Use a shell tool for shell commands. In script_run, use fmt for readable backtraces, variables, memory, and disassembly. Use structured values when TypeScript needs to process them. Only top-level script code runs automatically. Tool results are plain text by default. Follow any reported script waits or debugger events and use status to inspect the current session.")
+            .with_instructions(script_types::QUICK_START)
     }
 
     async fn list_tools(
@@ -424,6 +424,12 @@ impl rmcp::ServerHandler for Mcp {
                             let wait = &mut schema.get_mut("properties").unwrap()["result_wait_ms"];
                             wait["maximum"] = json!(300_000);
                             wait["default"] = json!(DEFAULT_SCRIPT_WAIT_MS);
+                        }
+                        if tool.name == "docs" {
+                            schema.get_mut("properties").unwrap()["section"] = json!({
+                                "type": "string", "enum": script_types::sections(),
+                                "description": "Omit for Quick Start. Use guide for examples and all for declarations."
+                            });
                         }
                         if tool.name == "script_run" {
                             let sources = ["src", "client", "server"].map(|key| json!({
@@ -512,6 +518,24 @@ impl rmcp::ServerHandler for Mcp {
             }
         };
         let name = request.name.clone();
+        if let Some(args) = &request.arguments {
+            let hint = match name.as_ref() {
+                "docs" if args.keys().any(|k| k != "section")
+                    || args.get("section").is_some_and(|s| !s.is_string()) => {
+                    Some(format!("docs accepts only an optional section. {}", script_types::section_index()))
+                }
+                "script_run" => args.keys().find(|k| !matches!(k.as_str(), "src"|"client"|"server"|"result_wait_ms"))
+                    .map(|key| {
+                        let key = &key[..key.floor_char_boundary(128.min(key.len()))];
+                        format!(r#"unknown field `{key}`. Use script_run({{src: "console.log(dbg.pid)", result_wait_ms: 1000}}). For a file use client or server instead of src."#)
+                    }),
+                _ => None,
+            };
+            if let Some(message) = hint {
+                return Ok(if structured { mcp_text::document_error(error_document(&message)) }
+                    else { mcp_text::error(&message) }.into());
+            }
+        }
         if name == "attach" && request.arguments.as_ref().is_some_and(|args| args.contains_key("pause")) {
             let hint = "attach has no pause option. Use attach({pid}) to leave the service running. For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)).";
             return Ok(if structured { mcp_text::document_error(error_document(hint)) } else { mcp_text::error(hint) }.into());
@@ -619,7 +643,7 @@ impl rmcp::ServerHandler for Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Read the aidbg Quick Start, one API section, or the complete script declarations."
+        description = "Quick Start: docs({}). Examples: docs({section: \"guide\"}). Symbols and memory: docs({section: \"debugger\"}). All declarations: docs({section: \"all\"})."
     )]
     async fn docs(&self, Parameters(args): Parameters<DocsArgs>) -> CallToolResult {
         #[derive(serde::Serialize, Default)]

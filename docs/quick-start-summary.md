@@ -1,69 +1,112 @@
 # aidbg Quick Start
 
-Use `script_run({src: "..."})` for the TypeScript snippets below. **Start with
-`fmt` for backtraces, variables, memory and disassembly.** Use structured
-`dbg` results or a value's `$read()` when JavaScript needs to filter, compare
-or calculate with the data. Each snippet runs at the top level.
+## MCP · attach to a running service · leave it running
 
-**Avoid `JSON.stringify` on aidbg `Value` objects and on their `$toJS()`
-results.** Use `value.$toJson()` for a `Value`, or `dbg.stringify(data)` for
-data already converted with `$toJS()`.
+`connect({})` (AIDBG_SERVER) or `connect({socket: "/absolute/path/to/aidbg.sock"})`
+→ `ps({})` → `attach({pid})` → `status({})`
 
-## Inspect a running service
+## MCP · TypeScript at module scope · p packet.length · no pause
 
-Connect with `connect({})` when `AIDBG_SERVER` is set, or use
-`connect({socket: "/absolute/path/to/aidbg.sock"})`. Find the PID with `ps`.
-Use **`attach({pid})`**. Leave the service running while you think.
-The `gdb` tool and `fmt.gdb` disable `interrupt`, stepping and breakpoint
-creation. A watchdog may restart the service if it stays stopped while you
-think. Use short script callbacks for stepping and observing hits. Check
-`status` for existing stops. Pending signals need a separate decision.
-Read a known global without pausing. Replace the symbol, type and field with
-names from the target source.
+`script_run({src: "const s = await dbg.getSymbol('packet'); if (s) console.log(m.fromDwarf('Packet').at(s.address).length.$read());"})`
+
+## script_run · p packet.length
 
 ```ts
-const symbol = await dbg.getSymbol("packet");
-if (symbol) {
-    const packet = m.fromDwarf("Packet").at(symbol.address);
+const s = await dbg.getSymbol("packet");
+if (s) {
+    const packet = m.fromDwarf("Packet").at(s.address);
     console.log(packet.length.$read());
 }
 ```
 
-For a new program, `run({path})` stops at exec. Set probes, then use
-`await fmt.gdb("continue")`. Use `run({path, pause:false})` to start immediately.
+## p packet.node->value
 
-For stacks, use `snapshot` and `snapshot_symbols` or run this script.
+```ts
+const s = await dbg.getSymbol("packet");
+if (s) {
+    const packet = m.fromDwarf("Packet").at(s.address);
+    if (packet.node.$read() !== 0n) console.log(packet.node.$deref().value.$read());
+}
+```
+
+## p *(struct Node *)addr · read a pointer from its storage address
+
+```ts
+const s = await dbg.getSymbol("packet");
+if (s) {
+    const slot = m.fromDwarf("Packet").at(s.address).node.$address();
+    const addr = dbg.memory.readPointer(slot);
+    if (addr !== 0n) console.log(m.fromDwarf("Node").at(addr).value.$read());
+}
+```
+
+## x/16xb packet · x/wu packet · x/gx packet
+
+```ts
+const s = await dbg.getSymbol("packet");
+if (s) {
+    const addr = s.address;
+    console.log(fmt.hexdump(dbg.memory.readBytes(addr, 16)));
+    console.log(dbg.memory.readUint32(addr), dbg.memory.readUint64(addr));
+    console.log(m.u32().at(addr).$read(), m.u64().at(addr).$read());
+}
+```
+
+## ptype struct Packet · p packet · JSON
+
+```ts
+const s = await dbg.getSymbol("packet");
+if (s) {
+    const Packet = m.fromDwarf("Packet");
+    fmt.pType(Packet);
+    const packet = Packet.at(s.address);
+    fmt.print(packet);
+    console.log(packet.$toJson());
+    console.log(dbg.stringify(packet.$toJS()));
+}
+```
+
+## info functions · info address · disassemble
+
+```ts
+await fmt.symbols({pattern: "fixture_stop", functionsOnly: true, limit: 10});
+await fmt.address("main");
+fmt.disassemble("main", 8);
+```
+
+## thread apply all bt · snapshot
 
 ```ts
 const sample = await dbg.snapshot();
-console.log(sample.threads.map(t => [t.tid, t.frames[0]?.symbol]));
+for (const t of sample.threads) console.log(t.tid, t.frames);
 ```
 
-For a closer look, collect data in one short callback. This example picks
-the main thread. Use the TID from your sample to inspect a worker.
+`snapshot({})` → `snapshot_symbols({snapshot_id: snapshotId})`
+
+## thread TID · bt 8 · temporary pause, 750 ms callback budget
 
 ```ts
-const frames = await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8));
+const tid = dbg.pid; // main thread
+const frames = await dbg.thread(tid).withPauseThis(t => t.backtrace(8));
 console.log(frames);
 ```
 
-`dbg.withPauseSome([tid1, tid2], fn)` passes threads in that order.
-`dbg.withPauseAll(fn)` holds every thread. Use the narrowest scope you need.
-Only controlled threads have `stepi()` and `nexti()`. Await them inside
-the callback. Returning or throwing releases just the pauses you acquired.
-An existing stop stays stopped. Even one paused thread can block progress.
+## break FUNCTION · symbol or address · up to 3 hits · TIDs only
 
-## Observe a recurring event
+```ts
+const trace = await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000});
+if (!trace.limitReached) console.log("partial", trace.hits.length);
+for (const hit of trace.hits) console.log(hit.tid);
+```
 
-For a count, use `const sample = await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000})`
-and read `sample.hits.length`. Filter or count specific calls in your own callback.
-Pick a low-frequency function and remove probes promptly. Repeated stops in
-a hot loop can starve the service. Replace `fixture_stop` with your symbol.
-Call `complete()` when you have the data. Wait outside the callback.
+## break FUNCTION · bt on first hit · low-frequency probe · always remove
 
 ```ts
 const done = createCompletion();
+let taken = false;
 const point = dbg.softwareBreakpoint("fixture_stop", hit => {
+    if (taken) return;
+    taken = true;
     console.log(hit.thread.tid, hit.thread.backtrace(4));
     done.complete();
 });
@@ -74,48 +117,39 @@ try {
 }
 ```
 
-Completion wakes all waiters after stop cleanup. It stays complete even
-if you call `wait` later. Create a new one for the next observation.
+## Short pauses · no sleep, wait or ask inside
 
-Pause and hit callbacks have a shared 750 ms budget per scope, including
-time across awaits. Native step waits with all controlled threads running
-are excluded (3 s per step). Explicit `dangerHoldThreadAndAsk` can hold a
-thread beyond this budget while awaiting input. Avoid it on services.
-Keep timers, sleeps, event waits, `dbg.ask` and GDB execution
-commands outside. Return plain data before asking for input. Answer with
-`reply_to_ask({handler, data})` or `reject_ask({handler, msg})`.
+- Selected threads · `await dbg.withPauseSome([tid1, tid2], ts => ts.map(t => t.backtrace(4)))`
+- stepi · `await dbg.thread(tid).withPauseThis(t => t.stepi())`
+- nexti · `await dbg.thread(tid).withPauseThis(t => t.nexti())`
+- finish in a breakpoint callback · `await hit.thread.finish()`
 
-Signals caught or ignored by the target pass through automatically.
-An unhandled fault normally freezes all threads. If the signal disposition
-is unknown, only the receiving thread is held. Check `status` and inspect
-`dbg.thread(tid).backtrace(8)` using the reported faulting TID.
-`continue` cannot resolve it. `deliverSignalAndResume()` on that thread or detach
-delivers the signal and may terminate the target. `discardSignalAndStayPaused()`
-discards it and keeps that thread paused. `discardSignalAndResume()` discards
-and resumes. An unchanged fault can recur immediately.
+## Pending signal · inspect before deciding
 
-Action messages describe what a script did, including probe changes and
-writes. Repeated actions on the same source line can be silent. Use
-`status` for current stops and active probes.
+`status({})` → `const t = dbg.thread(tid); console.log(t.pendingSignal()?.signalName, t.backtrace(8));`
 
-## When the first path stalls
+## MCP · new process or core
 
-- For a hang, start with `snapshot` and pass its `snapshotId` to
-  `snapshot_symbols` as `snapshot_id`. Compare thread stacks before
-  selecting a live stop. For a crash dump, use `core_open({path})` and
-  `fmt.backtraceAll()` to pick the frame and address to inspect.
-- For ambiguous symbols, try
-  `await fmt.symbols({pattern: "open", all: true})` and use a qualified name
-  such as `"libapp.so!app::open(int)"`. For an expected library that has yet
-  to load, keep the handle from `dbg.pendingBreakpoint("open", null, {module: "libapp.so"})` and remove it in `finally`.
-- `result_wait_ms` limits tool waiting (default 90000 ms). It never cancels the script. If a wait expires, use
-  the returned `script_id` with `script_wait`. Collect buffered script output with
-  `script_wait({script_id, result_wait_ms:0})`. `status` leaves output queued.
-  For `waiting_input`, answer or reject the reported handler.
-  If a call loses its response, check `status` before retrying. Use
-  `tools/list` to discover actual MCP tools and their arguments.
+- Stop at exec → continue · `run({path})` → `script_run({src: 'await fmt.gdb("continue")'})`
+- Start running · `run({path, pause: false})`
+- Core · `core_open({path})` → `script_run({src: "fmt.backtraceAll()"})`
 
-See `docs({section: "guide"})` for more examples and the topic index,
-`docs({section: "core_dump"})` for core analysis, or `docs({section: "all"})` for
-the full declarations. For signatures, use `docs({section:"breakpoints"})` or choose
-`debugger`, `events`, `format`, `types`, `value` or `elf`.
+## MCP · script still running or waiting for input
+
+- Wait timeout · `script_wait({script_id, result_wait_ms: 1000})`
+- Buffered output · `script_wait({script_id, result_wait_ms: 0})`
+- Ask after releasing pauses · `reply_to_ask({handler, data})` or `reject_ask({handler, msg})`
+- Lost reply · `status({})` → `script_wait({script_id})`
+
+## Shell tool · source and logs
+
+`rg -n "fixture_stop" src/` · `tail -n 20 logs/client.log`
+
+## MCP · examples and signatures
+
+- Examples · `docs({})` · `docs({section: "guide"})` · `docs({section: "core_dump"})`
+- Symbols, threads, memory · `docs({section: "debugger"})`
+- DWARF and C values · `docs({section: "types"})` · `docs({section: "value"})`
+- Probes and events · `docs({section: "breakpoints"})` · `docs({section: "events"})`
+- Formatting and ELF · `docs({section: "format"})` · `docs({section: "elf"})`
+- All declarations · `docs({section: "all"})`

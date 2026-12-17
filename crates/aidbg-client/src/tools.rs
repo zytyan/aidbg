@@ -156,7 +156,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Type-check and execute a TypeScript module on the debugger server. For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). Supply exactly one of src (inline), client (client .ts path), or server (server .ts path). Exports are available on $ across calls."
+        description = "TypeScript · p packet.length · script_run({src: \"const s = await dbg.getSymbol('packet'); if (s) console.log(m.fromDwarf('Packet').at(s.address).length.$read());\"}). One of src, client or server. Session exports: $.name. More examples: docs({})."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
         let client_file=args.client.as_ref().map(|p|p.to_string_lossy().into_owned());

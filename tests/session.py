@@ -31,8 +31,9 @@ class Client:
             [executable, "mcp"], env=environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.counter = 0
-        self.rpc("initialize", protocolVersion="2024-11-05", capabilities={},
-                 clientInfo={"name": "aidbg integration test", "version": "1"})
+        info = self.rpc("initialize", protocolVersion="2024-11-05", capabilities={},
+                        clientInfo={"name": "aidbg integration test", "version": "1"})
+        self.instructions = info["instructions"]
         self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def __init__(self, executable, socket, token, *, resume=False, use_env=False):
@@ -48,6 +49,7 @@ class Client:
         text = self.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
         assert "Quick Start" in text and len(text.encode()) <= 6 * 1024 and "guide" in text, text
         self.basic_help = text
+        assert self.instructions == text
         self.quick_start = self.rpc("tools/call", name="docs",
                                     arguments={"section": "guide"})["content"][0]["text"]
         full = self.rpc("tools/call", name="docs", arguments={"section": "all"})["content"][0]["text"]
@@ -305,6 +307,18 @@ def validate_types_and_input(client):
     assert set(tools) == TOOLS
     schema = {name: tool["inputSchema"]["properties"] for name, tool in tools.items()}
     assert set(schema["attach"]) == {"pid", "scratchpad", "output_format"}
+    assert set(schema["docs"]["section"]["enum"]) == {
+        "debugger", "types", "value", "format", "events", "breakpoints", "elf", "guide", "core_dump", "all"}
+    for arguments in ({"topic":"symbols"}, {"section":"script_run"}, {"section":["guide"]}):
+        error = client.rpc("tools/call", name="docs", arguments=arguments)
+        hint = error["content"][0]["text"]
+        assert error["isError"] and "docs({})" in hint and 'docs({section: "debugger"})' in hint, error
+    error = client.rpc("tools/call", name="script_run", arguments={"script":"console.log(1)"})
+    assert error["isError"] and "script_run({src:" in error["content"][0]["text"], error
+    assert logs(client.script("""
+        console.log((12.345).toFixed(1), typeof globalThis, Number.isSafeInteger(42),
+            Math.trunc(1.5), [1,2,3].reduce((a,b) => a+b,0), "hello".slice(1).toUpperCase());
+    """)) == [["12.3", "object", True, 1, 6, "ELLO"]]
     assert "run" not in schema["script_run"]
     assert {tuple(row["required"]) for row in tools["script_run"]["inputSchema"]["oneOf"]} == {("src",), ("client",), ("server",)}
     assert schema["run"]["pause"]["default"] is True and schema["run"]["scratchpad"]["default"] is True
@@ -483,6 +497,7 @@ def validate_text_output(client, fixture, owned):
     def running_id(text):
         match = re.search(r"Script #(\d+) running", text)
         assert match, text
+        assert f"script_wait({{script_id: {match[1]}, result_wait_ms: 1000}})" in text, text
         return int(match[1])
 
     assert script("await Promise.resolve();") == "OK"
@@ -494,6 +509,8 @@ def validate_text_output(client, fixture, owned):
     assert diagnostic["code"] == "2322" and diagnostic["source_line"] == source, invalid
     assert diagnostic["range"]["column"] == 7 and diagnostic["range"]["end_column"] > 7, invalid
     text = invalid["content"][0]["text"]
+    assert "This script did not run" in text and "retry script_run" in text, invalid
+    assert "Threads are paused" not in text, invalid
     assert "script.ts:1:7: error TS2322:" in text and "[end 1:" in text and "^" not in text, invalid
     runtime = script('throw new Error("runtime evidence");', error=True)
     assert "runtime evidence" in runtime and ".ts:1:" in runtime, runtime
@@ -526,7 +543,9 @@ def validate_text_output(client, fixture, owned):
     batch = script('console.log("first chunk " + "x".repeat(40000)); console.log("second chunk " + "y".repeat(40000));')
     assert "first chunk" in batch and "More script output is buffered" in batch, batch[:200]
     assert "second chunk" not in batch and "dropped" not in batch, batch[-200:]
-    remainder = tool("syscall_table", name="read")
+    next_call = re.search(r"script_wait\(\{script_id: (\d+), result_wait_ms: 0\}\)", batch)
+    assert next_call, batch[-300:]
+    remainder = tool("script_wait", script_id=int(next_call[1]), result_wait_ms=0)
     assert "second chunk" in remainder and "dropped" not in remainder, remainder[-200:]
 
     # The second type check can take longer than a fixed sleep on debug ARM.
@@ -544,6 +563,8 @@ def validate_text_output(client, fixture, owned):
     asking = script('console.log(await dbg.ask({question: "Which thread?"}));')
     assert "Which thread?" in asking and "awaiting input" in asking, asking
     handler = asking.split("Request ", 1)[1].split(":", 1)[0]
+    for action in ("reply_to_ask", "reject_ask"):
+        assert f'{action}({{handler: "{handler}",' in asking, asking
     assert handler in tool("status")
     answered = tool("reply_to_ask", handler=handler, data="thread answer")
     assert "thread answer" in answered and "completed" in answered, answered
@@ -1322,9 +1343,11 @@ def validate_deferred_snapshot(client, fixture, owned):
     assert "fixture_stop" in gdb and "memory_fixture" in gdb, gdb
     for options in ({"frame_limit": 65}, {"frame_limit": 0}, {"thread_limit": 0}):
         assert client.tool("snapshot", error=True, **options)["error"], options
-    raw = client.tool("snapshot")["result"]
+    captured = client.tool("snapshot")
+    raw = captured["result"]
     assert_raw_snapshot(raw)
     snapshot_id = raw["snapshotId"]
+    assert any(f"snapshot_symbols({{snapshot_id: {json.dumps(snapshot_id)}}})" in s for s in captured["prompts"])
     synced = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
     assert synced["symbolStatus"] == "synchronized", synced
     rich = synced["threads"][0]["frames"]
@@ -1442,6 +1465,24 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         });
     """, result_wait_ms=5000)
     assert logs(reply) == [[8, 22, 6, 0x12345678, 0x78], [str(pid)], [0x44332211, True]], reply
+    # Proxy assignment is a real write. A later bad operation must reject the
+    # whole script before the first write. Read back through a separate module.
+    view = """
+        const name = "Packet";
+        const packet = m.fromDwarf(name).at((await dbg.getSymbol("packet"))!.address);
+    """
+    for bad_write in ("packet.length += 1", "packet.tail[1]++", "packet.length = 8n", "packet.flag = 'x'"):
+        rejected = client.script(view + "packet.length = 11; " + bad_write, invalid=True)
+        assert any(d["code"] == "VALUE_ASSIGNMENT" for d in rejected["result"]["diagnostics"]), rejected
+    assert logs(client.script(view + """
+        console.log(packet.length.$read(), packet.tail[1].$read(), packet.flag.$read());
+        const saved = packet.tail[2].$read();
+        const written = (packet.length = 9);
+        packet.tail[2] = packet.tail[1];
+        console.log(written, packet.length.$read(), packet.tail[2].$read());
+        packet.length.$write(8);
+        packet.tail[2].$write(saved);
+    """)) == [[8, 22, 6], [9, 9, 22]]
     # Preserve the launch stop across independent RPCs.
     hit = client.script(RUN_TO + 'await runTo("fixture_stop");')
     assert hit["paused_threads"] == [pid], hit
@@ -2320,6 +2361,13 @@ def validate_callback_filtering(client, fixture, owned):
     target = client.tool("run", pause=True, path=fixture, arg=[])
     pid = target["result"]["pid"]
     owned.add(pid)
+    # A rejected command cannot release a launch stop. The repair must use this session.
+    rejected = client.rpc("tools/call", name="script_run", arguments={
+        "src": 'const s = m.global("packet"); await fmt.gdb("continue");'})
+    text = rejected["content"][0]["text"]
+    assert "Threads are paused" in text and "This script did not run" in text, rejected
+    assert 'await dbg.getSymbol("packet")' in text, rejected
+    assert client.tool("status")["paused_threads"] == [pid], rejected
     for obsolete, hint in (
         ('dbg.softwareBreakpoint("fixture_stop").waitHits(1);', "createCompletion()"),
         ('dbg.softwareBreakpoint("fixture_stop", hit => console.log(hit.hitCount));', "++hits"),
@@ -2430,11 +2478,18 @@ def validate_signal_policy(client, fixture, owned):
             assert time.monotonic() < deadline, client.tool("status")
             time.sleep(.01)
 
-    wait_exit = """
-        const e = await dbg.waitExit(3000);
+    exit_result = """
         if (e.kind !== "exit" || e.reason === "unknown") throw Error(e.kind);
         console.log(e.reason === "code" ? e.code : -e.signal);
     """
+    wait_exit = "const e = await dbg.waitExit(3000);" + exit_result
+    # A signal can arrive between the continue promise and its continuation.
+    # Register before resume so that an active callback cannot race eventWait.
+    resume_and_wait = """
+        const exitEvent = dbg.waitExit(3000);
+        await fmt.gdb("continue");
+        const e = await exitEvent;
+    """ + exit_result
     # Even a usually fatal signal can have a handler. No signal may disrupt finish.
     pid = launch("signal-handled")
     result = client.script("""
@@ -2442,8 +2497,7 @@ def validate_signal_policy(client, fixture, owned):
             await hit.thread.finish();
             console.log("returned");
         });
-        await fmt.gdb("continue");
-    """ + wait_exit, result_wait_ms=5000)
+    """ + resume_and_wait, result_wait_ms=5000)
     assert logs(result) == [["returned"], [38]] and not result["signals"], result
     owned.remove(pid)
 
@@ -2455,9 +2509,61 @@ def validate_signal_policy(client, fixture, owned):
             await Promise.resolve();
             console.log(hit.thread.backtrace(1).length);
         });
-        await fmt.gdb("continue");
-    """ + wait_exit, result_wait_ms=5000)
+    """ + resume_and_wait, result_wait_ms=5000)
     assert logs(result) == [[1], [94]] and not result["paused_threads"], result
+    owned.remove(pid)
+
+    # A second decision cannot override the first, even through any, a saved method
+    # or an await. A fresh delivery on the same TID has its own decision.
+    pid = launch("signal-repeat")
+    result = client.script("""
+        let count = 0;
+        dbg.onSignal("SIGUSR1", async hit => {
+            const decide: any = hit.setDecisionForCallbackEnd;
+            try { decide("invalid"); } catch (e) {}
+            const first = ++count === 1 ? "discardAndResume" : "deliverAndResume";
+            hit.setDecisionForCallbackEnd(first);
+            await Promise.resolve();
+            for (const action of [first, "discardAndStayPaused", "deliverAndResume"]) {
+                try { decide(action); }
+                catch (e) {
+                    if (!String(e).includes("already set to " + first)) throw e;
+                    console.log(hit.signalName, count);
+                }
+            }
+            if (count === 2) hit.removeThisHandler();
+        });
+    """ + resume_and_wait, result_wait_ms=5000)
+    assert logs(result) == [["SIGUSR1", 1]] * 3 + [["SIGUSR1", 2]] * 3 + [[38]], result
+    assert not result["paused_threads"], result
+    owned.remove(pid)
+
+    # Two independent lookups share the same pending stop. A saved handle must
+    # not be able to consume the next SIGUSR1, even in a later script.
+    pid = launch("signal-repeat")
+    client.script('dbg.onSignal("SIGUSR1", hit => {}); await fmt.gdb("continue");')
+    await_state(client, lambda r: pid in r["paused_threads"])
+    result = client.script("""
+        const t = dbg.thread(dbg.pid);
+        export const firstSignal = t.pendingSignal()!;
+        const other = t.pendingSignal()!;
+        console.log(firstSignal.signalName, firstSignal.signalNumber);
+        firstSignal.discardAndStayPaused();
+        console.log(t.pendingSignal() === undefined);
+        try { other.deliverAndResume(); }
+        catch (e) { console.log(String(e).includes("no longer pending")); }
+    """)
+    assert logs(result) == [["SIGUSR1", signal.SIGUSR1], [True], [True]], result
+    client.tool("gdb", command="continue")
+    await_state(client, lambda r: pid in r["paused_threads"])
+    result = client.script("""
+        try { $.firstSignal.discardAndResume(); }
+        catch (e) { console.log(String(e).includes("no longer pending")); }
+        const current = dbg.thread(dbg.pid).pendingSignal();
+        if (!current) throw Error("missing second signal");
+        current.deliverAndResume();
+    """ + wait_exit, result_wait_ms=5000)
+    assert logs(result) == [[True], [38]] and not result["paused_threads"], result
     owned.remove(pid)
 
     # The selected worker exits after its signal is discarded. A saved snapshot
@@ -2709,9 +2815,19 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             client.script("await dbg.preloadDwarf();")
             assert not client.tool("attach", pid=service.pid)["result"]["scratchpad"]
             request(b"b")
-            for snippet in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S):
+            # Run the example visible before docs(), then the default help verbatim.
+            tools = client.rpc("tools/list")["tools"]
+            description = next(t["description"] for t in tools if t["name"] == "script_run")
+            src, _ = json.JSONDecoder().raw_decode(description.split("script_run({src: ", 1)[1])
+            snippets = re.findall(r"```ts\n(.*?)```", client.basic_help, re.S)
+            assert snippets and "m.fromDwarf" in snippets[0] and "$read()" in snippets[0]
+            for snippet in [src, *snippets]:
                 reply = client.script(snippet, result_wait_ms=4000)
                 assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
+                if snippet in (src, snippets[0]):
+                    assert logs(reply) == [[3]], (snippet, reply)
+                if "packet.node.$deref()" in snippet or "dbg.memory.readPointer(" in snippet:
+                    assert logs(reply) == [[12]], (snippet, reply)
                 request(b"c")
             # Run the guide verbatim against a live service, including its success path.
             section = client.quick_start.split("## Collect breakpoint results\n", 1)[1]

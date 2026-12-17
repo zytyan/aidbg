@@ -1,6 +1,6 @@
 import { expectError, expectType } from "tsd";
-import { __assign, createCompletion, dbg, fmt, m } from "../../docs/debugger";
-import type { Completion, ControlledThread, DebugSnapshot, Instruction, Thread, Type, Value } from "../../docs/debugger";
+import { createCompletion, dbg, fmt, m } from "../../docs/debugger";
+import type { Completion, ControlledThread, DebugSnapshot, Instruction, PendingSignal, Thread, Type, Value } from "../../docs/debugger";
 
 const done = createCompletion();
 expectType<Completion>(done);
@@ -33,6 +33,13 @@ expectType<Promise<DebugSnapshot>>(dbg.snapshot({ dangerResolveSymbolsWhilePause
     expectType<Promise<DebugSnapshot>>(dbg.snapshotSymbols(sample.snapshotId));
 }
 expectType<Thread>(dbg.thread(17));
+const pending = dbg.thread(17).pendingSignal();
+expectType<PendingSignal | undefined>(pending);
+if (pending) {
+    expectType<string>(pending.signalName);
+    expectType<number>(pending.signalNumber);
+    expectType<void>(pending.discardAndStayPaused());
+}
 expectType<Thread | undefined>(dbg.findThread(17));
 expectType<boolean>(dbg.thread(17).existsNow());
 expectType<readonly number[]>(dbg.softwareBreakpoint("main").listMatchingThreadIdsNow());
@@ -104,8 +111,8 @@ expectType<number>(layout.flags[0].$read());
 expectType<bigint>(layout.ptr.$read());
 expectError(layout.other);
 expectError(Layout.refine({ missing: m.u8() }));
-expectType<9>(__assign(layout.size, 9 as const));
-expectError(__assign(layout.size, 9n));
+expectType<void>(layout.size.$write(9));
+expectError(layout.size.$write(9n));
 
 const call = m.function({ args: [m.i64(), m.u32()], returns: m.i32() }).at(0n, 1);
 expectType<Promise<Value.Scalar<number>>>(call(1n, m.u32().value(1)));

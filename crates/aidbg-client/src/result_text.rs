@@ -25,11 +25,13 @@ pub(super) fn runtime_error(heading: &str, value: &OutputFrame) -> String {
     text
 }
 
-pub(super) fn diagnostics(script: Option<u64>, rows: &[Value]) -> String {
+pub(super) fn diagnostics(script: Option<u64>, rows: &[Value], prompt:&str) -> String {
     let mut text = script
         .map(|id| format!("Script #{id}: compilation failed"))
         .unwrap_or_else(|| "Compilation failed".into());
+    write!(text, ". {prompt}").unwrap();
     let mut seen = HashSet::new();
+    let mut excerpts = HashSet::new();
     let mut ordered: Vec<_> = rows.iter().collect();
     ordered.sort_by_key(|row| (row["file"].as_str(), row["range"]["start"].as_u64()));
     for row in ordered {
@@ -62,7 +64,8 @@ pub(super) fn diagnostics(script: Option<u64>, rows: &[Value]) -> String {
         {
             write!(text, " [end {end_line}:{end_col}]").unwrap();
         }
-        if let Some(excerpt) = row["source_line"].as_str() {
+        if let Some(excerpt) = row["source_line"].as_str()
+            && excerpts.insert((file, location.map(|(line,_)|line), excerpt)) {
             write!(text, "\n  {}", clip(excerpt, 240)).unwrap();
         }
     }

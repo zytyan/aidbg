@@ -11,6 +11,7 @@ struct Position {
 
 pub struct SourceMap {
     lines: Vec<Vec<Position>>,
+    identity: bool,
     source: String,
     pub request_id: Option<u64>,
 }
@@ -47,6 +48,7 @@ impl SourceMap {
         }
         Ok(Self {
             lines,
+            identity: map["x_aidbg_identity"] == true,
             source,
             request_id,
         })
@@ -58,6 +60,10 @@ impl SourceMap {
 
     fn original(&self, line: u64, column: Option<u64>) -> Option<(u64, u64)> {
         // The injected console binding occupies one generated line.
+        if self.identity {
+            let original = line.checked_sub(1)?;
+            return (original > 0).then_some((original, column.unwrap_or(1)));
+        }
         let positions = self
             .lines
             .get(usize::try_from(line.checked_sub(2)?).ok()?)?;

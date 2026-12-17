@@ -129,6 +129,16 @@ impl Live {
         )
     }
 
+    pub fn pending_signal_snapshot(&self, tid: i32) -> Option<(u64, i32, String)> {
+        if !self.paused.contains(&tid) || self.callbacks.contains(&tid) {
+            return None;
+        }
+        let number = delivery_number(self.trace.threads.get(&tid)?.stop?)?;
+        let sequence = *self.stop_sequences.get(&tid)?.last()?;
+        let name = Signal::try_from(number).map_or_else(|_| format!("SIG{number}"), |s| s.to_string());
+        Some((sequence, number, name))
+    }
+
     pub fn decide_signal(&mut self, tid: i32, sequence: Option<u64>, decision: SignalDecision) -> Result<()> {
         if !self.paused.contains(&tid)
             || self.callbacks.contains(&tid)
@@ -139,6 +149,9 @@ impl Live {
         }
         let held = self.fatal_stops.remove(&tid);
         let original = self.trace.threads[&tid].stop;
+        // Invalidate every handle to this delivery together, even if a different
+        // fatal stop delays the actual resume. A failed decision remains retryable.
+        let sequences = self.stop_sequences.remove(&tid);
         if decision != SignalDecision::DeliverAndResume {
             self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
         }
@@ -148,6 +161,7 @@ impl Live {
                     thread.stop = original;
                 }
                 if let Some(identity) = held { self.fatal_stops.insert(tid, identity); }
+                if let Some(stops) = sequences { self.stop_sequences.insert(tid, stops); }
                 return Err(issue);
             }
             self.paused.remove(&tid);

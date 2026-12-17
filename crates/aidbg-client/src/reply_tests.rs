@@ -66,6 +66,18 @@ fn structured_output_has_a_resource_limit() {
 }
 
 #[test]
+fn deferred_snapshot_offers_resolution_by_id() {
+    for structured in [true, false] {
+        let reply = document(json!({"result":{"symbolStatus":"deferred","snapshotId":"abc","threads":[]}}));
+        let r = Presentation::default().render(reply, "snapshot", None, structured, None);
+        let text = if structured {
+            r.structured_content.as_ref().unwrap()["prompts"][0].as_str().unwrap()
+        } else { &r.content[0].as_text().unwrap().text };
+        assert!(text.contains(r#"snapshot_symbols({snapshot_id: "abc"})"#));
+    }
+}
+
+#[test]
 fn snapshot_reports_omitted_threads_and_frame_limits() {
     let frame = json!({"pc":"0x1000","symbol":"f"});
     let thread = json!({"tid":1, "frames": vec![frame; 13]});
@@ -153,4 +165,60 @@ fn completion_stays_with_full_page() {
     assert_eq!(reply.output.len(), 2);
     assert!(reply.session.unwrap().more_output);
     assert_eq!(p.remainder.len(), 1);
+}
+
+#[test]
+fn check_failure_uses_the_actual_stop_state_and_keeps_all_locations() {
+    for paused in [false, true] {
+        let rows = [1,5].map(|col|json!({
+            "code":"2339","source":"typescript","range":{"line":1,"column":col,"start":col-1},
+            "source_line":"bad.a + bad.b","message":"Unknown field"
+        }));
+        let reply = SessionReply {
+            result:json!({"status":"check_failed","script_id":4,"diagnostics":rows}),
+            paused_threads:if paused {vec![11]} else {vec![]},
+            ..Default::default()
+        };
+        let doc=structured_reply(vec![],&reply,"script_run",None).unwrap();
+        let prompt=doc["prompts"][0].as_str().unwrap();
+        assert!(prompt.contains("This script did not run"));
+        assert_eq!(prompt.contains("Threads are paused"),paused);
+        assert_eq!(doc["result"]["diagnostics"],json!(rows));
+        let rendered=Presentation::default().render(reply,"script_run",None,false,None);
+        let text=&rendered.content[0].as_text().unwrap().text;
+        assert!(text.contains(prompt) && text.contains("script.ts:1:1") && text.contains("script.ts:1:5"));
+        assert_eq!(text.matches("bad.a + bad.b").count(),1);
+    }
+}
+
+#[test]
+fn followups_use_the_buffered_script_even_after_a_different_call() {
+    for structured in [false,true] {
+        let mut p = Presentation::default();
+        let reply = document(json!({
+            "result":{"script_id":3,"status":"completed"},
+            "output":[{"script_id":3,"value":{"kind":"console","text":"x".repeat(1_100_000)}},
+                      {"script_id":3,"value":{"kind":"console","text":"more"}}]
+        }));
+        let r=p.render(reply,"script_run",None,structured,None);
+        let expected="script_wait({script_id: 3, result_wait_ms: 0})";
+        let text=if structured {r.structured_content.unwrap()["prompts"].to_string()}
+            else {r.content[0].as_text().unwrap().text.clone()};
+        assert!(text.contains(expected));
+        let status=p.render(document(json!({})), "status",None,false,None);
+        assert!(status.content[0].as_text().unwrap().text.contains(expected));
+    }
+}
+
+#[test]
+fn followups_distinguish_timeouts_and_input() {
+    let wait = document(json!({"result":{"status":"wait_timeout","script_id":0},"running_scripts":[0]}));
+    let mut p=Presentation::default();
+    assert!(p.render(wait,"script_wait",None,false,None).content[0].as_text().unwrap().text
+        .contains("script_wait({script_id: 0, result_wait_ms: 1000})"));
+    let ask=document(json!({"waiting_inputs":[{"handler":"x\"7","payload":"question"}],
+        "running_scripts":[7],"session":{"inputScripts":{"x\"7":7}}}));
+    let reply=p.render(ask,"script_run",None,false,None);
+    let text=&reply.content[0].as_text().unwrap().text;
+    assert!(text.contains(r#"reply_to_ask({handler: "x\"7","#) && text.contains("reject_ask({handler:") && !text.contains("script_wait("),"{text}");
 }

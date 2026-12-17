@@ -289,6 +289,12 @@ static int signal_fixture(const char *mode) {
     if (sigaction(SIGSEGV, &once, NULL) || signal(SIGUSR1, on_signal) == SIG_ERR ||
         signal(SIGRTMAX, on_signal) == SIG_ERR || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         return 90;
+    if (!strcmp(mode, "signal-repeat")) {
+        raise(SIGUSR1);
+        if (signal_count != 0) return 91;
+        raise(SIGUSR1);
+        return signal_count == 1 ? 38 : 92;
+    }
     int result = signal_handled_call();
     if (result != 38 || !strcmp(mode, "signal-handled")) return result;
     pthread_t heartbeat, held;

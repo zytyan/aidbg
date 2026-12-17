@@ -242,6 +242,9 @@ pub(super) fn bindings<'js>(
     bind2(&api, state, "signal", State::host_signal)?;
     bind(&api, state, "ownsReleasedOutput", State::host_owns_released_output)?;
     bind(&api, state, "callbackDone", State::host_callback_done)?;
+    bind(&api, state, "pendingSignal", |s, tid| {
+        Ok(s.target_mut()?.live()?.pending_signal_snapshot(tid))
+    })?;
     bind(&api, state, "decideSignal", State::host_decide_signal)?;
     bind2(&api, state, "log", State::host_log)?;
     bind(&api, state, "setForkPolicy", |s, mode: String| s.host_set_fork_policy(&mode))?;

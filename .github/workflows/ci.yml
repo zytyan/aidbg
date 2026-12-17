@@ -14,7 +14,9 @@ jobs:
       - name: Keep the TypeScript compiler out of the server
         run: |
           cargo tree --locked -p aidbg-server -e normal > server-deps.txt
-          ! grep -E 'aidbg-ts |tsrs_' server-deps.txt
+          ! grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser ' server-deps.txt
+          cargo tree --locked -p aidbg-client -e normal > client-deps.txt
+          ! grep -E 'aidbg-ts |tsrs_' client-deps.txt
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: bash tests/run.sh --lease
@@ -23,4 +25,4 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked -p aidbg-model -p aidbg-protocol -p aidbg-ts -p aidbg-client
+      - run: cargo test --locked -p aidbg-model -p aidbg-protocol -p aidbg-oxc -p aidbg-client

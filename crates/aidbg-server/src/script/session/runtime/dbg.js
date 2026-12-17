@@ -245,6 +245,23 @@ function makeThread(tid, controlled = false, callback) {
             checkControl();
             return waitEvent({kind:"thread_exit",tid,timeoutMs});
         },
+        pendingSignal() {
+            check();
+            const pending = host.pendingSignal(tid);
+            if (pending == null) return undefined;
+            const [sequence, signalNumber, signalName] = pending;
+            // The engine validates the exact stop, including across independent handles.
+            const decide = decision => {
+                access(host.decideSignal, {generation, sequence, decision});
+                action(decision, tid);
+            };
+            return Object.freeze({
+                signalNumber, signalName,
+                deliverAndResume() { decide("deliverAndResume"); },
+                discardAndStayPaused() { decide("discardAndStayPaused"); },
+                discardAndResume() { decide("discardAndResume"); },
+            });
+        },
         deliverSignalAndResume() { access(host.decideSignal, {generation, decision:"deliverAndResume"}); action("deliverAndResume",tid); },
         discardSignalAndStayPaused() { access(host.decideSignal, {generation, decision:"discardAndStayPaused"}); action("discardAndStayPaused",tid); },
         discardSignalAndResume() { access(host.decideSignal, {generation, decision:"discardAndResume"}); action("discardAndResume",tid); },
@@ -754,6 +771,8 @@ async function dispatch(tid, token, events) {
                         faultAddress:event.faultAddress,
                         setDecisionForCallbackEnd(decision) {
                             check();
+                            if (context.decision !== undefined)
+                                throw new Error("Signal decision already set to " + context.decision + ". Only one decision is allowed per signal.");
                             if (!["deliverAndResume", "discardAndStayPaused", "discardAndResume"].includes(decision))
                                 throw new TypeError("expected deliverAndResume, discardAndStayPaused or discardAndResume");
                             context.decision = decision;

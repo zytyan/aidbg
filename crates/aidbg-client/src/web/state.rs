@@ -741,6 +741,7 @@ fn record_script_submission(
             .is_some_and(|a| !a.is_empty());
     let status = match raw_status {
         "completed" => "completed",
+        "check_failed" => "compile_error",
         "failed" => "failed",
         "cancelled" => "cancelled",
         "accepted" | "wait_timeout" | "waiting_input" => "running",
@@ -845,7 +846,7 @@ fn sync_scripts_from_status(inner: &mut Inner, status: &StatusView) -> bool {
         } else if status.running_scripts.contains(&sid) {
             "running".to_owned()
         } else if let Some(outcome) = status.outcomes.get(&sid) {
-            outcome.clone()
+            if outcome == "check_failed" { "compile_error".into() } else { outcome.clone() }
         } else {
             rec.status.clone()
         };

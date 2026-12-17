@@ -1,6 +1,6 @@
 use super::*;
 use aidbg_model::{TypeOrigin, TypeTsDef};
-use aidbg_ts::compiler::Compiler;
+use aidbg_oxc::compiler::Compiler;
 use script_client::Body as Out;
 use script_server::Body as In;
 use tokio::sync::{mpsc, oneshot};
@@ -29,7 +29,8 @@ impl CompilerThread {
         if slot.as_ref().is_none_or(|s| s.is_closed()) {
             let (tx, mut rx) = mpsc::channel::<Job>(1);
             std::thread::Builder::new()
-                .name("aidbg-ts".into())
+                .name("aidbg-oxc".into())
+                .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     let declarations = format!(
                         "{}\n{}",

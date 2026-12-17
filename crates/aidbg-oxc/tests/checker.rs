@@ -1,0 +1,512 @@
+use aidbg_model::{TypeOrigin, TypeTsDef};
+use aidbg_oxc::compiler::{Compiler, Report};
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+
+#[path = "../../aidbg-protocol/src/script_types.rs"]
+mod script_types;
+
+fn compiler() -> Compiler {
+    Compiler::new(&format!(
+        "{}\n{}",
+        script_types::declarations(),
+        script_types::NODE_DECLARATIONS
+    ))
+    .unwrap()
+}
+fn check(src: &str) -> Report {
+    compiler().check(src, |_| panic!("unexpected lookup")).unwrap()
+}
+fn pass(src: &str) -> String {
+    let r = check(src);
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    let js = r.erased.unwrap();
+    let a = Allocator::default();
+    let parsed = Parser::new(&a, &js, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{js}\n{:?}", parsed.diagnostics);
+    js
+}
+fn reject(src: &str, code: &str) {
+    let r = check(src);
+    assert!(
+        r.diagnostics.iter().any(|d| d.code == code),
+        "{src}\n{:?} {:?}",
+        r.diagnostics,
+        r.skipped
+    );
+}
+
+#[test]
+fn branch_scope_and_guards() {
+    pass(
+        "const s=await dbg.getSymbol('x'); if (!s) throw Error('missing'); const p:bigint=s.address; console.log(p)",
+    );
+    pass("const s=await dbg.getSymbol('x'); console.log(s?s.address:0n,s?.address)");
+    reject(
+        "const s=await dbg.getSymbol('x'); if(s) console.log(s.address); console.log(s.address)",
+        "18047",
+    );
+    reject("dbg.stringify(1).slice(0,8)", "18048");
+    reject("const p=dbg.lineToAddr('a.c',42); dbg.softwareBreakpoint(p)", "2345");
+}
+#[test]
+fn contextual_callbacks_and_result_inference() {
+    pass("const b=dbg.softwareBreakpoint('f',async h=>{await h.thread.finish(); b.remove()}); b.remove()");
+    reject("dbg.softwareBreakpoint('f',h=>{h.thread.notAMethod()})", "2339");
+    reject("dbg.thread(1).finish()", "2339");
+    pass("const xs=await dbg.withPauseAll(async ts=>ts.map(t=>t.tid)); const id:number=xs[0];console.log(id)");
+    reject(
+        "const xs=await dbg.withPauseAll(async ts=>ts.map(t=>t.tid)); const id:string=xs[0];console.log(id)",
+        "2322",
+    );
+    reject("dbg.resources.fds().items.map(x=>x.flags)", "2339");
+}
+#[test]
+fn options_and_scalars() {
+    pass("await dbg.traceHits('f',{limit:1,timeoutMs:500})");
+    reject("await dbg.traceHits('f',{exprs:[]})", "2345");
+    reject("await createCompletion().wait()", "2554");
+    reject("const a=await fmt.address('main');if(a) console.log(a)", "1345");
+    reject("console.log(1n+1)", "2365");
+    reject("m.i32().at(8n).$write(1n)", "2345");
+    pass(
+        "const t=m.struct({fd:m.i32(),next:m.pointer(m.u64())});const v=t.at(8n);const n:number=v.fd.$read();const p:bigint=v.next.$deref().$read();console.log(n,p)",
+    );
+}
+#[test]
+fn target_query_is_batched_and_local_names_are_respected() {
+    let c = compiler();
+    let src = "const a=m.fromDwarf('entry').at(0n);const b=m.fromDwarf('entry');const t=m.fromBtf('entry');const v:number=a.count.$read();console.log(v,b,t)";
+    let r=c.check(src,|q|{
+        assert_eq!(q.len(),2);
+        assert_eq!(q[0].0,TypeOrigin::Dwarf);
+        assert_eq!(q[1].0,TypeOrigin::Btf);
+        assert_ne!(q[0].2,q[1].2);
+        Ok(q.iter().map(|(_,_,prefix)| Some(TypeTsDef{
+            ty:format!("{prefix}_0"),
+            definitions:format!("type {prefix}_0 = import(\"aidbg\").Type.Aggregate<{{count:import(\"aidbg\").Type.Scalar<number>, next:import(\"aidbg\").Type.Pointer<{prefix}_0>}}>;"),
+        })).collect())
+    }).unwrap();
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    let missing = c.check(src, |q| Ok(q.iter().map(|_| None).collect())).unwrap();
+    assert!(missing.skipped.iter().any(|s| s.contains("unavailable")));
+    reject("{const m={fromDwarf:(name:string)=>name}; console.log(m.fromDwarf('local'))}", "RESERVED_GLOBAL");
+    assert!(c.check(src, |_| Ok(vec![])).is_err());
+}
+#[test]
+fn known_layout_checks_the_chained_access() {
+    let r = compiler()
+        .check("m.fromDwarf('entry').at(8n).typo.$read()", |_| {
+            Ok(vec![Some(TypeTsDef {
+                ty: "Type.Aggregate<{count:Type.Scalar<number>}>".into(),
+                definitions: String::new(),
+            })])
+        })
+        .unwrap();
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "2339" && d.message.contains("typo"))
+    );
+}
+#[test]
+fn erase_keeps_utf16_positions_and_does_not_execute() {
+    let src = "type 标记={x:'🦀'};\r\nconst a:any=dbg as any;\nthrow new Error('must never run');";
+    let js = pass(src);
+    assert_eq!(js.encode_utf16().count(), src.encode_utf16().count());
+    assert_eq!(js.lines().count(), src.lines().count());
+    let r = check("console.log('🦀'); dbg.typo()");
+    let pos = r.diagnostics[0].range.unwrap();
+    assert_eq!(
+        pos.column as usize,
+        "console.log('🦀'); dbg.".encode_utf16().count() + 1
+    );
+    reject("const x = ;", "syntax");
+    reject("enum Kind {A}; console.log(Kind.A)", "erase");
+}
+#[test]
+fn promises_and_scopes() {
+    reject("const x=dbg.getSymbol('f'); console.log(x)", "SCRIPT_UNAWAITED_PROMISE");
+    pass("const x=dbg.getSymbol('f'); console.log(await x)");
+    reject("export default function f(){console.log(1)}", "SCRIPT_NO_OP");
+    reject("const a:any=dbg; a.typo(); dbg.typo()", "2339");
+    pass("const x:unknown=1; if(typeof x==='number') console.log(x+2)");
+    reject("const x:unknown=dbg; x.typo()", "18046");
+}
+#[test]
+fn adapter_rejects_unavailable_runtime_modules() {
+    let mut c = compiler();
+    let (errors,module)=c.session_compile("console.log(await import('aidbg'))","",1,|_|unreachable!()).unwrap();
+    assert!(module.is_none());
+    assert!(errors.iter().any(|d|d.code=="2307"));
+    let (diagnostics, module) = c
+        .session_compile("const x:number=42;console.log(x)", "", 2, |_| unreachable!())
+        .unwrap();
+    assert!(diagnostics.is_empty());
+    assert!(!module.unwrap().0.contains(":number"));
+}
+
+const DUPLICATE: &str = "SIGNAL_ALREADY_DECIDED";
+
+#[test]
+fn decision_is_optional_and_only_consumes_the_decision() {
+    pass(r#"dbg.onSignal("SIGUSR1", hit => { console.log(hit.signalName) })"#);
+    pass(
+        r#"dbg.onSignal("SIGUSR1", async hit => {
+        hit.setDecisionForCallbackEnd("discardAndResume");
+        await 0;
+        console.log(hit.thread.tid,hit.signalNumber);
+        hit.removeThisHandler();
+    })"#,
+    );
+    reject(
+        r#"dbg.onSignal("SIGUSR1", hit => {
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+        DUPLICATE,
+    );
+    reject(
+        r#"dbg.onSignal("SIGUSR1", async hit => {
+        const alias=hit;
+        alias.setDecisionForCallbackEnd("discardAndStayPaused");
+        await 0;
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+        DUPLICATE,
+    );
+}
+
+#[test]
+fn decisions_on_exiting_paths_do_not_leak() {
+    pass(
+        r#"dbg.onSignal("SIGUSR1", hit => {
+        if(hit.thread.tid===1) {
+            hit.setDecisionForCallbackEnd("discardAndResume");
+            return;
+        }
+        if(hit.thread.tid===2) {
+            hit.setDecisionForCallbackEnd("discardAndStayPaused");
+            throw Error("stop");
+        }
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+    );
+    pass(
+        r#"dbg.onSignal("SIGUSR1", hit => {
+        if (hit.thread.tid===1) { console.log(1) }
+        else { hit.setDecisionForCallbackEnd("discardAndResume"); return; }
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+    );
+    pass(
+        r#"dbg.onSignal("SIGUSR1", hit => {
+        if(hit.thread.tid===1) hit.setDecisionForCallbackEnd("discardAndResume");
+        else hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+    );
+    pass(
+        r#"dbg.onSignal("SIGUSR1", hit => hit.thread.tid === 1
+        ? hit.setDecisionForCallbackEnd("discardAndResume")
+        : hit.setDecisionForCallbackEnd("deliverAndResume"))"#,
+    );
+}
+
+#[test]
+fn a_decision_on_any_fallthrough_path_is_enough() {
+    for branch in [
+        "if (hit.signalNumber === 1) decide;",
+        "if (hit.thread.tid) { decide; } else { return; }",
+        "if (hit.thread.tid) { if (hit.signalName) { decide; } }",
+        "hit.signalName && decide;",
+        "hit.signalNumber ? decide : console.log(1);",
+    ] {
+        let first = branch.replace("decide", r#"hit.setDecisionForCallbackEnd("discardAndResume")"#);
+        let src = format!(
+            "dbg.onSignal('SIGUSR1', hit => {{\n{first}\nhit.setDecisionForCallbackEnd('deliverAndResume');\n}})"
+        );
+        let result = check(&src);
+        let errors = result
+            .diagnostics
+            .iter()
+            .filter(|e| e.code == DUPLICATE)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{src}\n{:?}", result.diagnostics);
+        assert_eq!(errors[0].range.unwrap().line, 3);
+    }
+}
+
+#[test]
+fn pending_signal_actions_share_one_decision_but_thread_is_reusable() {
+    let start = "const t=dbg.thread(1);const sig=t.pendingSignal();if (!sig) throw Error('missing');";
+    for first in ["deliverAndResume", "discardAndResume", "discardAndStayPaused"] {
+        for second in ["deliverAndResume", "discardAndResume", "discardAndStayPaused"] {
+            reject(
+                &format!("{start} const another=sig;sig.{first}();another.{second}()"),
+                DUPLICATE,
+            );
+        }
+    }
+    pass(&format!(
+        "{start} sig.discardAndResume(); console.log(sig.signalName,t.tid); const next=t.pendingSignal(); if(next) next.deliverAndResume();"
+    ));
+    pass(&format!(
+        "{start} if(sig.signalNumber===1) sig.discardAndStayPaused(); else sig.deliverAndResume()"
+    ));
+    pass("const fake={deliverAndResume:()=>1}; fake.deliverAndResume();fake.deliverAndResume();");
+}
+
+#[test]
+fn explicit_any_and_indirect_calls_can_fall_back_to_runtime() {
+    pass(
+        r#"dbg.onSignal("SIGUSR1", hit => {
+        const decide=hit.setDecisionForCallbackEnd;
+        decide("discardAndResume");
+        (hit as any).setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+    );
+    pass(
+        r#"dbg.onSignal("SIGUSR1", hit => {
+        try { hit.setDecisionForCallbackEnd("discardAndResume"); }
+        catch(e) { hit.setDecisionForCallbackEnd("deliverAndResume"); }
+    })"#,
+    );
+}
+
+#[test]
+fn signal_callback_forms_and_return_expression() {
+    pass(
+        r#"dbg.onSignal("SIGUSR1", function(hit) {
+        if (hit.thread.tid === 1) return hit.setDecisionForCallbackEnd("discardAndResume");
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+    );
+    reject(
+        r#"dbg.onSignal("SIGUSR1", function(hit) {
+        hit.setDecisionForCallbackEnd("discardAndResume");
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    })"#,
+        DUPLICATE,
+    );
+    reject(
+        r#"const cb: SignalCallback = hit => {
+        hit.setDecisionForCallbackEnd("discardAndResume");
+        hit.setDecisionForCallbackEnd("deliverAndResume");
+    }; dbg.onSignal("SIGUSR1", cb)"#,
+        DUPLICATE,
+    );
+    pass(
+        r#"const pending = dbg.thread(dbg.pid).pendingSignal();
+        if (pending && pending.signalName === "SIGUSR1") pending.discardAndResume();"#,
+    );
+}
+
+#[test]
+fn session_exports_and_aliases() {
+    let mut c = compiler();
+    let globals="interface AidbgGlobals {}";
+    let (d,m)=c.session_compile("export const triple=(n:number)=>n*3; export const gate={open:false};export const node=m.struct({next:m.pointer(m.self()),count:m.u32()});console.log(1)",globals,2,|_|unreachable!()).unwrap();
+    let (_,decl,map)=m.unwrap_or_else(||panic!("{d:?}"));
+    assert!(map.contains("identity"));
+    let globals=format!(r#"interface AidbgGlobals {{
+        readonly "triple": (typeof import("aidbg-export-2"))["triple"];
+        readonly "gate": (typeof import("aidbg-export-2"))["gate"];
+        readonly "node": (typeof import("aidbg-export-2"))["node"];
+    }}
+    declare module "aidbg-export-2" {{ {decl} }}"#);
+    let (d,m)=c.session_compile("$.gate.open=true; const n:number=$.node.at(0n).next.$deref().count.$read();console.log($.triple(n));",&globals,3,|_|unreachable!()).unwrap();
+    assert!(m.is_some(),"{d:?}\n{globals}");
+    let (d,m)=c.session_compile("$.triple('bad')",&globals,4,|_|unreachable!()).unwrap();
+    assert!(m.is_none() && d.iter().any(|d|d.code=="2345"),"{d:?}");
+    reject("$.triple(1)","2339");
+}
+#[test]
+fn native_aggregate_and_write_semantics(){
+    let s="const s=m.struct({n:m.u32(),array:m.array(m.u64(),ctx=>ctx.n),next:m.pointer(m.self())}).at(0n);";
+    pass(&format!("{s} s.n=3;s.array[0]=1n;s.next.$deref().n=s.n;"));
+    for bad in ["s.n+=1","s.n++","s.array[0]--","s.n=3n","s.next=1","s.array[0]='x'","s['n']*=2"]{
+        reject(&format!("{s}{bad}"),"VALUE_ASSIGNMENT");
+    }
+    reject("m.self()","RECURSIVE_TYPE");
+    reject("m.struct({n:m.u8(),data:m.array(m.char(),ctx=>ctx.lne)})","2339");
+    pass("const pair=m.template((T,U)=>m.struct({x:T,y:m.array(U,2),next:m.pointer(m.self())})); const a=pair.of(m.u8(),m.u64()).at(0n); const b:bigint=a.next.$deref().y[1].$read();console.log(b)");
+}
+#[test]
+fn discriminants_and_guards(){
+    pass("const e=await dbg.waitExit(1); if(e.kind==='exit' && e.reason==='code') console.log(e.code);");
+    reject("dbg.onSignal('SIGUSR1',h=>h.setDecisionForCallbackEnd('invalid'))","2345");
+    reject("dbg.pid=1","2540");
+    reject("const n=1;n++","2588");
+    reject("// @ts-nocheck\nconsole.log(1)","CHECK_SUPPRESSION");
+    reject("await dbg.traceHits('main',null)","2345");
+    pass("const fs=await import('node:fs'); console.log(...fs.readdirSync('.'));");
+}
+
+#[test]
+fn scalar_proxy_conversion_explains_how_to_read() {
+    for op in ["Number(field)", "BigInt(field)", "field.int32()", "field.toNumber()", "field.read()"] {
+        let r=check(&format!("const field=m.i32().at(0n); {op}"));
+        assert!(r.diagnostics.iter().any(|d|d.message.contains("field.$read()")), "{op}: {:?}", r.diagnostics);
+    }
+    pass("const field=m.i32().at(0n); console.log(Number(field.$read()));");
+    pass("m.struct({n:m.u32(), child:m.struct({inner:m.struct({buf:m.array(m.char(), ctx=>ctx.$parent.$parent.n)})})})");
+    reject("m.struct({n:m.u32(), child:m.struct({inner:m.struct({buf:m.array(m.char(), ctx=>ctx.$parent.n)})})})","2339");
+}
+
+#[test]
+fn inline_type_specifiers_and_unicode_locations() {
+    let js=pass("import {type Stats, statSync} from 'node:fs'; const s=statSync('.'); export {s,type Stats};");
+    assert!(!js.contains("Stats"));
+    pass("import { type BreakpointHit } from 'aidbg'; console.log(1)");
+    let r=check("const a='🌱';\r\nconst b=1;\u{2028}'🌱'; badName()");
+    let pos=r.diagnostics[0].range.unwrap();
+    assert_eq!((pos.line,pos.column),(3,7));
+}
+
+#[test]
+fn scalar_assignments_keep_value_and_variable_semantics_separate() {
+    let s="const v=m.struct({tag:m.u32().enum({Ready:1,Busy:2}),n:m.u32()}).at(0n);";
+    pass(&format!("{s} v.tag='Ready'; v.tag=2; const n:number=(v.n=3); console.log(n);"));
+    reject(&format!("{s} v.tag='Typo'"),"VALUE_ASSIGNMENT");
+    reject(&format!("{s} let local=v.n; local=3;"),"2322");
+    reject(&format!("{s} let local=v.n; local++;"),"VALUE_ASSIGNMENT");
+    pass(&format!("{s} let local=v.n; local=m.u32().at(4n); local.$write(3)"));
+    pass("m.struct({data:m.pointer(m.u8(),ctx=>ctx.size),size:m.u32()})");
+}
+
+fn diagnostic(src:&str, code:&str, expected:&str) {
+    let result=check(src);
+    assert!(result.diagnostics.iter().any(|d| d.code==code && d.message.contains(expected)),
+        "{src}\nexpected {code} with {expected}\n{:?}",result.diagnostics);
+}
+
+#[test]
+fn model_mistakes_lead_to_checked_read_only_examples() {
+    for callee in ["m.global","m.sym","dbg.symbol"] {
+        diagnostic(&format!(r#"const addr={callee}("settings");"#),"2339",r#"await dbg.getSymbol("settings")"#);
+    }
+    pass(r#"const sym=await dbg.getSymbol("settings"); if (sym) console.log(sym.address);"#);
+    diagnostic("const c=await dbg.getSymbol('conns');console.log(c.address)","18047","if (c == null)");
+    pass("const c=await dbg.getSymbol('conns'); if (c == null) throw Error('missing c'); console.log(c.address)");
+    diagnostic("console.log(new TextDecoder().decode(dbg.memory.read(0n,8)))","2304","fmt.hexdump(bytes)");
+    pass("const bytes=dbg.memory.readBytes(0n,8);console.log(fmt.hexdump(bytes))");
+    diagnostic("const ins=dbg.disassemble(0n,1)[0]; console.log(ins.sourceLine)","2339","await dbg.addrToLine(ins.address)");
+    pass("const ins=dbg.disassemble(0n,1)[0];console.log(await dbg.addrToLine(ins.address));");
+    diagnostic("console.log(dbg.threads().map(t=>t.name))","2339","info threads");
+    pass(r#"await fmt.gdb("info threads")"#);
+    let start="const regs=dbg.thread(dbg.pid).registers;";
+    diagnostic(&format!("{start}console.log(regs.rbp)"),"2339","(regs as X86Registers).rbp");
+    pass(&format!(r#"import type {{ X86Registers }} from 'aidbg'; {start} if(dbg.arch==="x86_64") console.log((regs as X86Registers).rbp);"#));
+}
+
+#[test]
+fn hints_follow_actual_receiver_and_do_not_repeat_side_effects() {
+    let start = "const s=m.struct({reqs_per_event:m.i32()}).at(0n);";
+    for expr in ["s.reqs_per_event.int32()", "s.reqs_per_event.toNumber()", "s.reqs_per_event.read()"] {
+        diagnostic(&format!("{start} {expr}"),"2339","s.reqs_per_event.$read()");
+    }
+    diagnostic(&format!("{start} Number(s.reqs_per_event)"),"VALUE_READ_REQUIRED","s.reqs_per_event.$read()");
+    diagnostic(&format!("{start} s.reqs_pre_event"),"2339","reqs_per_event");
+    pass(&format!("{start} fmt.pType(s); console.log(s.reqs_per_event.$read())"));
+    let r=check("const load=()=>m.u32().at(8n); load().int32()");
+    assert!(r.diagnostics.iter().all(|d| !d.message.contains("load()")));
+    let r=check("const user={wait:(n:number)=>n}; user.wait()");
+    assert!(r.diagnostics.iter().all(|d| !d.message.contains("done.wait")));
+    let r=check("const box={count:1};box.pause()");
+    assert!(r.diagnostics.iter().all(|d| !d.message.contains("withPauseThis")));
+}
+
+#[test]
+fn control_errors_explain_scope_and_callback_parameters() {
+    diagnostic("dbg.interrupt()","2339","dbg.backtraceAll()");
+    diagnostic("dbg.thread(1).finish()","2339","withPauseThis(t => t.finish())");
+    diagnostic("await dbg.thread(1).withPauseThis(t=>t.next())","2339","await t.nexti()");
+    diagnostic("dbg.softwareBreakpoint('main',ctx=>console.log(ctx.registers))","2339","ctx.thread.registers");
+    diagnostic("await dbg.traceHits('main',{exprs:[]})","2345","trace.hits");
+    diagnostic("await createCompletion().wait()","2554","done.wait(1000)");
+    diagnostic("dbg.softwareBreakpoint('main',(tid:number)=>console.log(tid))","2345","one hit");
+    diagnostic("dbg.onSignal('SIGUSR1',h=>h.setDecisionForCallbackEnd('pass'))","2345","Delivery may terminate");
+    pass("console.log(await dbg.backtraceAll())");
+    pass("const tid=dbg.pid; await dbg.thread(tid).withPauseThis(t=>t.finish());");
+    pass("const trace=await dbg.traceHits('main',{limit:1,timeoutMs:1000});console.log(trace.hits)");
+}
+
+#[test]
+fn unsupported_constructs_point_to_the_source_and_recovery() {
+    let mut c=compiler();
+    let (d,module)=c.session_compile("let n=0;\nconsole.log(n);\n({n}={n:1})","",1,|_|unreachable!()).unwrap();
+    assert!(module.is_none());
+    let err=d.iter().find(|d|d.code=="unsupported").unwrap();
+    assert_eq!(err.range.unwrap().line,3);
+    assert!(err.message.contains("existing locals"));
+    let (d,module)=c.session_compile("const p=m.fromDwarf('Missing').at(0n);\nconsole.log(p.ptr.$deref())","",2,|_|Ok(vec![None])).unwrap();
+    assert!(module.is_none());
+    assert_eq!(d.len(),1,"{d:?}");
+    assert_eq!(d[0].range.unwrap().line,2);
+    assert!(d[0].message.contains("m.findTypes"));
+    let (d,_)=c.session_compile("console.log(saved)","interface AidbgGlobals { readonly saved:number; }",3,|_|unreachable!()).unwrap();
+    assert!(d.iter().any(|e|e.message.contains("$.saved")));
+}
+
+#[test]
+fn quickjs_numeric_text_array_and_global_members() {
+    pass(r#"
+        const delta = (dbg.monotonicMs() - 0).toFixed(1);
+        const size:number = globalThis.Math.trunc(Number.parseFloat(delta));
+        const out:string = size.toExponential(2) + size.toPrecision(4);
+        const ok:boolean = Number.isSafeInteger(size) && Number.isInteger(size);
+        const line = String.fromCodePoint(65).padEnd(4).trimStart().replaceAll(" ", "_");
+        const letter:string = line.charAt(0);
+        const values = [1,2,3].slice().reverse();
+        const sum:number = values.reduce((a,b) => a+b, 0);
+        console.log(Math.log2(8), Math.PI, globalThis.Number.EPSILON, typeof globalThis,
+                    values.splice(0,1), BigInt.asUintN(8, -1n));
+    "#);
+    reject("const n:number=(1).toFixed(3)","2322");
+    reject("console.log((1).toFixed('1'))","2345");
+    reject("console.log(globalThis.require('fs'))","2339");
+    reject("const Number = {n:1}; Number.isFinite(1)","2339");
+    reject("console.log(globalThis.dbg.nonexistent)","2339");
+}
+
+#[test]
+fn similar_names_are_scoped_to_the_receiver() {
+    diagnostic("dbg.findSymbol('x')","2339","Similar members: getSymbol");
+    diagnostic("const addr=0n;dbg.findSymbol(addr)","2339","Similar members: symbolAt");
+    diagnostic("m.findSymbol('settings')","2339","Similar members: dbg.getSymbol");
+    diagnostic("dbg.eval('x')","2339","Similar members: dbg.thread(tid).eval");
+    diagnostic("m.readBytes(0n,16)","2339","Similar members: dbg.memory.readBytes");
+    diagnostic("dbg.memory.readTargetPointer(0n)","2339","Similar members: readPointer");
+    diagnostic("dbg.memory.readU64(0n)","2339","readUint64");
+    diagnostic("m.resolveSymbol('settings')","2339","dbg.getSymbol('settings')");
+    diagnostic("dbg.thread(1).getRegisters()","2339","registers as a property");
+    diagnostic("dbg.setBreakpoint('f')","2339","dbg.softwareBreakpoint");
+    diagnostic("dbg.sleep(1)","2339","await sleep");
+    let r=check("const obj={first: 0, second: 1}; obj.findSymbol('name')");
+    assert!(r.diagnostics.iter().all(|d| !d.message.contains("getSymbol") && !d.message.contains("Similar members")));
+}
+
+#[test]
+fn method_hints_use_argument_types_and_keep_the_original_error() {
+    diagnostic("const addr = dbg.memory.readPointer(0n); dbg.lookupSymbol(addr)", "2339", "Similar members: symbolAt");
+    diagnostic("const sym='packet'; dbg.lookupSymbol(sym)", "2339", "Similar members: getSymbol");
+    diagnostic("const o={fetchRecord:(n:number)=>n, queryRecord:(s:string)=>s};o.loadRecord('a')", "2339", "Similar members: queryRecord.");
+    diagnostic("const o={getPacket:(addr:bigint,len:number)=>addr};o.loadPacket(0n,2)", "2339", "Similar members: getPacket.");
+    diagnostic("const o={decodeELFHeader:(n:number)=>n};o.parseElfHeader(1)", "2339", "Similar members: decodeELFHeader.");
+    for src in [
+        "dbg.findSymbol(false)", "dbg.findSymbol(1n, 2, 3)",
+        "const o={getPacket:(addr:bigint,len:number)=>addr};o.loadPacket(0n)",
+        "const o={writeBytes:(addr:bigint)=>addr};o.readBytes(0n)",
+        "const o={readUint32:(addr:bigint)=>addr};o.readU64(0n)",
+        "const o={getSymbol:(s:string)=>s};o.getSymobl('x')",
+    ] {
+        let r=check(src);
+        assert!(r.diagnostics.iter().any(|d| d.code=="2339"));
+        assert!(r.diagnostics.iter().all(|d| !d.message.contains("Similar members")), "{src} {:?}",r.diagnostics);
+    }
+    let r=check("dbg.findSymbol(missingArg)");
+    assert_eq!(r.diagnostics.iter().filter(|d|d.code=="2304").count(),1);
+}

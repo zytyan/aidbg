@@ -312,16 +312,11 @@ pub(super) fn run(
                         if globals != exports.declarations() {
                             return Err(error("script exports changed while checking script; retry with current declarations"));
                         }
-                        let (mut diagnostics, compiled) = checked.compiled?;
+                        let (diagnostics, compiled) = checked.compiled?;
                         let mut response = serde_json::json!({"script_id": id});
                         let Some((js,declarations,map)) = compiled else {
                             state.borrow_mut().record_script_outcome(id, "check_failed");
                             response["status"] = serde_json::Value::from("check_failed");
-                            for row in &mut diagnostics {
-                                if let Some(hint) = script_hint(&row.message) {
-                                    row.message.push_str(hint);
-                                }
-                            }
                             let diagnostics = diagnostics.into_iter().map(|row| {
                                 let source_line = row.range.as_ref()
                                     .filter(|_| row.file.as_deref() == Some("/aidbg/script.ts"))

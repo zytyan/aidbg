@@ -66,7 +66,9 @@ dbg.onSignal("SIGCHLD", hit => {
 });
 ```
 
-`setDecisionForCallbackEnd` 返回时，接收线程仍停着。异步回调要等返回的 Promise 结束才应用决定，不能在登记后等待该线程推进。未作决定时保留信号，`continue` 不替代决策。最后一个致命信号处理完毕后，只恢复被此次全停临时冻结的其它线程，保留原有独立停点。
+`setDecisionForCallbackEnd` 每次命中最多登记一次。重复登记抛错并保留首次有效决定。登记后仍可读取线程和信号信息。异步回调要等返回的 Promise 结束才应用决定，不能在登记后等待该线程推进。未作决定时保留信号，`continue` 不替代决策。最后一个致命信号处理完毕后，只恢复被此次全停临时冻结的其它线程，保留原有独立停点。
+
+回调外，线程方法处理调用时的当前信号。需要跨异步操作保留决定权时，先用 `const signal = t.pendingSignal()` 获取绑定本次停点的对象。没有待处理信号时返回 `undefined`。同一停点的所有对象共享一次决定权，`signal.deliverAndResume()`、`signal.discardAndStayPaused()`、`signal.discardAndResume()` 中最多一个能成功。旧对象不能处理同一线程后续收到的信号。
 
 遇到崩溃时，帮助首例先检查栈和故障地址。`Resume` 表示请求恢复执行，无法保证业务恢复。未修复的同步访问故障即使丢弃信号，也可能在原指令立即重现。
 
@@ -189,5 +191,5 @@ console.log(now.filter(tid => !before.includes(tid)));
 
 1. 每批变更同步更新运行时、声明、MCP 参数、帮助、报错示例及测试。常规接口不留旧别名。错误提示给出可执行替代写法。
 2. 默认帮助至少七成展示正确用法，留少量篇幅说明常见错误及修正。首例从 `attach({pid})` 后无需暂停的读取开始。有类型时优先展示 `m.fromDwarf`、`.at(address)` 和字段的 `$read()`，没有类型时再展示裸地址读取。示例覆盖等待时限、结果检查和异常清理。
-3. 日常运行可执行示例和[多线程回归](../tests/session.py)。仅在发版前且有面向模型的文案变更时，按 [AGENTS.md](../AGENTS.md) 做真实模型回归。优先 DeepSeek Flash Low，再用 Gemini Hydrogen Low，两者开启思考，High 只作对照。本地 Qwen 35B A3B 只考核现场安全。
+3. 日常运行可执行示例和[多线程回归](../tests/session.py)。仅在发版前且有面向模型的文案变更时，按 [AGENTS.md](../AGENTS.md) 做真实模型回归。只用 DeepSeek Flash Low，开启思考，High 仅用于疑难问题对照。
 4. 使用[带 watchdog 的 nginx 和 memcached 场景](../tests/real-projects/live/)，提供无 Git 差异的目标源码。在新会话里让模型从默认帮助开始自行操作。记录定位结果、错误调用在检查期还是运行时被拦截、业务心跳、最长暂停、工具调用间的状态和最终恢复情况。任何模型都不能因照抄帮助挂住或杀死服务。

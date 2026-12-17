@@ -163,7 +163,7 @@ impl Presentation {
                 ""
             };
             blocks.push(format!(
-                "* {heading}\n  Request {handler}: {excerpt}{note}\n  Reply with reply_to_ask."
+                "* {heading}\n  Request {handler}: {excerpt}{note}"
             ));
         }
         for wait in &data.waiting_events {
@@ -309,9 +309,10 @@ impl Presentation {
         if data.output_dropped || full && session.output_dropped {
             blocks.push("* Script output was dropped from its buffer.".into());
         }
+        blocks.extend(self.followups(data));
         if session.more_output {
             blocks.push(
-                "* More script output is buffered. Use another collecting call to read it.".into(),
+                "* More script output is buffered.".into(),
             );
         }
         if let Some(count) = Some(data.dropped_events).filter(|&count| count > 0) {
@@ -358,7 +359,7 @@ fn append_process_output(
     if process.more {
         let bytes = format!(" ({} bytes)", process.more_bytes);
         blocks.push(format!(
-            "* More output is buffered for process {pid}{bytes}. Use another collecting call to read it."
+            "* More output is buffered for process {pid}{bytes}."
         ));
     }
 }

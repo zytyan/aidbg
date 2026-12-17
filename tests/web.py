@@ -204,7 +204,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert code == 200, body
             assert json.loads(body)["ok"] is True
 
-            # Run TypeScript script compiled on client via tsrs
+            # Run TypeScript script compiled on client via Oxc
             code, body = http_req(base, "POST", "/api/script_run", {
                 "src": 'console.log("web-ts-ok", 40 + 2);',
                 "result_wait_ms": 15000,
@@ -215,6 +215,14 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             state_after = json.loads(http_req(base, "GET", "/api/state")[1])
             assert any("web-ts-ok" in o["text"] and "42" in o["text"] for o in state_after["outputs"]), state_after["outputs"]
             assert any("web-ts-ok" in (s.get("code") or "") and s["status"] == "completed" for s in state_after["scripts"]), state_after["scripts"]
+
+            # Checking failed before execution. Refresh must preserve the diagnostic and category.
+            code, body = http_req(base, "POST", "/api/script_run", {"src": 'm.sym("settings")'})
+            assert code == 200, body
+            http_req(base, "POST", "/api/refresh")
+            refreshed = json.loads(http_req(base, "GET", "/api/state")[1])
+            assert any(s["status"] == "compile_error" and 'dbg.getSymbol("settings")' in (s.get("error") or "")
+                       for s in refreshed["scripts"]), refreshed["scripts"]
 
             # Test ask() + reply_to_ask() round-trip via Web API
             code, body = http_req(base, "POST", "/api/script_run", {

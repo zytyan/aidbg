@@ -2,9 +2,9 @@
  * aidbg TypeScript API 正式类型声明文件
  *
  * 目标：
- * - 面向 AI Agent 的强类型脚本环境，配合 tsrs 在脚本编译期完成类型与常量校验（验证左移）。
+ * - 客户端用 Oxc 解析脚本，执行前检查调试器 API、参数、分支与目标类型。
  * - 统一 live 调试（run / attach）与 coredump 调试（core_open）接口；不支持的操作在运行时抛出 NotSupport 异常。
- * - `fromDwarf`、`fromBtf`、`lazy`、`self` 与 `Length` 回调中的 `ctx` 由两遍式编译在第二遍注入精确类型。
+ * - `fromDwarf`、`fromBtf`、`lazy`、`self` 与 `Length` 回调中的 `ctx` 由检查器直接推断。
  * - 全局命名空间 `$`（GlobalScope）通过每次 `script_run` 导出的声明增量合并维护强类型。
  */
 
@@ -464,10 +464,22 @@ export interface SignalHit {
     /** 导致崩溃的内存地址（从 siginfo_t 提取） */
     readonly faultAddress?: bigint;
 
-    /** 只登记决定，回调结束时生效。省略调用时保留待投递信号。 */
+    /** 每次命中最多登记一次，回调结束时生效。重复调用报错并保留首次决定。省略时信号保持待处理。 */
     setDecisionForCallbackEnd(action: "deliverAndResume" | "discardAndStayPaused" | "discardAndResume"): void;
     /** 取消本信号处理器 */
     removeThisHandler(): void;
+}
+
+/** 绑定到一次信号停点。以下三个操作合计最多成功一次，旧对象不能处理后续信号。 */
+export interface PendingSignal {
+    readonly signalNumber: number;
+    readonly signalName: string;
+    /** 投递并恢复。致命信号可能终止目标。 */
+    deliverAndResume(): void;
+    /** 丢弃并保留接收线程的暂停。 */
+    discardAndStayPaused(): void;
+    /** 丢弃并恢复。同步故障可能在原指令重现。 */
+    discardAndResume(): void;
 }
 
 // mcp help: debugger
@@ -480,6 +492,8 @@ export interface Thread {
     readonly status: ThreadStatus;
     /** 验证原线程身份，即使 TID 被复用也返回 false。 */
     existsNow(): boolean;
+    /** 获取当前待处理信号的快照。在信号回调中用 hit.setDecisionForCallbackEnd。 */
+    pendingSignal(): PendingSignal | undefined;
     /** 在回调外立即投递待处理信号并恢复。致命信号可能终止目标。 */
     deliverSignalAndResume(): void;
     /** 在回调外丢弃信号，保留接收线程的暂停。 */
@@ -1196,7 +1210,7 @@ export type IntegerLike =
     | bigint
     | (Value.Base & Read<number | bigint>);
 
-/** ctx 的精确类型由第二遍编译注入 */
+/** 检查器从包围该字段的结构体推断 ctx，嵌套结构用 ctx.$parent 访问外层 */
 export type Length =
     | number
     | bigint
@@ -1233,7 +1247,7 @@ export interface Call<A extends unknown[], R> {
 export interface Index<T> {
     readonly $length: number | undefined;
 
-    /** Proxy set 支持 Value 及基础类型赋值；后者由第二遍编译校验。 */
+    /** 对字段或下标使用简单赋值会写入目标。显式写入可用 field.$write(value)。 */
     [index: number]: T;
     $atUnchecked(index: number): T;
 }
@@ -1306,30 +1320,6 @@ export declare namespace Value {
         Infer<R>
     >;
 }
-
-// 第二遍编译专用：Proxy 赋值静态检查。
-
-/**
- * 允许 Value 到 Value 的赋值；具有 Write 能力的 Value 还接受对应基础类型。
- * 函数 Value 不可赋值。真实 C 类型、ABI、取值范围与存储位置由运行时校验。
- */
-export type AssignArg<T> =
-    T extends (...args: any[]) => unknown ? never :
-    T extends Write<infer P> ? T | P : T;
-
-/**
- * @internal 仅供第二遍编译器生成的检查代码使用，不是 QuickJS 运行时 API。
- * 将已确认的 Value 成员或索引简单赋值 `obj[key] = rhs`
- * 在检查副本中转换为 `__assign(obj[key], rhs)`。
- * NoInfer 禁止右值参与目标类型推导；返回右值类型，保留赋值表达式语义。
- * 编译器须另外验证左值可写性，禁止普通变量、只读系统属性等误用；
- * 原始 JS 输出保留赋值表达式，由 Proxy.set 实施实际内存写入。
- * 不用于复合赋值、自增、自减或解构赋值。
- */
-export declare function __assign<
-    T extends Value.Base,
-    S extends AssignArg<NoInfer<T>>
->(dst: T, src: S): S;
 
 // Type：类型描述符
 
@@ -1472,12 +1462,12 @@ export interface TypeSystem {
         const V extends boolean = false
     >(signature: Signature<A, R, V>): Type.Base<Value.Fn<A, R, V>>;
 
-    /** 延迟求值类型，需两遍式编译注入递归类型 */
+    /** 延迟求值。可用 m.lazy(() => Tree) 引用递归类型 */
     lazy<T extends Type.Base<unknown>>(getter: () => T): T;
     /** lazy 的语法糖，简化树、链表等常见自递归结构 */
     self(): Type.Base<unknown>;
 
-    /** 第二遍编译根据 DWARF 信息替换为精确类型 */
+    /** 名称为字符串常量时，检查器批量查询目标字段 */
     /** Use the exact qualified type name, or "module!Namespace::Type" to select one module. */
     fromDwarf(name: string): Type.Base<unknown>;
     /** Resolve a type by name in the BTF loaded for the current core. */

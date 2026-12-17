@@ -4,18 +4,24 @@ const GUIDE: &str = include_str!("../../../docs/quick-start.md");
 const CORE_WORKFLOW: &str = include_str!("../../../docs/core-workflow.md");
 include!(concat!(env!("OUT_DIR"), "/mcp_help.rs"));
 
+fn topics() -> impl Iterator<Item = (&'static str, &'static str)> {
+    HELP.iter().map(|&(key, title, _)| (key, title)).chain([
+        ("guide", "Worked examples"),
+        ("core_dump", "Inspect a core without symbols and load BTF"),
+        ("all", "Complete TypeScript declarations and module APIs"),
+    ])
+}
+
+pub fn sections() -> Vec<&'static str> {
+    topics().map(|(key, _)| key).collect()
+}
+
 pub fn section_index() -> String {
-    let mut entries = HELP
-        .iter()
-        .map(|(name, title, _)| format!("- `{name}` — {title}"))
-        .collect::<Vec<_>>();
-    entries.push("- `guide` — Full Quick Start and worked examples".into());
-    entries.push("- `core_dump` — Inspect a core without symbols and load BTF".into());
-    entries.push("- `all` — Complete TypeScript declarations and module APIs".into());
-    format!(
-        "## More documentation\n\n{}\n\nCall docs({{section: \"...\"}}).",
-        entries.join("\n")
-    )
+    let mut entries = vec!["- `docs({})` — Quick Start".to_owned()];
+    for (key, title) in topics() {
+        entries.push(format!("- `docs({{section: {key:?}}})` — {title}"));
+    }
+    format!("## More documentation\n\n{}", entries.join("\n"))
 }
 
 pub fn section(name: &str) -> Option<String> {
