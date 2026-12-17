@@ -11,12 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang libc++-dev libc++abi-dev
-      - name: Keep the TypeScript compiler out of the server
+      - name: Keep Oxc on the server and tsrs out of both binaries
         run: |
           cargo tree --locked -p aidbg-server -e normal > server-deps.txt
-          ! grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser ' server-deps.txt
+          grep -F 'aidbg-oxc ' server-deps.txt
+          if grep -E 'aidbg-ts |tsrs_' server-deps.txt; then exit 1; fi
           cargo tree --locked -p aidbg-client -e normal > client-deps.txt
-          ! grep -E 'aidbg-ts |tsrs_' client-deps.txt
+          if grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser ' client-deps.txt; then exit 1; fi
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       - run: bash tests/run.sh --lease

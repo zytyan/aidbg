@@ -18,7 +18,7 @@ mod disassembly_view;
 use aidbg_engine::script::session::syscalls;
 use aidbg_engine::script::session::target;
 mod source_map;
-pub use check::Exchange;
+pub use check::CheckObserver;
 
 use self::{
     execution::Execution,
@@ -82,7 +82,7 @@ pub enum Command {
     Status,
     Core(OpenCoreRequest),
     ElfInfo(crate::rpc::ElfInfoRequest),
-    Script(RunScriptRequest, Option<Exchange>),
+    Script(RunScriptRequest, Option<CheckObserver>),
     ScriptWait(u64, u32),
     Input(String, std::result::Result<String, String>),
     Snapshot(crate::rpc::SessionSnapshotRequest),

@@ -163,7 +163,7 @@ struct ScriptArgs {
     src: Option<String>,
     /// Path to a UTF-8 .ts file on the MCP client. Relative paths use the client's working directory.
     client: Option<PathBuf>,
-    /// Path to a UTF-8 .ts file on the debugger server. Its source is sent to the client for compilation. Relative paths use the server's working directory.
+    /// Path to a UTF-8 .ts file on the debugger server. The server checks and runs it. Relative paths use the server's working directory.
     server: Option<String>,
     /// Wait after checking and submitting the script, from 0 to 300000 ms. Defaults to 90000. A timeout leaves it running.
     result_wait_ms: Option<u32>,
@@ -349,7 +349,6 @@ enum LinkHealth {
 #[derive(Clone)]
 struct Connection {
     feed: Option<Arc<audit::Feed>>,
-    compiler: Arc<compile::CompilerThread>,
     client: Client,
     server: ServerAddress,
     session: AsciiMetadataValue,
@@ -780,7 +779,6 @@ impl Mcp {
         } else {None};
         let connection = Connection {
             feed,
-            compiler: Default::default(),
             client,
             server,
             session,
@@ -812,7 +810,6 @@ impl Mcp {
 }
 
 mod tools;
-mod compile;
 mod web;
 
 fn summarize_mcp_call(

@@ -180,7 +180,7 @@ impl Connection {
             }
         };
         self.finish_reply(
-            self.compile_script(RunScriptRequest {
+            self.submit_script(RunScriptRequest {
                 client_file,
                 source: src
                     .map(run_script_request::Source::Src)

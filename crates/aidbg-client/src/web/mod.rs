@@ -632,7 +632,7 @@ async fn api_script_run(
     let summary = format!("script_run: {first_line}");
     let code = Some(req.src.clone());
     let resp = conn
-        .compile_script(RunScriptRequest {
+        .submit_script(RunScriptRequest {
             source: Some(run_script_request::Source::Src(req.src)),
             result_wait_ms: req.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS).min(300_000),
             ..Default::default()

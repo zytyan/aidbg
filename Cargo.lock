@@ -22,7 +22,6 @@ name = "aidbg-client"
 version = "0.21.0"
 dependencies = [
  "aidbg-model",
- "aidbg-oxc",
  "aidbg-protocol",
  "axum",
  "clap",
@@ -34,7 +33,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
- "tokio-stream",
  "tonic",
 ]
 
@@ -118,6 +116,7 @@ dependencies = [
  "aidbg-engine",
  "aidbg-gdb",
  "aidbg-model",
+ "aidbg-oxc",
  "aidbg-protocol",
  "clap",
  "nix",

@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 
 [dependencies]
+aidbg-oxc={path="../aidbg-oxc"}
 aidbg-engine={path="../aidbg-engine"}
 aidbg-protocol={path="../aidbg-protocol"}
 aidbg-model = {path="../aidbg-model"}

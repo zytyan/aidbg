@@ -1,11 +1,13 @@
 use super::{Message, State, Wake, target::TypeSource};
 use crate::{
     Result, error,
-    rpc::{self, script_client::Body as Client, script_server::Body as Server},
+    rpc::ScriptAudit, script_types,
     script::Diagnostic,
     snapshot_timing::{self, Report},
 };
-use std::sync::{Arc, mpsc};
+use aidbg_model::{TypeOrigin, TypeTsDef};
+use aidbg_oxc::compiler::Compiler;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
 use tokio::sync::oneshot;
 
 type Compilation = (Vec<Diagnostic>, Option<(String, String, String)>);
@@ -24,89 +26,54 @@ pub(super) struct Checked {
     pub compiled: Result<Compilation>,
 }
 
-pub type Exchange = Box<dyn FnMut(Server) -> Result<Client> + Send>;
+pub type CheckObserver = Box<dyn FnOnce(ScriptAudit) + Send>;
 
 fn compile(
+    compiler: &mut Compiler,
     script: &Submission,
     types: Option<TypeSource>,
-    remote: bool,
-    mut exchange: Exchange,
+    cancel: &AtomicBool,
 ) -> Result<Compilation> {
-    let mut next = Server::Context(rpc::CompileContext {
-        id: script.id,
-        globals: script.globals.clone(),
-        source: remote.then(|| script.src.clone()),
-    });
-    let mut remaining = 1024;
-    loop {
-        match exchange(next)? {
-            Client::Lookup(batch) => {
-                if batch.items.is_empty() || batch.items.len() > remaining {
-                    return Err(error("invalid type query count"));
-                }
-                remaining -= batch.items.len();
-                let mut items = Vec::new();
-                let mut size = 0;
-                for q in batch.items {
-                    if q.name.len() > 65536 || q.prefix.len() > 128 {
-                        return Err(error("type query too large"));
-                    }
-                    let graph = types.as_ref().ok_or_else(super::no_target).and_then(|t| {
-                        if q.btf {
-                            t.resolve_btf_type(&q.name)
-                        } else {
-                            snapshot_timing::measure("dwarf_query", || {
-                                t.resolve_dwarf_type(&q.name)
-                            })
-                        }
-                    });
-                    let answer = match graph {
-                        Ok(g) => {
-                            let (ty, definitions) = g.typescript(&q.prefix);
-                            rpc::TypeAnswer {
-                                ty,
-                                definitions,
-                                error: None,
-                            }
-                        }
-                        Err(e) => rpc::TypeAnswer {
-                            error: Some(e.to_string()),
-                            ..Default::default()
-                        },
-                    };
-                    size += answer.ty.len()
-                        + answer.definitions.len()
-                        + answer.error.as_ref().map_or(0, String::len);
-                    if size > 3 * 1024 * 1024 {
-                        return Err(error("type answers too large"));
-                    }
-                    items.push(answer);
-                }
-                next = Server::Types(rpc::TypeAnswers { items });
-            }
-            Client::Compiled(c) => {
-                let diagnostics: Vec<Diagnostic> = serde_json::from_slice(&c.diagnostics)?;
-                if diagnostics.iter().any(Diagnostic::is_error) == c.module.is_some() {
-                    return Err(error("inconsistent compiler result"));
-                }
-                if let Some(m) = &c.module
-                    && (m.js.len() > 1024 * 1024
-                        || m.map.len() > 1024 * 1024
-                        || m.declarations.len() > 1024 * 1024)
-                {
-                    return Err(error("compiled module too large"));
-                }
-                return Ok((diagnostics, c.module.map(|m| (m.js, m.declarations, m.map))));
-            }
-            Client::Failure(e) => return Err(error(e)),
-            _ => return Err(error("unexpected compiler message")),
+    let compiled = compiler.session_compile(&script.src, &script.globals, script.id, |queries| {
+        if queries.len() > 1024 {
+            return Err(error("too many type queries"));
         }
+        let mut answers = Vec::with_capacity(queries.len());
+        let mut size = 0;
+        for (origin, name, prefix) in queries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(error("script cancelled"));
+            }
+            let graph = types.as_ref().and_then(|t| match origin {
+                TypeOrigin::Btf => t.resolve_btf_type(name).ok(),
+                TypeOrigin::Dwarf => snapshot_timing::measure("dwarf_query", || {
+                    t.resolve_dwarf_type(name)
+                }).ok(),
+            });
+            // Unresolved types keep their dynamic runtime check.
+            let answer = graph.map(|g| {
+                let (ty, definitions) = g.typescript(prefix);
+                size += ty.len() + definitions.len();
+                TypeTsDef { ty, definitions }
+            });
+            if size > 3 * 1024 * 1024 {
+                return Err(error("type answers too large"));
+            }
+            answers.push(answer);
+        }
+        Ok(answers)
+    })?;
+    if let Some((js, declarations, map)) = &compiled.1
+        && [js, declarations, map].iter().any(|s| s.len() > 1024 * 1024)
+    {
+        return Err(error("compiled module too large"));
     }
+    Ok(compiled)
 }
 
 struct Job {
-    remote: bool,
-    exchange: Exchange,
+    cancel: Arc<AtomicBool>,
+    observer: Option<CheckObserver>,
     script: Submission,
     types: Option<TypeSource>,
     send: oneshot::Sender<Checked>,
@@ -128,25 +95,49 @@ impl Checker {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("aidbg-check".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let _exit = NotifyOnExit(wake.clone());
-                let jobs = rx;
+                let mut compiler = None;
                 for Job {
                     mut script,
-                    remote,
-                    exchange,
+                    cancel,
+                    observer,
                     types,
                     send,
-                } in jobs
+                } in rx
                 {
+                    if send.is_closed() || cancel.load(Ordering::Relaxed) {
+                        drop(send);
+                        wake.notify();
+                        continue;
+                    }
                     if let Some(t) = &mut script.timing {
                         t.resume();
                     }
                     let compiled = snapshot_timing::measure("script_check", || {
-                        compile(&script, types, remote, exchange)
+                        // Parse the session-independent contract once, on first use.
+                        let compiler = compiler.get_or_insert_with(|| {
+                            Compiler::new(&format!("{}\n{}", script_types::declarations(), script_types::NODE_DECLARATIONS))
+                        }).as_mut().map_err(|e| error(e.to_string()))?;
+                        compile(compiler, &script, types, &cancel)
                     });
                     if let Some(t) = &mut script.timing {
                         t.park();
+                    }
+                    if let Some(observe) = observer {
+                        let result = match &compiled {
+                            Ok((diagnostics, module)) => serde_json::json!({
+                                "compiled": module.is_some(), "diagnostics": diagnostics,
+                            }),
+                            Err(e) => serde_json::json!({"error":e.to_string()}),
+                        };
+                        observe(ScriptAudit {
+                            id: script.id,
+                            src: script.src.clone(),
+                            globals: script.globals.clone(),
+                            result_json: result.to_string().into_bytes(),
+                        });
                     }
                     let _ = send.send(Checked { script, compiled });
                     wake.notify();
@@ -159,8 +150,8 @@ impl Checker {
         &self,
         mut script: Submission,
         state: &State,
-        remote: bool,
-        exchange: Exchange,
+        cancel: Arc<AtomicBool>,
+        observer: Option<CheckObserver>,
     ) -> Result<oneshot::Receiver<Checked>> {
         let (send, rx) = oneshot::channel();
         let types = state.target.as_ref().map(|target| target.type_source());
@@ -169,8 +160,8 @@ impl Checker {
         }
         self.0
             .send(Job {
-                remote,
-                exchange,
+                cancel,
+                observer,
                 script,
                 types,
                 send,
@@ -222,7 +213,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let worker = Worker::start(dir.path().into(), "check-test".into())?;
         let script = |src: String, gate: Option<std::sync::mpsc::Receiver<()>>| {
-            let js = src.clone();
             worker.request(Command::Script(
                 RunScriptRequest {
                     source: Some(crate::rpc::run_script_request::Source::Src(src)),
@@ -230,21 +220,9 @@ mod tests {
                     ..Default::default()
                 },
                 Some(Box::new(move |_| {
-                    if let Some(gate) = &gate {
-                        gate.recv_timeout(std::time::Duration::from_secs(5))?;
+                    if let Some(gate) = gate {
+                        gate.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
                     }
-                    Ok(super::Client::Compiled(crate::rpc::Compilation {
-                        diagnostics: b"[]".to_vec(),
-                        module: Some(crate::rpc::ScriptModule {
-                            js: js.clone(),
-                            declarations: if js.contains("export") {
-                                "export declare const answered: boolean;".into()
-                            } else {
-                                String::new()
-                            },
-                            map: r#"{"mappings":""}"#.into(),
-                        }),
-                    }))
                 })),
             ))
         };
@@ -282,33 +260,61 @@ mod tests {
         worker.shutdown();
         Ok(())
     }
-}
 
-#[test]
-fn reject_invalid_client_frames() {
-    let script = Submission {
-        id: 0,
-        src: String::new(),
-        globals: String::new(),
-        generation: 0,
-        lookup_generation: 0,
-        timing: None,
-    };
-    for frame in [
-        Client::Start(Default::default()),
-        Client::Lookup(Default::default()),
-        Client::Compiled(rpc::Compilation {
-            diagnostics: b"[]".to_vec(),
-            module: None,
-        }),
-        Client::Compiled(rpc::Compilation {
-            diagnostics: b"[]".to_vec(),
-            module: Some(rpc::ScriptModule {
-                js: " ".repeat(1024 * 1024 + 1),
+    #[tokio::test]
+    async fn server_checks_before_running_without_a_client_compiler() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = Worker::start(dir.path().into(), "local-check".into())?;
+        let submit = |src: &str| worker.request(Command::Script(
+            RunScriptRequest {
+                source: Some(crate::rpc::run_script_request::Source::Src(src.into())),
+                result_wait_ms: 5000,
                 ..Default::default()
-            }),
-        }),
-    ] {
-        assert!(compile(&script, None, false, Box::new(move |_| Ok(frame.clone()))).is_err());
+            }, None,
+        ));
+        let bad = submit("console.log('must not run'); dbg.unknown();")?.receive().await?;
+        let rejected: serde_json::Value = serde_json::from_slice(&bad.result_json)?;
+        assert_eq!(rejected["status"], "check_failed");
+        assert!(rejected["diagnostics"][0]["source_line"].as_str().unwrap().contains("dbg.unknown"));
+        assert!(bad.script_output.is_empty());
+        let good = submit("export const n: number = 42; console.log(n);")?.receive().await?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&good.result_json)?["status"], "completed");
+        let next = submit("console.log($.n + 1);")?.receive().await?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&next.result_json)?["status"], "completed");
+        let output = next.script_output.iter().find(|row| !row.control).unwrap();
+        let console: serde_json::Value = serde_json::from_slice(&output.json)?;
+        assert_eq!(console["values"], serde_json::json!([43]));
+        worker.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_check_never_reaches_quickjs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let worker = Worker::start(dir.path().into(), "cancel-check".into())?;
+        let (ready, checked) = tokio::sync::oneshot::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let script = |src: &str, observer| worker.request(Command::Script(
+            RunScriptRequest {
+                source: Some(crate::rpc::run_script_request::Source::Src(src.into())),
+                result_wait_ms: 5000,
+                ..Default::default()
+            }, observer,
+        ));
+        let request = script("console.log('cancelled');", Some(Box::new(move |record| {
+            ready.send(record).unwrap();
+            gate.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        })))?;
+        let audit = checked.await?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&audit.result_json)?["compiled"], true);
+        drop(request);
+        resume.send(())?;
+        let next = script("console.log('next');", None)?.receive().await?;
+        let output: Vec<_> = next.script_output.iter().filter(|r| !r.control)
+            .map(|r| serde_json::from_slice::<serde_json::Value>(&r.json).unwrap()["text"].clone())
+            .collect();
+        assert_eq!(output, ["next"]);
+        worker.shutdown();
+        Ok(())
     }
 }

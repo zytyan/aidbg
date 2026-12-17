@@ -156,3 +156,35 @@ impl Connection {
         }
     }
 }
+
+impl Connection {
+    pub(super) async fn submit_script(
+        &self,
+        mut request: RunScriptRequest,
+    ) -> std::result::Result<tonic::Response<ToolReply>, Status> {
+        use script_frame::Body;
+        request.audit_check = self.feed.is_some();
+        let mut frames = self.client.clone().script_run(self.request(request)).await
+            .map_err(|err| if err.code() == Code::Unimplemented {
+                Status::unimplemented("This server does not support server-side script checks. Use matching aidbg and aidbg-server builds.")
+            } else { err })?
+            .into_inner();
+        while let Some(frame) = frames.message().await? {
+            match frame.body {
+                Some(Body::Reply(reply)) => return Ok(tonic::Response::new(*reply)),
+                Some(Body::Audit(record)) => {
+                    if let Some(feed) = &self.feed {
+                        let call = tools::REQUEST.try_with(|r| r.call).ok().flatten().or_else(web::call_id);
+                        feed.log.data("source", json!({"session_id":feed.session,"call":call,
+                            "script":record.id,"src":record.src,"globals":record.globals}));
+                        let result = serde_json::from_slice::<Value>(&record.result_json).ok();
+                        feed.log.data("check", json!({"session_id":feed.session,"call":call,
+                            "script":record.id,"result":result}));
+                    }
+                }
+                None => return Err(Status::internal("empty script frame")),
+            }
+        }
+        Err(Status::unavailable("script stream ended without a reply"))
+    }
+}

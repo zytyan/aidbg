@@ -82,7 +82,7 @@ On a live service prefer `await dbg.backtraceAll()` or `fmt.backtraceAll()`.
 Both release temporary stops before resolving symbols. A new quick capture
 replaces the previous ID.
 
-The client checks a TypeScript subset and erases types before execution.
+The server checks a TypeScript subset and erases types before execution.
 Use plain functions, interfaces, type aliases and `import type` for aidbg types.
 Use `dbg`, `m` and `fmt` directly. Runtime imports support `node:fs`,
 `node:fs/promises` and `node:path`. Scripts execute at the top level. A function executes
@@ -353,7 +353,7 @@ applying the refinement. Load the reviewed module explicitly with
 `script_run({client:"./rules.ts", result_wait_ms:5000})` after selecting the target.
 Use `server` for a file on the debugger server or `src` for inline TypeScript.
 Supply one of these arguments. Relative paths use the working directory of
-the process that reads the file. The client checks and compiles TypeScript, including source sent from a server file. QuickJS executes the resulting JavaScript on the debugger server.
+the process that reads the file. The debugger server checks the module and runs it in QuickJS.
 
 For a live polymorphic C++ object, pass a primary or secondary base subobject
 address to `dbg.rtti(address)`. The result includes the dynamic type name,

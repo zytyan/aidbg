@@ -84,8 +84,15 @@ await dbg.waitExit(2000);'''
         assert not [r for r in rows if r["kind"]=="gap"]
         def data(kind):
             return [r["data"] for r in rows if r["kind"]==kind]
-        assert any(r.get("src")==file.read_text() for r in data("source"))
-        assert any(not r["result"].get("compiled") for r in data("check"))
+        sources = data("source")
+        checks = data("check")
+        assert sum(r["src"] == file.read_text() for r in sources) == 3
+        assert [(r["script"], r["call"]) for r in sources] == [(r["script"], r["call"]) for r in checks]
+        bad = next(r for r in sources if r["src"] == "dbg.unknown();")
+        failed = next(r for r in checks if r["script"] == bad["script"])["result"]
+        assert not failed["compiled"] and failed["diagnostics"]
+        assert [r["kind"] for r in rows if r["kind"] in ("source", "check", "raw_reply")
+                and r["data"]["call"] == bad["call"]] == ["source", "check", "raw_reply"]
         assert any(r.get("result")==tools for r in data("mcp_out"))
         assert any(r.get("result",{}).get("content")==[{"type":"text","text":help_text}] for r in data("mcp_out"))
         assert any(r.get("result")==invalid for r in data("mcp_out"))

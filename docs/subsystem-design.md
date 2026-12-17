@@ -1,14 +1,16 @@
 # aidbg 功能模块与子系统规约
 
-## 客户端编译
+## 服务端脚本检查
 
-客户端按连接延迟启动 TypeScript 编译线程。一次 ScriptCompile 双向流对应一次脚本提交。服务端读取指定的服务端文件、分配脚本编号并提供全局声明。客户端按来源和名称去重，批量查询静态 DWARF/BTF 类型，返回诊断或 JS、声明与源码映射。运行时异常文本保留源码摘录、行列号和调用栈。列号表示映射后的执行位置，不用 `^` 标注具体字符。服务端保留原始源码用于错误定位，在执行前复核目标、类型查询代次和全局声明。快照失效时拒绝执行，避免自动重试执行过期脚本。
+MCP 和 Web 通过 `ScriptRun` 一次提交 TypeScript 源码或服务端文件路径。服务端分配脚本编号，保存会话导出和目标类型来源快照。独立的 `aidbg-check` 线程在首次提交时初始化 Oxc，按来源和名称去重后在本机查询 DWARF/BTF。检查期间会话线程继续处理状态查询、输入、回调和已有脚本。检查本身无需暂停目标。
 
-服务端信任已获会话访问权的客户端提交的 JS。类型检查与脚本策略属于客户端，QuickJS 的执行和内存限制仍由服务端实施。编译交换限时 60 秒，类型查询最多 1024 项，每批答复上限 3 MiB，JS、声明和源码映射各限 1 MiB。脚本执行等待时间从提交后开始计算。服务端不依赖 aidbg-ts。
+类型检查、类型擦除、声明和源码映射生成均在服务端完成。执行前重新核对目标、类型查询代次和全局声明。快照失效时拒绝执行。每次最多查询 1024 个类型，生成的类型答复共限 3 MiB，JS、导出声明和源码映射各限 1 MiB。脚本等待时间从提交给 QuickJS 时开始计算。运行时异常文本保留源码摘录、行列号和调用栈。
+
+普通请求只返回最终回包。开启审计时，检查线程在交付执行前将源码、会话声明和检查结果放入同一响应流，无需等待客户端确认。客户端无法提交编译产物。服务端收到请求后即可检查并执行脚本。连接中断时，未收到回包的脚本可能已经执行。客户端不自动重放，重连后先查询状态。
 
 ## 交互审计与动作反馈
 
-[交互审计](audit.md)在 MCP 标准输入输出、编译交换、展示前和服务端引擎四处取证。引擎的单生产者队列有界，读取和序列化独立于调试线程。审计查询只允许访问已存在的会话，不延长租约。动作反馈通过脚本输出队列发送。调用位置由源码映射取得。模型回包去重与原始事件记录相互独立。
+[交互审计](audit.md)在 MCP 标准输入输出、服务端检查结果、展示前和服务端引擎四处取证。引擎的单生产者队列有界，读取和序列化独立于调试线程。审计查询只允许访问已存在的会话，不延长租约。动作反馈通过脚本输出队列发送。调用位置由源码映射取得。模型回包去重与原始事件记录相互独立。
 
 ## v0.17.1 的能力与回包边界
 
@@ -30,7 +32,7 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 | 3. 会话调度 | 每会话一个目标、命令排队、异步脚本提交与等待、`ask` 输入、日志与进程输出交付、后台完成通知。 | [`session.rs`](../crates/aidbg-engine/src/script/session.rs)、[`execution.rs`](../crates/aidbg-server/src/script/session/execution.rs)、[`files.rs`](../crates/aidbg-server/src/script/session/files.rs) |
 | 4. Live 目标与 Linux 执行控制 | 启动、附加、暂停、恢复、单步、线程与退出跟踪、fork 策略、exec、分离与终止。 | [`trace.rs`](../crates/aidbg-engine/src/trace.rs)、[`wait.rs`](../crates/aidbg-engine/src/wait.rs)、[`launch.rs`](../crates/aidbg-engine/src/launch.rs)、[`target.rs`](../crates/aidbg-engine/src/script/session/target.rs) |
 | 5. 停点、断点与观察点 | 软件和硬件断点、符号延迟绑定、软件和硬件观察点、信号与系统调用捕获、条件和回调、停点队列。 | [`breakpoint.rs`](../crates/aidbg-engine/src/breakpoint.rs)、[`software_breakpoint.rs`](../crates/aidbg-engine/src/software_breakpoint.rs)、[`events.rs`](../crates/aidbg-server/src/script/session/events.rs)、[`syscalls.rs`](../crates/aidbg-engine/src/script/session/syscalls.rs)、`target.rs`、`runtime/index.js` |
-| 6. TypeScript 脚本宿主 | 编译和静态检查、源码位置映射、QuickJS 执行、`$` 导出、计时器、堆预算、文件和路径模块。 | [`compiler.rs`](../crates/aidbg-ts/src/compiler.rs)、[`compiler/session.rs`](../crates/aidbg-ts/src/compiler/session.rs)、[`runtime/index.js`](../crates/aidbg-server/src/script/session/runtime/index.js)、[`source_map.rs`](../crates/aidbg-server/src/script/session/source_map.rs)、[`heap.rs`](../crates/aidbg-server/src/script/session/heap.rs) |
+| 6. TypeScript 脚本宿主 | 编译和静态检查、源码位置映射、QuickJS 执行、`$` 导出、计时器、堆预算、文件和路径模块。 | [`compiler.rs`](../crates/aidbg-oxc/src/compiler.rs)、[`check.rs`](../crates/aidbg-server/src/script/session/check.rs)、[`runtime/index.js`](../crates/aidbg-server/src/script/session/runtime/index.js)、[`source_map.rs`](../crates/aidbg-server/src/script/session/source_map.rs)、[`heap.rs`](../crates/aidbg-server/src/script/session/heap.rs) |
 | 7. 目标内存与寄存器 | 寄存器读取、标量与块读写、批量缓冲区、映射查询、字节搜索、指针和指令引用搜索。 | [`regs.rs`](../crates/aidbg-engine/src/regs.rs)、[`session/memory.rs`](../crates/aidbg-server/src/script/session/memory.rs)、[`core/memory.rs`](../crates/aidbg-engine/src/script/core/memory.rs)、`trace.rs`、`target.rs` |
 | 8. 目标内执行与修改 | 临时执行区、原生函数调用、目标内系统调用、ELF 目标文件重定位和装载。 | [`inferior.rs`](../crates/aidbg-engine/src/script/session/inferior.rs)、[`regs.rs`](../crates/aidbg-engine/src/regs.rs)、[`link.rs`](../crates/aidbg-engine/src/script/session/link.rs)、`target.rs` |
 | 9. 指令与机器码 | 反汇编、指令流分类、引用识别。 | [`disassembly.rs`](../crates/aidbg-engine/src/disassembly.rs)、[`instruction.rs`](../crates/aidbg-engine/src/script/session/instruction.rs) |

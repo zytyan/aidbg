@@ -2,7 +2,7 @@
  * aidbg TypeScript API 正式类型声明文件
  *
  * 目标：
- * - 客户端用 Oxc 解析脚本，执行前检查调试器 API、参数、分支与目标类型。
+ * - 服务端用 Oxc 解析脚本，执行前检查调试器 API、参数、分支与目标类型。
  * - 统一 live 调试（run / attach）与 coredump 调试（core_open）接口；不支持的操作在运行时抛出 NotSupport 异常。
  * - `fromDwarf`、`fromBtf`、`lazy`、`self` 与 `Length` 回调中的 `ctx` 由检查器直接推断。
  * - 全局命名空间 `$`（GlobalScope）通过每次 `script_run` 导出的声明增量合并维护强类型。

@@ -1,4 +1,4 @@
-"""Evaluate the client checker using the private inventory. No script is executed."""
+"""Evaluate the Oxc checker using the private inventory. No script is executed."""
 from collections import Counter
 import json
 from pathlib import Path

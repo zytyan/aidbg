@@ -105,7 +105,7 @@ def validate_transport_recovery(client_factory, mock, server_socket, client_path
         assert initialized["result"]["status"] == "completed", initialized
         direct = client_factory(client_path, server_socket, token, resume=True)
 
-        # Let the compilation exchange finish before cutting the pending reply.
+        # Wait until the side effect is visible before cutting the pending reply.
         with ThreadPoolExecutor(max_workers=1) as executor:
             submitted = executor.submit(client.tool, "script_run", error=True, result_wait_ms=5000,
                                         src="$.state.counter++; console.log('incremented'); await sleep(4000);")
@@ -139,13 +139,21 @@ def validate_transport_recovery(client_factory, mock, server_socket, client_path
         assert status["elf"] == opened["elf"], status
         state = client.script("console.log($.state.counter);")
         assert any(entry["value"].get("values") == [1] for entry in state["output"]), state
-        # Losing the compilation context must release the checker without execution.
+        # Hide all replies. A server-side rejection must prevent even the first
+        # statement from running, without waiting for a client acknowledgement.
         mock.run(mock.hide())
         with ThreadPoolExecutor(max_workers=1) as executor:
             submitted = executor.submit(client.tool, "script_run", error=True,
-                                        src="$.state.counter++; console.log('unexpected');")
+                                        src="$.state.counter++; dbg.unknown();")
             try:
                 assert mock.hidden.wait(5)
+                until = time.monotonic() + 5
+                while True:
+                    probe = direct.script("console.log($.state.counter);")
+                    if "check_failed" in probe["session"]["outcomes"].values():
+                        break
+                    assert time.monotonic() < until, probe
+                    time.sleep(.05)
             finally:
                 mock.run(mock.cut())
             assert submitted.result(timeout=10)["error_code"] == "TRANSPORT_ERROR"

@@ -222,14 +222,13 @@ pub(super) fn run(
                 }
                 None => crate::snapshot_timing::begin(operation,script_id),
             };
-            if let Command::Script(request, exchange) = &mut command
+            if let Command::Script(request, observer) = &mut command
                 && checked.is_none() && result_wait_ms <= 300_000
             {
                 let job = (|| {
                     if request.rejected_launch.is_some() {
                         return Err(error("Call run({path}) separately before script_run({src})."));
                     }
-                    let remote = matches!(request.source,Some(run_script_request::Source::Server(_)));
                     let file=match &request.source {
                         Some(run_script_request::Source::Server(path))=>Some(format!("server:{path}")),
                         _=>request.client_file.take().map(|path|format!("client:{path}")),
@@ -250,7 +249,7 @@ pub(super) fn run(
                     checker.submit(check::Submission {
                         id, src, generation, lookup_generation:current.lookup_generation,
                         globals:exports.declarations(), timing:_timing.take(),
-                    }, &current, remote, exchange.take().ok_or_else(||error("missing compiler stream"))?)
+                    }, &current, cancel.clone(), observer.take())
                 })();
                 match job {
                     Ok(result) => checking = Some(check::Checking {

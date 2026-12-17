@@ -204,9 +204,9 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert code == 200, body
             assert json.loads(body)["ok"] is True
 
-            # Run TypeScript script compiled on client via Oxc
+            # Run TypeScript script compiled on the server via Oxc
             code, body = http_req(base, "POST", "/api/script_run", {
-                "src": 'console.log("web-ts-ok", 40 + 2);',
+                "src": 'const answer: number = 40 + 2; console.log("web-ts-ok", answer);',
                 "result_wait_ms": 15000,
             })
             assert code == 200, body

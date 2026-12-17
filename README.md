@@ -14,7 +14,7 @@ aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请�
 
 ## 下载
 
-GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 统一使用 `linux-aarch64` 包。客户端使用 [aidbg-oxc](crates/aidbg-oxc/README.md) 检查 TypeScript 子集并擦除类型，服务端使用 QuickJS 运行脚本。
+GitHub Release 分别提供客户端 `aidbg-client-*` 和服务端 `aidbg-server-*`。Windows x64 提供客户端 ZIP，Linux x86-64 和 AArch64 提供客户端和服务端的 tar.gz。AArch64 统一使用 `linux-aarch64` 包。服务端使用 [aidbg-oxc](crates/aidbg-oxc/README.md) 检查 TypeScript 子集并擦除类型，再用 QuickJS 运行脚本。
 
 ## 启动
 
@@ -26,13 +26,13 @@ state_dir="$(mktemp -d)"
 target/release/aidbg-server --state-dir "$state_dir" --socket "$state_dir/aidbg.sock"
 ```
 
-客户端检查和编译 TypeScript，服务端执行 JavaScript。`script_run(server=...)` 会将指定文件的源码传给客户端。请仅允许可信客户端访问调试服务。
+`script_run` 将内联源码或客户端文件内容提交给服务端。使用 `server` 时服务端直接读取文件。开启审计后，客户端会收到完整源码和检查记录。请仅允许可信客户端访问调试服务。
 
 在 MCP 客户端配置中，将 `command` 设为 `aidbg` 可执行文件的绝对路径，`args` 设为 `["mcp"]`。启动后调用 MCP 工具 `connect`，传入 `{"socket": "/absolute/path/to/aidbg.sock"}`。跨主机或从 Windows 连接时，在服务端使用 `--listen HOST:PORT`，再向 `connect` 传入 `{"endpoint": "http://HOST:PORT"}`。明文服务应仅绑定可信网络或通过 SSH 转发访问。`aidbg help mcp` 提供两种服务端启动方式。
 
 ### Web 界面（客户端侧）
 
-客户端内置轻量 Web 驾驶舱（HTTP + SSE），支持多人同时围观同一个客户端会话，并复用客户端的 Oxc 脚本检查器，默认监听高位端口 `127.0.0.1:28765`：
+客户端内置轻量 Web 驾驶舱（HTTP + SSE），支持多人同时围观同一个客户端会话，并与 MCP 共用服务端的 Oxc 脚本检查器，默认监听高位端口 `127.0.0.1:28765`：
 
 ```sh
 # 伴随 MCP 启动（不干扰 MCP stdio，自动捕获 AI 调试轨迹并支持 ask() 交互）

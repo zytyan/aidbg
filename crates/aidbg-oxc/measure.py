@@ -1,4 +1,4 @@
-"""Build the same native release client in two configurations, without altering its manifest."""
+"""Build the same native release server in two configurations, without altering its manifest."""
 from pathlib import Path
 import os
 import shutil
@@ -15,19 +15,19 @@ os.environ["ZIG_GLOBAL_CACHE_DIR"] = str(root / "artifacts/oxc-trial/zig-cache")
 
 
 def measure(directory, backend, target):
-    flags = ["--offline", "-p", "aidbg-client"]
+    flags = ["--offline", "-p", "aidbg-server"]
     if triple:
         flags.extend(["--target", triple])
     subprocess.run(["cargo", "build", "--release", "--target-dir", target, *flags], cwd=directory, check=True)
     deps = subprocess.check_output(["cargo", "tree", "--edges", "normal", *flags], cwd=directory, text=True)
     assert ("tsrs_api v" in deps) == (backend == "tsrs")
     assert ("oxc_parser v" in deps) == (backend == "oxc")
-    path = out / ("aidbg-" + backend)
-    shutil.copy2(target / triple / "release/aidbg", path)
+    path = out / ("aidbg-server-" + backend)
+    shutil.copy2(target / triple / "release/aidbg-server", path)
     (out / (backend + ".tree")).write_text(deps)
     archive = path.with_suffix(".tar.gz")
     with archive.open("wb") as dest:
-        subprocess.run(["tar", "-czf", "-", "-C", target / triple / "release", "aidbg"], stdout=dest, check=True)
+        subprocess.run(["tar", "-czf", "-", "-C", target / triple / "release", "aidbg-server"], stdout=dest, check=True)
     print(backend, path.stat().st_size, "bytes,", archive.stat().st_size, "bytes tar.gz", flush=True)
     return path.stat().st_size
 
@@ -39,7 +39,7 @@ if __name__ == "__main__":
             shutil.copy2(root / name, trial)
         for name in ["crates", "docs"]:
             shutil.copytree(root / name, trial / name)
-        manifest = trial / "crates/aidbg-client/Cargo.toml"
+        manifest = trial / "crates/aidbg-server/Cargo.toml"
         original = manifest.read_text()
         replaced = original.replace('aidbg-oxc={path="../aidbg-oxc"}',
                                     'aidbg-oxc={package="aidbg-ts",path="../aidbg-ts"}')

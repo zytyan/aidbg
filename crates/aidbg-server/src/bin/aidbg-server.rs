@@ -183,48 +183,36 @@ impl Debugger for Service {
         self.command(request, Command::Gdb)
             .await
     }
-    type ScriptCompileStream =
-        tokio_stream::wrappers::ReceiverStream<std::result::Result<ScriptServer, Status>>;
-    async fn script_compile(
+    type ScriptRunStream =
+        tokio_stream::wrappers::ReceiverStream<std::result::Result<ScriptFrame, Status>>;
+    async fn script_run(
         &self,
-        mut request: Request<tonic::Streaming<ScriptClient>>,
-    ) -> std::result::Result<Response<Self::ScriptCompileStream>, Status> {
-        let first = tokio::time::timeout(Duration::from_secs(30), request.get_mut().message())
-            .await
-            .map_err(|_| Status::deadline_exceeded("missing script request"))??;
-        let Some(script_client::Body::Start(args)) = first.and_then(|f| f.body) else {
-            return Err(Status::invalid_argument("expected script request"));
+        request: Request<RunScriptRequest>,
+    ) -> std::result::Result<Response<Self::ScriptRunStream>, Status> {
+        use script_frame::Body;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let audit = if request.get_ref().audit_check {
+            let sender = tx.clone();
+            Some(Box::new(move |record| {
+                // First of at most two frames. Never block the checker on I/O.
+                let _ = sender.try_send(Ok(ScriptFrame { body: Some(Body::Audit(record)) }));
+            }) as aidbg::script::session::CheckObserver)
+        } else {
+            None
         };
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let sender = tx.clone();
-        let rt = tokio::runtime::Handle::current();
-        let pending=self.enqueue(request,|mut stream|{
-            let mut deadline=None;
-            Command::Script(args,Some(Box::new(move |body|{
-                let until=*deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_secs(60));
-                rt.block_on(async {
-                    tokio::time::timeout_at(until,async {
-                        sender.send(Ok(ScriptServer{body:Some(body)})).await.map_err(|_|aidbg::error("compiler disconnected"))?;
-                        tokio::select! {
-                            _=sender.closed()=>Err(aidbg::error("compiler disconnected")),
-                            frame=stream.message()=>frame?.and_then(|f|f.body).ok_or_else(||aidbg::error("compiler disconnected")),
-                        }
-                    }).await.map_err(|_|aidbg::error("client compilation timed out"))?
-                })
-            })))
-        })?;
+        let pending = self.enqueue(request, |args| Command::Script(args, audit))?;
         tokio::spawn(async move {
             tokio::select! {
-                _=tx.closed()=>(),
-                r=pending.receive()=>{
-                    let frame=r.map(|reply|ScriptServer{body:Some(script_server::Body::Reply(Box::new(reply)))}).map_err(internal);
-                    let _=tx.send(frame).await;
+                _ = tx.closed() => (),
+                result = pending.receive() => {
+                    let frame = result.map(|reply| ScriptFrame {
+                        body: Some(Body::Reply(Box::new(reply))),
+                    }).map_err(internal);
+                    let _ = tx.send(frame).await;
                 }
             }
         });
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
     async fn script_wait(&self, request: Request<WaitScriptRequest>) -> Reply {
         self.command(request, |args| {
