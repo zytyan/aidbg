@@ -423,6 +423,9 @@ fn hints_follow_actual_receiver_and_do_not_repeat_side_effects() {
 #[test]
 fn control_errors_explain_scope_and_callback_parameters() {
     diagnostic("dbg.interrupt()","2339","dbg.backtraceAll()");
+    diagnostic("dbg.break('main')","2339","dbg.softwareBreakpoint");
+    diagnostic("dbg.hbreak('main')","2339","dbg.hardwareBreakpoint");
+    diagnostic("dbg.waitHits(1)","2339","createCompletion()");
     diagnostic("dbg.thread(1).finish()","2339","withPauseThis(t => t.finish())");
     diagnostic("await dbg.thread(1).withPauseThis(t=>t.next())","2339","await t.nexti()");
     diagnostic("dbg.softwareBreakpoint('main',ctx=>console.log(ctx.registers))","2339","ctx.thread.registers");

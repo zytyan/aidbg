@@ -305,6 +305,8 @@ def validate_live_elf(client, fixture, owned):
 def validate_types_and_input(client):
     tools = {tool["name"]: tool for tool in client.rpc("tools/list")["tools"]}
     assert set(tools) == TOOLS
+    for text in (client.instructions, client.quick_start, tools["gdb"]["description"]):
+        assert "traceHit" not in text and "createCompletion()" in text and "dbg.softwareBreakpoint" in text, text
     schema = {name: tool["inputSchema"]["properties"] for name, tool in tools.items()}
     assert set(schema["attach"]) == {"pid", "scratchpad", "output_format"}
     assert set(schema["docs"]["section"]["enum"]) == {
@@ -645,15 +647,17 @@ def validate_quick_start(client, fixture, owned):
         reply = client.tool("gdb", command=command)
         assert reply["result"]["status"] == "completed", (command, reply)
     examples = {name: src for src, name in re.findall(
-        r"`(await dbg\.(traceHits|detach|kill)\([^`]*?\))`", client.quick_start)}
-    trace, detach, kill = (examples[name] for name in ("traceHits", "detach", "kill"))
+        r"`(await dbg\.(detach|kill)\([^`]*?\))`", client.quick_start)}
+    detach, kill = examples["detach"], examples["kill"]
     client.script(kill + '; console.log("released");')
     owned.remove(pid)
 
     pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
     owned.add(pid)
-    reply = client.tool("script_run", src="const hits = " + trace.removeprefix("await ") + "; await fmt.gdb('continue'); console.log(await hits);", result_wait_ms=6000)
-    assert reply["result"]["status"] == "completed" and logs(reply)[0][0]["limitReached"], reply
+    sample = client.tool("gdb", command="break fixture_stop", error=True)["error"].split("\n", 1)[1]
+    sample = sample.replace("target_fn", "fixture_stop").replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
+    reply = client.script(sample, result_wait_ms=6000)
+    assert logs(reply) == [[pid]] and not reply["paused_threads"], reply
     reply = client.tool("script_run", src=detach + ";", result_wait_ms=6000)
     assert reply["result"]["status"] == "completed", reply
     owned.remove(pid)
@@ -790,7 +794,7 @@ def validate_disabled_gdb(client):
         "t.nexti()": ["next", "n", "nexti", "ni 2"],
         "t.until(": ["until missing_symbol", "u", "unt"],
         "t.finish()": ["finish", "fini"],
-        "dbg.traceHits": ["break", "b main", "br main", "tbreak missing_symbol", "tb"],
+        "dbg.softwareBreakpoint": ["break", "b main", "br main", "tbreak missing_symbol", "tb"],
         "dbg.hardwareBreakpoint": ["hbreak main", "hb"],
     }
     for hint, commands in groups.items():

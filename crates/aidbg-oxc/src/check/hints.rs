@@ -69,10 +69,10 @@ impl<'a> Site<'a> {
                 " Use const addr = dbg.memory.readPointer(slot); if (addr !== 0n) console.log(addr);",
             ("MemoryView","readU64"|"readU32"|"readU16"|"readU8") =>
                 return format!(" Use dbg.memory.readUint{}(address). For a pointer use dbg.memory.readPointer(address).",&key[5..]),
-            ("Debugger","setBreakpoint"|"probe") =>
-                " Use const bp = dbg.softwareBreakpoint(name, hit => console.log(hit.thread.tid)); try { await sleep(100); } finally { bp.remove(); } For a bounded count use await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}).",
-            ("Debugger","bp"|"break"|"breakpoint"|"tbreak"|"hbreak") =>
-                " On a running target use const trace = await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}); console.log(trace.hits); An empty array means no hit was recorded.",
+            ("Debugger","setBreakpoint"|"probe"|"bp"|"break"|"breakpoint"|"tbreak"|"hbreak") => {
+                let method = if key == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
+                return format!(r#" On a running target use const done = createCompletion(); let removed = false; const bp = dbg.{method}(name, hit => {{ if (removed) return; hit.breakpoint.remove(); removed = true; console.log(hit.thread.tid); done.complete(); }}); try {{ if (!await done.wait(1000)) console.log("timeout"); }} finally {{ if (!removed) bp.remove(); }}"#);
+            }
             ("Debugger"|"Thread","interrupt"|"pause"|"withPause"|"pauseThread"|"pauseAll"|"resume"|"resumeAll"|"resumeThread"|"continue") =>
                 " Attached services normally keep running. For stacks use console.log(await dbg.backtraceAll()). For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). The callback releases its temporary stop. Only for a paused launch use await fmt.gdb(\"continue\") after setup.",
             ("Thread"|"ControlledThread"|"PausedThread","withPauseAll"|"withPauseSome") =>
@@ -91,10 +91,10 @@ impl<'a> Site<'a> {
             ("Thread"|"ControlledThread"|"PausedThread","nextCall") => " Inside a control callback use await t.runToCall() to stop on the call or await t.runToAndEnterCall() to enter it.",
             ("Thread"|"ControlledThread"|"PausedThread","nextBranch") => " Inside a control callback use await t.runToBranch(). The current PC counts if it matches.",
             (_, "condition") if receiver.contains("BreakpointOptions") => " Filter inside the callback, e.g. hit => { if (hit.thread.tid !== dbg.pid) return; console.log(hit.thread.tid); }.",
-            (_, "timeoutMs"|"limit") if receiver.contains("BreakpointOptions") => " For bounded sampling use const trace = await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}); console.log(trace.hits);",
-            ("BreakpointHit"|"WatchpointHit"|"object","hitCount") => " Declare let hits = 0 before installing the point and use ++hits after filtering in the callback. For dbg.traceHits(), use trace.hits.length.",
+            (_, "timeoutMs"|"limit") if receiver.contains("BreakpointOptions") => " Use const done = createCompletion(); let hits = 0; before setup. In the callback use if (++hits === 3) done.complete(); Outside it check await done.wait(1000) and remove the probe in finally.",
+            ("BreakpointHit"|"WatchpointHit"|"object","hitCount") => " Declare let hits = 0 before installing the point and use ++hits after filtering in the callback. For a collected array use trace.hits.length.",
             ("Debugger"|"Breakpoint"|"PendingBreakpoint"|"Thread","waitHits"|"waitStops"|"waitThreadStop"|"continueForStop"|"nextHit"|"events") =>
-                " For a running target use const trace = await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}); console.log(trace.hits); For custom data create const done = createCompletion() before setup, call done.complete() after collecting it, check await done.wait(1000) outside the callback and remove the probe in finally.",
+                " Create const done = createCompletion() before setup, call done.complete() after collecting it, check await done.wait(1000) outside the callback and remove the probe in finally.",
             ("MemoryView","read") => " Use const bytes = dbg.memory.readBytes(address, length); console.log(fmt.hexdump(bytes)); For a C string use dbg.memory.readCString(address, maxLen).",
             ("MemoryMapping","base") => " Use mapping.start and mapping.end.",
             ("Thread"|"Debugger","step"|"stepi"|"next"|"nexti"|"runToCall"|"runToBranch"|"runToAndEnterCall"|"until"|"finish") => {
@@ -163,7 +163,7 @@ pub(super) fn call<'a>(c:&'a CallExpression<'_>) -> &'a str {
 pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
     match (receiver,method) {
         ("Debugger","traceHits") => " Use const trace = await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}); console.log(trace.hits); Each hit contains only tid.",
-        ("Debugger","softwareBreakpoint"|"hardwareBreakpoint") => " The callback receives one hit. Read hit.thread.registers or hit.thread.backtrace() and return. For a bounded count use await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}).",
+        ("Debugger","softwareBreakpoint"|"hardwareBreakpoint") => " The callback receives one hit. Read hit.thread.registers or hit.thread.backtrace() and return.",
         ("Debugger","onSignal") => " Use a callback with one hit parameter. Read hit.signalName and hit.thread. A signal left undecided stays pending.",
         ("SignalHit","setDecisionForCallbackEnd") => " Choose one of \"deliverAndResume\", \"discardAndStayPaused\" or \"discardAndResume\". Delivery may terminate the target.",
         ("Completion","wait") => " Supply a timeout in milliseconds. Outside the callback use if (await done.wait(1000)) { console.log(result) } else { console.log('timeout') }.",

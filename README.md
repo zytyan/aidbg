@@ -120,7 +120,7 @@ GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all
 脚本成功完成后，可通过同一会话的 `$` 使用其具名导出。切换调试目标会重置导出。
 
 - `console.log({address: 0x1234n})` 可直接输出含 BigInt 的对象。需要 JSON 文本时用 `dbg.stringify(value)`，其中 BigInt 保留为十进制字符串。控制台会标出循环引用和数组、对象或字符串的显示裁剪。脚本直接输出的字符串会按原文呈现。大批脚本输出会分次返回，缓冲区丢失另行报告。
-- 在线排查先用 `attach({pid})` 和 `snapshot`。用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。`dbg.traceHits("push")` 在运行中的目标上记录命中。
+- 在线排查先用 `attach({pid})` 和 `snapshot`。用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。
 - `dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
 - `m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
@@ -156,7 +156,7 @@ console.log(frames);
 
 Web 人工调试的 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-MCP 的 `gdb` 与脚本的 `fmt.gdb` 都禁用 `interrupt`、`step`、`next`、`stepi`、`nexti`、`finish`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。请用 `withPauseThis` 做短时检查或指令步进，用 `dbg.traceHits` 或脚本断点采集命中。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
+MCP 的 `gdb` 与脚本的 `fmt.gdb` 都禁用 `interrupt`、`step`、`next`、`stepi`、`nexti`、`finish`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。请用 `withPauseThis` 做短时检查或指令步进，用脚本断点回调采集命中。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
 
 Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
 

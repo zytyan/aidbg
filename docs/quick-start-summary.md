@@ -127,14 +127,6 @@ const frames = await dbg.thread(tid).withPauseThis(t => t.backtrace(8));
 console.log(frames);
 ```
 
-## break FUNCTION · symbol or address · up to 3 hits · TIDs only
-
-```ts
-const trace = await dbg.traceHits("fixture_stop", {limit: 3, timeoutMs: 1000});
-if (!trace.limitReached) console.log("partial", trace.hits.length);
-for (const hit of trace.hits) console.log(hit.tid);
-```
-
 ## Short pauses · no sleep, wait or ask inside
 
 - Selected threads · `await dbg.withPauseSome([tid1, tid2], ts => ts.map(t => t.backtrace(4)))`

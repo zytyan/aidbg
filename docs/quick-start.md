@@ -216,7 +216,7 @@ If any command is disabled, the entire batch is rejected before it runs.
 | `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
 | `step`, `stepi`, `next`, `nexti` | `await dbg.thread(dbg.pid).withPauseThis(t => t.nexti())` or `t.stepi()` for one **instruction** |
 | `finish`, `until` | `await dbg.thread(dbg.pid).withPauseThis(t => t.finish())` or `t.until(address)` |
-| `break`, `tbreak`, `hbreak` | `await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 1000})` or a script breakpoint with a callback |
+| `break`, `tbreak`, `hbreak` | [`dbg.softwareBreakpoint` or `dbg.hardwareBreakpoint` with `createCompletion()`](#collect-breakpoint-results) |
 
 Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with
 your own low-frequency symbol. For existing stops, check `status`. GDB
@@ -409,12 +409,6 @@ try {
     point.remove();
 }
 ```
-
-For a bounded sample of all matching calls, use
-`await dbg.traceHits("fixture_stop", {limit: 1, timeoutMs: 5000})`.
-Each entry in `hits` contains the thread ID (`tid`). Read `hits.length` for the
-count and `limitReached` to distinguish a full sample from a partial one.
-A timeout or target exit ends the sample. Repeated hits can starve a busy service.
 
 For a disposable fixture launched with `run({path})`, install
 the point and use `await fmt.gdb("continue")` before waiting, in the same
