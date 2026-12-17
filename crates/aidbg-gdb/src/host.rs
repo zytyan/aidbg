@@ -374,12 +374,21 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
                 lines.join("\n")
             }
         }
-        SearchSymbols { data, pattern } => h
-            .symbols(pattern, data)?
-            .into_iter()
-            .map(|r| format!("{}  {}", r.address, r.demangled_name.unwrap_or(r.name)))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        SearchSymbols { data, pattern } => {
+            let symbols = h.symbols(pattern, data)?;
+            if symbols.is_empty() {
+                if data {
+                    format!("No variable symbols matched {pattern:?}.")
+                } else {
+                    format!("No function symbols matched {pattern:?}. Search the source for a known field or string to find the function name.")
+                }
+            } else {
+                symbols.into_iter()
+                    .map(|r| format!("{}  {}", r.address, r.demangled_name.unwrap_or(r.name)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
         Type { expr, layout } => h.type_layout(expr, layout)?,
     })
 }

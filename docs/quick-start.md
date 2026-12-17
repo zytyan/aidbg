@@ -120,7 +120,10 @@ fmt.disassemble("main", 16);
 Use the `gdb` tool with `help` to list supported commands. For instructions use
 `x/80i main` or `disassemble /m main`. Inspect memory with `x/16xb $sp`,
 libraries with `info sharedlibrary`, and combine commands with
-`frame 0; info locals; info args; info line`. Use `ptype NAME` for local
+`frame 0; info locals; info args; info line`. Search symbol names with
+`info functions ^main$` or `info variables settings`. If no function matches,
+search the source for a known field or string to find the enclosing function.
+Use `ptype NAME` for local
 variables or named DWARF types. Use `frame 1; p header.length` to read a
 field from a caller. In `script_run`, use `dbg.disassemble("main")` for
 instruction objects or `fmt.disassemble("main")` to print them. Omitting

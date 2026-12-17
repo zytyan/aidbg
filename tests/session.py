@@ -670,6 +670,14 @@ def validate_native_gdb(client, fixture, owned):
     assert hex(start) in gdb("find/b packet,+4,3,0")[0]
     assert "not found" in gdb("find/b packet,+2,0xff")[0]
     for run in (gdb, lambda cmd: output(client.script(f"await fmt.gdb({json.dumps(cmd)});"))):
+        invalid = run("info functions [")
+        assert invalid[0].startswith("Error: regex parse error"), invalid
+        rows = run("info functions ^missing_fn$; info function ^fixture_stop$; info variables ^missing_var$; info variables ^packet$")
+        assert len(rows) == 4, rows
+        assert rows[0].startswith('No function symbols matched "^missing_fn$".') and "Search the source" in rows[0], rows
+        assert rows[1].endswith("  fixture_stop"), rows
+        assert rows[2] == 'No variable symbols matched "^missing_var$".', rows
+        assert rows[3].endswith("  packet"), rows
         rows = run("ptype aidbg_missing_type; p &aidbg_missing_symbol; p/d 7")
         assert len(rows) >= 3 and all(row.startswith("Error:") for row in rows[:2]) and rows[-1] == "7", rows
     clear_id = logs(client.script('console.log(dbg.softwareBreakpoint("fixture_stop").id);'))[0][0]
