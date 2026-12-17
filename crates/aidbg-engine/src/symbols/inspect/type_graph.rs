@@ -519,6 +519,13 @@ impl offline::DwarfImage {
             .next()
             .is_some_and(|name| name.contains("::"));
         let dwarf = self.data.borrow();
+        // A C++ scope lookup must not spend its DIE budget on unrelated
+        // C or assembler units from separate debug files (notably libc).
+        // Keep unknown languages, regex searches and unqualified names.
+        let scoped = qualified && (exact || name_match == TypeNameMatch::StandardLibrary);
+        if scoped && self.data.unscoped_only.get() == Some(&true) {
+            return Ok((Vec::new(), 0));
+        }
         let mut results: Vec<(String, Graph)> = Vec::new();
         let mut matched = 0;
         let mut complete = true;
@@ -569,6 +576,7 @@ impl offline::DwarfImage {
             let _phase = crate::snapshot_timing::phase("dwarf_type_scan");
             let mut units = dwarf.units();
             let mut scanned = 0;
+            let mut unscoped_only = true;
             while let Some(header) = units.next()? {
                 if exact && !qualified && self.data.type_locations(pattern).is_some() {
                     // A background index completed while we were scanning.
@@ -577,7 +585,18 @@ impl offline::DwarfImage {
                     drop(_phase);
                     return self.type_graphs(original, name_match, include_functions, offset, limit, deadline);
                 }
-                let unit = dwarf.unit(header)?;
+                let abbrevs = dwarf.abbreviations(&header)?;
+                if scoped {
+                    if Instant::now() >= deadline {
+                        return Err(failure("limit_reached", "DWARF type search exceeded its capture budget"));
+                    }
+                    // Read just the root before decoding paths and line tables.
+                    if cache::unscoped_unit(header.entries(&abbrevs).next_dfs()?) {
+                        continue;
+                    }
+                    unscoped_only = false;
+                }
+                let unit = Unit::new_with_abbreviations(&dwarf, header, abbrevs)?;
                 let mut entries = unit.entries();
                 let mut scopes = Vec::new();
                 while let Some(entry) = entries.next_dfs()? {
@@ -635,6 +654,9 @@ impl offline::DwarfImage {
                         return Ok((results, matched));
                     }
                 }
+            }
+            if scoped {
+                let _ = self.data.unscoped_only.set(unscoped_only);
             }
         }
         // Never publish a truncated page, ambiguous type, or failed expansion.

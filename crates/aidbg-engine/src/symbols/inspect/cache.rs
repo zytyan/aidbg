@@ -128,10 +128,26 @@ struct Index {
     types: Option<TypeIndex>,
 }
 
+fn unit_language(root: Option<&Die<'_>>) -> Option<gimli::DwLang> {
+    match root.and_then(|e| e.attr_value(gimli::DW_AT_language)) {
+        Some(AttributeValue::Language(lang)) => Some(lang),
+        _ => None,
+    }
+}
+
+fn is_c(lang: gimli::DwLang) -> bool {
+    matches!(lang,
+        gimli::DW_LANG_C | gimli::DW_LANG_C89 | gimli::DW_LANG_C99
+            | gimli::DW_LANG_C11 | gimli::DW_LANG_C17)
+}
+
 pub(super) fn c_unit(unit: &Unit<Reader<'_>>) -> Result<bool> {
-    Ok(matches!(unit.entries().next_dfs()?.and_then(|e| e.attr_value(gimli::DW_AT_language)),
-        Some(AttributeValue::Language(gimli::DW_LANG_C | gimli::DW_LANG_C89 | gimli::DW_LANG_C99
-            | gimli::DW_LANG_C11 | gimli::DW_LANG_C17))))
+    Ok(unit_language(unit.entries().next_dfs()?).is_some_and(is_c))
+}
+
+pub(super) fn unscoped_unit(root: Option<&Die<'_>>) -> bool {
+    unit_language(root).is_some_and(|lang| is_c(lang) || matches!(lang,
+        gimli::DW_LANG_Mips_Assembler | gimli::DW_LANG_SUN_Assembler | gimli::DW_LANG_ALTIUM_Assembler))
 }
 
 struct Part {
@@ -343,6 +359,7 @@ pub(super) struct Data {
     pub(super) build_id: Option<String>,
     sections: DwarfSections<Vec<u8>>,
     index: OnceLock<Option<Index>>,
+    pub(super) unscoped_only: OnceLock<bool>,
     index_queued: AtomicBool,
     pub(super) graphs: Mutex<type_graph::GraphCache>,
     pub(super) bindings: Mutex<binding::Recipes>,
@@ -392,6 +409,7 @@ impl Data {
             build_id: obj.build_id()?.map(crate::modules::id_hex),
             sections,
             index: OnceLock::new(),
+            unscoped_only: OnceLock::new(),
             index_queued: AtomicBool::new(false),
             graphs: Mutex::default(),
             bindings: Mutex::default(),
@@ -764,6 +782,7 @@ mod tests {
                 build_id: None,
                 sections,
                 index: OnceLock::new(),
+                unscoped_only: OnceLock::new(),
                 index_queued: AtomicBool::new(true),
                 graphs: Mutex::default(),
                 bindings: Mutex::default(),
@@ -931,6 +950,45 @@ mod tests {
         let missing = bind("missing", 0)?;
         assert_eq!(missing.graph.size(), Some(8));
         assert!(missing.place(&NoMemory, regs, || None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_type_search_skips_large_c_units_but_keeps_mixed_images() -> Result<()> {
+        // The libc debug companion alone can exceed the foreground scan limit.
+        const ABBREV: &[u8] = &[
+            1, 0x11, 1, 0x13, 5, 0, 0, // compile unit, language
+            2, 0x0d, 0, 0, 0,          // padding
+            3, 0x39, 1, 3, 8, 0, 0,    // namespace
+            4, 0x24, 0, 0x3e, 0x0b, 0x0b, 0x0b, 3, 8, 0, 0, // base type
+            0,
+        ];
+        let unit = |lang: gimli::DwLang, padding: usize, scoped: bool| {
+            let mut u = vec![0,0,0,0,4,0,0,0,0,0,8,1];
+            u.extend(lang.0.to_le_bytes());
+            u.extend_from_slice(b"\x04\x07\x04word\0");
+            u.resize(u.len() + padding, 2);
+            if scoped { u.extend_from_slice(b"\x03app\0\x04\x07\x08Item\0\0"); }
+            u.push(0);
+            let length = (u.len() - 4) as u32;
+            u[..4].copy_from_slice(&length.to_le_bytes());
+            u
+        };
+        let mut info = unit(gimli::DW_LANG_C11, MAX_DIES, false);
+        info.extend(unit(gimli::DW_LANG_Mips_Assembler, 0, false));
+        let libc = test_image(ABBREV, info.clone())?;
+        assert!(exact(&libc, "std::vector<bool>", 0, 5)?.0.is_empty());
+        assert_eq!(libc.data.unscoped_only.get(), Some(&true));
+        assert_eq!(exact(&libc, "word", 0, 1)?.0[0].1.size(), Some(4));
+        assert!(exact(&libc, "missing", 0, 5).is_err());
+
+        info.extend(unit(gimli::DW_LANG_C_plus_plus, 0, true));
+        let mixed = test_image(ABBREV, info)?;
+        assert!(exact(&mixed, "std::vector<bool>", 0, 5)?.0.is_empty());
+        assert_eq!(exact(&mixed, "app::Item", 0, 5)?.0[0].1.size(), Some(8));
+        // An unspecified language cannot prove that the image has no scopes.
+        let unknown = test_image(ABBREV, unit(gimli::DwLang(0), 0, true))?;
+        assert_eq!(exact(&unknown, "app::Item", 0, 5)?.1, 1);
         Ok(())
     }
 
