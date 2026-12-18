@@ -24,6 +24,7 @@ pub(super) struct StepTask {
     destination: Option<Destination>,
     trap: Option<ReturnTrap>,
     instruction: Option<Instruction>,
+    awaiting_exit: bool,
     frozen: Option<BTreeSet<i32>>,
     deadline: Instant,
 }
@@ -31,7 +32,7 @@ pub(super) struct StepTask {
 struct Instruction {
     exec_pc: Option<u64>,
     disarmed: bool,
-    pc: u64,
+    pc: Option<u64>,
 }
 
 impl StepTask {
@@ -55,11 +56,33 @@ impl Live {
         self.steps.values().any(|t| t.args.locked)
     }
 
+    pub fn discard_callback_signal(&mut self, tid: i32) -> Result<()> {
+        if !self.callbacks.contains(&tid) || !self.handled_stops.contains(&tid)
+            || !self.pending_signal(tid) || self.steps.contains_key(&tid) {
+            return Err(error("this signal stop is no longer pending"));
+        }
+        self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
+        self.advanced(tid);
+        Ok(())
+    }
+
     pub fn start_step(&mut self, id: u64, args: api::StepArgs) -> Result<()> {
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         let tid = args.tid;
         if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
             return Err(error("thread is not controlled by a callback"));
+        }
+        let delivering = args.mode == "deliver";
+        if delivering {
+            if !self.pending_signal(tid) || !self.callbacks.contains(&tid) || !self.handled_stops.contains(&tid) {
+                return Err(error("this signal stop is no longer pending"));
+            }
+        } else if self.pending_signal(tid) {
+            return Err(error("Resolve the pending signal before stepping. Use hit.discardSignal() or await hit.deliverSignalAndStep(). A callback-end decision is deferred."));
+        }
+        if matches!(self.trace.threads.get(&tid).and_then(|t|t.stop),Some(Stop::Syscall))
+            && !self.handled_stops.contains(&tid) {
+            return Err(error("Return from this callback to dispatch the next syscall catch"));
         }
         if self.steps.contains_key(&tid) {
             return Err(error("thread already has a pending step"));
@@ -85,7 +108,7 @@ impl Live {
                 if frame.unwind_method.as_deref() != Some("cfi") { return None; }
                 Some(Destination { pc: frame.pc.0, sp: Some(frame.sp.as_ref()?.0), call: None })
             }),
-            "step" | "next" | "branch" | "call" => None,
+            "step" | "next" | "branch" | "call" | "deliver" => None,
             _ => return Err(error("unknown step mode")),
         };
         if destination.is_some() { remaining = 0; }
@@ -97,13 +120,24 @@ impl Live {
             }
             Some(previous)
         } else { None };
-        self.stop_sequences.remove(&tid);
+        // Commit delivery synchronously. Once accepted it cannot be undone,
+        // even when JS drops the promise or the thread exits immediately.
+        let instruction = if delivering {
+            if let Err(err) = self.trace.deliver_and_step(tid) {
+                if let Some(previous) = &frozen { self.restore_temporary_stops(previous)?; }
+                return Err(err);
+            }
+            self.advanced(tid);
+            remaining = 0;
+            Some(Instruction { exec_pc:None, disarmed:false, pc:None })
+        } else { None };
         crate::audit::record(|| crate::audit::Event::Step{tid,step:id,state:"begin",mode:match args.mode.as_str(){
+            "deliver"=>"deliverSignalAndStep",
             "finish"=>"finish","until"=>"until","step"=>"stepi","next"=>"nexti","branch"=>"runToBranch",
             _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
         },address:destination.as_ref().map(|d| d.pc)});
         self.steps.insert(tid, StepTask {
-            id, tid, identity, args, remaining, destination, trap: None, instruction: None,
+            id, tid, identity, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
             deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
         });
         Ok(())
@@ -177,10 +211,23 @@ impl Live {
         }
         if Instant::now() >= task.deadline { return Err(error("step deadline reached")); }
         let Some(stop) = self.trace.threads[&tid].stop else { return Ok(false) };
+        if task.awaiting_exit {
+            task.awaiting_exit = false;
+            if !matches!(stop, Stop::Syscall) || super::super::syscalls::is_entry(tid)? {
+                return Err(error("syscall step interrupted by another target event"));
+            }
+            // Leave a requested exit intact for dispatch after the entry
+            // callback returns. Never deliver it recursively or step over it.
+            if !self.filtered_syscall(tid)? {
+                if task.remaining == 0 { return Ok(true); }
+                return Err(error("step interrupted by a syscall catch"));
+            }
+            self.handled_stops.insert(tid);
+        }
         if let Some(instruction) = task.instruction.take() {
             if instruction.disarmed { self.program(tid)?; }
             if self.trace.retry_exec_step(tid, instruction.exec_pc)?
-                || (matches!(stop, Stop::Interrupt) && self.step_position(tid)?.0 == instruction.pc)
+                || (matches!(stop, Stop::Interrupt) && Some(self.step_position(tid)?.0) == instruction.pc)
             {
                 return self.single_instruction(task);
             }
@@ -257,8 +304,8 @@ impl Live {
                 };
                 let fast = !self.traced(tid) && !self.suppress.contains(&tid);
                 if fast && can_resume && pc != dest.pc && self.arm_step_trap(task, pc)? {
-                    self.handled_stops.remove(&tid);
                     self.trace.resume(tid)?;
+                    self.advanced(tid);
                     return Ok(false);
                 }
                 if (!fast || (pc != dest.pc && can_resume))
@@ -269,6 +316,17 @@ impl Live {
                 return self.single_instruction(task);
             }
             if task.remaining == 0 { return Ok(true); }
+            // At entry PC may already point past the syscall. Do not
+            // decode that instruction as the one to execute for nexti.
+            if matches!(task.args.mode.as_str(), "step" | "next")
+                && matches!(self.trace.threads[&tid].stop, Some(Stop::Syscall))
+                && super::super::syscalls::is_entry(tid)? {
+                self.trace.step_syscall(tid)?;
+                self.advanced(tid);
+                task.remaining -= 1;
+                task.awaiting_exit = true;
+                return Ok(false);
+            }
             if task.args.mode == "step" {
                 task.remaining -= 1;
                 return self.single_instruction(task);
@@ -308,7 +366,12 @@ impl Live {
     fn cross_step_site(&mut self, tid: i32, address: u64, deadline: Instant) -> Result<()> {
         let until = deadline.min(Instant::now() + DEADLINE);
         self.with_frozen_until(until, |live| {
-            live.trace.step_software(tid, address, until)?;
+            let result = live.trace.step_software(tid, address, until);
+            if result.is_ok() || !matches!(live.trace.threads.get(&tid).and_then(|t| t.stop),
+                Some(Stop::Software { address: old }) if old == address) {
+                live.advanced(tid);
+            }
+            result?;
             Ok(())
         })?;
         if !matches!(self.trace.threads.get(&tid).and_then(|t| t.stop), Some(Stop::Step | Stop::Interrupt)) {
@@ -317,10 +380,16 @@ impl Live {
         Ok(())
     }
 
+    // A rejected resume leaves the same kernel stop in place. Do not let
+    // dispatch see it as a new hit or invalidate an outstanding signal decision.
+    fn advanced(&mut self, tid: i32) {
+        self.handled_stops.remove(&tid);
+        self.stop_sequences.remove(&tid);
+    }
+
     fn single_instruction(&mut self, task: &mut StepTask) -> Result<bool> {
         let tid = task.tid;
         let stop = self.trace.threads[&tid].stop;
-        self.handled_stops.remove(&tid);
         if let Some(Stop::Software {address}) = stop {
             self.cross_step_site(tid, address, task.deadline)?;
             return Ok(false);
@@ -332,8 +401,11 @@ impl Live {
             return Ok(false);
         }
         if disarmed { breakpoint::disarm(tid)?; }
-        task.instruction = Some(Instruction {exec_pc: None, disarmed, pc});
-        let exec_pc = self.trace.start_single_step(tid)?;
+        task.instruction = Some(Instruction {exec_pc: None, disarmed, pc:Some(pc)});
+        let syscall_exit = matches!(stop,Some(Stop::Syscall)) && self.handled_stops.contains(&tid)
+            && !super::super::syscalls::is_entry(tid)?;
+        let exec_pc = self.trace.start_single_step(tid, syscall_exit)?;
+        self.advanced(tid);
         task.instruction.as_mut().unwrap().exec_pc = exec_pc;
         Ok(false)
     }

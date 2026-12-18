@@ -466,6 +466,10 @@ export interface SignalHit {
 
     /** 每次命中最多登记一次，回调结束时生效。重复调用报错并保留首次决定。省略时信号保持待处理。 */
     setDecisionForCallbackEnd(action: "deliverAndResume" | "discardAndStayPaused" | "discardAndResume"): void;
+    /** 立即丢弃信号，回调仍控制该线程，可以继续步进。未修复的故障可能再次触发。 */
+    discardSignal(): void;
+    /** 立即投递并单步。可能进入信号处理函数或导致目标退出。与另外两种信号决定合计只能成功一次。 */
+    deliverSignalAndStep(): Promise<void>;
     /** 取消本信号处理器 */
     removeThisHandler(): void;
 }
@@ -537,6 +541,8 @@ export interface PausedThread extends ControlledThread {
  * on 还锁定 until 和 finish。回调结束后取消未完成请求并释放控制权。
  */
 export interface ControlledThread extends Thread {
+    /** await t.fmt.gdb("ni; x/i $pc") 仅使用此线程，不改变回调内的 thread 选择。 */
+    readonly fmt: ThreadFormat;
     /** 指令步进，跨过调用并匹配返回地址和栈指针。步进后仍在回调内，回调退出时释放本次暂停。
      * 硬件槽位不足时使用所选后备策略。省略时使用目标的 next-fallback 设置。
      * scratchpad 在函数入口替换返回地址。中断后目标可能经 scratchpad 返回，回溯显示真实调用者。 */
@@ -870,7 +876,8 @@ export interface Debugger {
 export type WaitResult<T> = T | { readonly kind: "timeout" } | { readonly kind: "ended" };
 
 export interface Debugger {
-    /** 设置或移除指定范围的系统调用捕获。省略回调时命中自动放行。 */
+    /** 设置或移除指定范围的系统调用捕获。省略回调时命中自动放行。
+     * entry 时 si/ni 走到出口。订阅了 exit 时先返回以分发该事件。exit 时 si/ni 从用户态继续步进。 */
     catchSyscall(tid: number | "all", phase: "entry" | "exit" | "both" | null,
         callback?: (hit: SyscallCaught) => void | Promise<void>): void;
 }
@@ -881,7 +888,7 @@ export interface Debugger {
 }
 
 export interface Debugger {
-    /** 优先于默认策略。回调内用 hit.setDecisionForCallbackEnd("deliverAndResume") 放行。省略决定时保留信号，未处理的致命信号会全停。传 null 恢复默认策略。 */
+    /** 优先于默认策略。每次信号只可选择一种处置。立即处置后可在回调里步进。省略决定时保留信号，未处理的致命信号会全停。传 null 恢复默认策略。 */
     onSignal(signal: number | string, cb: SignalCallback | null): void;
 }
 
@@ -1091,6 +1098,10 @@ export interface Console {
     log(...args: unknown[]): void;
 }
 
+export interface ThreadFormat {
+    gdb(command: string, vars?: object): Promise<string>;
+}
+
 export interface Format {
     print(...values: unknown[]): void;
     /** Alias for print. */
@@ -1128,7 +1139,8 @@ export interface Format {
     /** 执行一次，打印并返回本次 GDB 输出。多段文本用换行连接，无输出时返回空字符串。
      * 返回文本超过 1 MiB 时附加截断提示。查询缺失数据时输出含 Error 行，继续执行后续命令。
      * await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); });
-     * si/stepi、ni/nexti 和第 0 帧的 finish 仅可在 withPauseThis、断点和观察点回调中逐次 await。
+     * si/stepi、ni/nexti 和第 0 帧的 finish 允许在 withPauseThis、断点、观察点、系统调用回调及立即处置信号后逐次 await。
+     * withPauseAll/Some 中用 await fmt.gdb("thread " + tid + "; ni") 选择本次暂停的成员，或用 t.fmt.gdb("ni")。
      * 跨 await 保持当前回调的线程，回调结束即失效。MCP gdb 禁止步进。两者都禁止 interrupt、step、next、until 和新建断点。
      * continue 和 detach 仅能在回调外执行。 */
     /** const vars = {}; await fmt.gdb("set $p = conns[0]; p $p->rbytes", vars);

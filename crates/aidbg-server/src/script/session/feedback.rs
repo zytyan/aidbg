@@ -44,6 +44,8 @@ impl State {
             "signalOff"=>("signalOff","Signal override removed. Default policy applies to future signals."),
             "syscallOn"=>("syscallOn","Syscall tracing enabled. Frequent stops can slow the service. Pass null as the phase to stop tracing."),
             "syscallOff"=>("syscallOff","Syscall tracing disabled for this selection."),
+            "discardSignal"=>("discardSignal","Signal discarded. This callback still controls the thread. An unchanged fault may recur."),
+            "deliverSignalAndStep"=>("deliverSignalAndStep","Signal delivered for stepping. The target may exit."),
             "decision"=>("decision","Signal decision recorded. It takes effect at callback end."),
             "deliverAndResume"=>("deliverAndResume","Signal delivered. The target may exit."),
             "discardAndStayPaused"=>("discardAndStayPaused","Signal discarded. Thread remains paused. Use continue when ready."),

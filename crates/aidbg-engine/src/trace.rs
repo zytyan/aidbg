@@ -127,6 +127,7 @@ pub struct Thread {
     pub newborn: bool,
     private_fork: bool,
     stepping: bool,
+    delivering_step: bool,
 }
 
 #[derive(Serialize)]
@@ -322,6 +323,7 @@ impl Trace {
                 newborn: false,
                 private_fork: false,
                 stepping: false,
+                delivering_step: false,
             },
         );
         Ok(())
@@ -415,6 +417,7 @@ impl Trace {
                                 newborn: false,
                                 private_fork: false,
                                 stepping: false,
+                                delivering_step: false,
                             },
                         );
                         if !task.is_dir() {
@@ -584,6 +587,9 @@ impl Trace {
                     let info = ptrace::getsiginfo(Pid::from_raw(tid)).ok();
                     let code = info.as_ref().map(|info| info.si_code);
                     match code {
+                        // Linux x86 reports TRAP_UNK at signal-handler entry
+                        // when the tracer injects a signal with SINGLESTEP.
+                        Some(libc::TRAP_UNK) if cfg!(target_arch = "x86_64") && thread.delivering_step => Some(Stop::Step),
                         Some(libc::TRAP_TRACE) if thread.stepping && !self.monitored => {
                             Some(Stop::Step)
                         }
@@ -669,6 +675,7 @@ impl Trace {
                 stop.audit(self.pid,tid,thread.identity,"stopped");
                 thread.requested = false;
                 thread.stepping = false;
+                thread.delivering_step = false;
             }
         }
         for tid in exited {
@@ -693,6 +700,7 @@ impl Trace {
                 newborn: true,
                 private_fork,
                 stepping: false,
+                delivering_step: false,
             });
         }
         if !self.inherited_returns.is_empty() {
@@ -1026,7 +1034,7 @@ impl Trace {
         if Instant::now() >= deadline {
             return Err(error("single-step deadline reached"));
         }
-        let exec_pc = self.start_single_step(tid)?;
+        let exec_pc = self.start_single_step(tid, false)?;
         self.wait_for_thread(tid, deadline)?;
         if self.retry_exec_step(tid, exec_pc)? {
             return self.step_one(tid, deadline);
@@ -1034,7 +1042,30 @@ impl Trace {
         Ok(self.threads.get(&tid).and_then(|thread| thread.stop))
     }
 
-    pub(crate) fn start_single_step(&mut self, tid: i32) -> Result<Option<u64>> {
+    pub(crate) fn deliver_and_step(&mut self, tid: i32) -> Result<()> {
+        let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
+        let number = match thread.stop {
+            Some(Stop::Delivery(signal)) => signal as i32,
+            Some(Stop::UnnamedDelivery(number)) => number,
+            _ => return Err(error("signal is no longer pending")),
+        };
+        forward_signal(libc::PTRACE_SINGLESTEP as _, tid, number)?;
+        Stop::Step.audit(self.pid,tid,thread.identity,"resumed");
+        thread.stop = None;
+        thread.stepping = true;
+        thread.delivering_step = true;
+        Ok(())
+    }
+
+    pub(crate) fn step_syscall(&mut self, tid: i32) -> Result<()> {
+        let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
+        ptrace::syscall(Pid::from_raw(tid), None)?;
+        Stop::Syscall.audit(self.pid,tid,thread.identity,"resumed");
+        thread.stop = None;
+        Ok(())
+    }
+
+    pub(crate) fn start_single_step(&mut self, tid: i32, syscall_exit: bool) -> Result<Option<u64>> {
         let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
         if !matches!(
             thread.stop,
@@ -1045,7 +1076,7 @@ impl Trace {
                     | Stop::Software { .. }
                     | Stop::Breakpoint { .. }
             )
-        ) {
+        ) && !(syscall_exit && matches!(thread.stop, Some(Stop::Syscall))) {
             return Err(error(
                 "thread has no debugger stop eligible for single-step",
             ));

@@ -91,7 +91,7 @@ impl State {
             return Err(error("pause scope is no longer active"));
         }
         let p = self.pause.take().unwrap();
-        if p.single { self.contexts.revoke(p.threads.tids[0]); }
+        self.contexts.close_pause(id);
         for &tid in &p.threads.tids {crate::audit::record(||crate::audit::Event::Scope{scope:id,tid,state:"release_requested"});}
         if let Some((handler, _)) = &p.input { self.waiting.remove(handler); }
         let cleanup = self.target.as_mut().ok_or_else(no_target)?.live()?.release_scope(p.threads);

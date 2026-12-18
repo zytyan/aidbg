@@ -29,7 +29,7 @@ finally {{ if (!removed) bp.remove(); }}"#);
         _ => return None,
     };
     let note = match name {
-        "stepi" | "nexti" | "finish" => r#" Inside withPauseThis or a breakpoint/watchpoint callback you can also use await fmt.gdb("ni; x/i $pc")."#,
+        "stepi" | "nexti" | "finish" => r#" Inside a controlled callback you can also use await t.fmt.gdb("ni; x/i $pc") on its thread."#,
         "step" | "next" => " This example advances by one machine instruction.",
         "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol in the running target.",
         "until" => " Replace target_fn with your destination symbol.",
@@ -39,9 +39,18 @@ finally {{ if (!removed) bp.remove(); }}"#);
 }
 
 impl GdbHost for SessionGdbAdapter<'_> {
-    fn script_steps(&self) -> bool { self.steps }
+    fn script_steps(&self) -> bool { self.scope.is_some() }
+    fn script_tid(&self) -> Option<i32> { self.pinned.or(self.scope.as_ref()?.selected) }
+    fn can_bind_thread(&self, tid:i32) -> bool {
+        self.pinned.is_none_or(|p|p == tid) && self.scope.as_ref().is_some_and(|s|s.members.contains_key(&tid))
+    }
+    fn bind_thread(&mut self, tid:i32) {
+        if self.pinned.is_none() && let Some(scope) = &mut self.scope { scope.selected = Some(tid); }
+    }
     fn disabled_command(&self, name: &str) -> Option<String> {
-        if self.steps && matches!(name, "stepi" | "nexti" | "finish") { return None; }
+        if let Some(scope) = &self.scope && matches!(name, "stepi" | "nexti" | "finish") {
+            return scope.signal_pending.then(||"Pending signal. Use hit.discardSignal() or await hit.deliverSignalAndStep() before stepping. A callback-end decision is deferred.".into());
+        }
         if !self.interactive && let Some(message) = ai_command_error(name) {
             return Some(message);
         }

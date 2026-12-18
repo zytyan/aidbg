@@ -1,6 +1,6 @@
 # `aidbg-gdb` 原生 GDB 兼容层设计文档
 
-> 以下为原生命令层能力。MCP `gdb` 禁止步进，脚本 `fmt.gdb` 仅在受控单线程回调中开放第 8 节列出的步进命令。两个入口都预检整批命令，禁止中断和新建断点。Web 人工调试保留原有权限。
+> 以下为原生命令层能力。MCP `gdb` 禁止步进，脚本 `fmt.gdb` 仅在回调明确控制选中线程时开放第 8 节列出的步进命令。两个入口都预检整批命令，禁止中断和新建断点。Web 人工调试保留原有权限。
 
 > 命令表、类型化 AST 和扁平执行计划已实现。第 1、2、5、7 节中原型阶段的路径、依赖和迁移步骤作为历史记录保留。
 > **参考原型**：`artifacts/gdb-mvp/`（已验证核心宏、词法、前缀缩写与编译速度）  
@@ -361,7 +361,7 @@ AI 只能在 `script_run` 的脚本内发起受控步进。MCP `gdb` 工具必�
 
 服务端根据可信入口和受控线程令牌授权。MCP `gdb` 的请求不能声明自己来自脚本。解析别名和缩写后，在执行第一条语句前检查整棵 AST，包括未执行分支和 `thread apply` 的子命令。拒绝时不改变选择、变量或目标状态，报错给出 `script_run` 配合 `withPauseThis` 的示例。用 `thread 1234; ni` 和 `set $i=1; if 0; si; end` 验证整批拒绝。
 
-### 8.2 单线程回调决定线程归属
+### 8.2 回调内的线程选择与事件处置
 
 ```ts
 const run = fmt.gdb;
@@ -371,7 +371,19 @@ async function stepAndInspect() {
 await dbg.thread(tid).withPauseThis(stepAndInspect);
 ```
 
-`withPauseThis`、断点和观察点回调把唯一受控线程绑定到本次调用。辅助函数、方法别名、Promise 和 `await` 都沿用该绑定。信号和系统调用回调可按当前线程查询，但不授予 GDB 步进权限。`withPauseAll` 和 `withPauseSome` 即使只有一个线程也不授予该权限。需要明确选择其中一个线程时使用 TS 的受控线程方法。禁止通过 PID、已有停点、全局选择或 `thread TID` 获取控制权。步进批次禁止切换线程、混用 `thread apply` 或在命令块内步进。
+单线程暂停、断点、观察点、系统调用和信号回调自动绑定当前线程。`withPauseAll`、`withPauseSome` 起初没有步进选择，即使只暂停一个线程也要显式指定。辅助函数、Promise 和 `await` 保留选择，退出时不改变会话选择。步进批次预检每个 `thread TID` 的范围，拒绝混用 `thread apply` 或在命令块内步进。
+
+```ts
+await dbg.withPauseSome([a, b], async threads => {
+    await fmt.gdb("thread " + a + "; ni");
+    await threads[1].fmt.gdb("si"); // b
+    await fmt.gdb("si");           // a
+});
+```
+
+系统调用入口的一步用 `PTRACE_SYSCALL` 等待出口，出口的一步执行用户态指令。若已订阅出口，先交回控制权再分发出口回调，不能在入口回调里跨过待分发的出口。遇到另一个捕获点时 `finish` 仍中断。只有内核接受恢复后才清除旧停点的已处理标记。
+
+信号必须显式处置。立即丢弃用 `hit.discardSignal()`，立即投递并单步用 `await hit.deliverSignalAndStep()`。投递可能令目标退出。`hit.setDecisionForCallbackEnd(...)` 登记的决定等回调结束时生效。三种选择共享一次消费额度，立即处置后才能在回调中继续步进。
 
 [QuickJS 补丁](../vendor/rquickjs-sys/AIDBG.md) 只传递 64 位编号，0 表示无绑定。Promise 按注册回调时的上下文捕获编号，每个作业退出时恢复上层编号。异步生成器拒绝跨上下文推进。[服务端](../crates/aidbg-server/src/script/session/async_context.rs) 在进入、步进和续执行时核验回调、目标代次与线程身份。回调结束、超时、线程退出和目标切换都会撤销权限。即使同一 TID 再次暂停，旧任务也不能借用新停点。
 

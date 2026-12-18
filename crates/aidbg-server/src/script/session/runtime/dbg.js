@@ -1,6 +1,6 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
-import { evaluate } from "aidbg:runtime/expressions";
+import { batch, evaluate } from "aidbg:runtime/expressions";
 import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
@@ -117,17 +117,20 @@ const activeScopes = new Set();
 // IDs live on QuickJS continuations, never on a global "last stopped" thread.
 // Keep the actual thread handle private, and revoke it after *each* callback.
 const boundThreads = new Map();
-function currentThread() {
+function currentThread(tid = undefined) {
     const key = host.contextId();
     if (!key) return undefined;
-    const thread = boundThreads.get(key);
-    if (!thread) throw new Error("The callback no longer controls this stop");
-    return thread;
+    const threads = boundThreads.get(key);
+    if (!threads) throw new Error("The callback no longer controls this stop");
+    if (!Array.isArray(threads)) return threads;
+    const selected = tid ?? host.selectedInContext(null);
+    return threads.find(t => t.tid === selected);
 }
-function enter(context, thread, owner) {
-    const key = host.openContext({tid:thread.tid, ...owner});
+function enter(context, threads, owner) {
+    const first = Array.isArray(threads) ? threads[0] : threads;
+    const key = host.openContext({tid:first.tid, ...owner});
     context.binding = key;
-    boundThreads.set(key,thread);
+    boundThreads.set(key,threads);
     return key;
 }
 function leave(context) {
@@ -140,6 +143,11 @@ function leave(context) {
 
 const pendingSteps = new Map();
 let nextStep = 0;
+function startStep(context, tid, fields) {
+    const id = ++nextStep;
+    host.step([id, {...fields, tid, locked:locksScheduler(fields.mode)}]);
+    return new Promise((resolve, reject) => pendingSteps.set(id, {context, resolve, reject}));
+}
 function stepResult(id, issue) {
     const step = pendingSteps.get(id);
     if (!step) return;
@@ -182,9 +190,8 @@ async function scopedPause(tids, single, callback) {
     try {
         const expired = lifetime(context);
         const threads = Object.freeze(stopped.map(tid => makeThread(tid, true, context)));
-        const value = single
-            ? host.runInContext(enter(context, threads[0], {pause:id}), () => callback(threads[0]))
-            : callback(threads);
+        const argument = single ? threads[0] : threads;
+        const value = host.runInContext(enter(context, argument, {pause:id}), () => callback(argument));
         if (value == null || !["object","function"].includes(typeof value)) return value;
         return await Promise.race([value, expired]);
     } finally {
@@ -239,12 +246,11 @@ function makeThread(tid, controlled = false, callback) {
             action(fn === host.allocate ? "allocate" : fn === host.free ? "free" : "protect", tid);
         return result;
     };
-    const step = fields => new Promise((resolve, reject) => {
+    const step = fields => {
         check();
-        const id = ++nextStep;
-        host.step([id, {...fields, tid, locked:locksScheduler(fields.mode)}]);
-        pendingSteps.set(id, {context:callback, resolve, reject});
-    });
+        if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
+        return startStep(callback, tid, fields);
+    };
     const proxy = full => new Proxy(Object.create(null), {
         get(_, name) { return registers(full)[name]; },
         set(_, name, value) { writeRegisters({[name]:encodeRegister(value)}); return true; },
@@ -307,6 +313,13 @@ function makeThread(tid, controlled = false, callback) {
     if (!controlled) return Object.freeze(thread);
     /** @type {ControlledThread} */
     const active = Object.assign(thread, {
+        fmt:Object.freeze({
+            async gdb(command, vars) {
+                check();
+                if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
+                return batch({command,tid,generation,id:0,stack:new Error().stack},vars);
+            },
+        }),
         ...(callback?.single ? {async dangerHoldThreadAndAsk(ack, payload, timeoutMs) {
             check();
             if (ack !== warning) throw new Error("dangerHoldThreadAndAsk requires the exact warning: " + warning);
@@ -756,7 +769,7 @@ function create_dbg() {
 
 async function dispatch(tid, token, events) {
     const generation = jsState.targetGeneration();
-    /** @type {{tid:number, token:typeof token, active:boolean, decision:string|undefined}} */
+    /** @type {{tid:number, token:typeof token, active:boolean, binding?:bigint, decision:string|undefined}} */
     const context = {tid,token,active:true,decision:undefined};
     const expired = lifetime(context);
     const thread = makeThread(tid, true, context);
@@ -794,17 +807,35 @@ async function dispatch(tid, token, events) {
                 } else {
                     const callback = signals.get(event.signalNumber);
                     if (!callback) continue;
+                    let consumed;
+                    const available = () => {
+                        check();
+                        if (context.binding !== host.contextId()) throw new Error("Signal belongs to another callback");
+                        if (consumed !== undefined)
+                            throw new Error("Signal decision already set to " + consumed + ". Only one decision is allowed per signal.");
+                    };
                     result = invoke(() => callback(Object.freeze({
                         thread, signalNumber:event.signalNumber, signalName:event.signalName,
                         faultAddress:event.faultAddress,
                         setDecisionForCallbackEnd(decision) {
-                            check();
-                            if (context.decision !== undefined)
-                                throw new Error("Signal decision already set to " + context.decision + ". Only one decision is allowed per signal.");
+                            available();
                             if (!["deliverAndResume", "discardAndStayPaused", "discardAndResume"].includes(decision))
                                 throw new TypeError("expected deliverAndResume, discardAndStayPaused or discardAndResume");
-                            context.decision = decision;
+                            consumed = context.decision = decision;
                             action("decision",tid,undefined,decision);
+                        },
+                        discardSignal() {
+                            available();
+                            host.discardCallbackSignal(tid);
+                            consumed = "discardSignal";
+                            action(consumed,tid);
+                        },
+                        async deliverSignalAndStep() {
+                            available();
+                            const pending = startStep(context,tid,{mode:"deliver"});
+                            consumed = "deliverSignalAndStep";
+                            action(consumed,tid);
+                            await pending;
                         },
                         removeThisHandler() {
                             if (signals.get(event.signalNumber) === callback) dbg.onSignal(event.signalNumber, null);

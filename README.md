@@ -115,7 +115,7 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 
 `dbg.onSignal` 优先于默认策略。aidbg 在信号到达时读取目标当前的 `SigCgt` 和 `SigIgn`，自动放行有处理函数或被显式忽略的信号。默认忽略的信号、作业控制信号与正常关闭请求（`SIGTERM`、`SIGINT`、`SIGHUP`）也交给系统处理。`SIGKILL` 无法拦截。
 
-其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).deliverSignalAndResume()` 或分离会投递信号，可能终止进程。`t.discardSignalAndStayPaused()` 丢弃信号并保持暂停，`t.discardSignalAndResume()` 丢弃并恢复。信号回调内用 `hit.setDecisionForCallbackEnd(action)` 登记 `"deliverAndResume"`、`"discardAndStayPaused"` 或 `"discardAndResume"`，回调结束时才生效。最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
+其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).deliverSignalAndResume()` 或分离会投递信号，可能终止进程。`t.discardSignalAndStayPaused()` 丢弃信号并保持暂停，`t.discardSignalAndResume()` 丢弃并恢复。信号回调里每次只能选择一种处置。需要步进时，用 `hit.discardSignal()` 立即丢弃，或用 `await hit.deliverSignalAndStep()` 投递并单步，后者可能终止进程。也可以用 `hit.setDecisionForCallbackEnd(action)` 登记 `"deliverAndResume"`、`"discardAndStayPaused"` 或 `"discardAndResume"`，回调结束时才生效。最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
 
 ## TypeScript
 
@@ -158,7 +158,9 @@ console.log(frames);
 
 Web 人工调试的 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 只在 `withPauseThis`、断点和观察点回调内支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
+MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 在 `withPauseThis`、断点、观察点、系统调用回调以及立即处置信号后支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
+
+在 `withPauseAll` 和 `withPauseSome` 里，先用 `await fmt.gdb("thread " + tid + "; ni")` 选择本次暂停的线程，后续批次沿用该选择。也可以用 `await t.fmt.gdb("si")` 仅绑定本次调用。系统调用入口的单步运行到出口，已订阅的出口回调在入口回调结束后分发，出口处再单步执行用户态指令。
 
 两个入口都禁用 `interrupt`、`step`、`next`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
 

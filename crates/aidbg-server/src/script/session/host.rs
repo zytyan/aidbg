@@ -51,6 +51,8 @@ pub(super) struct GdbArgs {
     pub explicit: bool,
     pub locals: Vec<Import>,
     pub id: u64,
+    pub tid: Option<i32>,
+    pub stack: Option<String>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct SubstitutePathArgs {
@@ -250,12 +252,22 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
     bind(&api, state, "addPendingPoint", |s, a| s.target_mut()?.inspect_add_pending_point(a))?;
     bind(&api, state, "pendingPointAddress", |s, id| s.target_mut()?.inspect_pending_point_address(id))?;
+    bind_scoped(&api, state, "selectedInContext", |s,key,():()| s.check_context(key,None))?;
+    bind_scoped(&api, state, "discardCallbackSignal", |s,key,tid:i32| {
+        s.check_context(key,Some(tid))?;
+        if !s.contexts.get(key)?.signal_pending { return Err(error("Signal already consumed")); }
+        s.target_mut()?.live()?.discard_callback_signal(tid)?;
+        s.contexts.get(key)?.signal_pending = false;
+        Ok(())
+    })?;
     bind_scoped(&api, state, "step", |s, key, (id,mut a):(u64,StepArgs)| {
-        if key != 0 && s.check_context(key)? != a.tid {
-            return Err(error("Cannot step another callback's thread"));
-        }
+        s.check_context(key,Some(a.tid))?;
+        let deliver = a.mode == "deliver";
+        if deliver && !s.contexts.get(key)?.signal_pending { return Err(error("Signal already consumed")); }
         a.deadline = s.execution.pause_deadline.get();
-        s.target_mut()?.live()?.start_step(id, a)
+        s.target_mut()?.live()?.start_step(id, a)?;
+        if deliver { s.contexts.get(key)?.signal_pending = false; }
+        Ok(())
     })?;
     bind2(&api, state, "recordBranch", |s, tid, all_reg| s.target_mut()?.inspect_record_branch(tid, all_reg))?;
     bind(&api, state, "preventOtherStops", |s, tid| s.target_mut()?.inspect_prevent_other_stops(tid))?;

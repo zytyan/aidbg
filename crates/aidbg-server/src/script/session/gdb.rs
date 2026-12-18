@@ -70,13 +70,21 @@ struct SessionGdbAdapter<'a> {
     detached: bool,
     scoped: bool,
     interactive: bool,
-    steps: bool,
+    scope: Option<&'a mut super::async_context::Scope>,
+    pinned: Option<i32>,
 }
+#[derive(serde::Deserialize)]
+pub(super) struct ResumeBatch {
+    abort: bool,
+    tid: Option<i32>,
+}
+
 // Exists only while a script has yielded to a controlled thread operation.
 // The continuation lives in the stop's grant, so timeout and detach drop it.
 pub(super) struct PendingBatch {
     id: u64,
     command: String,
+    pinned: Option<i32>,
     plan: Option<g::ScriptPlan>,
     explicit: Option<Bindings>,
     text: Option<String>,
@@ -84,8 +92,8 @@ pub(super) struct PendingBatch {
 
 impl State {
     pub(super) fn execute_gdb(&mut self, command:String, interactive:bool) -> Result<Value> {
-        let mut batch = PendingBatch { id:0, command, plan:None, explicit:None, text:None };
-        self.execute_batch(&mut batch,None,interactive,false)?;
+        let mut batch = PendingBatch { id:0, command, pinned:None, plan:None, explicit:None, text:None };
+        self.execute_batch(&mut batch,0,interactive)?;
         Ok(serde_json::to_value(Status {status:"completed"}).expect("serializable Status"))
     }
 
@@ -94,25 +102,28 @@ impl State {
         let explicit = if !args.explicit { None }
             else if args.locals.is_empty() { Some(Bindings::default()) }
             else { Some(Bindings::imports(self.target_mut()?,args.locals)?) };
-        let batch = PendingBatch { id:args.id, command:args.command, plan:None, explicit, text:Some(String::new()) };
+        if key == 0 && args.tid.is_some() { return Err(error("No active callback for this thread")); }
+        let id = args.stack.as_deref().and_then(|stack| super::source_map::site(stack,&self.source_maps))
+            .map_or(args.id, |(script,_)| script);
+        let batch = PendingBatch { id, command:args.command, pinned:args.tid, plan:None, explicit, text:Some(String::new()) };
         self.script_batch(key,batch,false)
     }
 
-    pub(super) fn resume_gdb(&mut self, key:u64, abort:bool) -> Result<Batch> {
-        let batch=self.contexts.get(key)?.pending.take().ok_or_else(||error("No pending GDB step"))?;
+    pub(super) fn resume_gdb(&mut self, key:u64, ResumeBatch {abort,tid}:ResumeBatch) -> Result<Batch> {
+        let batch=self.contexts.get(key)?.pending.remove(&tid).ok_or_else(||error("No pending GDB step"))?;
         self.script_batch(key,batch,abort)
     }
 
     fn script_batch(&mut self, key:u64, mut batch:PendingBatch, abort:bool) -> Result<Batch> {
-        let (tid, steps) = if key == 0 { (None,false) } else {
-            let tid=self.check_context(key)?;
-            let scope=self.contexts.get(key)?;
-            if scope.pending.is_some() {return Err(error("This thread already has a pending GDB step. Await it first."));}
-            (Some(tid),scope.steps)
-        };
-        let result=if abort {Ok(None)} else { self.execute_batch(&mut batch,tid,false,steps) };
+        if key != 0 {
+            self.check_context(key,batch.pinned)?;
+            if self.contexts.get(key)?.pending.contains_key(&batch.pinned) {
+                return Err(error("This callback already has a pending GDB step. Await it first."));
+            }
+        }
+        let result=if abort {Ok(None)} else { self.execute_batch(&mut batch,key,false) };
         if let Ok(Some(request)) = result {
-            self.contexts.get(key)?.pending=Some(batch);
+            self.contexts.get(key)?.pending.insert(batch.pinned,batch);
             return Ok(Batch {text:String::new(),changes:vec![],error:None,step:Some((request.method,request.count))});
         }
         let changes=batch.explicit.map(|b|b.exports()).unwrap_or_default();
@@ -124,11 +135,13 @@ impl State {
         Ok(Batch {text:batch.text.unwrap_or_default(),changes,error:issue,step:None})
     }
 
-    fn execute_batch(&mut self, batch:&mut PendingBatch, callback:Option<i32>,
-                     interactive:bool, steps:bool) -> Result<Option<g::ScriptStep>> {
+    fn execute_batch(&mut self, batch:&mut PendingBatch, key:u64,
+                     interactive:bool) -> Result<Option<g::ScriptStep>> {
         let id=batch.id;
+        let scoped = self.in_pause();
+        let scope = if key == 0 { None } else { Some(self.contexts.get(key)?) };
         let saved = (self.shared.tid, self.shared.frame);
-        if let Some(tid) = callback {
+        if let Some(tid) = batch.pinned.or_else(||scope.as_ref()?.selected) {
             self.shared.tid = Some(tid);
             self.shared.frame = 0;
         }
@@ -137,12 +150,12 @@ impl State {
         let mut saved_bindings = std::mem::take(&mut self.shared.bindings);
         let vars = batch.explicit.as_mut().unwrap_or(&mut saved_bindings);
         let mut adapter = SessionGdbAdapter {
-            scoped: self.in_pause(),
+            scoped,
             interactive,
             target: &mut self.target,
             shared: &mut self.shared,
             capture:batch.text.as_mut().filter(|s|s.len() < super::MAX_OUTPUT),
-            steps,
+            scope, pinned:batch.pinned,
             vars,
             output: &mut |row| {
                 Self::push_output(
@@ -158,7 +171,7 @@ impl State {
         };
         // Do not propagate errors before restoring the session selection.
         let result = (|| {
-            if steps {
+            if key != 0 {
                 if batch.plan.is_none() {
                     batch.plan = Some(g::ScriptPlan::new(&adapter,std::mem::take(&mut batch.command))?);
                 }
@@ -171,7 +184,7 @@ impl State {
         adapter.flush_fragment();
         let detached = adapter.detached;
         self.shared.bindings = saved_bindings;
-        if callback.is_some() {
+        if key != 0 {
             (self.shared.tid, self.shared.frame) = saved;
         }
         if detached {
@@ -219,7 +232,7 @@ mod tests {
             detached: false,
             scoped: false,
             interactive: false,
-            steps: false,
+            scope: None, pinned: None,
         };
         adapter.emit("first\n");
         adapter.emit(&"中".repeat(super::super::MAX_OUTPUT / 3));

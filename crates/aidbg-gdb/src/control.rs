@@ -199,6 +199,7 @@ impl<'a> Program<'a> {
     }
 
     fn preflight_steps(&self, backend: &dyn GdbHost) -> Result<()> {
+        let mut thread = backend.script_tid();
         let mut frame = Some(backend.selected_frame());
         let mut conditional_end = 0;
         let mut stepping = false;
@@ -214,9 +215,13 @@ impl<'a> Program<'a> {
                 }
             };
             let selected = match cmd.op {
-                Op::Thread(Some(tid)) if Some(tid) != backend.selected_tid() =>
-                    return Err(syntax("Cannot switch threads inside a bound callback")),
-                Op::Thread(Some(_)) => Some(0),
+                Op::Thread(Some(tid)) => {
+                    if !backend.can_bind_thread(tid) {
+                        return Err(syntax("Choose a TID owned by this callback and matching the supplied thread handle"));
+                    }
+                    thread = if pc < conditional_end && thread != Some(tid) { None } else { Some(tid) };
+                    Some(0)
+                }
                 Op::Frame(Some(index)) => Some(index),
                 Op::Up(n) => frame.and_then(|i| i.checked_add(n.unwrap_or(1))),
                 Op::Down(n) => frame.and_then(|i| i.checked_sub(n.unwrap_or(1))),
@@ -225,6 +230,9 @@ impl<'a> Program<'a> {
             frame = if pc < conditional_end && selected != frame { None } else { selected };
             if let Some(step) = cmd.script_step() {
                 stepping = true;
+                if thread.is_none() {
+                    return Err(syntax("Select a paused thread first: await fmt.gdb(\"thread \" + tid + \"; ni\") or await t.fmt.gdb(\"ni\")"));
+                }
                 if frame != Some(0) { return Err(syntax("Select frame 0 before stepping")); }
                 if !(1..=10_000).contains(&step.count) {
                     return Err(syntax("step count must be in 1..=10000"));
@@ -256,12 +264,14 @@ impl<'a> Program<'a> {
                 Step::Test(expr, to) => if !ctx.backend.condition(expr)? { pos.pc = *to; },
                 Step::Command(cmd) => {
                     if script && let Some(request) = cmd.script_step() {
-                        if !ctx.backend.script_steps() || ctx.backend.selected_frame() != 0 {
+                        if !ctx.backend.script_steps() || ctx.backend.selected_frame() != 0
+                            || ctx.backend.script_tid().is_none() || ctx.backend.script_tid() != ctx.backend.selected_tid() {
                             return Err(syntax("Stepping requires a live single-thread callback at frame 0"));
                         }
                         return Ok(Some(request));
                     }
                     cmd.execute(&mut ctx)?;
+                    if script && let Op::Thread(Some(tid)) = cmd.op { ctx.backend.bind_thread(tid); }
                 }
                 Step::ThreadApply(cmd) => cmd.apply(&mut ctx)?,
             }

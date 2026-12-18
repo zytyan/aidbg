@@ -124,7 +124,7 @@ export async function batch(args,vars) {
         while(row.step) {
             const [method,count] = row.step;
             try {
-                const thread=currentThread();
+                const thread=currentThread(args.tid);
                 if (!thread) throw new Error("No active single-thread callback");
                 // Use the very same methods, scheduler policy and cancellation as TS.
                 if (method==="finish") await thread.finish();
@@ -133,10 +133,10 @@ export async function batch(args,vars) {
                 else throw new Error("Invalid controlled step");
             } catch (error) {
                 failure=error;
-                try { row=host.resumeGdb(true); } catch { throw error; }
+                try { row=host.resumeGdb({abort:true,tid:args.tid}); } catch { throw error; }
                 break;
             }
-            row=host.resumeGdb(false);
+            row=host.resumeGdb({abort:false,tid:args.tid});
         }
         if(vars!==undefined) for(const change of row.changes){
             let value=change.value;

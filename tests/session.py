@@ -1836,6 +1836,139 @@ def validate_bound_gdb(client, fixture, owned):
     owned.remove(pid)
 
 
+def validate_selected_gdb(client, fixture, owned):
+    for scope in ("dbg.withPauseAll(", "dbg.withPauseSome([main, peer],"):
+        pid = client.tool("run", path=fixture, arg=["step-threads"], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script(stop_on_call("step_driver") + """
+            const main = dbg.pid;
+            const peer = dbg.threads().find(t => t.tid !== main)!.tid;
+            const original = dbg.selection().tid;
+            let stale: any;
+            async function deny(fn: () => unknown) {
+                try { await fn(); } catch { return; }
+                throw Error("accepted invalid step");
+            }
+            await dbg.withPauseSome([main], async threads => {
+                await deny(() => fmt.gdb("ni"));
+                await deny(() => fmt.gdb("thread " + main + "; si; thread " + peer));
+                await deny(() => threads[0].fmt.gdb("thread " + peer + "; ni"));
+                if (frame().pc !== before.pc) throw Error("partially executed an invalid batch");
+                stale = threads[0].fmt.gdb;
+            });
+            await """ + scope + """async threads => {
+                await deny(() => stale("si"));
+                await deny(() => fmt.gdb("ni"));
+                const worker = threads.find(t => t.tid === peer)!;
+                const idle = worker.backtrace(1)[0].pc;
+                const driver = threads.find(t => t.tid === main)!;
+                await fmt.gdb("thread " + peer);
+                await Promise.resolve();
+                if (dbg.selection().tid !== peer || BigInt(await fmt.gdb("p/x $pc")) !== idle)
+                    throw Error("lost explicit selection");
+                await driver.fmt.gdb("si");
+                if (dbg.selection().tid !== peer || frame().pc === before.pc)
+                    throw Error("pinned call changed selection");
+                await fmt.gdb("thread " + main + "; finish; thread " + peer);
+                checkReturn();
+                if (worker.backtrace(1)[0].pc !== idle || dbg.selection().tid !== peer)
+                    throw Error("stepped a peer");
+                await fmt.gdb("thread " + main);
+                await Promise.resolve();
+                const pc = await fmt.gdb("si; p/x $pc");
+                if (BigInt(pc) === dest || frame().pc !== BigInt(pc)) throw Error("wrong continuation");
+                await fmt.gdb("thread " + peer);
+            });
+            if (dbg.selection().tid !== original) throw Error("leaked selection");
+            await deny(() => stale("ni"));
+            console.log("completed");
+        """, result_wait_ms=5000)
+        assert logs(reply) == [["completed"]] and reply["paused_threads"] == [pid], reply
+        client.script("await dbg.kill();")
+        owned.remove(pid)
+
+
+    # Pinned batches on distinct threads have independent continuations.
+    pid = client.tool("run", path=fixture, arg=["step-schedule"], pause=True)["result"]["pid"]
+    owned.add(pid)
+    reply = client.script(stop_on_call("step_schedule") + """
+        await dbg.withPauseAll(async threads => {
+            const text = await Promise.all(threads.map(t => t.fmt.gdb("si; p/x $pc")));
+            console.log(threads.length, threads.every((t,i) => BigInt(text[i]) === t.backtrace(1)[0].pc));
+        });
+    """, result_wait_ms=4000)
+    assert logs(reply) == [[2, True]], reply
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+
+
+def validate_syscall_steps(client, fixture, owned):
+    for phase, command in (("both", "si"), ("both", "ni"), ("entry", "ni"), ("exit", "si"),
+                           ("both", "typescript"), ("both", "finish")):
+        pid = client.tool("run", path=fixture, arg=["step-syscall"], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script(RUN_TO + """
+            await runTo("step_syscall");
+            const command = """ + json.dumps(command) + """;
+            const events: string[] = [];
+            dbg.catchSyscall(dbg.pid, """ + json.dumps(phase) + """, async hit => {
+                if (hit.name !== "getpid") return;
+                events.push(hit.phase);
+                if (events.length > 2) throw Error("duplicate syscall stop");
+                await Promise.resolve();
+                const pc = () => hit.thread.backtrace(1)[0].pc;
+                const before = pc();
+                if (hit.phase === "exit" && Number(hit.result) !== dbg.pid) throw Error("invalid result");
+                if (command === "typescript") await hit.thread.stepi();
+                else if (command === "finish" && hit.phase === "entry") {
+                    try { await fmt.gdb("finish"); throw Error("skipped exit catch"); }
+                    catch (e) { if (!String(e).includes("syscall catch")) throw e; }
+                } else await fmt.gdb(command);
+                if (hit.phase === "entry") {
+                    const regs = hit.thread.registers as any;
+                    if (Number(dbg.arch === "aarch64" ? regs.x0 : regs.rax) !== dbg.pid)
+                        throw Error("entry did not reach syscall exit");
+                } else if (before === pc()) throw Error("exit did not advance");
+                console.log(hit.phase);
+            });
+            const exit = dbg.waitExit(2500);
+            await fmt.gdb("continue");
+            console.log((await exit).kind, events.join(","));
+        """, result_wait_ms=4000)
+        phases = ["entry", "exit"] if phase == "both" else [phase]
+        assert logs(reply) == [[p] for p in phases] + [["exit", ",".join(phases)]], (phase, command, reply)
+        assert not reply["paused_threads"], reply
+        owned.remove(pid)
+
+
+    # A blocking read must not strand the thread when the pause budget runs out.
+    pid = client.tool("run", path=fixture, arg=["attach-progress"], pause=True)["result"]["pid"]
+    owned.add(pid)
+    reply = client.script(RUN_TO + """
+        await runTo("progress_fixture");
+        let started = false;
+        dbg.catchSyscall(dbg.pid, "entry", async hit => {
+            if (hit.name !== "read" || started) return;
+            started = true;
+            await fmt.gdb("si");
+            console.log("unexpected completion");
+        });
+        await fmt.gdb("continue");
+        await sleep(1050);
+        dbg.process.stdin.write("z");
+        let output = "";
+        while (!output.includes("z")) {
+            const chunk = await dbg.process.waitOutput({timeoutMs:1500});
+            if (chunk.timedOut || chunk.eof) break;
+            output += chunk.stdout;
+        }
+        console.log(started, output.includes("z"));
+    """, result_wait_ms=4500)
+    assert logs(reply) == [[True, True]] and "PAUSE_TIMEOUT" in str(reply) and not reply["paused_threads"], reply
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+
+
 def validate_next_call(client, fixture, owned):
     checks = {
         "await thread.nexti();": "pc + BigInt(call.bytes.length)",
@@ -2657,6 +2790,68 @@ def validate_signal_policy(client, fixture, owned):
     assert logs(result) == [["returned"], [38]] and not result["signals"], result
     owned.remove(pid)
 
+    # A failed step must leave this exact stop and its decision intact.
+    for step in ("stepi", "finish"):
+        pid = launch("signal-handled")
+        result = client.script("""
+            let count = 0;
+            dbg.onSignal("SIGUSR1", async hit => {
+                console.log(++count);
+                hit.setDecisionForCallbackEnd("discardAndResume");
+                if (count === 1) {
+                    try { await hit.thread.""" + step + """(); } catch { return; }
+                    throw Error("stepped through a pending signal");
+                }
+            });
+        """ + resume_and_wait, result_wait_ms=5000)
+        assert logs(result) == [[1], [94]] and not result["paused_threads"], result
+        owned.remove(pid)
+
+    # Consume exactly once, then use both GDB paths from the same callback.
+    pid = launch("signal-repeat")
+    result = client.script("""
+        let count = 0;
+        let old: any;
+        dbg.onSignal("SIGUSR1", async hit => {
+            const n = ++count;
+            async function reject(fn: () => unknown) {
+                try { await fn(); } catch { return; }
+                throw Error("signal consumed twice or stepped before decision");
+            }
+            await reject(() => fmt.gdb("si"));
+            if (n === 1) {
+                old = hit.discardSignal;
+                hit.discardSignal();
+            } else {
+                await reject(old);
+                await hit.deliverSignalAndStep();
+                if (hit.thread.backtrace(1)[0].symbol !== "on_signal")
+                    throw Error("did not enter signal handler");
+            }
+            const alias: any = hit;
+            await reject(() => alias.discardSignal());
+            await reject(() => alias.deliverSignalAndStep());
+            await reject(() => alias.setDecisionForCallbackEnd("discardAndResume"));
+            await Promise.resolve();
+            await hit.thread.fmt.gdb("si");
+            await fmt.gdb("ni");
+            console.log("stepped",n);
+        });
+    """ + resume_and_wait, result_wait_ms=5000)
+    assert logs(result) == [["stepped",1], ["stepped",2], [38]] and not result["paused_threads"], result
+    owned.remove(pid)
+
+    # Delivery can end the process instead of stopping in a handler.
+    pid = launch("step-signal")
+    result = client.script("""
+        dbg.onSignal("SIGUSR1", async hit => {
+            console.log("deliver");
+            try { await hit.deliverSignalAndStep(); } catch {}
+        });
+    """ + resume_and_wait, result_wait_ms=5000)
+    assert logs(result) == [["deliver"], [-signal.SIGUSR1]] and not result["paused_threads"], result
+    owned.remove(pid)
+
     # The handler must not run if we discard SIGUSR1 at the end of the callback.
     pid = launch("signal-handled")
     result = client.script("""
@@ -2664,7 +2859,7 @@ def validate_signal_policy(client, fixture, owned):
             hit.setDecisionForCallbackEnd("discardAndResume");
             await Promise.resolve();
             let denied = false;
-            try { await fmt.gdb("si"); } catch (e) { denied = String(e).includes("must use script_run"); }
+            try { await fmt.gdb("si"); } catch (e) { denied = String(e).includes("Pending signal"); }
             if (!denied) throw Error("GDB stepped inside a signal handler");
             console.log(hit.thread.backtrace(1).length);
         });
@@ -3886,6 +4081,8 @@ def main():
                 validate_event_queue(client, fixtures[0], owned)
                 validate_saturated_exit(client, fixtures[0], owned)
                 validate_bound_gdb(client, fixtures[0], owned)
+                validate_selected_gdb(client, fixtures[0], owned)
+                validate_syscall_steps(client, fixtures[0], owned)
                 validate_next_call(client, fixtures[0], owned)
                 validate_stepping(client, fixtures[0], owned)
                 validate_parallel_steps(client, fixtures[0], owned)

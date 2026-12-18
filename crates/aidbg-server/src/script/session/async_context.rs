@@ -11,12 +11,14 @@ pub(super) struct Enter {
 }
 
 pub(super) struct Scope {
-    pub tid: i32,
-    pub steps: bool,
-    pub pending: Option<gdb::PendingBatch>,
+    pub selected: Option<i32>,
+    pub members: BTreeMap<i32, String>,
+    pub signal_pending: bool,
+    // Unqualified batches share this callback's selection. Explicit handles
+    // can independently await one batch per thread.
+    pub pending: BTreeMap<Option<i32>,gdb::PendingBatch>,
     owner: Enter,
     generation: u64,
-    identity: String,
 }
 
 #[derive(Default)]
@@ -27,7 +29,8 @@ pub(super) struct Scopes {
 
 impl Scopes {
     pub fn clear(&mut self) { self.active.clear(); }
-    pub fn revoke(&mut self, tid:i32) { self.active.retain(|_,scope| scope.tid != tid); }
+    pub fn revoke(&mut self, tid:i32) { self.active.retain(|_,scope| !scope.members.contains_key(&tid)); }
+    pub fn close_pause(&mut self, id:u64) { self.active.retain(|_,s|s.owner.pause != Some(id)); }
     pub fn close(&mut self, id:u64) { self.active.remove(&id); }
     pub fn get(&mut self, id:u64) -> Result<&mut Scope> {
         self.active.get_mut(&id).ok_or_else(|| error("The callback no longer controls this stop"))
@@ -38,36 +41,48 @@ impl State {
     fn owns(&self, entry:&Enter) -> bool {
         match (entry.pause, entry.sequence) {
             (Some(id), None) => self.pause.as_ref().is_some_and(|p|
-                p.id == id && p.single && p.threads.tids.as_slice() == [entry.tid]),
+                p.id == id && p.threads.tids.first() == Some(&entry.tid)),
             (None, Some(seq)) => self.dispatches.get(&entry.tid).is_some_and(|rows| rows.contains(&seq)),
             _ => false,
         }
     }
 
     pub(super) fn open_context(&mut self, owner:Enter) -> Result<u64> {
-        if !self.owns(&owner) { return Err(error("No matching single-thread callback")); }
-        let tid = owner.tid;
-        let steps = owner.pause.is_some() || owner.sequence.and_then(|seq|self.events.row(seq))
-            .is_some_and(|e| e.breakpoint_id.is_some());
-        let identity = self.target_mut()?.inspect_identity(tid)?;
+        if !self.owns(&owner) { return Err(error("No matching controlled callback")); }
+        let (tids, selected) = if let Some(p) = self.pause.as_ref().filter(|_|owner.pause.is_some()) {
+            (p.threads.tids.clone(), p.single.then_some(owner.tid))
+        } else {
+            (vec![owner.tid], Some(owner.tid))
+        };
+        let signal_pending = owner.sequence.and_then(|seq|self.events.row(seq))
+            .is_some_and(|e| e.signal_number.is_some());
+        let mut members = BTreeMap::new();
+        for tid in tids { members.insert(tid, self.target_mut()?.inspect_identity(tid)?); }
         // Timer closures can outlive a scope. Never recycle an ID.
         if self.contexts.next == u64::MAX { return Err(error("Callback IDs exhausted")); }
         self.contexts.next += 1;
         let id = self.contexts.next;
         self.contexts.active.insert(id, Scope {
-            tid, steps, owner, identity, generation:self.generation, pending:None,
+            selected, members, signal_pending, owner, generation:self.generation, pending:BTreeMap::new(),
         });
         Ok(id)
     }
 
-    pub(super) fn check_context(&mut self, id:u64) -> Result<i32> {
+    pub(super) fn check_context(&mut self, id:u64, requested:Option<i32>) -> Result<Option<i32>> {
         let scope = self.contexts.active.get(&id).ok_or_else(||error("The callback no longer controls this stop"))?;
-        if self.generation != scope.generation || !self.owns(&scope.owner)
-            || self.target.as_mut().ok_or_else(no_target)?.inspect_identity(scope.tid)? != scope.identity {
+        if self.generation != scope.generation || !self.owns(&scope.owner) {
             return Err(error("Callback target or thread changed"));
         }
-        Ok(scope.tid)
+        let tid = requested.or(scope.selected);
+        if let Some(tid) = tid {
+            let identity = scope.members.get(&tid).ok_or_else(||error("Thread outside this callback"))?;
+            if self.target.as_mut().ok_or_else(no_target)?.inspect_identity(tid)? != *identity {
+                return Err(error("Callback thread changed"));
+            }
+        }
+        Ok(tid)
     }
+
 }
 
 pub(super) fn current(ctx:&Ctx<'_>) -> u64 {

@@ -57,6 +57,15 @@ fn syscall_info(tid: i32) -> nix::Result<(SyscallInfo, usize)> {
     Ok((info, length as usize))
 }
 
+pub(super) fn is_entry(tid: i32) -> Result<bool> {
+    let (info, length) = syscall_info(tid)?;
+    match info.op {
+        1 if length >= 80 => Ok(true),
+        2 if length >= 33 => Ok(false),
+        _ => Err(error("unexpected syscall stop during step")),
+    }
+}
+
 pub fn verify_supported(tid: i32) -> Result<()> {
     match syscall_info(tid) {
         Ok(_) => Ok(()),

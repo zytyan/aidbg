@@ -43,9 +43,15 @@ Job control, normal shutdown (`SIGTERM`, `SIGINT`, `SIGHUP`) and signals ignored
 by default also pass through. `SIGKILL` cannot be intercepted.
 Use `dbg.onSignal("SIGUSR1", hit => { console.log(hit.thread.tid); hit.setDecisionForCallbackEnd("deliverAndResume"); })`
 to observe a signal and forward it. Choose at most one action per hit.
-The first valid decision takes effect when the callback ends. A second call
-throws and leaves the first decision intact. Other actions are
-`"discardAndStayPaused"` and `"discardAndResume"`.
+`setDecisionForCallbackEnd` applies on return. It also accepts
+`"discardAndStayPaused"` and `"discardAndResume"`. To step in a signal
+callback, choose one immediate action instead.
+
+- Discard a known unwanted signal, then step · `hit.discardSignal(); await fmt.gdb("si; x/i $pc");`
+- Deliver and inspect the handler · `await hit.deliverSignalAndStep(); await fmt.gdb("bt 3");`
+
+Delivery may terminate the target. An unchanged fault can recur after discard.
+A second decision throws and preserves the first.
 Remove the override with `dbg.onSignal("SIGUSR1", null)`.
 
 Other signals whose default action would terminate the process freeze all
@@ -266,14 +272,21 @@ async function stepAndInspect() {
 await dbg.thread(tid).withPauseThis(stepAndInspect);
 ```
 
-Use `si [N]`, `ni [N]` or `finish` at frame 0 inside `withPauseThis`, a breakpoint
-callback or a watchpoint callback. Helpers and `await` keep the same thread.
+Use `si [N]`, `ni [N]` or `finish` at frame 0 inside `withPauseThis`, a breakpoint,
+watchpoint or syscall callback, or after an immediate signal decision. Helpers and `await` keep the same thread.
 Await each batch before starting another. Steps are silent. Append `x/i $pc` or
 `p/x $pc` to see the result. The binding expires when the callback ends.
 
-The MCP `gdb` tool rejects all steps, even with `thread TID`. In scripts,
-`withPauseAll`, `withPauseSome`, syscall and signal callbacks cannot authorize
-GDB steps. For several paused threads, call `await t.nexti()` on the chosen handle.
+In `withPauseAll` or `withPauseSome`, select a member even for a one-thread list.
+
+- Select for this callback · `await fmt.gdb("thread " + tid + "; ni; x/i $pc");`
+- Step the selected thread again · `await fmt.gdb("si");`
+- Step a specific handle without changing selection · `await threads[0].fmt.gdb("ni");`
+
+At syscall entry, `si` or `ni` runs to the matching exit. Inspect the result
+register there. If an exit callback is registered, return to dispatch it before
+stepping again. At exit, one step advances a user instruction. A syscall catch
+can interrupt `finish`. The MCP `gdb` tool rejects all steps, even with `thread TID`.
 
 ## Other GDB execution controls
 

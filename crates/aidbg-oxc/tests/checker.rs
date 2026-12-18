@@ -153,6 +153,13 @@ const DUPLICATE: &str = "SIGNAL_ALREADY_DECIDED";
 
 #[test]
 fn decision_is_optional_and_only_consumes_the_decision() {
+    pass(r#"dbg.onSignal("SIGUSR1",async h=>{
+        if(h.thread.tid===1) { h.discardSignal(); return; }
+        await h.deliverSignalAndStep(); await h.thread.fmt.gdb("si");
+    })"#);
+    reject("dbg.onSignal(10, async h=>{h.discardSignal();await h.deliverSignalAndStep()})", DUPLICATE);
+    reject("dbg.onSignal(10, async h=>{await h.deliverSignalAndStep();h.setDecisionForCallbackEnd('discardAndResume')})", DUPLICATE);
+    reject("dbg.onSignal(10, h=>{h.setDecisionForCallbackEnd('deliverAndResume');h.discardSignal()})", DUPLICATE);
     pass(r#"dbg.onSignal("SIGUSR1", hit => { console.log(hit.signalName) })"#);
     pass(
         r#"dbg.onSignal("SIGUSR1", async hit => {

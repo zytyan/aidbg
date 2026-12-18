@@ -368,7 +368,7 @@ impl<'s> Checker<'s> {
         };
         if !matches!(
             name,
-            "setDecisionForCallbackEnd" | "deliverAndResume" | "discardAndStayPaused" | "discardAndResume"
+            "setDecisionForCallbackEnd" | "discardSignal" | "deliverSignalAndStep" | "deliverAndResume" | "discardAndStayPaused" | "discardAndResume"
         ) {
             return;
         }
