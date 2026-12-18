@@ -346,7 +346,7 @@ def validate_types_and_input(client):
     tools = {tool["name"]: tool for tool in client.rpc("tools/list")["tools"]}
     assert set(tools) == TOOLS
     for text in (client.instructions, client.quick_start, tools["gdb"]["description"]):
-        assert "traceHit" not in text and "createCompletion()" in text and "dbg.softwareBreakpointOnce" in text, text
+        assert "traceHit" not in text and "createCompletion()" in text and "dbg.softwareBreakpointOnce" in text and ".waitHit(" in text, text
         assert re.search(r"dbg\.hardwareBreakpoint\b", text), text
     assert "dbg.hardwareWatchpointOnce" in client.instructions and "`dbg.hardwareWatchpoint`" in client.instructions
     assert logs(client.script("""
@@ -698,13 +698,9 @@ def validate_text_output(client, fixture, owned):
     pid = int(running.split("Started process ", 1)[1].split(":", 1)[0])
     owned.add(pid)
     waiting = script("""
-        const done = createCompletion();
-        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => done.complete());
-        try {
-            await fmt.gdb("continue");
-            if (!await done.wait(2000)) throw Error("timeout");
-            console.log("hits", 1);
-        } finally { bp.remove(); }
+        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => console.log("hits", 1));
+        await fmt.gdb("continue");
+        if (!await bp.waitHit(2000)) throw Error("timeout");
     """, result_wait_ms=3000)
     assert "hits 1" in waiting and "paused" not in waiting.lower(), waiting
     killed = script("await dbg.kill();")
@@ -734,7 +730,7 @@ def validate_quick_start(client, fixture, owned):
     pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
     owned.add(pid)
     sample = client.tool("gdb", command="break fixture_stop", error=True)["error"].split("\n", 1)[1]
-    sample = sample.replace("target_fn", "fixture_stop").replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
+    sample = sample.replace("target_fn", "fixture_stop").replace("if (!await bp.waitHit", 'await fmt.gdb("continue"); if (!await bp.waitHit', 1)
     reply = client.script(sample, result_wait_ms=6000)
     assert logs(reply) == [[pid]] and not reply["paused_threads"], reply
     reply = client.tool("script_run", src=detach + ";", result_wait_ms=6000)
@@ -749,38 +745,88 @@ def validate_quick_start(client, fixture, owned):
     client.script("await dbg.kill();")
     owned.remove(pid)
 
-    # Run the repeated-hit example against the two fixture_stop calls in main.
-    pid = client.tool("run", path=fixture)["result"]["pid"]
-    owned.add(pid)
-    repeated = next(src for src in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S)
-                    if "dbg.hardwareBreakpoint(" in src)
-    repeated = repeated.replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
-    reply = client.script(repeated, result_wait_ms=5000)
-    assert logs(reply) == [[pid]] and not reply["paused_threads"], reply
-    assert " enabled " not in str(client.tool("gdb", command="info breakpoints")["output"])
-    client.script("await dbg.kill();")
-    owned.remove(pid)
 
-    # Exercise the hit path as well as the timeout above. This fixture exits
-    # immediately after fixture_stop returns, so remove the probe on the hit.
-    pid = client.tool("run", path=fixture, arg=["frame-fields"])["result"]["pid"]
-    owned.add(pid)
-    sample = next(src for src in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S)
-                  if 't.eval("local.length"' in src)
-    # This launch has an initial exec stop. The published example assumes a running service.
-    sample = sample.replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
-    reply = client.script('const packet = await dbg.findSymbol("packet");\n' + sample +
-                          '\nconsole.log(String(packet?.address), (await dbg.waitExit(3000)).kind);',
-                          result_wait_ms=6000)
-    assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
-    arg, local, address = logs(reply)
-    assert address[1] == "exit" and arg == [address[0], "bigint"], reply
-    assert local == ["uint32_t", 17, "number", "17"], reply
-    assert not any(row["value"].get("action") == "evalRunning" for row in reply["output"]), reply
-    owned.remove(pid)
+def validate_help_live(client, pid, request):
+    # Execute each block unchanged. Drive the service only after the script
+    # has installed its probe, and verify forward progress after every block.
+    tools = client.rpc("tools/list")["tools"]
+    description = next(t["description"] for t in tools if t["name"] == "script_run")
+    src, _ = json.JSONDecoder().raw_decode(description.split("script_run({src: ", 1)[1])
+    assert logs(client.script(src)) == [[3]]
+    snippets = re.findall(r"```ts\n(.*?)```", client.instructions, re.S)
+    assert len(snippets) == 6 and "m.fromDwarf" in snippets[0]
+    for snippet in snippets:
+        count = 1 if ".waitHit(" in snippet else 3 if "createCompletion()" in snippet else 0
+        reply = client.script(snippet, result_wait_ms=30 if count else 5000)
+        if count:
+            assert reply["running_scripts"], (snippet, reply)
+            for i in range(count):
+                request(bytes([65+i]))
+            reply = client.tool("script_wait", script_id=reply["result"]["script_id"], result_wait_ms=3000)
+        assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
+        assert not any(row["value"]["kind"].endswith("_error") for row in reply["output"]), reply
+        values = logs(reply)
+        if "m.fromDwarf" in snippet:
+            assert values[:2] == [[3, 9], [12]] and json.loads(values[2][0])["length"] == 3, reply
+        elif "fmt.gdb(" in snippet:
+            rendered = [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
+            assert not values and len(rendered) == 4, reply
+            layout, length, memory, instructions = rendered
+            assert "length" in layout and length == "3" and len(memory.splitlines()) == 16, reply
+            assert memory.splitlines()[0].endswith(": 0x3") and "ret" in instructions, reply
+        elif "m.struct(" in snippet:
+            assert values == [[32, 24, 65], [123]], reply
+        elif count == 1:
+            address = logs(client.script('console.log(String((await dbg.requireSymbol("packet")).address));'))[0][0]
+            assert values == [[address, "uint32_t", 17, "17"]], reply
+            assert not any(row["value"].get("action") == "evalRunning" for row in reply["output"]), reply
+        elif count == 3:
+            assert values == [[pid]], reply
+        else:
+            assert values[0] == [[pid]] and values[1][0], reply
+        request(b"c")
+    assert " enabled " not in str(client.tool("gdb", command="info breakpoints")["output"])
 
 
 def validate_once(client, fixture, owned):
+    pid = client.tool("run", path=fixture, arg=["child"])["result"]["pid"]
+    owned.add(pid)
+    reply = client.script("""
+        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => { throw Error("stale"); });
+        const early = bp.waitHit(20), late = bp.waitHit(30000);
+        console.log(await early, await late, await bp.waitHit(0), bp.listLocationsNow().length);
+        const cancelled = dbg.pendingBreakpointOnce("unloaded_symbol", () => {});
+        const waiting = cancelled.waitHit(30000);
+        cancelled.remove();
+        console.log(await waiting, await cancelled.waitHit(0));
+        const cleared = dbg.softwareBreakpointOnce("fixture_stop", () => {});
+        const external = cleared.waitHit(30000);
+        await fmt.gdb("clear fixture_stop");
+        console.log(await external);
+        const bad = dbg.hardwareBreakpointOnce("fixture_stop", () => {});
+        try { await bad.waitHit(-1); } catch (e) { console.log(String(e).includes("timeoutMs")); }
+        if (bad.listLocationsNow().length) throw Error("invalid timeout leaked probe");
+        for (let i = 0; i < 8; ++i) {
+            const unused = dbg.hardwareBreakpointOnce("fixture_stop", () => {});
+            if (await unused.waitHit(0) || unused.listLocationsNow().length) throw Error("leaked slot");
+        }
+        const missing = dbg.softwareBreakpointOnce("fixture_sum", () => {});
+        let finished = false;
+        const hit = dbg.hardwareBreakpointOnce("fixture_stop", async h => {
+            await h.thread.finish();
+            finished = true;
+        });
+        const a = hit.waitHit(3000), b = hit.waitHit(3000);
+        await fmt.gdb("continue");
+        console.log(await a, finished, await b, await hit.waitHit(0));
+        console.log(await missing.waitHit(30000), (await dbg.waitExit(2000)).kind);
+    """, result_wait_ms=5500)
+    assert logs(reply) == [[False, False, False, 0], [False, False], [False], [True],
+                           [True, True, True, True], [False, "exit"]], reply
+    assert not reply["paused_threads"] and not reply["running_scripts"], reply
+    assert not any(row["value"]["kind"] == "callback_error" for row in reply["output"]), reply
+    owned.remove(pid)
+
     # Removing the last pending point also freezes peers to disarm the loader.
     # Exercise both orders of the interrupt and the concurrent INT3 delivery.
     for method in ("softwareBreakpointOnce", "hardwareBreakpointOnce") + ("pendingBreakpointOnce",) * 16:
@@ -798,6 +844,12 @@ def validate_once(client, fixture, owned):
             const unused = dbg.softwareBreakpointOnce("fixture_stop", () => { throw Error("unexpected hit"); });
             unused.remove(); unused.remove();
             await fmt.gdb("continue");
+            try {
+                await point.waitHit(4000);
+                throw Error("waitHit swallowed the callback error");
+            } catch (error) {
+                if (String(error) !== "Error: intentional one-shot failure") throw error;
+            }
             const exit=await dbg.waitExit(5000);
             console.log(hits, exit.kind==="exit" && exit.reason==="code" && exit.code);
         """ % method, result_wait_ms=6500)
@@ -1674,13 +1726,13 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         """, result_wait_ms=5000)
         assert logs(reply) == [[17]], reply
     reply = client.script("""
-        import type { Breakpoint, Value } from "aidbg";
-        let second: Breakpoint;
+        import type { BreakpointOnce, Value } from "aidbg";
+        let second: BreakpointOnce;
         dbg.softwareWatchpoint("watched", hit => {
             console.log("read", hit.access, hit.length, (hit.before as Value.Scalar<number>).$read());
             hit.breakpoint.remove();
         }, {length:4, access:"read"});
-        dbg.softwareWatchpointOnce("watched", hit => {
+        const first = dbg.softwareWatchpointOnce("watched", hit => {
             if (second.listLocationsNow().length) throw Error("sibling still installed");
             second.remove();
             throw Error("first watch failed");
@@ -1698,7 +1750,15 @@ def validate_debugging(client, fixture, directory, object_file, owned):
 
         });
         await fmt.gdb("continue");
-    """)
+        try {
+            await first.waitHit(4000);
+            throw Error("lost sibling failure");
+        } catch (error) {
+            if (String(error) !== "Error: first watch failed") throw error;
+        }
+        if (!await second.waitHit(4000)) throw Error("lost sibling hit");
+        console.log("both watches settled");
+    """, result_wait_ms=6000)
     events = logs(reply)
     output = list(reply["output"])
     if not reply["paused_threads"]:
@@ -1706,7 +1766,8 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         events += logs(reply)
         output.extend(reply["output"])
     assert "first watch failed" in str(output),output
-    assert events == [["read", "read", 4, 33], ["write", "write", 33, 44], ["SIGUSR1", pid]], reply
+    assert events[:2] == [["read", "read", 4, 33], ["write", "write", 33, 44]], reply
+    assert ["SIGUSR1", pid] in events and ["both watches settled"] in events, reply
     assert not reply["waiting_inputs"], reply
     assert reply["paused_threads"] == [pid], reply
     dump = str(directory / ("target-" + Path(fixture).name + ".zst"))
@@ -2787,10 +2848,8 @@ def validate_callback_filtering(client, fixture, owned):
         try { dbg.softwareBreakpoint("fixture_stop", null, options); }
         catch (e) { console.log(String(e).includes("callback")); }
         let hits = 0;
-        const done = createCompletion();
-        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => { ++hits; done.complete(); });
-        try { console.log(await done.wait(10), hits); }
-        finally { bp.remove(); }
+        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => { ++hits; });
+        console.log(await bp.waitHit(10), hits);
     """)
     assert logs(reply) == [[True], [False, 0]], reply
     assert "fixture_stop" not in client.tool("status")["result"]
@@ -3345,22 +3404,7 @@ if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
             assert [(w["line"], w["tid"]) for w in warnings] == [(2, service.pid), (4, service.pid)], reply
             assert logs(reply) == [[3]] * 4 + [["unavailable"]] and not reply["paused_threads"], reply
             request(b"v")
-            # Run the example visible before docs(), then the default help verbatim.
-            tools = client.rpc("tools/list")["tools"]
-            description = next(t["description"] for t in tools if t["name"] == "script_run")
-            src, _ = json.JSONDecoder().raw_decode(description.split("script_run({src: ", 1)[1])
-            snippets = re.findall(r"```ts\n(.*?)```", client.basic_help, re.S)
-            assert snippets and "m.fromDwarf" in snippets[0] and "$read()" in snippets[0]
-            for snippet in [src, *snippets]:
-                reply = client.script(snippet, result_wait_ms=4000)
-                assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
-                if snippet == snippets[0]:
-                    assert "packet.tail[1].$read()" in snippet and logs(reply) == [[3], [9]], (snippet, reply)
-                if snippet == src:
-                    assert logs(reply) == [[3]], (snippet, reply)
-                if "packet.node.$deref()" in snippet or "dbg.memory.readPointer(" in snippet:
-                    assert logs(reply) == [[12]], (snippet, reply)
-                request(b"c")
+            validate_help_live(client, service.pid, request)
             # Run the guide verbatim against a live service, including its success path.
             section = client.quick_start.split("## Collect breakpoint results\n", 1)[1]
             section = section.split("### Repeated hits", 1)[1]
@@ -3781,6 +3825,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         }, {module:"session-test.so"});
         console.log(bp.address === null);
         await fmt.gdb("continue");
+        if (!await bp.waitHit(3000)) throw Error("missed pending point");
         const exit = await dbg.waitExit(4000);
         console.log(calls, exit.kind === "exit" && exit.reason === "code" && exit.code);
     """, [[True], [0], [1,24]])
@@ -3910,16 +3955,14 @@ def validate_debug_cases(client, fixtures, owned):
         script(f"""
             import type {{Value}} from "aidbg";
             const at = (await dbg.requireSymbol("{symbol}")).address + {offset}n;
-            const done = createCompletion();
-            dbg.hardwareWatchpointOnce(at, async stop => {{
+            const point = dbg.hardwareWatchpointOnce(at, async stop => {{
                 if (stop.breakpoint.listLocationsNow().length) throw Error("watch still installed");
                 await fmt.gdb("si");
                 console.log((stop.before as Value.Scalar<number>).$read(),
                             (stop.after as Value.Scalar<number>).$read(), dbg.memory.readUint32(at));
-                done.complete();
             }}, {{length:4, access:"write"}});
             await fmt.gdb("continue");
-            if (!await done.wait(3000)) throw Error("watchpoint missed");
+            if (!await point.waitHit(3000)) throw Error("watchpoint missed");
         """, [[before, after, after]])
         assert logs(client.script("console.log((await dbg.waitExit(3000)).kind);")) == [["exit"]]
         owned.remove(pid)

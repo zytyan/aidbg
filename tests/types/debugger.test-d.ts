@@ -56,6 +56,12 @@ dbg.hardwareBreakpointOnce("main", async hit => { await hit.thread.finish(); }, 
 dbg.pendingBreakpointOnce("entry", hit => expectType<number>(hit.thread.tid), {module:"plugin.so"});
 dbg.hardwareWatchpointOnce("x", hit => expectType<number | undefined>(hit.length), {length:4,access:"write"});
 dbg.softwareWatchpointOnce("x", hit => expectType<number | undefined>(hit.length), {length:4,access:"read"});
+expectType<Promise<boolean>>(dbg.softwareBreakpointOnce("main", () => {}).waitHit(1000));
+expectType<Promise<boolean>>(dbg.pendingBreakpointOnce("main", () => {}).waitHit(0));
+expectType<Promise<boolean>>(dbg.hardwareWatchpointOnce("x", () => {}, {length:4,access:"write"}).waitHit(100));
+expectError(dbg.hardwareBreakpointOnce("main", () => {}).waitHit());
+expectError(dbg.softwareWatchpointOnce("x", () => {}, {length:4,access:"write"}).waitHit("100"));
+expectError(dbg.hardwareBreakpoint("main").waitHit(1000));
 expectError(dbg.softwareBreakpointOnce("main"));
 expectError(dbg.hardwareBreakpointOnce("main", null));
 expectError(dbg.hardwareWatchpointOnce("x", () => {}));

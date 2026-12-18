@@ -54,6 +54,16 @@ wchar_t wide_character = 0x03bb;
 _Atomic unsigned atomic_counter = 19;
 struct Header global_context = {42, 2, context_data};
 
+struct Buffer {
+    uint32_t length;
+    uint16_t flags;
+    uint8_t tag[8];
+    struct Buffer *next;
+    uint8_t *data;
+};
+static uint8_t sample_bytes[] = {123, 45};
+struct Buffer sample_buffer = {2, 1, {65}, NULL, sample_bytes};
+
 struct Node nodes[] = {{&nodes[1], 12}, {NULL, 29}};
 struct Packet packet = {3, {.word = 0x12345678}, nodes, {4, 9, 15}, 5};
 const uint64_t fixture_wide = UINT64_MAX;
@@ -419,6 +429,8 @@ static int storage_fixture(int argc, char **argv) {
 
 // Keep main's two fixture_stop references unchanged for the xref pagination test.
 static __attribute__((noinline)) int progress_fixture(void) {
+    volatile struct Packet local = {.length = 17};
+    (void)local.length;
     unsigned char request;
     while (read(STDIN_FILENO, &request, 1) == 1) {
         fixture_stop(&packet);

@@ -8,13 +8,8 @@ fn ai_command_error(name: &str) -> Option<String> {
     let sample = match name {
         "break" | "tbreak" | "hbreak" => {
             let method = if name == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
-            breakpoint = format!(r#"const done = createCompletion();
-const bp = dbg.{method}Once("target_fn", hit => {{
-    console.log(hit.thread.tid);
-    done.complete();
-}});
-try {{ if (!await done.wait(1000)) console.log("timeout"); }}
-finally {{ bp.remove(); }}"#);
+            breakpoint = format!(r#"const bp = dbg.{method}Once("target_fn", hit => console.log(hit.thread.tid));
+if (!await bp.waitHit(1000)) console.log("timeout");"#);
             &breakpoint
         }
         "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",

@@ -411,28 +411,28 @@ export interface Debugger {
         cb: WatchpointCallback | null,
         opt: WatchpointOptions
     ): Breakpoint;
-    /** Once 系列在首个匹配的线程命中时撤销全部位置，再调用一次回调。超时未命中时用 finally { point.remove(); } 取消。 */
-    pendingBreakpointOnce(name: string, callback: BreakpointCallback, options?: { module?: string }): PendingBreakpoint;
+    /** Once 系列在首个匹配的线程命中时撤销全部位置，再调用一次回调。用 await point.waitHit(1000) 限时等待并自动清理。 */
+    pendingBreakpointOnce(name: string, callback: BreakpointCallback, options?: { module?: string }): PendingBreakpointOnce;
     hardwareBreakpointOnce(
         at: AddressOrSymbol,
         cb: BreakpointCallback,
         options?: number | BreakpointOptions
-    ): Breakpoint;
+    ): BreakpointOnce;
     softwareBreakpointOnce(
         at: AddressOrSymbol,
         cb: BreakpointCallback,
         options?: number | BreakpointOptions
-    ): Breakpoint;
+    ): BreakpointOnce;
     hardwareWatchpointOnce(
         at: AddressOrSymbol,
         cb: WatchpointCallback,
         opt: WatchpointOptions
-    ): Breakpoint;
+    ): BreakpointOnce;
     softwareWatchpointOnce(
         at: AddressOrSymbol,
         cb: WatchpointCallback,
         opt: WatchpointOptions
-    ): Breakpoint;
+    ): BreakpointOnce;
 }
 
 export interface BreakpointOptions {
@@ -458,6 +458,14 @@ export interface Breakpoint {
 export interface PendingBreakpoint extends Omit<Breakpoint, "address"> {
     readonly address: bigint | null;
 }
+
+export interface OnceWait {
+    /** 在回调外等待。回调完成返回 true，回调失败抛出原异常。超时撤销未命中的探针，超时、删除或进程退出返回 false。0–86400000 整数毫秒。 */
+    waitHit(timeoutMs: number): Promise<boolean>;
+}
+
+export interface BreakpointOnce extends Breakpoint, OnceWait {}
+export interface PendingBreakpointOnce extends PendingBreakpoint, OnceWait {}
 
 export interface BreakpointHit {
     readonly address: bigint;

@@ -294,15 +294,9 @@ PC has no line information, use `si` or `ni`.
 const fn = await dbg.requireSymbol("fixture_stop");
 const site = await dbg.addrToLine(fn.address);
 if (site) {
-    const done = createCompletion();
-    const bp = dbg.softwareBreakpointOnce(`${site.file}:${site.line}`, hit => {
-        console.log(hit.address);
-        done.complete();
-    });
-    try {
-        console.log(bp.listLocationsNow());
-        if (!await done.wait(1000)) console.log("timeout");
-    } finally { bp.remove(); }
+    const bp = dbg.softwareBreakpointOnce(`${site.file}:${site.line}`, hit => console.log(hit.address));
+    console.log(bp.listLocationsNow());
+    if (!await bp.waitHit(1000)) console.log("timeout");
 }
 ```
 
@@ -506,33 +500,29 @@ promises propagate to the caller.
 ### tbreak FUNCTION · first matching thread
 
 ```ts
-const done = createCompletion();
 const point = dbg.softwareBreakpointOnce("fixture_stop", async hit => {
-    try {
-        await hit.thread.finish();
-        console.log(hit.thread.tid, hit.thread.registers);
-    } finally { done.complete(); }
+    await hit.thread.finish();
+    console.log(hit.thread.tid, hit.thread.registers);
 });
-try {
-    if (!await done.wait(1000)) console.log("timeout");
-} finally { point.remove(); }
+if (!await point.waitHit(1000)) console.log("timeout");
 ```
 
-`Once` removes all locations before invoking the callback, even if the callback
-throws or awaits a step. A timeout alone leaves an unhit probe installed.
-Use `hardwareBreakpointOnce` to leave code bytes unchanged, or `pendingBreakpointOnce` for a symbol that may load later.
+All five `Once` methods remove every location before the first callback.
+Call `waitHit(ms)` outside the callback. It returns true after the callback
+finishes, rethrows its error, or returns false on timeout, removal or process
+exit. A timeout removes an unhit probe. The deadline includes callback time.
+Use integer milliseconds from 0 to 86400000. Zero checks immediately.
+An unawaited probe stays armed until a hit or removal.
+Use `hardwareBreakpointOnce` to leave code bytes unchanged, or
+`pendingBreakpointOnce` for a symbol that may load later.
 
 ### watch VARIABLE · first write
 
 ```ts
-const done = createCompletion();
 const point = dbg.hardwareWatchpointOnce("watched", hit => {
     console.log(hit.thread.tid, hit.address, hit.before, hit.after);
-    done.complete();
 }, {length: 4, access: "write"});
-try {
-    if (!await done.wait(1000)) console.log("timeout");
-} finally { point.remove(); }
+if (!await point.waitHit(1000)) console.log("timeout");
 ```
 
 For repeated writes use `dbg.hardwareWatchpoint` with the same arguments and

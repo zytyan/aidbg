@@ -5,7 +5,7 @@ import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, en
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
-import { clearTimeout, reportError, setTimeout } from "aidbg:runtime/timers";
+import { clearTimeout, createCompletion, reportError, setTimeout } from "aidbg:runtime/timers";
 
 function mapping(row) { return Object.freeze(row); }
 function variable(row) { return Object.freeze(row); }
@@ -367,8 +367,33 @@ function makeThread(tid, controlled = false, callback) {
 /** @param {Iterable<number>} [ids] */
 function forgetPoints(ids = pointCallbacks.keys()) {
     for (const id of ids) {
+        const installed = pointCallbacks.get(id);
         pointCallbacks.delete(id);
+        installed?.once?.settle(false);
     }
+}
+
+// Keep the outcome, not a rejected Promise. It is valid to install a probe
+// without waiting, or to start waiting after its callback has already run.
+function oneShot(remove, generation) {
+    const done = createCompletion();
+    let outcome;
+    return {
+        settle(result) {
+            if (outcome !== undefined || generation !== jsState.targetGeneration()) return;
+            outcome = result;
+            done.complete();
+        },
+        async waitHit(timeoutMs) {
+            try {
+                if (!await done.wait(timeoutMs)) return false;
+            } finally {
+                if (outcome === undefined) remove();
+            }
+            if (outcome === true || outcome === false) return outcome;
+            throw outcome.error;
+        },
+    };
 }
 
 /**
@@ -395,7 +420,9 @@ function install(type, at, callback, options = {}, once = false) {
         if (remove) forgetPoints([id]);
     };
     const selected = targetOptions.tid === undefined ? undefined : makeThread(targetOptions.tid);
+    const waiter = once ? oneShot(() => change(true), generation) : undefined;
     const point = Object.freeze({
+        ...(waiter ? {waitHit:waiter.waitHit} : {}),
         id, type:pending ? "software_breakpoint" : type,
         get address() {
             if (sites?.length > 1) throw new Error("Multiple breakpoint locations. Use hit.address or bp.listLocationsNow().");
@@ -425,9 +452,14 @@ function install(type, at, callback, options = {}, once = false) {
         enable() { change(false,true); },
         remove() { change(true); },
     });
-    pointCallbacks.set(id, {point, once});
+    pointCallbacks.set(id, {point, once:waiter});
     action(once ? "once" : pending ? "pending" : "probe",targetOptions.tid,id,type);
     return point;
+}
+
+function installOnce(type, at, callback, options) {
+    const point = install(type, at, callback, options, true);
+    return /** @type {typeof point & import("aidbg:contract").OnceWait} */ (point);
 }
 
 function storageAddress(rule) {
@@ -764,14 +796,14 @@ function create_dbg() {
         hardwareWatchpoint(at, callback, options) { return install("hardware_watchpoint",at,callback,options); },
         softwareWatchpoint(at, callback, options) { return install("software_watchpoint",at,callback,options); },
         hardwareBreakpointOnce(at, callback, options) {
-            return install("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, true);
+            return installOnce("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options);
         },
-        pendingBreakpointOnce(name, callback, options) { return install("pending",name,callback,options, true); },
+        pendingBreakpointOnce(name, callback, options) { return installOnce("pending",name,callback,options); },
         softwareBreakpointOnce(at, callback, options) {
-            return install("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, true);
+            return installOnce("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options);
         },
-        hardwareWatchpointOnce(at, callback, options) { return install("hardware_watchpoint",at,callback,options, true); },
-        softwareWatchpointOnce(at, callback, options) { return install("software_watchpoint",at,callback,options, true); },
+        hardwareWatchpointOnce(at, callback, options) { return installOnce("hardware_watchpoint",at,callback,options); },
+        softwareWatchpointOnce(at, callback, options) { return installOnce("software_watchpoint",at,callback,options); },
         disassemble(at, count) {
             return nativeDisassembly("read", checkedAddress(at), instructionCount(count));
         },
@@ -799,13 +831,11 @@ async function dispatch(tid, token, events) {
     const thread = makeThread(tid, true, context);
     // One instruction can trigger several watchpoints. Claim all one-shot
     // handles before user code can inspect or remove a sibling from this stop.
-    if (events.length > 1) {
-        for (const event of events) {
-            const installed = pointCallbacks.get(event.breakpointId);
-            if (installed?.once) {
-                event.claimed = installed;
-                pointCallbacks.delete(event.breakpointId);
-            }
+    for (const event of events) {
+        const installed = pointCallbacks.get(event.breakpointId);
+        if (installed?.once) {
+            event.claimed = installed;
+            pointCallbacks.delete(event.breakpointId);
         }
     }
     const check = () => {
@@ -827,7 +857,6 @@ async function dispatch(tid, token, events) {
                 } else if (event.breakpointId !== undefined) {
                     const installed = event.claimed ?? pointCallbacks.get(event.breakpointId);
                     if (!installed) continue;
-                    if (installed.once) pointCallbacks.delete(event.breakpointId);
                     const hit = {
                         thread, address:event.address, breakpoint:installed.point,
                         preventOtherBreakpointOnThisThread() { check(); host.preventOtherStops(tid); },
@@ -879,7 +908,9 @@ async function dispatch(tid, token, events) {
                     })));
                 }
                 if (result != null) await Promise.race([result, expired]);
+                if (event.claimed) event.outcome = true;
             } catch (error) {
+                if (event.claimed) event.outcome = {error};
                 if (jsState.targetGeneration() === generation)
                     reportError(error,"callback_error",{tid,token,probe:event.breakpointId});
             } finally {
@@ -893,6 +924,7 @@ async function dispatch(tid, token, events) {
             context.active = false;
             host.callbackDone({generation,tid,token,decision:context.decision});
         }
+        for (const event of events) event.claimed?.once.settle(event.outcome ?? false);
     }
 }
 

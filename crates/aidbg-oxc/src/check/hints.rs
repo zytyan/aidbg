@@ -75,7 +75,7 @@ impl<'a> Site<'a> {
                 return format!(" Use dbg.memory.readUint{}(address). For a pointer use dbg.memory.readPointer(address).",&key[5..]),
             ("Debugger","setBreakpoint"|"probe"|"bp"|"break"|"breakpoint"|"tbreak"|"hbreak") => {
                 let method = if key == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
-                return format!(r#" For repeated hits use dbg.hardwareBreakpoint and complete after the desired hit. For one hit on a running target use const done = createCompletion(); const bp = dbg.{method}Once(name, hit => {{ console.log(hit.thread.tid); done.complete(); }}); try {{ if (!await done.wait(1000)) console.log("timeout"); }} finally {{ bp.remove(); }}"#);
+                return format!(r#" For repeated hits use dbg.hardwareBreakpoint and complete after the desired hit. For one hit on a running target use const bp = dbg.{method}Once(name, hit => console.log(hit.thread.tid)); if (!await bp.waitHit(1000)) console.log("timeout");"#);
             }
             ("Debugger"|"Thread","interrupt"|"pause"|"withPause"|"pauseThread"|"pauseAll"|"resume"|"resumeAll"|"resumeThread"|"continue") =>
                 " Attached services normally keep running. For stacks use console.log(await dbg.backtraceAll()). For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). The callback releases its temporary stop. Only for a paused launch use await fmt.gdb(\"continue\") after setup.",
@@ -86,7 +86,7 @@ impl<'a> Site<'a> {
                 " Inspect hit.signalName first. Choose at most one hit.setDecisionForCallbackEnd(action) per hit. Delivery can terminate the target. Omit the call to leave the signal pending.",
             ("Thread"|"ControlledThread"|"PausedThread","passToTarget") =>
                 " Inspect t.pendingSignal() and t.backtrace(8) first. Outside callbacks choose t.deliverSignalAndResume(), t.discardSignalAndStayPaused() or t.discardSignalAndResume(). Delivery can terminate the target.",
-            ("Breakpoint"|"PendingBreakpoint"|"Watchpoint","tid"|"threads") =>
+            ("Breakpoint"|"PendingBreakpoint"|"BreakpointOnce"|"PendingBreakpointOnce"|"Watchpoint","tid"|"threads") =>
                 " Use bp.listMatchingThreadIdsNow() for the current scope, or hit.thread.tid for a hit.",
             ("Debugger","waitOutput") => " Use const out = await dbg.process.waitOutput({timeoutMs:1000}); if (!out.timedOut) console.log(out.stdout);",
             ("Debugger","prepare") => " Scratchpad is prepared by default. Use await dbg.preloadDwarf() for DWARF or await dbg.prepareScratchPad() for scratchpad.",
@@ -97,6 +97,8 @@ impl<'a> Site<'a> {
             (_, "condition") if receiver.contains("BreakpointOptions") => " Filter inside the callback, e.g. hit => { if (hit.thread.tid !== dbg.pid) return; console.log(hit.thread.tid); }.",
             (_, "timeoutMs"|"limit") if receiver.contains("BreakpointOptions") => " Use const done = createCompletion(); let hits = 0; before setup. In the callback use if (++hits === 3) done.complete(); Outside it check await done.wait(1000) and remove the probe in finally.",
             ("BreakpointHit"|"WatchpointHit"|"object","hitCount") => " Declare let hits = 0 before installing the point and use ++hits after filtering in the callback.",
+            ("Breakpoint"|"PendingBreakpoint","waitHit") => " Only Once probes have waitHit(timeoutMs). For repeated hits use createCompletion() and remove the point in finally.",
+            ("BreakpointOnce"|"PendingBreakpointOnce","waitHits"|"wait") => " Use if (!await point.waitHit(1000)) console.log(\"timeout\");",
             ("Debugger"|"Breakpoint"|"PendingBreakpoint"|"Thread","waitHits"|"waitStops"|"waitThreadStop"|"continueForStop"|"nextHit"|"events") =>
                 " Create const done = createCompletion() before setup, call done.complete() after collecting it, check await done.wait(1000) outside the callback and remove the probe in finally.",
             ("MemoryView","read") => " Use const bytes = dbg.memory.readBytes(address, length); console.log(fmt.hexdump(bytes)); For a C string use dbg.memory.readCString(address, maxLen).",

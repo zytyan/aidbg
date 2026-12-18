@@ -230,6 +230,7 @@ def check(client, tmp):
             if (point.listLocationsNow().length !== 2) throw Error("expected two sites");
             point.disable(); point.enable();
             await fmt.gdb("continue");
+            if (!await point.waitHit(2000) || hits !== 1) throw Error("async line callback did not finish");
             const exit = await dbg.waitExit(3000);
             console.log(hits, exit.kind === "exit" && exit.reason === "code" && exit.code);
         """ % method, result_wait_ms=5000)

@@ -56,7 +56,12 @@ fn contextual_callbacks_and_result_inference() {
     pass("const b=dbg.softwareBreakpoint('f',async h=>{await h.thread.finish(); b.remove()}); b.remove()");
     reject("dbg.softwareBreakpoint('f',h=>{h.thread.notAMethod()})", "2339");
     pass("dbg.softwareBreakpointOnce('f', async hit=>{ await hit.thread.finish(); hit.breakpoint.remove() })");
+    pass("const hit: boolean = await dbg.hardwareBreakpointOnce('f', hit => console.log(hit.thread.tid)).waitHit(1000)");
+    pass("const p = dbg.pendingBreakpointOnce('f', () => {}); console.log(p.address, await p.waitHit(100))");
     reject("dbg.softwareBreakpointOnce('f')", "2554");
+    reject("await dbg.softwareBreakpointOnce('f', () => {}).waitHit()", "2554");
+    reject("await dbg.hardwareWatchpointOnce('x', () => {}, {length:4,access:'write'}).waitHit('100')", "2345");
+    reject("await dbg.softwareBreakpoint('f').waitHit(1000)", "2339");
     reject("dbg.hardwareWatchpointOnce('x',hit=>hit.notAMethod(),{length:4,access:'write'})", "2339");
     reject("dbg.thread(1).finish()", "2339");
     pass("const xs=await dbg.withPauseAll(async ts=>ts.map(t=>t.tid)); const id:number=xs[0];console.log(id)");
