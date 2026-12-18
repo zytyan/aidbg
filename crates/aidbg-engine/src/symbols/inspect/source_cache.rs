@@ -1,12 +1,13 @@
 //! Unit-local source indexes. A lookup materializes only units that cover its PC.
 use super::*;
+mod stepping;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_UNITS: usize = 4;
 const MAX_COVERAGE_UNITS: usize = 4096;
 const MAX_UNIT_RANGES: usize = 32;
-const MAX_ROWS: usize = 8192;
+const MAX_ROWS: usize = 65536;
 const MAX_INLINE_ITEMS: usize = 8192;
 type UnitId = gimli::DebugInfoOffset<usize>;
 
@@ -17,6 +18,10 @@ pub(super) struct Sources {
     coverage: Units<Vec<gimli::Range>>,
     variable_units: OnceLock<Option<UnitDirectory>>,
     lines: Units<Lines>,
+    blocks: Units<Vec<stepping::Block>>,
+    // Cache complete reverse lookups by path, never runtime addresses or
+    // partial scans. The same path in a new image has a different Sources.
+    file_units: Mutex<super::recent::Recent<PathBuf,Arc<Vec<UnitId>>>>,
     inline: Units<Vec<InlineRange>>,
 }
 
@@ -188,6 +193,8 @@ struct LineRow {
     file: usize,
     line: Option<u64>,
     column: Option<u64>,
+    statement: bool,
+    prologue_end: bool,
 }
 
 struct LineSequence {
@@ -255,6 +262,8 @@ impl Lines {
             };
             sequence.push(LineRow {
                 address,
+                statement: row.is_stmt(),
+                prologue_end: row.prologue_end(),
                 file,
                 line: row.line().map(|n| n.get()),
                 column: match row.column() {
@@ -476,7 +485,7 @@ mod tests {
             address,
             file: 0,
             line: Some(line),
-            column: None,
+            column: None, statement:true, prologue_end:false,
         };
         let lines = Lines {
             files: vec![PathBuf::from("fixture.c")],

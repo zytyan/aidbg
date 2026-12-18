@@ -1,5 +1,5 @@
 import { action, host, integer, jsState, memberOffset, memberType, typeInfo, valueKeys, valueStore } from "aidbg:runtime/index";
-import { currentThread } from "aidbg:runtime/dbg";
+import { currentThread, untilLocations } from "aidbg:runtime/dbg";
 import { bound } from "aidbg:runtime/types";
 import { makeValue } from "aidbg:runtime/value";
 import { dwarfType, expressionGraphs } from "aidbg:runtime/dwarf_types";
@@ -122,12 +122,15 @@ export async function batch(args,vars) {
         let row=host.gdb(args);
         let failure;
         while(row.step) {
-            const [method,count] = row.step;
+            const [method,count,locations] = row.step;
             try {
                 const thread=currentThread(args.tid);
                 if (!thread) throw new Error("No active single-thread callback");
                 // Use the very same methods, scheduler policy and cancellation as TS.
                 if (method==="finish") await thread.finish();
+                else if (method==="step") await thread.step(count);
+                else if (method==="next") await thread.next(count);
+                else if (method==="until") await untilLocations(thread,locations);
                 else if (method==="nexti") await thread.nexti(count);
                 else if (method==="stepi") await thread.stepi(count);
                 else throw new Error("Invalid controlled step");

@@ -1,5 +1,6 @@
 mod scratch_return;
 mod script_step;
+mod source;
 mod signal_policy;
 use signal_policy::{Delivery, delivery_number};
 
@@ -80,6 +81,7 @@ pub enum Lookup {
 
 #[derive(Clone, Copy)]
 struct Point {
+    owner: u32,
     native_gdb: bool,
     temporary: bool,
     kind: Kind,
@@ -259,6 +261,7 @@ pub struct Live {
     // Native GDB runs one synchronous command. Scripts may have a step per thread.
     temporary: Option<ReturnPoint>,
     steps: BTreeMap<i32, script_step::StepTask>,
+    inline_stops: BTreeMap<i32,(u64,u64,usize,aidbg_model::SourceLine)>,
     step_sites: BTreeMap<u64, usize>,
     watch_values: BTreeMap<u32, u64>,
     branch_record: BTreeMap<i32, (u64, bool)>,

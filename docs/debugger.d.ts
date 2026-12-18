@@ -387,17 +387,18 @@ export interface ScriptHeap {
 
 /** bigint 表示无符号 64 位地址。string 一律按符号名查找，包括 "42" 和 "0x2a"。地址请写 42n 或 0x2an。 */
 export type AddressOrSymbol = bigint | string;
+export interface SourceLocation { file: string; line: number }
 
 export interface Debugger {
     /** 按原始 ELF 符号持续绑定软件断点。映像或共享库尚未加载时 address 为 null。 */
     pendingBreakpoint(name: string, callback: BreakpointCallback | null, options?: { module?: string }): PendingBreakpoint;
     hardwareBreakpoint(
-        at: AddressOrSymbol,
+        at: AddressOrSymbol | SourceLocation,
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
     softwareBreakpoint(
-        at: AddressOrSymbol,
+        at: AddressOrSymbol | SourceLocation,
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
@@ -421,7 +422,9 @@ export interface Breakpoint {
     readonly id: number;
     /** 当前匹配线程的只读快照。原线程退出或断点已删除时返回空数组。 */
     listMatchingThreadIdsNow(): readonly number[];
+    /** 多位置断点请使用 hit.address 或 listLocationsNow()。 */
     readonly address: bigint;
+    listLocationsNow(): readonly bigint[];
     readonly type: BreakpointType;
 
     callback: BreakpointCallback | null | undefined;
@@ -436,6 +439,7 @@ export interface PendingBreakpoint extends Omit<Breakpoint, "address"> {
 }
 
 export interface BreakpointHit {
+    readonly address: bigint;
     readonly thread: ControlledThread;
     readonly breakpoint: Breakpoint;
 
@@ -538,7 +542,7 @@ export interface PausedThread extends ControlledThread {
 /** 在回调内 await 每次步进。同一线程一次执行一个请求，默认允许其它线程并发命中和步进。
  * 例如 await hit.thread.finish() 后读取 hit.thread.registers，得到本次返回时的寄存器。
  * 临时软件断点只在装卸和跨过指令时短暂冻结其它线程。scheduler-locking step 锁定指令步进，
- * on 还锁定 until 和 finish。回调结束后取消未完成请求并释放控制权。
+ * on 还锁定 until、runToAddress 和 finish。回调结束后取消未完成请求并释放控制权。
  */
 export interface ControlledThread extends Thread {
     /** await t.fmt.gdb("ni; x/i $pc") 仅使用此线程，不改变回调内的 thread 选择。 */
@@ -558,7 +562,13 @@ export interface ControlledThread extends Thread {
     /** 运行至当前函数返回。本线程的其它断点或信号可中断等待。 */
     finish(): Promise<void>;
     /** 运行至指定指令地址。硬件槽位耗尽时可能临时写入软件断点。 */
-    until(at: bigint): Promise<void>;
+    runToAddress(at: bigint): Promise<void>;
+    /** 源码步进，进入有调试信息的调用。 */
+    step(n?: number): Promise<void>;
+    /** 源码步进，跨过调用。 */
+    next(n?: number): Promise<void>;
+    /** 当前帧运行到指定行或返回。无参数时越过当前源码地址区间，跨过调用。 */
+    until(at?: number | SourceLocation): Promise<void>;
 
     /** 记录分支指令的执行结果及当时使用的寄存器内容 */
     recordBranch(allReg?: boolean): void;
@@ -1142,9 +1152,9 @@ export interface Format {
     /** 执行一次，打印并返回本次 GDB 输出。多段文本用换行连接，无输出时返回空字符串。
      * 返回文本超过 1 MiB 时附加截断提示。查询缺失数据时输出含 Error 行，继续执行后续命令。
      * await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); });
-     * si/stepi、ni/nexti 和第 0 帧的 finish 允许在 withPauseThis、断点、观察点、系统调用回调及立即处置信号后逐次 await。
+     * 第 0 帧的 s/step、n/next、until、si/stepi、ni/nexti 和 finish 允许在 withPauseThis、断点、观察点、系统调用回调及立即处置信号后逐次 await。
      * withPauseAll/Some 中用 await fmt.gdb("thread " + tid + "; ni") 选择本次暂停的成员，或用 t.fmt.gdb("ni")。
-     * 跨 await 保持当前回调的线程，回调结束即失效。MCP gdb 禁止步进。两者都禁止 interrupt、step、next、until 和新建断点。
+     * 跨 await 保持当前回调的线程，回调结束即失效。MCP gdb 禁止步进。两者都禁止 interrupt 和新建 GDB 断点。
      * continue 和 detach 仅能在回调外执行。 */
     /** const vars = {}; await fmt.gdb("set $p = conns[0]; p $p->rbytes", vars);
      * With vars, set writes only to that record. Without vars, share $name and print history with gdb on the current target. */

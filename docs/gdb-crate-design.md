@@ -216,7 +216,7 @@ pub const MAX_HELP_ITEMS: usize = 16;
 
 ### 5.1 窄原语 `GdbBackend` 设计原则
 
-- **GDB 命令编排逻辑留在 `aidbg-gdb` 内部**：`x/` 的多元素循环/反向地址/格式化、`bt full`、`thread apply all bt`（含异常时恢复原选中线程/帧）、`up`/`down` 帧号计算、`finish` 取调用帧、`step`/`next` 源码行推进循环、`info` 各子命令文本排版，全部放在 `aidbg-gdb` 内部实现。
+- **GDB 命令编排逻辑留在 `aidbg-gdb` 内部**：`x/` 的多元素循环/反向地址/格式化、`bt full`、`thread apply all bt`（含异常时恢复原选中线程/帧）、`up`/`down` 帧号计算、`finish` 取调用帧、`info` 各子命令文本排版，全部放在 `aidbg-gdb` 内部实现。
 - **`GdbBackend` 只暴露稳定的调试原语与共享状态读写**：
 
 | 分类 | 原语方法（建议签名为纯 Rust 结构体，非 `serde_json::Value`） |
@@ -285,7 +285,7 @@ pub const MAX_HELP_ITEMS: usize = 16;
 | **信息查询** | `info` (`i`) `threads` / `registers` (`r`) `[REG...]` / `args` / `locals` / `frame` / `files` / `sharedlibrary [PAT]` / `proc mappings` / `line [LOC]` / `breakpoints` / `symbol ADDR` / `address ADDR` / `functions [PAT]` / `variables [PAT]` | `info.rs` | 全部自动支持无歧义前缀缩写（如 `i th`、`i reg`、`i sh`、`i sym`）；多候选时按 `MAX_ERROR_CANDIDATES` 有界截断 |
 | **源码** | `list` (`l`) `[LOCATION]` | `inspect.rs` | 复用 Rust `source_paths` 重映射 |
 | **断点** | `break` (`b`, `br`) / `tbreak` / `hbreak` `[LOC] [thread TID]`、`enable` / `disable` / `delete` (`del`) `ID...` | `breakpoint.rs` | 统一落入 `Live::points`，`tbreak` 命中自动移除，与 JS 断点 ID 完全同步 |
-| **执行控制** | `continue` (`c`, `cont`, `resume`)、`interrupt`、`step` (`s`) `[N]`、`next` (`n`) `[N]`、`stepi` (`si`) `[N]`、`nexti` (`ni`) `[N]`、`until` (`u`) `LOC`、`finish`、`detach` | `exec.rs` | `c`/`continue`/`resume` 统一为即时恢复不等待且只能位于命令行末尾（`b main; c; bt` 执行前直接整行报错）；源码 `step`/`next` 在 Rust 内推进，不阻塞事件循环 |
+| **执行控制** | `continue` (`c`, `cont`, `resume`)、`interrupt`、`step` (`s`) `[N]`、`next` (`n`) `[N]`、`stepi` (`si`) `[N]`、`nexti` (`ni`) `[N]`、`until` (`u`) `[LOC]`、`finish`、`detach` | `exec.rs` | `c`/`continue`/`resume` 统一为即时恢复不等待且只能位于命令行末尾（`b main; c; bt` 执行前直接整行报错）；源码 `step`/`next` 在 Rust 内推进，不阻塞事件循环 |
 | **配置** | `set` / `show` `scheduler-locking` (`off\|on\|step\|replay`)、`set` / `show` `next-fallback` (`software\|scratchpad`)、`set substitute-path FROM TO` | `set_show.rs` | 修复原 `reset()` 漏清 `schedulerLocking` 的 bug；枚举值支持前缀缩写 |
 | **进程** | `info proc [cmdline/cwd/exe/status/stat/files/mappings/all]`、`show args` | `info.rs`、`gdb_adapter.rs` | 只查当前在线目标的进程信息。core 仅使用已保存的映射。`show args` 显示启动时的参数 |
 | **变量和历史** | `set $i=0`、`set $i++`、`show convenience`、`show values`、`p $`、`p $$`、`p $1` | `bindings.rs`、`set_show.rs` | 默认按目标隔离，显式 JS 记录单独绑定。保留最近 64 项 |
@@ -347,8 +347,8 @@ npm --prefix tests/types test
 |---|---|---|
 | `si`、`ni` 和次数参数 | 已开放 | 直接复用受控线程的异步 `stepi`、`nexti`，支持单步后读取新 PC |
 | `finish` | 已开放第 0 帧 | 用异步返回任务识别本次调用。暂不自动打印返回值或写入打印历史 |
-| `s`、`n` | 补齐源码单步后开放 | 结合行表、当前帧、内联帧和返回位置，区分进入调用和跨过调用。缺少行号时明确报错 |
-| `until`、`until LOCATION` | 补齐帧边界后开放 | 无参数时越过当前源码行，有参数时在当前栈帧内匹配位置。递归调用中相同 PC 不能误命中 |
+| `s`、`n` | 已开放第 0 帧 | 结合行表、当前帧、内联帧和返回位置，区分进入调用和跨过调用。缺少行号时明确报错 |
+| `until`、`until LOCATION` | 已开放第 0 帧 | 无参数时越过从函数入口到当前行结束的地址区间，有参数时在当前栈帧内匹配位置或停在调用者的返回点。递归调用中相同 PC 不能误命中 |
 | `advance LOCATION` | 与 `until` 共用位置解析 | 允许进入被调函数，在指定位置或当前帧退出时结束。仅等待某个地址不足以实现这两种命令 |
 | `continue`、`detach`、`interrupt` | 维持现有入口限制 | 前两者会释放控制权，后者会增加新的暂停。回调结束时由所有者统一清理 |
 | `jump`、`return`、`signal`、`queue-signal`、`handle` | 不随单步开放 | 改写控制流或信号处置，需要独立的显式权限和消费规则 |
@@ -396,3 +396,13 @@ GDB 只负责命令解析、位置解析和输出。将执行节点交给 TS 受
 执行计划在步进处保存程序计数器和剩余预算，收到同一任务的完成通知后才执行后续查询。遇到异常停点、令牌失效、超时或回调退出时放弃后续语句，沿用原回调的清理逻辑。
 
 验收应覆盖两个线程同时命中并交错等待、同一线程新旧令牌、递归调用、硬件槽耗尽后的软件回退、致命信号中断、循环预算与断连。核对每个线程的 PC、执行顺序、临时探针清理和业务进度。
+
+### 8.4 源码位置和步进
+
+[位置解析](../crates/aidbg-gdb/src/linespec.rs)沿用 GDB 的行号和地址区分。`42` 表示当前文件第 42 行，`+2` 以选中帧的可见行为基准，`foo.c:42` 指定文件，`*EXPR` 是精确地址。函数断点优先跳过序言。`list` 保留原始行号，`info line` 提示空行，断点和 `until` 可以选用后续可执行行。脚本中 `t.runToAddress(pc)` 只匹配地址，`t.until(42)` 和 `t.until({file, line})` 还匹配当前帧。
+
+[行表索引](../crates/aidbg-engine/src/symbols/inspect/source_cache/stepping.rs)按编译单元缓存行记录、函数和内联范围。一个源码位置可以对应多个实例。每组断点共享一个公开编号，启用、禁用、删除和临时断点首次命中都作用于整组。安装失败时回滚已有位置。用 `bp.listLocationsNow()` 读取全部地址，用 `hit.address` 读取这次命中的地址。
+
+[源码步进任务](../crates/aidbg-engine/src/script/session/target/script_step/source_step.rs)参考 GDB 16.3 的 `infcmd.c`、`infrun.c`、`breakpoint.c` 和 `symtab.c`。同一 PC 可以先停在内联调用行，再进入内联体。直线代码只加速到已解码的安全边界。跨调用时检查返回地址和栈指针，带位置的 `until` 同时监视调用者的返回点。缺少可靠的帧信息时拒绝按帧运行。
+
+异常展开和 `longjmp` 可能绕过返回点。目前没有为它们自动设置运行库探针。用户在 `catch` 等位置设置的断点仍会打断步进并交给原回调处理。若没有其他停点，任务可能等到线程退出或超时。

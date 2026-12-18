@@ -45,7 +45,7 @@ pub(crate) fn cmd_interrupt(ctx: &mut GdbContext<'_>) -> Result<()> {
 pub(crate) fn cmd_detach(ctx: &mut GdbContext<'_>) -> Result<()> {
     ctx.perform(Command::Detach)
 }
-pub(crate) fn cmd_until(ctx: &mut GdbContext<'_>, value: Location<'_>) -> Result<()> {
-    let at = ctx.backend.resolve_address(value.0)?;
+pub(crate) fn cmd_until(ctx: &mut GdbContext<'_>, value: Option<LocationSpec<'_>>) -> Result<()> {
+    let at = value.map(|v|v.resolve(ctx.backend)).transpose()?.unwrap_or_default();
     ctx.perform(Command::Until(at))
 }

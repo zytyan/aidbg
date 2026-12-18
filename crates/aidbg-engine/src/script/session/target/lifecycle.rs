@@ -31,6 +31,7 @@ impl Live {
             programmed: BTreeMap::new(),
             temporary: None,
             steps: BTreeMap::new(),
+            inline_stops:BTreeMap::new(),
             step_sites: BTreeMap::new(),
             watch_values: BTreeMap::new(),
             branch_record: BTreeMap::new(),
@@ -395,8 +396,11 @@ impl Live {
                 writeln!(text, "  Thread {}: {reason}", row["tid"]).unwrap();
             }
         }
+        let grouped: BTreeSet<_> = self.points.iter()
+            .filter_map(|(&id, point)| (id != point.owner).then_some(point.owner)).collect();
         for (label, watches) in [("Breakpoints", false), ("Watchpoints", true)] {
             let mut heading = false;
+            let mut ordinal=BTreeMap::new();
             for (&id, point) in &self.points {
                 if matches!(point.kind, Kind::Watch { .. }) != watches {
                     continue;
@@ -410,9 +414,14 @@ impl Live {
                     .pending_points
                     .get(&id)
                     .map(|pending| pending.name.as_str());
+                let label=if grouped.contains(&point.owner) {
+                    let n=ordinal.entry(point.owner).or_insert(0);
+                    *n+=1;
+                    format!("{}.{}",point.owner,n)
+                } else {id.to_string()};
                 writeln!(
                     text,
-                    "  #{id} {state} {}{:#x} hits={} ({})",
+                    "  #{label} {state} {}{:#x} hits={} ({})",
                     name.map(|name| format!("{name} at ")).unwrap_or_default(),
                     point.address,
                     self.pending_points.get(&id).map_or(point.hits, |p| p.hits),
@@ -444,10 +453,11 @@ impl Live {
         self.points.contains_key(&id) || self.pending_points.contains_key(&id)
     }
 
-    pub fn point_hit(&mut self, tid: i32, id: u32) -> Result<u64> {
+    pub fn point_hit(&mut self, tid: i32, id: u32) -> Result<(u32,u64)> {
         let Some(point) = self.points.get_mut(&id) else {
-            return Ok(1);
+            return Ok((id,1));
         };
+        let owner=point.owner;
         // Decide ownership before callbacks can remove a point that another
         // thread hit in the same batch. Only native GDB points retain stops.
         if point.native_gdb { self.paused.insert(tid); }
@@ -459,9 +469,9 @@ impl Live {
         *count += 1;
         let hits = *count;
         if point.temporary {
-            self.update_point(id, None)?;
+            self.change_group(owner,true,false)?;
         }
-        Ok(hits)
+        Ok((owner,hits))
     }
 
     pub fn paused_stops(&self) -> Vec<Value> {

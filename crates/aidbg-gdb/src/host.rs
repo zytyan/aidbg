@@ -2,7 +2,7 @@ use crate::*;
 use aidbg_model::{self as m, Frame, StepKind, StepOutcome, StepRequest, VAddr};
 use std::{
     collections::BTreeMap,
-    time::{Duration, Instant},
+
 };
 fn error(msg: impl Into<String>) -> Error {
     Error::Backend(msg.into())
@@ -160,13 +160,13 @@ fn step(
     kind: StepKind,
     count: usize,
     source: bool,
-    at: Option<VAddr>,
+    locations: Vec<VAddr>,
 ) -> Result<String> {
     h.control()?;
     if h.selected_frame() != 0 {
         return Err(error("select frame 0 before stepping"));
     }
-    if count == 0 || count > if source { 128 } else { 4096 } {
+    if count == 0 || count > if source { 10_000 } else { 4096 } {
         return Err(error("invalid step count"));
     }
     let tid = h.tid()?;
@@ -176,13 +176,14 @@ fn step(
         _ => false,
     };
     let mut req = StepRequest {
+        locations,
         tid,
         kind,
-        count: if source { 1 } else { count },
+        count,
         source,
         locked,
         scratchpad: h.fallback(None) == NextFallback::Scratchpad,
-        at,
+        at:None,
         sp: None,
     };
     if kind == StepKind::Finish {
@@ -190,39 +191,9 @@ fn step(
         req.at = Some(caller.pc);
         req.sp = caller.sp;
     }
-    let deadline = Instant::now() + Duration::from_millis(750);
-    let mut line = if source {
-        let pc = h.view()?.step_pc(tid)?;
-        Some(
-            h.source(pc)?
-                .ok_or_else(|| error("No source at this PC; use stepi or nexti"))?,
-        )
-    } else {
-        None
-    };
-    for _ in 0..if source { count } else { 1 } {
-        for i in 0..128 {
-            if Instant::now() >= deadline {
-                return Err(error("source step deadline exceeded"));
-            }
-            match h.control()?.step(&req)? {
-                StepOutcome::Interrupted(peer, kind) => {
-                    h.select(peer, 0);
-                    return Ok(format!("Stopped: {kind} in thread {peer}"));
-                }
-                StepOutcome::Complete => break,
-                StepOutcome::Advanced(pc) => {
-                    let next = h.source(pc)?;
-                    if next.is_some() && next != line {
-                        line = next;
-                        break;
-                    }
-                }
-            }
-            if i == 127 {
-                return Err(error("No source-line change after 128 instructions"));
-            }
-        }
+    if let StepOutcome::Interrupted(peer,kind)=h.control()?.step(&req)? {
+        h.select(peer,0);
+        return Ok(format!("Stopped: {kind} in thread {peer}"));
     }
     if source || kind == StepKind::Until {
         select_frame(h, 0)
@@ -291,21 +262,24 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
             if over { StepKind::Next } else { StepKind::Step },
             count.unwrap_or(1),
             source,
-            None,
+            vec![],
         )?,
-        Finish => step(h, StepKind::Finish, 1, false, None)?,
-        Until(at) => step(h, StepKind::Until, 1, false, Some(at))?,
-        AddPoint { address, tid, kind } => {
-            format!("Breakpoint #{}", {
+        Finish => step(h, StepKind::Finish, 1, false, vec![])?,
+        Until(at) => step(h, StepKind::Until, 1, true, at)?,
+        AddPoint { mut addresses, tid, kind } => {
+            let address=addresses.remove(0);
+            let count=addresses.len()+1;
+            format!("Breakpoint #{}{}", {
                 h.control()?;
                 let id = h.next_point_id()?;
                 h.control()?.add_breakpoint(m::BreakpointAdd {
+                    extra:addresses,
                     id,
                     at: address,
                     tid,
                     kind,
                 })?
-            })
+            },if count>1 {format!(" ({count} locations)")} else {String::new()})
         }
         ManagePoints(ids, action) => {
             let remove = matches!(action, PointAction::Delete);
@@ -347,15 +321,6 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         }
         Disassemble { start, end, style } => {
             crate::disassembly::render(h.view()?, start, None, end, style)?.0
-        }
-        Line(loc) => {
-            let at = match loc {
-                Some(v) => v,
-                None => h.frame(index)?.lookup_pc,
-            };
-            h.source(at)?
-                .map(|l| format!("{}:{}", l.file, l.line))
-                .unwrap_or_else(|| "Source unavailable".into())
         }
         Address(at) => {
             let mut s = format!("{at} <{}>", h.describe_symbol(at)?);

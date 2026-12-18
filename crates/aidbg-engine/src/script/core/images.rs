@@ -330,6 +330,33 @@ impl Target {
         Ok(*addresses.first().unwrap())
     }
 
+    pub(crate) fn executable_lines(&self,file:&Path,line:u64,deadline:std::time::Instant)->Result<Vec<(u64,u64)>> {
+        let mut rows=Vec::new();
+        for attached in self.attached_dwarf.read().map_err(|_|crate::error("DWARF registry poisoned"))?.iter() {
+            for (n,link) in attached.image.executable_lines(file,line,deadline)? {
+                if let Some(pc)=attached.runtime_address(link) {rows.push((n,pc))}
+            }
+        }
+        if !rows.is_empty() {return Ok(rows)}
+        let mut collect=|image:Image<'_>|->Result<()>{
+            if let Some(dwarf)=image.dwarf(self)? {
+                for (n,link) in dwarf.executable_lines(file,line,deadline)? {
+                    if let Some(pc)=image.runtime(link){rows.push((n,pc))}
+                }
+            }
+            Ok(())
+        };
+        if let Some(main)=&self.image {collect(Image::Main(main))?}
+        let main=self.entry.and_then(|at|self.mapped_file(at).map(|(m,_)|m));
+        for module in &self.file_modules {
+            if self.image.is_some() && main.is_some_and(|m|std::ptr::eq(m,module)){continue}
+            if let Some(image)=self.shared_image(module) {
+                for &instance in &image.layout.instances {collect(Image::Shared(image.clone(),instance))?}
+            }
+        }
+        Ok(rows)
+    }
+
     pub(crate) fn script_line_address(&self, file: &Path, line: u64) -> Result<Option<u64>> {
         use std::collections::BTreeSet;
         let mut attached_addresses = BTreeSet::new();

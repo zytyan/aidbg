@@ -80,10 +80,18 @@ expectError(dbg.thread(1).withPause(() => 0));
 expectError(dbg.waitStops());
 expectError(dbg.continueForStop());
 expectError(dbg.thread(1).nexti());
+expectError(dbg.thread(1).step());
+expectType<Promise<void>>(dbg.thread(1).withPauseThis(async t => {
+    await t.next(2);
+    await t.step();
+    await t.until({file:"main.c",line:42});
+    await t.runToAddress(1n);
+    expectError(t.until(1n));
+}));
 expectError(dbg.thread(1).dangerHoldThreadAndAsk);
 dbg.thread(1).withPauseThis(t => {
-    expectError(t.step());
-    expectError(t.next());
+    expectType<Promise<void>>(t.step());
+    expectType<Promise<void>>(t.next());
     expectError(t.nextCall(1, true));
     expectError(t.nextBranch());
     expectError(t.ask);

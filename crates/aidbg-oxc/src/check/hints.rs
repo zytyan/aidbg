@@ -97,13 +97,11 @@ impl<'a> Site<'a> {
                 " Create const done = createCompletion() before setup, call done.complete() after collecting it, check await done.wait(1000) outside the callback and remove the probe in finally.",
             ("MemoryView","read") => " Use const bytes = dbg.memory.readBytes(address, length); console.log(fmt.hexdump(bytes)); For a C string use dbg.memory.readCString(address, maxLen).",
             ("MemoryMapping","base") => " Use mapping.start and mapping.end.",
-            ("Thread"|"Debugger","step"|"stepi"|"next"|"nexti"|"runToCall"|"runToBranch"|"runToAndEnterCall"|"until"|"finish") => {
+            ("Thread"|"Debugger","step"|"stepi"|"next"|"nexti"|"runToCall"|"runToBranch"|"runToAndEnterCall"|"until"|"runToAddress"|"finish") => {
                 let action = step(key);
                 let thread = if receiver=="Thread" { self.path.unwrap_or("dbg.thread(tid)") } else { "dbg.thread(tid)" };
-                return format!(" Use await {thread}.withPauseThis(t => t.{action}). Steps operate on instructions. Return from the callback before waiting for input.");
+                return format!(" Use await {thread}.withPauseThis(t => t.{action}). Use stepi/nexti for machine instructions. Return from the callback before waiting for input.");
             }
-            ("ControlledThread"|"PausedThread","step"|"next") =>
-                return format!(" Inside this callback use await {}.{} for one machine instruction.",self.path.unwrap_or("t"),step(key)),
             ("AidbgGlobals",_) => " Export the binding from a successful script in this session before reading it through $.",
             ("Promise",_) => " Await the result first, then check for a missing value before reading its fields.",
             _ => ""
@@ -113,9 +111,10 @@ impl<'a> Site<'a> {
 
 fn step(key:&str) -> String {
     match key {
-        "step" => "stepi()".into(),
-        "next" => "nexti()".into(),
-        "until" => "until(address)".into(),
+        "step" => "step()".into(),
+        "next" => "next()".into(),
+        "until" => "until(42)".into(),
+        "runToAddress" => "runToAddress(address)".into(),
         _ => format!("{key}()")
     }
 }

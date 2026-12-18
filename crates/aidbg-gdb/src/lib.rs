@@ -1,4 +1,6 @@
 mod backend;
+mod linespec;
+pub use linespec::LocationSpec;
 mod script_guard;
 mod control;
 pub use control::{ScriptPlan, ScriptStep};
@@ -693,7 +695,7 @@ mod tests {
         assert_eq!(integer("-0X2").unwrap(), u64::MAX - 1);
     }
     #[test]
-    fn outer_frames_and_bounded_source_step() {
+    fn outer_frames_and_one_source_request() {
         let mut g = GdbFrontend::default();
         let mut b = FakeBackend::default();
         for i in 0..4 {
@@ -709,8 +711,8 @@ mod tests {
             text.contains("call3") && text.contains("call2") && !text.contains("call1"),
             "{text}"
         );
-        assert!(g.execute(&mut b, "step").is_err());
-        assert_eq!(b.steps, 128);
+        g.execute(&mut b, "step").unwrap();
+        assert_eq!(b.steps, 1);
     }
     impl GdbHost for FakeBackend {
         fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool> {

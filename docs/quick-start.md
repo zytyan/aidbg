@@ -274,10 +274,41 @@ async function stepAndInspect() {
 await dbg.thread(tid).withPauseThis(stepAndInspect);
 ```
 
-Use `si [N]`, `ni [N]` or `finish` at frame 0 inside `withPauseThis`, a breakpoint,
+Use `s [N]`, `n [N]`, `until [LOCATION]`, `si [N]`, `ni [N]` or `finish` at frame 0 inside `withPauseThis`, a breakpoint,
 watchpoint or syscall callback, or after an immediate signal decision. Helpers and `await` keep the same thread.
 Await each batch before starting another. Steps are silent. Append `x/i $pc` or
 `p/x $pc` to see the result. The binding expires when the callback ends.
+
+| At frame 0 | Controlled thread |
+|---|---|
+| `step`, `next 2` | `await t.step()`, `await t.next(2)` |
+| `until`, `until 42` | `await t.until()`, `await t.until(42)` |
+| `until foo.c:42` | `await t.until({file:"foo.c", line:42})` |
+| `until *$pc+16` | `await t.fmt.gdb("until *$pc+16")` |
+| Run to an address across frames | `await t.runToAddress(address)` |
+
+`until LOCATION` stops in this invocation or on its return. Bare `until` uses
+machine-code order, so the displayed line number may decrease. If the current
+PC has no line information, use `si` or `ni`.
+
+```ts
+const fn = await dbg.requireSymbol("fixture_stop");
+const site = await dbg.addrToLine(fn.address);
+if (site) {
+    const done = createCompletion();
+    const bp = dbg.softwareBreakpoint({file:site.file, line:site.line}, hit => {
+        console.log(hit.address);
+        done.complete();
+    });
+    try {
+        console.log(bp.listLocationsNow());
+        if (!await done.wait(1000)) console.log("timeout");
+    } finally { bp.remove(); }
+}
+```
+
+One breakpoint may cover multiple template or inline instances. A blank
+line can move to the next executable line. Check `info line foo.c:42`.
 
 In `withPauseAll` or `withPauseSome`, select a member even for a one-thread list.
 
@@ -298,8 +329,6 @@ If any command is disabled, the entire batch is rejected before it runs.
 | Disabled command | Use in `script_run` |
 |---|---|
 | `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
-| `step`, `next` | `await dbg.thread(dbg.pid).withPauseThis(t => t.nexti())` or `t.stepi()` for one **instruction** |
-| `until` | `await dbg.thread(tid).withPauseThis(t => t.until(address))` |
 | `break`, `tbreak`, `hbreak` | [`dbg.softwareBreakpoint` or `dbg.hardwareBreakpoint` with `createCompletion()`](#collect-breakpoint-results) |
 
 Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with
@@ -330,7 +359,7 @@ for a thread blocked in the kernel.
 Return plain data and let the script finish before thinking. If a script needs
 a reply, call `dbg.ask(data)` **after** the scope returns. Even one thread can
 hold a lock the whole service needs. Keep input, timers, sleeps, nested pauses
-and GDB execution control outside pause and hit callbacks. Only `withPauseThis`
+and GDB continue/detach outside pause and hit callbacks. Only `withPauseThis`
 exposes `t.dangerHoldThreadAndAsk(warning, data, timeoutMs)`. This explicitly
 keeps that thread stopped while waiting for input. Avoid it on live services.
 

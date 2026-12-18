@@ -124,7 +124,7 @@ impl State {
         let result=if abort {Ok(None)} else { self.execute_batch(&mut batch,key,false) };
         if let Ok(Some(request)) = result {
             self.contexts.get(key)?.pending.insert(batch.pinned,batch);
-            return Ok(Batch {text:String::new(),changes:vec![],error:None,step:Some((request.method,request.count))});
+            return Ok(Batch {text:String::new(),changes:vec![],error:None,step:Some((request.method,request.count,request.locations))});
         }
         let changes=batch.explicit.map(|b|b.exports()).unwrap_or_default();
         let issue=match result {

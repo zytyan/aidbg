@@ -74,7 +74,7 @@ ROOT {
     "printf" [Output] Printf(args: inspect::Printf<'a> as borrow) => inspect::printf, "FORMAT, EXPR...";
     "x" [Query] X(spec: Slash<ExamineSpec>, addr: Option<inspect::ExamineAddress<'a>> as borrow) => inspect::cmd_examine, "[/[COUNT][FMT][UNIT]] [ADDR]";
     "find" [Query] Find(plan: find::Search<'a> as borrow) => find::run, "[/[b|h|w|g][COUNT]] START, END|+LEN, VALUE...";
-    "clear" [Probe] Clear(arg: Option<Location<'a>>) => breakpoint::cmd_clear, "[LOCATION]";
+    "clear" [Probe] Clear(arg: Option<LocationSpec<'a>>) => breakpoint::cmd_clear, "[LOCATION]";
     "info" | "i" => group(INFO), "Inspect target state";
     "apropos" Apropos(query: SearchHelp as borrow) => cmd_apropos, "[-v] REGEXP";
     "help" Help(topic: Option<Expr<'a>>) => cmd_help, "Show command help";
@@ -101,7 +101,7 @@ ROOT {
     "finish" [Resume] Finish() => exec::cmd_finish, "finish";
     "interrupt" [Control] Interrupt() => exec::cmd_interrupt, "interrupt";
     "detach" [Resume] Detach() => exec::cmd_detach, "detach";
-    "until" | "u" [Resume] Until(arg: Location<'a>) => exec::cmd_until, "LOC";
+    "until" | "u" [Resume] Until(arg: Option<LocationSpec<'a>>) => exec::cmd_until, "[LOC]";
     "set" Set(assignment: inspect::Assignment<'a> as borrow) => inspect::assign => group(SET), "$name = EXPR | help set";
     "unset" => group(UNSET), "help unset";
     "show" => group(SHOW), "help show";
@@ -124,7 +124,7 @@ INFO {
     "functions" [Query] InfoFunctions(arg: Option<Expr<'a>>) => info::cmd_functions, "[REGEXP]";
     "variables" [Query] InfoVariables(arg: Option<Expr<'a>>) => info::cmd_variables, "[REGEXP]";
     "sharedlibrary" [Query] InfoSharedlibrary(arg: Option<regex::Regex> as borrow) => info::cmd_sharedlibrary, "[PATTERN]";
-    "line" [Query] InfoLine(arg: Option<Expr<'a>>) => info::cmd_line, "[LOCATION]";
+    "line" [Query] InfoLine(arg: Option<LocationSpec<'a>>) => info::cmd_line, "[LOCATION]";
     "registers" | "r" [Query] InfoRegisters(arg: Rest<Word<'a>> as owned) => info::cmd_registers, "[REG...]";
     "address" [Query] InfoAddress(arg: Expr<'a>) => info::cmd_address, "SYMBOL";
     "proc" [Query] InfoProc() => info::proc_summary => group(PROC), "Current process, help info proc";

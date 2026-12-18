@@ -64,6 +64,13 @@ impl m::ModuleView for Target {
         }
         Ok(files.into_iter().collect())
     }
+    fn source_range(&mut self, at:VAddr) -> m::Result<Option<m::SourceRange>> {
+        let Some((image,link))=self.code_dwarf(at).map_err(backend)? else {return Ok(None)};
+        super::source::relocated(&image,link,at.0,std::time::Instant::now()+super::DEADLINE).map_err(backend)
+    }
+    fn line_locations(&mut self,file:&str,line:u64) -> m::Result<Vec<VAddr>> {
+        self.inspect_line_locations(file,line).map_err(backend)
+    }
     fn line_to_addr(&mut self, file: &str, line: u64) -> m::Result<Option<VAddr>> {
         self.inspect_line_to_addr(file, line).map_err(backend)
     }
@@ -261,7 +268,7 @@ impl m::ExecControl for Target {
         let live = self.live().map_err(backend)?;
         Ok(live.points.iter().filter(|(_, p)| !p.software_watch &&
             matches!(p.kind, crate::breakpoint::Kind::Hardware | crate::breakpoint::Kind::Software))
-            .map(|(&id, p)| (id, VAddr(p.address))).collect())
+            .map(|(_, p)| (p.owner, VAddr(p.address))).collect())
     }
     fn continue_threads(&mut self, locked: Option<i32>) -> m::Result<()> {
         let live = self.live().map_err(backend)?;
@@ -280,7 +287,7 @@ impl m::ExecControl for Target {
         Ok(self.live().map_err(backend)?.describe_status())
     }
     fn add_breakpoint(&mut self, r: m::BreakpointAdd) -> m::Result<u32> {
-        self.inspect_add_point(AddPointArgs {
+        self.inspect_group(AddPointArgs {
             native_gdb: true,
             id: r.id,
             at: At::Address(r.at.0),
@@ -293,7 +300,7 @@ impl m::ExecControl for Target {
             .into(),
             temporary: matches!(r.kind, m::PointKind::Temporary),
             ..Default::default()
-        })
+        },std::iter::once(r.at).chain(r.extra).collect())
         .map_err(backend)?;
         Ok(r.id)
     }
@@ -320,12 +327,15 @@ impl m::ExecControl for Target {
     fn step(&mut self, r: &m::StepRequest) -> m::Result<m::StepOutcome> {
         use aidbg_model::{StepKind, StepOutcome};
         let mode = match r.kind {
+            StepKind::Step if r.source => "stepLine",
+            StepKind::Next if r.source => "nextLine",
             StepKind::Step => "step",
             StepKind::Next => "next",
-            StepKind::Until => "until",
+            StepKind::Until => "untilLine",
             StepKind::Finish => "untilFrame",
         };
         let args = StepArgs {
+            locations:r.locations.clone(),
             deadline: None,
             tid: r.tid,
             mode: mode.into(),

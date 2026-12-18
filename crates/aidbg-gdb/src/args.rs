@@ -59,7 +59,7 @@ impl<'a, K: Keyword, T: ParseArg<'a>> ParseArg<'a> for Kw<K, T> {
     }
 }
 #[derive(Clone, Copy)]
-pub struct BreakLocation<'a>(pub &'a str, pub Option<i32>);
+pub struct BreakLocation<'a>(pub LocationSpec<'a>, pub Option<i32>);
 impl<'a> ParseArg<'a> for BreakLocation<'a> {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
         let s = c.take_rest();
@@ -68,9 +68,9 @@ impl<'a> ParseArg<'a> for BreakLocation<'a> {
             let mut tail = Cursor::new(&s[i..]);
             let tid = Kw::<Thread, i32>::parse(&mut tail)?.0;
             tail.finish()?;
-            Ok(Self(s[..i].trim(), Some(tid)))
+            Ok(Self(LocationSpec::read(&s[..i])?, Some(tid)))
         } else {
-            Ok(Self(s, None))
+            Ok(Self(LocationSpec::read(s)?, None))
         }
     }
 }

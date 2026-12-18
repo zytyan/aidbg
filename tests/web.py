@@ -259,6 +259,56 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
     print("PASS: standalone web (multi-watcher SSE, run, snapshot, gdb, ts script, ask/reply_to_ask)")
 
 
+def test_source_control(client_bin, server_bin):
+    with tempfile.TemporaryDirectory(prefix="aidbg-web-source-") as d:
+        tmp = Path(d)
+        fixture = Path(__file__).parent / "source-step"
+        for compiler, name in [("gcc", "probe.c"), ("g++", "multi.cc")]:
+            subprocess.run([compiler, "-g", "-O0", str(fixture/name), "-o", str(tmp/name)], check=True)
+        server, sock = start_server(server_bin, tmp)
+        web = subprocess.Popen([client_bin, "web", "--listen", "127.0.0.1:0", "--socket", sock],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            base = wait_for_web_url(web)
+            def post(path, /, **args):
+                code, body = http_req(base, "POST", "/api/"+path, args)
+                assert code == 200 and json.loads(body)["ok"], body
+                return json.loads(body)["reply"]
+            def gdb(command):
+                return "\n".join(row["value"].get("text","") for row in post("gdb",command=command)["output"])
+            post("run",path=str(tmp/"probe.c"))
+            assert "contains no code" in gdb("info line probe.c:15")
+            assert "15  " in gdb("list probe.c:15")
+            gdb("break 16; clear probe.c:16")
+            gdb("break probe.c:15; clear probe.c:16")
+            gdb("hbreak probe.c:16; clear probe.c:16")
+            gdb("tbreak probe.c:16; continue")
+            end = time.monotonic()+3
+            while "probe.c:16" not in gdb("bt 1"):
+                assert time.monotonic()<end, "tbreak missed"
+                time.sleep(.01)
+            assert "Breakpoints:" not in gdb("info breakpoints")
+            assert "probe.c:17" in gdb("next")
+            assert "probe.c:20" in gdb("until 20")
+            assert "probe.c:7" in gdb("step")
+            post("script_run",src="await dbg.kill();")
+            post("run",path=str(tmp/"multi.cc"))
+            assert "2 locations" in gdb("break multi.cc:2")
+            status = gdb("info breakpoints")
+            group = re.search(r"#(\d+)\.1 ",status)[1]
+            assert f"#{group}.2 " in status, status
+            assert gdb(f"disable {group}; info breakpoints").count("disabled")==2
+            gdb(f"enable {group}; clear multi.cc:2")
+            assert "Breakpoints:" not in gdb("info breakpoints")
+            post("script_run",src="await dbg.kill();")
+        finally:
+            web.terminate()
+            server.terminate()
+            web.wait(timeout=5)
+            server.wait(timeout=5)
+    print("PASS: web source stepping and grouped line breakpoints")
+
+
 def test_readonly_and_token(client_bin: Path, server_bin: Path):
     with tempfile.TemporaryDirectory(prefix="aidbg-web-auth-") as d:
         tmp = Path(d)
@@ -391,6 +441,7 @@ def main():
     assert client_bin.exists(), f"missing {client_bin}"
     assert server_bin.exists(), f"missing {server_bin}"
     test_standalone_web(client_bin, server_bin)
+    test_source_control(client_bin, server_bin)
     test_readonly_and_token(client_bin, server_bin)
     test_mcp_companion(client_bin, server_bin)
 

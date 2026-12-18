@@ -650,3 +650,23 @@ impl ExpressionImages {
         })
     }
 }
+
+pub(crate) fn executable_lines(root:&Path,file:&Path,line:u64,deadline:Instant) -> Result<Vec<(u64,u64)>> {
+    let exe=fs::metadata(root.join("exe")).ok();
+    let mut hits=Vec::new();
+    for module in modules::read(root)? {
+        if Instant::now()>=deadline {return Err(error("source lookup deadline reached"))}
+        let Ok(cached)=cache::load_live_image(root,&module,exe.as_ref(),false) else {continue};
+        let Some(data)=cached.separate.as_ref().or(cached.primary.as_ref()) else {continue};
+        let obj=object::File::parse(cached.bytes.as_slice())?;
+        let layout=Layout::new(&obj,&module)?;
+        let image=offline::DwarfImage {data:data.clone(),bias:0,path:module.path()};
+        for (line,link) in image.executable_lines(file,line,deadline)? {
+            for &instance in &layout.instances {
+                if let Some(pc)=layout.runtime(instance,link,&module,&[])
+                    && module.executable_at(pc).is_some() {hits.push((line,pc))}
+            }
+        }
+    }
+    Ok(hits)
+}

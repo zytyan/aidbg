@@ -9,9 +9,9 @@ function reportError(error, kind = "callback_error") {
 function setTimeout(callback, ms = 0) {
     if (typeof callback !== "function") throw new TypeError("expected a timer callback");
     if (!Number.isFinite(ms) || ms < 0 || ms > 86400000) throw new RangeError("invalid timer duration");
-    const id = host.setTimer(Math.ceil(ms));
     // Timers are dispatched by Rust outside the JS job queue.
     const key = host.contextId();
+    const id = host.setTimer(Math.ceil(ms), key);
     timers.set(id,{callback:key ? () => host.runInContext(key,callback) : callback});
     return id;
 }
@@ -27,7 +27,7 @@ function queueMicrotask(callback) {
 }
 
 function sleep(ms, signal) {
-    host.requireRunning();
+    host.waitDuringHit(host.contextId());
     const state = signal === undefined ? undefined : abortSignals.get(signal);
     if (signal !== undefined && !state) throw new TypeError("expected an AbortSignal");
     return new Promise((resolve,reject) => {
@@ -63,10 +63,12 @@ function createCompletion() {
         },
         wait(timeoutMs) {
             checkTarget();
-            host.requireRunning();
+            const defer = host.waitDuringHit(host.contextId());
             if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000)
                 throw new RangeError("invalid timeoutMs");
-            if (completedAt !== Infinity || timeoutMs === 0) return Promise.resolve(completedAt !== Infinity);
+            const immediate = completedAt !== Infinity || timeoutMs === 0;
+            const snapshot = completedAt !== Infinity;
+            if (immediate && !defer) return Promise.resolve(snapshot);
             const deadline = host.monotonic() + timeoutMs;
             return new Promise((resolve, reject) => {
                 const remove = () => {
@@ -76,11 +78,12 @@ function createCompletion() {
                 const finish = () => {
                     remove();
                     clearTimeout(timer);
-                    resolve(completedAt <= deadline);
+                    resolve(immediate ? snapshot : completedAt <= deadline);
                 };
                 const timer = setTimeout(finish, timeoutMs);
                 timers.get(timer).cancel = () => { remove(); reject(new Error("target changed")); };
-                waiters.add(finish);
+                if (immediate) ready.add(finish);
+                else waiters.add(finish);
             });
         },
     });

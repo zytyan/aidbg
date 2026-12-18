@@ -128,8 +128,10 @@ pub struct AddPendingPointArgs {
     pub name: String,
     pub module: Option<String>,
 }
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct StepArgs {
+    #[serde(default)]
+    pub locations: Vec<VAddr>,
     #[serde(skip)]
     pub deadline: Option<std::time::Instant>,
     pub tid: i32,

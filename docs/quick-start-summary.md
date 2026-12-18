@@ -129,6 +129,8 @@ console.log(frames);
 - Selected threads · `await dbg.withPauseSome([tid1, tid2], ts => ts.map(t => t.backtrace(4)))`
 - GDB si / ni / finish · `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`
 - Step one of several paused threads · `await dbg.withPauseSome([tid1, tid2], async ts => { await ts[0].fmt.gdb("ni"); })`
+- Source step / next / until · `await dbg.thread(tid).withPauseThis(t => t.fmt.gdb("next; info line"))`
+- Line breakpoint · `const bp = dbg.softwareBreakpoint({file:"main.c", line:42}, hit => console.log(hit.address));` · `bp.remove()`
 - stepi · `await dbg.thread(tid).withPauseThis(t => t.stepi())`
 - nexti · `await dbg.thread(tid).withPauseThis(t => t.nexti())`
 - finish in a breakpoint callback · `await hit.thread.finish()`

@@ -77,11 +77,29 @@ pub(crate) fn cmd_sharedlibrary(ctx: &mut GdbContext<'_>, value: &Option<regex::
         pattern: value.as_ref(),
     })
 }
-pub(crate) fn cmd_line(ctx: &mut GdbContext<'_>, value: Option<Expr<'_>>) -> Result<()> {
-    let at = value
-        .map(|v| ctx.backend.resolve_address(v.0))
-        .transpose()?;
-    ctx.perform(Command::Line(at))
+pub(crate) fn cmd_line(ctx:&mut GdbContext<'_>,value:Option<LocationSpec<'_>>)->Result<()> {
+    let spec=value.unwrap_or(LocationSpec::Current);
+    let requested = match spec {
+        LocationSpec::Current => linespec::selected_source(ctx.backend)?,
+        _ => spec.source(ctx.backend)?,
+    };
+    for at in spec.resolve(ctx.backend)? {
+        let text=if let Some(r)=ctx.backend.view()?.source_range(at)? {
+            let source = requested.as_ref().and_then(|loc| {
+                r.inlines.iter().map(|(_, call)| call).find(|call|
+                    call.line == loc.line && std::path::Path::new(&call.file).ends_with(&loc.file))
+            }).unwrap_or(&r.location);
+            if let Some(ref loc)=requested && loc.line!=source.line {
+                format!("{}:{} is at {at} but contains no code",loc.file,loc.line)
+            } else {
+                format!("{}:{} starts at {:#x} and ends at {:#x}",source.file,source.line,r.start,r.end)
+            }
+        } else {
+            ctx.backend.source(at)?.map(|l|format!("{}:{}",l.file,l.line)).unwrap_or_else(||"Source unavailable".into())
+        };
+        ctx.backend.emit(&text);
+    }
+    Ok(())
 }
 pub(crate) fn cmd_registers(ctx: &mut GdbContext<'_>, value: Rest<Word<'_>>) -> Result<()> {
     ctx.perform(Command::Registers(

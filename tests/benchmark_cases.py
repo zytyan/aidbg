@@ -16,7 +16,7 @@ from snapshot_timing import memory_kib, run_round
 
 HIT = """
 const address = (await dbg.requireSymbol("fixture_stop")).address;
-const hit = await dbg.measure(() => dbg.thread(dbg.pid).withPauseThis(thread => thread.until(address)));
+const hit = await dbg.measure(() => dbg.thread(dbg.pid).withPauseThis(thread => thread.runToAddress(address)));
 console.log(dbg.thread(dbg.pid).backtrace(1)[0].pc === address, hit.elapsedMs);
 """
 INSPECT = """

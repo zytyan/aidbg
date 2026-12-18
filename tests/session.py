@@ -127,7 +127,7 @@ class Client:
 RUN_TO = """
 async function runTo(at: string | bigint) {
     const address = typeof at === "string" ? (await dbg.requireSymbol(at)).address : at;
-    await dbg.thread(dbg.pid).withPauseThis(t => t.until(address));
+    await dbg.thread(dbg.pid).withPauseThis(t => t.runToAddress(address));
     if (dbg.thread(dbg.pid).backtrace(1)[0]?.pc !== address) throw Error("wrong destination");
 }
 """
@@ -805,8 +805,10 @@ def validate_native_gdb(client, fixture, owned):
 def validate_disabled_gdb(client, pid):
     groups = {
         "backtrace": ["interrupt", "interr"],
-        "t.stepi()": ["step", "s", "stepi 2", "si"],
-        "t.nexti()": ["next", "n", "nexti", "ni 2"],
+        "t.step()": ["step", "s"],
+        "t.stepi()": ["stepi 2", "si"],
+        "t.next()": ["next", "n"],
+        "t.nexti()": ["nexti", "ni 2"],
         "t.until(": ["until missing_symbol", "u", "unt"],
         "t.finish()": ["finish", "fini"],
         "dbg.softwareBreakpoint": ["break", "b main", "br main", "tbreak missing_symbol", "tb"],
@@ -2116,16 +2118,16 @@ def validate_tail_frames(client, directory, owned):
 
 
 def validate_parallel_steps(client, fixture, owned):
-    cases = list(product(("finish", "nexti", "until"), (False, True), ("step-parallel", "step-staggered")))
+    cases = list(product(("finish", "nexti", "runToAddress"), (False, True), ("step-parallel", "step-staggered")))
     # A call longer than the pause budget is fine while all threads run.
     cases.append(("finish", True, "step-long"))
     cases.append(("finish", True, "step-exit"))
-    cases.extend(product(("gdb-finish", "gdb-nexti"), (False, True), ("step-parallel",)))
+    cases.extend(product(("gdb-finish", "gdb-nexti", "gdb-until", "gdb-next"), (False, True), ("step-parallel",)))
     cases.append(("gdb-finish", True, "step-exit"))
     for mode, full, arg in cases:
         via_gdb = mode.startswith("gdb-")
         mode = mode.removeprefix("gdb-")
-        action = 'await stepAndRead(t.tid);' if via_gdb else 'await t.' + mode + ("(dest);" if mode == "until" else "();")
+        action = 'await stepAndRead(t.tid);' if via_gdb else 'await t.' + mode + ("(dest);" if mode == "runToAddress" else "();")
         pid = client.tool("run", path=fixture, arg=[arg], pause=True)["result"]["pid"]
         owned.add(pid)
         reply = client.script("""
@@ -2138,7 +2140,7 @@ def validate_parallel_steps(client, fixture, owned):
             async function stepAndRead(tid: number) {
                 await Promise.resolve();
                 if (dbg.selection().tid !== tid) throw Error("wrong callback before GDB step");
-                const pc = await run(""" + json.dumps(mode + "; p/x $pc") + """);
+                const pc = await run(""" + ('("until *" + dest + "; p/x $pc")' if mode == "until" else json.dumps(mode + "; p/x $pc")) + """);
                 if (dbg.selection().tid !== tid || BigInt(pc) !== dest) throw Error("wrong callback after GDB step");
             }
             const results: number[] = [];
@@ -2271,7 +2273,7 @@ def validate_stepping(client, fixture, owned):
     interrupted = bare + inner_stop
     check("step-bare", interrupted + """
         slots[0].remove();
-        await t.withPauseThis(thread => thread.until(dest)); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.runToAddress(dest)); checkReturn(); checkCode();
     """)
     with tempfile.TemporaryDirectory() as directory:
         marker = Path(directory) / "returned"
@@ -2323,7 +2325,7 @@ def validate_stepping(client, fixture, owned):
         if (!raw.threads.find(row => row.tid === dbg.pid)!.frames.some(f => f.pc === dest))
             throw Error("missing true caller in frame-pointer snapshot");
         slots[0].remove();
-        await t.withPauseThis(thread => thread.until(dest));
+        await t.withPauseThis(thread => thread.runToAddress(dest));
         checkCode(); checkReturn();
     """)
     check("step-schedule", start + """
@@ -2363,7 +2365,7 @@ def validate_stepping(client, fixture, owned):
             catch (e) { if (!/deadline|PAUSE_TIMEOUT/.test(String(e))) throw e; }
             // Peers resume as soon as the scoped step times out.
             await fmt.gdb("set scheduler-locking step");
-            await t.withPauseThis(thread => thread.until(dest));
+            await t.withPauseThis(thread => thread.runToAddress(dest));
             checkReturn();
             if (!dbg.memory.readUint32(ack)) throw Error("peer failed to resume after timeout");
             await fmt.gdb("set scheduler-locking replay");
@@ -2390,7 +2392,7 @@ def validate_stepping(client, fixture, owned):
         if (hit.kind !== "syscall" || hit.name !== "getpid" || hit.phase !== "exit") throw Error("wrong stop");
         checkCode();
         slots[0].remove();
-        await t.withPauseThis(thread => thread.until(dest)); checkReturn();
+        await t.withPauseThis(thread => thread.runToAddress(dest)); checkReturn();
         dbg.catchSyscall(dbg.pid, null);
     """)
     check("steps", stop_on_call("step_driver") + """
@@ -2412,7 +2414,7 @@ def validate_stepping(client, fixture, owned):
             for (let i = 0; i < expected.length; i++) {{
                 try {{
                     if (i === 0) await t.withPauseThis(thread => thread.nexti());
-                    else await t.withPauseThis(thread => thread.until(dest));
+                    else await t.withPauseThis(thread => thread.runToAddress(dest));
                     throw Error("missed catch");
                 }} catch (e) {{
                     if (!String(e).includes("syscall catch")) throw e;
@@ -2422,7 +2424,7 @@ def validate_stepping(client, fixture, owned):
                     throw Error("unexpected syscall stop");
                 if (hit.phase === "exit" && Number(hit.result) !== dbg.pid) throw Error("wrong result");
             }}
-            await t.withPauseThis(thread => thread.until(dest));
+            await t.withPauseThis(thread => thread.runToAddress(dest));
             checkReturn();
             dbg.catchSyscall({scope}, null);
         """)
@@ -2457,7 +2459,7 @@ def validate_stepping(client, fixture, owned):
             await fmt.gdb("continue");
             if (!await arrived.wait(1000)) throw Error("lost hardware slot");
         """)
-    for op in ("await t.withPauseThis(thread => thread.finish());", "await t.withPauseThis(thread => thread.until(dest));"):
+    for op in ("await t.withPauseThis(thread => thread.finish());", "await t.withPauseThis(thread => thread.runToAddress(dest));"):
         check("steps", stop_on_call("step_driver") + "await t.withPauseThis(thread => thread.stepi());" + op + "checkReturn();")
     check("steps", stop_on_call("step_driver") + """
         const arrived = createCompletion();
@@ -2498,7 +2500,7 @@ def validate_stepping(client, fixture, owned):
             if (!interrupted) throw Error("missed inner breakpoint");
             if (!await arrived.wait(1000)) throw Error("wrong breakpoint");
             if (t.backtrace(2)[1].pc !== dest) throw Error("wrong caller");
-        """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.withPauseThis(thread => thread.until(dest)); checkReturn();")
+        """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.withPauseThis(thread => thread.runToAddress(dest)); checkReturn();")
     for arg, reason in (("step-timeout", "deadline"), ("step-signal", "interrupted")):
         reply = check(arg, stop_on_call("step_blocked") + FULL_BANK + """
             const vars = {stage:0};

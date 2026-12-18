@@ -93,7 +93,7 @@ struct MappedDwarf {
     link: u64,
 }
 
-pub(crate) use live::live_source_line;
+pub(crate) use live::{live_source_line, executable_lines};
 
 pub(crate) struct SourceBatch<'a> {
     root: &'a Path,

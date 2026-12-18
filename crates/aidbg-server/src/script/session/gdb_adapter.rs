@@ -22,17 +22,19 @@ finally {{ if (!removed) bp.remove(); }}"#);
             &breakpoint
         }
         "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",
-        "step" | "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.stepi(); console.log(t.backtrace(1)); });",
-        "next" | "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.nexti(); console.log(t.backtrace(1)); });",
+        "step" => "await dbg.thread(dbg.pid).withPauseThis(t => t.step());",
+        "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.stepi(); console.log(t.backtrace(1)); });",
+        "next" => "await dbg.thread(dbg.pid).withPauseThis(t => t.next());",
+        "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.nexti(); console.log(t.backtrace(1)); });",
         "finish" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.finish(); console.log(t.backtrace(1)); });",
-        "until" => r#"const dest = await dbg.findSymbol("target_fn"); if (dest) await dbg.thread(dbg.pid).withPauseThis(t => t.until(dest.address));"#,
+        "until" => "await dbg.thread(dbg.pid).withPauseThis(t => t.until());",
         _ => return None,
     };
     let note = match name {
         "stepi" | "nexti" | "finish" => r#" Inside a controlled callback you can also use await t.fmt.gdb("ni; x/i $pc") on its thread."#,
-        "step" | "next" => " This example advances by one machine instruction.",
+        "step" | "next" => " Inside a controlled callback use await t.fmt.gdb(\"next\") for a source line.",
         "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol in the running target.",
-        "until" => " Replace target_fn with your destination symbol.",
+        "until" => " Use t.until(42) for a line or t.runToAddress(pc) for an unrestricted address.",
         _ => "",
     };
     Some(format!("aidbg AI tools reject GDB '{name}' here. A thread left stopped while the model thinks can stall the service and trigger a watchdog restart. You must use script_run with automatic resume.{note}\n{sample}"))
@@ -48,7 +50,7 @@ impl GdbHost for SessionGdbAdapter<'_> {
         if self.pinned.is_none() && let Some(scope) = &mut self.scope { scope.selected = Some(tid); }
     }
     fn disabled_command(&self, name: &str) -> Option<String> {
-        if let Some(scope) = &self.scope && matches!(name, "stepi" | "nexti" | "finish") {
+        if let Some(scope) = &self.scope && matches!(name, "step" | "next" | "until" | "stepi" | "nexti" | "finish") {
             return scope.signal_pending.then(||"Pending signal. Use hit.discardSignal() or await hit.deliverSignalAndStep() before stepping. A callback-end decision is deferred.".into());
         }
         if !self.interactive && let Some(message) = ai_command_error(name) {

@@ -38,6 +38,7 @@ if command -v clang >/dev/null; then
   targets+=("$fixtures/clang-fixture")
 fi
 if [[ $# == 0 || ${1:-} == --lease ]]; then
+  python3 tests/source_step.py "$binaries"
   python3 tests/async_timing.py "$binaries" "$fixtures/gcc-fixture"
   python3 tests/audit.py "$binaries" "$fixtures/gcc-fixture"
   AIDBG_TEST_BIN_DIR="$binaries" python3 tests/web.py

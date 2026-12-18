@@ -189,7 +189,18 @@ impl Target {
 
     pub fn backtrace(&mut self, tid: i32, limit: usize) -> Result<Vec<aidbg_model::Frame>> {
         match self {
-            Self::Live(live) => live.with_stopped(tid, |live| live.frames(tid, limit)),
+            Self::Live(live) => live.with_stopped(tid, |live| {
+                let mut frames=live.frames(tid, limit)?;
+                if let Some(top)=frames.first_mut()
+                    && let Some((identity,pc,depth,line))=live.inline_stops.get(&tid)
+                    && live.identity(tid)?==*identity && top.pc.0==*pc {
+                    top.file=Some(line.file.clone());
+                    top.line=Some(aidbg_model::JsInt::try_from(i64::try_from(line.line)?)?);
+                    let skip=top.inline_frames.len().saturating_sub(*depth);
+                    top.inline_frames.drain(..skip);
+                }
+                Ok(frames)
+            }),
             Self::Core(core) => core.session_frames(tid, limit),
         }
     }

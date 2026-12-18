@@ -17,7 +17,7 @@ pub(crate) enum Command<'a> {
         data: bool,
         pattern: &'a str,
     },
-    Line(Option<aidbg_model::VAddr>),
+
     Registers(Vec<&'a str>),
     Address(aidbg_model::VAddr),
     Mappings,
@@ -39,7 +39,7 @@ pub(crate) enum Command<'a> {
         count: Option<usize>,
     },
     AddPoint {
-        address: aidbg_model::VAddr,
+        addresses: Vec<aidbg_model::VAddr>,
         tid: Option<i32>,
         kind: PointKind,
     },
@@ -48,7 +48,7 @@ pub(crate) enum Command<'a> {
     Finish,
     Interrupt,
     Detach,
-    Until(aidbg_model::VAddr),
+    Until(Vec<aidbg_model::VAddr>),
     SetSchedulerLocking(SchedulerLocking),
     SetNextFallback(NextFallback),
     ShowSchedulerLocking,

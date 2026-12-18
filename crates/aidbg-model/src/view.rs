@@ -164,6 +164,10 @@ pub trait ModuleView {
     fn lexical_scope(&mut self, at: VAddr) -> Result<Option<Vec<String>>>;
     fn debug_names(&mut self, sources: bool, pattern: &str) -> Result<Vec<String>>;
     fn line_to_addr(&mut self, file: &str, line: u64) -> Result<Option<VAddr>>;
+    fn line_locations(&mut self, file:&str, line:u64) -> Result<Vec<VAddr>> {
+        Ok(self.line_to_addr(file,line)?.into_iter().collect())
+    }
+    fn source_range(&mut self, _at: VAddr) -> Result<Option<SourceRange>> { Ok(None) }
     fn data_type(&mut self, at: VAddr) -> Result<Option<String>>;
     fn label(&self, at: VAddr) -> Result<Option<crate::disassembly::Label>>;
     fn source_lines(&mut self, addresses: &[VAddr]) -> Result<Vec<Option<SourceLine>>>;
@@ -251,7 +255,19 @@ pub enum StepKind {
     Until,
     Finish,
 }
+#[derive(Clone, Debug)]
+pub struct SourceRange {
+    pub location: SourceLine,
+    pub start: u64,
+    pub end: u64,
+    pub statement: bool,
+    pub function: Option<u64>,
+    pub body: Option<u64>,
+    // Outer to inner, with the call site in the enclosing source.
+    pub inlines: Vec<(u64, SourceLine)>,
+}
 pub struct StepRequest {
+    pub locations: Vec<VAddr>,
     pub tid: i32,
     pub kind: StepKind,
     pub count: usize,
@@ -299,6 +315,7 @@ impl std::fmt::Display for StopReason {
     }
 }
 pub struct BreakpointAdd {
+    pub extra: Vec<VAddr>,
     pub id: u32,
     pub at: VAddr,
     pub tid: Option<i32>,

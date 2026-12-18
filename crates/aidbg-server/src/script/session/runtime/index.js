@@ -127,7 +127,7 @@ const selection = () => host.selection();
 
 const locksScheduler = mode => {
     const locking = selection().locking;
-    return locking === "on" || (locking === "step" && !["continue","until","untilFrame","finish"].includes(mode));
+    return locking === "on" || (locking === "step" && !["continue","until","untilLine","untilFrame","finish"].includes(mode));
 };
 
 const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

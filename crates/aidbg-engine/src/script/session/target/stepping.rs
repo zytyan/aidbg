@@ -25,6 +25,24 @@ impl Live {
                     live.continue_threads(Some(peer))?;
                 }
             }
+            if matches!(mode,"stepLine"|"nextLine"|"untilLine") {
+                if live.has_steps() {return Err(error("Cannot start interactive stepping during a script step"))}
+                let mut request=args.clone();
+                request.deadline=Some(deadline);
+                live.start_step(0,request)?;
+                let result=(||loop {
+                    if Instant::now()>=deadline {return Err(error("source step deadline exceeded"))}
+                    if let Some(done)=live.poll_steps(&BTreeSet::new())?.pop() {
+                        return done.error.map_or(Ok(()),|e|Err(error(e)))
+                    }
+                    if !locked && let Some(peer)=live.check_step_peers(tid,true)? {
+                        return Err(error(format!("step interrupted by thread {peer}")))
+                    }
+                    live.wait_for_step(deadline)?;
+                })();
+                live.cancel_step(tid)?;
+                return result
+            }
             if mode == "step" {
                 for _ in 0..count {
                     while !live.controlled_step(tid, deadline)? {}

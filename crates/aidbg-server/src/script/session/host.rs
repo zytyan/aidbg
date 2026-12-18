@@ -11,7 +11,7 @@ pub(super) struct Batch {
     pub changes:Vec<Export>,
     pub error:Option<String>,
     #[serde(skip_serializing_if="Option::is_none")]
-    pub step:Option<(&'static str,usize)>,
+    pub step:Option<(&'static str,usize,Vec<VAddr>)>,
 }
 
 pub(super) fn throw<T>(ctx: &Ctx<'_>, err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rquickjs::Result<T> {
@@ -231,6 +231,10 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "beginPause", State::begin_pause)?;
     bind(&api, state, "endPause", State::end_pause)?;
     bind0(&api, state, "requireRunning", |s| s.require_outside_pause())?;
+    // An outer continuation of 'await fmt.gdb("continue")' can run after
+    // dispatch but before a hit's asynchronous step settles. It may queue
+    // a timer or completion, without gaining control over the paused target.
+    bind(&api, state, "waitDuringHit", State::wait_during_hit)?;
     bind(&api, state, "catchSyscall", |s, a| s.target_mut()?.inspect_catch_syscall(a))?;
     bind(&api, state, "detach", State::host_detach)?;
     bind(&api, state, "syscall", |s, a| s.target_mut()?.inspect_syscall(a))?;
@@ -248,6 +252,8 @@ pub(super) fn bindings<'js>(
     bind0(&api, state, "linkedSymbols", |s| s.target_mut()?.inspect_linked_symbols())?;
     bind(&api, state, "exactSymbols", |s, name: String| s.target_mut()?.inspect_exact_symbols(&name))?;
     bind2(&api, state, "sameNameSymbols", |s, name: String, limit| s.target_mut()?.inspect_same_name_symbols(&name, limit))?;
+    bind2(&api,state,"lineLocations",|s,file:String,line|s.target_mut()?.inspect_line_locations(&file,line))?;
+    bind2(&api,state,"addGroup",|s,args,sites|s.target_mut()?.inspect_group(args,sites))?;
     bind(&api, state, "addPoint", |s, a| s.target_mut()?.inspect_add_point(a))?;
     bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
     bind(&api, state, "addPendingPoint", |s, a| s.target_mut()?.inspect_add_pending_point(a))?;
@@ -291,7 +297,7 @@ pub(super) fn bindings<'js>(
     bind0(&api, state, "clock", State::host_clock)?;
     bind0(&api, state, "monotonic", State::host_monotonic)?;
     bind(&api, state, "reportError", State::host_report_error)?;
-    bind(&api, state, "setTimer", State::host_set_timer)?;
+    bind2(&api, state, "setTimer", State::host_set_timer)?;
     bind(&api, state, "clearTimer", State::host_clear_timer)?;
     bind(&api, state, "eventWait", State::host_event_wait)?;
     bind(&api, state, "waitOutput", State::host_wait_output)?;
@@ -365,8 +371,12 @@ impl State {
         );
         Ok(())
     }
-    pub(super) fn host_set_timer(&mut self, ms: u64) -> Result<JsInt> {
-        self.require_outside_pause()?;
+    fn wait_during_hit(&mut self, context: u64) -> Result<bool> {
+        if context != 0 || self.pause.is_some() { self.require_outside_pause()?; }
+        Ok(!self.dispatches.is_empty())
+    }
+    pub(super) fn host_set_timer(&mut self, ms: u64, context: u64) -> Result<JsInt> {
+        self.wait_during_hit(context)?;
         if self.timers.len() >= 1024 {
             return Err(error("too many pending script timers"));
         }

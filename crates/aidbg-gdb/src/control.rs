@@ -263,10 +263,13 @@ impl<'a> Program<'a> {
                 Step::Jump(to) => pos.pc = *to,
                 Step::Test(expr, to) => if !ctx.backend.condition(expr)? { pos.pc = *to; },
                 Step::Command(cmd) => {
-                    if script && let Some(request) = cmd.script_step() {
+                    if script && let Some(mut request) = cmd.script_step() {
                         if !ctx.backend.script_steps() || ctx.backend.selected_frame() != 0
                             || ctx.backend.script_tid().is_none() || ctx.backend.script_tid() != ctx.backend.selected_tid() {
                             return Err(syntax("Stepping requires a live single-thread callback at frame 0"));
+                        }
+                        if let Op::Until(Some(loc))=cmd.op {
+                            request.locations=loc.resolve(ctx.backend)?;
                         }
                         return Ok(Some(request));
                     }
@@ -281,6 +284,7 @@ impl<'a> Program<'a> {
 }
 
 pub struct ScriptStep {
+    pub locations:Vec<aidbg_model::VAddr>,
     pub method: &'static str,
     pub count: usize,
 }
@@ -288,12 +292,15 @@ pub struct ScriptStep {
 impl Invocation<'_> {
     fn script_step(&self) -> Option<ScriptStep> {
         let (method, count) = match self.op {
+            Op::Step(n)=>("step",n),
+            Op::Next(n)=>("next",n),
+            Op::Until(_)=>("until",None),
             Op::Stepi(n) => ("stepi", n),
             Op::Nexti(n) => ("nexti", n),
             Op::Finish() => ("finish", None),
             _ => return None,
         };
-        Some(ScriptStep { method, count:count.unwrap_or(1) })
+        Some(ScriptStep { method, locations:vec![], count:count.unwrap_or(1) })
     }
 }
 

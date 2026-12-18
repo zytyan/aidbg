@@ -141,6 +141,17 @@ function leave(context) {
     host.closeContext(key);
 }
 
+function lineLocations(site) {
+    if (site == null || typeof site.file !== "string" || !site.file || !Number.isSafeInteger(site.line) || site.line < 1)
+        throw new TypeError("expected {file: string, line: positive integer}");
+    const locations = host.lineLocations(site.file, site.line);
+    if (!locations.length) throw new Error("No compiled code for "+site.file+":"+site.line);
+    return locations;
+}
+const sourceSteps = new WeakMap();
+export function untilLocations(thread, locations) {
+    return sourceSteps.get(thread)({mode:"untilLine",locations});
+}
 const pendingSteps = new Map();
 let nextStep = 0;
 function startStep(context, tid, fields) {
@@ -335,12 +346,25 @@ function makeThread(tid, controlled = false, callback) {
         async runToCall(count) { return step({mode:"call", count, follow:false}); },
         async runToAndEnterCall(count) { return step({mode:"call", count, follow:true}); },
         async finish() { return step({mode:"finish"}); },
-        async until(at) { return step({mode:"until", at:checkedWord(at)}); },
+        async step(count) { return step({mode:"stepLine",count}); },
+        async next(count) { return step({mode:"nextLine",count}); },
+        async until(site) {
+            check();
+            if (typeof site === "number") {
+                const file = thread.backtrace(1)[0]?.file;
+                if (!file) throw new Error("No current source file. Use t.until({file, line}).");
+                site = {file,line:site};
+            }
+            if (typeof site === "bigint") throw new TypeError("Use t.runToAddress(address) for an instruction address.");
+            return step({mode:"untilLine", locations:site === undefined ? [] : lineLocations(site)});
+        },
+        async runToAddress(at) { return step({mode:"until", at:checkedWord(at)}); },
         recordBranch(allReg = false) { checkControl(); check(); host.recordBranch(tid, allReg); },
         async allocate(size, prot = "rw") { return control(host.allocate, {size, prot:protection(prot)}); },
         async free(address, size) { control(host.free, {address:checkedWord(address), size}); },
         async protect(address, size, prot) { control(host.protect, {address:checkedWord(address), size, prot:protection(prot)}); },
     });
+    sourceSteps.set(active,step);
     return Object.freeze(active);
 }
 
@@ -364,7 +388,10 @@ function install(type, at, callback, options = {}, onRemove) {
     const generation = jsState.targetGeneration();
     const id = host.pointId();
     const pending = type === "pending";
-    const address = pending
+    const sites = (type === "software_breakpoint" || type === "hardware_breakpoint") && typeof at === "object"
+        ? lineLocations(at) : undefined;
+    if (sites) host.addGroup({...targetOptions,id,kind:type,at:sites[0]},sites);
+    const address = sites ? sites[0] : pending
         ? host.addPendingPoint({id, name:at, ...targetOptions})
         : host.addPoint({id, kind:type, ...targetOptions, at:checkedAddress(at)});
     const change = (remove,enable = false) => {
@@ -378,10 +405,17 @@ function install(type, at, callback, options = {}, onRemove) {
     const point = Object.freeze({
         id, type:pending ? "software_breakpoint" : type,
         get address() {
+            if (sites?.length > 1) throw new Error("Multiple breakpoint locations. Use hit.address or bp.listLocationsNow().");
             if (!pending) return address;
             if (generation !== jsState.targetGeneration()) return null;
             const bound = host.pendingPointAddress(id);
             return bound ?? null;
+        },
+        listLocationsNow() {
+            if (generation !== jsState.targetGeneration() || !pointCallbacks.has(id)) return Object.freeze([]);
+            if (sites) return Object.freeze([...sites]);
+            const at = point.address;
+            return Object.freeze(at == null ? [] : [at]);
         },
         listMatchingThreadIdsNow() {
             if (generation !== jsState.targetGeneration() || !pointCallbacks.has(id)) return Object.freeze([]);
@@ -801,7 +835,7 @@ async function dispatch(tid, token, events) {
                     const installed = pointCallbacks.get(event.breakpointId);
                     if (!installed) continue;
                     const hit = {
-                        thread, breakpoint:installed.point,
+                        thread, address:event.address, breakpoint:installed.point,
                         preventOtherBreakpointOnThisThread() { check(); host.preventOtherStops(tid); },
                     };
                     if (event.length != null) {

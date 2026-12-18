@@ -8,7 +8,7 @@
 
 - `attach({pid})` 归还附加时的临时暂停。`run({path})` 默认停在 exec。二者首次取得目标时默认准备 scratchpad。
 - `withPauseThis`、`withPauseSome` 和 `withPauseAll` 管理临时暂停。已捕获或忽略的信号默认放行。未处理的致命信号会冻结所有线程，等待明确决定。
-- `stepi`、`nexti`、`runToCall`、`runToAndEnterCall`、`runToBranch`、`finish`、`until` 按线程异步执行。A 等待返回时，B 可以命中同一入口并执行自己的回调。硬件槽位耗尽时，多个等待者可以共享同一处软件断点。
+- `stepi`、`nexti`、`runToCall`、`runToAndEnterCall`、`runToBranch`、`finish`、`step`、`next`、`until`、`runToAddress` 按线程异步执行。A 等待返回时，B 可以命中同一入口并执行自己的回调。硬件槽位耗尽时，多个等待者可以共享同一处软件断点。
 - 每次脚本步进有 3 秒执行上限。所有受控线程都在运行并等待临时断点时，等待时间不消耗 750 ms 暂停预算。回调结束后取消未完成的步进。Web 原生 GDB 保留原有调度行为。
 - MCP `gdb` 和脚本 `fmt.gdb` 在执行前整批拒绝会跨调用留停的中断、步进和断点命令，报错提供脚本替代示例。保留 `continue`、`detach` 和 Web 人工调试能力。
 
@@ -107,9 +107,9 @@ MCP 用 `reply_to_ask({handler, data})` 和 `reject_ask({handler, msg})` 替代 
 
 | 旧接口 | 现行接口 | 含义 |
 |---|---|---|
-| `t.step(n)` / `t.next(n)` | `t.stepi(n)` / `t.nexti(n)` | 按机器指令步进。遇到调用时前者进入，后者跨过。 |
+| `t.step(n)` / `t.next(n)` | `t.stepi(n)` / `t.nexti(n)` | 按机器指令步进。原名称现用于源码步进。 |
 | `t.nextCall(n, false)` / `t.nextCall(n, true)` | `t.runToCall(n)` / `t.runToAndEnterCall(n)` | 前者停在匹配的调用指令上，后者执行这条调用并停在被调入口。 |
-| `t.nextBranch(n)` | `t.runToBranch(n)` | 停在匹配的分支指令上。跳转、调用和返回都计数。保留 `finish()` 和 `until(at)`。 |
+| `t.nextBranch(n)` | `t.runToBranch(n)` | 停在匹配的分支指令上。跳转、调用和返回都计数。保留 `finish()` 和 `runToAddress(at)`。 |
 | `bp.tid` | `bp.listMatchingThreadIdsNow()` | 每次调用取得当前符合断点线程筛选条件的 TID 快照。安装时仍用 `{tid}`，实际命中用 `hit.thread.tid`。 |
 | `dbg.thread(tid)` | 补充 `dbg.findThread(tid)` 和 `t.existsNow()` | `dbg.thread(tid)` 即使线程不存在也会返回对象，`if (!t)` 无效。查找失败返回 `undefined`。每次检查原线程身份，返回后线程仍可能退出。 |
 | `dbg.waitOutput(tid)` | `dbg.process.waitOutput({timeoutMs:1000})` | 等当前进程的 stdout、stderr 或结束状态。用 `dbg.process.waitOutput({pid, timeoutMs:0})` 读取已释放进程剩余输出。 |

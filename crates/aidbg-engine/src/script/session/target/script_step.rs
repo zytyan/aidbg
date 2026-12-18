@@ -3,6 +3,8 @@
 // host call that starts it.
 use super::*;
 use disassembly::Flow;
+mod source_step;
+use source_step::{LinePlan,UntilPlan};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -23,6 +25,8 @@ pub(super) struct StepTask {
     remaining: u64,
     destination: Option<Destination>,
     trap: Option<ReturnTrap>,
+    line:Option<LinePlan>,
+    until:Option<UntilPlan>,
     instruction: Option<Instruction>,
     awaiting_exit: bool,
     frozen: Option<BTreeSet<i32>>,
@@ -36,9 +40,12 @@ struct Instruction {
 }
 
 impl StepTask {
-    pub(super) fn hardware_slot(&mut self) -> Option<(&mut usize, u64)> {
+    pub(super) fn hardware_slots(&mut self) -> Option<(&mut usize, &[u64])> {
+        if let Some(plan)=&mut self.until {
+            return Some((plan.hardware.as_mut()?,&plan.sites))
+        }
         match &mut self.trap {
-            Some(ReturnTrap::Hardware(slot)) => Some((slot, self.destination?.pc)),
+            Some(ReturnTrap::Hardware(slot)) => Some((slot, std::slice::from_ref(&self.destination.as_ref()?.pc))),
             _ => None,
         }
     }
@@ -46,7 +53,7 @@ impl StepTask {
 
 impl Live {
     pub fn running_step(&self, tid: i32) -> bool {
-        self.steps.get(&tid).is_some_and(|task| !task.args.locked && task.trap.is_some())
+        self.steps.get(&tid).is_some_and(|task| !task.args.locked && (task.trap.is_some() || task.until.as_ref().is_some_and(UntilPlan::armed)))
             && self.trace.threads.get(&tid).is_some_and(|t| t.stop.is_none())
     }
 
@@ -99,7 +106,17 @@ impl Live {
         let now = Instant::now();
         let deadline = args.deadline.unwrap_or(now + DEADLINE);
         if now >= deadline { return Err(error("PAUSE_TIMEOUT")); }
+        let mut line=None;
+        let mut until=None;
         let destination = match args.mode.as_str() {
+            "untilLine" if !args.locations.is_empty() => {
+                until=Some(UntilPlan::new(self,&args,deadline)?);
+                None
+            }
+            "untilLine" | "stepLine" | "nextLine" => {
+                line=Some(LinePlan::new(self,tid,deadline)?);
+                None
+            }
             "until" => Some(Destination {
                 pc: args.at.ok_or_else(|| error("expected address"))?.0, sp: None, call: None,
             }),
@@ -133,11 +150,12 @@ impl Live {
         } else { None };
         crate::audit::record(|| crate::audit::Event::Step{tid,step:id,state:"begin",mode:match args.mode.as_str(){
             "deliver"=>"deliverSignalAndStep",
-            "finish"=>"finish","until"=>"until","step"=>"stepi","next"=>"nexti","branch"=>"runToBranch",
+            "stepLine"=>"step","nextLine"=>"next","untilLine"=>"until",
+            "finish"=>"finish","until"=>"runToAddress","step"=>"stepi","next"=>"nexti","branch"=>"runToBranch",
             _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
         },address:destination.as_ref().map(|d| d.pc)});
         self.steps.insert(tid, StepTask {
-            id, tid, identity, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
+            id, tid, identity, line, until, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
             deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
         });
         Ok(())
@@ -190,6 +208,7 @@ impl Live {
             }
             self.release_step_trap(task)
         })();
+        let result=result.and(self.release_until(task));
         if let Some(previous) = &task.frozen { self.restore_temporary_stops(previous)?; }
         result
     }
@@ -238,6 +257,7 @@ impl Live {
                 return Err(error("step interrupted by a signal, breakpoint or target event"));
             }
         }
+        if task.until.is_some(){return self.advance_until(task,stop,signals)}
         if let Some(trap) = task.trap {
             if let Some(number) = delivery_number(stop)
                 && self.delivery(tid, number, signals) == Delivery::Forward
@@ -266,6 +286,9 @@ impl Live {
                     self.trace.redirected.is_some_and(|link| address == link.pad && link.tid == tid),
                 _ => false,
             };
+            if ours && task.line.is_some() && matches!(trap,ReturnTrap::Software) && self.new_step_event(tid)? {
+                return Err(error("source step interrupted by user breakpoint"))
+            }
             if !ours {
                 if let Stop::Software {address} = stop
                     && self.step_sites.contains_key(&address) && !self.new_step_event(tid)?
@@ -316,6 +339,10 @@ impl Live {
                 return self.single_instruction(task);
             }
             if task.remaining == 0 { return Ok(true); }
+            if task.line.is_some() {
+                if let Some(done)=self.advance_line(task)? {return Ok(done)}
+                continue;
+            }
             // At entry PC may already point past the syscall. Do not
             // decode that instruction as the one to execute for nexti.
             if matches!(task.args.mode.as_str(), "step" | "next")
@@ -383,6 +410,7 @@ impl Live {
     // A rejected resume leaves the same kernel stop in place. Do not let
     // dispatch see it as a new hit or invalidate an outstanding signal decision.
     fn advanced(&mut self, tid: i32) {
+        self.inline_stops.remove(&tid);
         self.handled_stops.remove(&tid);
         self.stop_sequences.remove(&tid);
     }
@@ -474,6 +502,13 @@ impl Live {
             }
             ReturnTrap::Software => {
                 let address = task.destination.unwrap().pc;
+                self.release_site(address)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_site(&mut self,address:u64)->Result<()> {
                 let count = self.step_sites.get_mut(&address).unwrap();
                 *count -= 1;
                 if *count == 0 {
@@ -491,8 +526,6 @@ impl Live {
                         })?;
                     }
                 }
-            }
-        }
         Ok(())
     }
 }

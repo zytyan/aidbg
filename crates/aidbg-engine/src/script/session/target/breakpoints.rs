@@ -100,10 +100,11 @@ impl Live {
         // A user breakpoint can be edited by another callback while this thread
         // is running to a private return point. Preserve its hardware slot.
         let task = self.steps.get_mut(&tid);
-        let mut extra = task.and_then(|task| task.hardware_slot());
-        if let Some((_, address)) = &extra { slots.push(Some((*address, Kind::Hardware))); }
+        let mut extra = task.and_then(|task| task.hardware_slots());
+        let base=slots.len();
+        if let Some((_, addresses)) = &extra { slots.extend(addresses.iter().map(|&pc|Some((pc,Kind::Hardware)))); }
         breakpoint::session_program(tid, &slots)?;
-        if let Some((slot, _)) = extra.take() { *slot = slots.len() - 1; }
+        if let Some((slot, _)) = extra.take() { *slot = base; }
         self.programmed.insert(tid, self.identity(tid)?);
         Ok(())
     }
@@ -171,6 +172,7 @@ impl Live {
     }
 
     pub(super) fn resume(&mut self, tid: i32) -> Result<()> {
+        self.inline_stops.remove(&tid);
         if self.fatal_pending() { return Ok(()); }
         if self.temporary.is_some_and(|p| {
             matches!(p.trap, ReturnTrap::Software)
@@ -300,6 +302,29 @@ impl Live {
             }
             Ok(())
         })
+    }
+
+    pub(super) fn change_group(&mut self,owner:u32,remove:bool,enable:bool)->Result<()> {
+        let sites:Vec<_>=self.points.iter().filter(|(_,p)|p.owner==owner).map(|(&id,&p)|(id,p)).collect();
+        if sites.is_empty(){return Err(error("breakpoint no longer exists"))}
+        if enable && sites.iter().any(|(_,p)|!p.active && p.kind==Kind::Software &&
+            self.points.values().any(|q|q.active && q.kind==Kind::Software && q.address==p.address)) {
+            return Err(error("a software breakpoint is already installed at this address"))
+        }
+        let apply=|live:&mut Self| {
+            for (index,&(id,point)) in sites.iter().enumerate() {
+                if let Err(issue)=live.update_point(id,(!remove).then_some(Point{active:enable,..point})) {
+                    let mut cleanup=Ok(());
+                    for &(id,previous) in sites[..index].iter().rev() {
+                        cleanup=cleanup.and(live.update_point(id,Some(previous)));
+                    }
+                    cleanup?;
+                    return Err(issue)
+                }
+            }
+            Ok(())
+        };
+        if sites.len()==1 {apply(self)} else {self.with_frozen(apply)}
     }
 
     pub(super) fn refresh_pending_points(&mut self) -> Result<()> {
@@ -531,6 +556,7 @@ impl Live {
             .map(|tid| -> Result<_> { Ok((tid, self.identity(tid)?)) })
             .transpose()?;
         let point = Point {
+            owner:if args.id==0 {id} else {args.id},
             native_gdb: args.native_gdb,
             temporary: args.temporary,
             kind,

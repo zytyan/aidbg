@@ -455,6 +455,34 @@ impl Target {
             .add_point(args.id, args.kind.as_str(), address, &args)?;
         Ok(VAddr(address))
     }
+    pub fn inspect_group(&mut self,args:AddPointArgs,sites:Vec<VAddr>)->Result<()> {
+        let live=self.live()?;
+        if sites.is_empty() || sites.len()>256 || args.id==0 || live.has_point(args.id) {
+            return Err(error("expected 1..256 distinct breakpoint locations and a fresh ID"));
+        }
+        if !matches!(args.kind.as_str(),"software_breakpoint"|"hardware_breakpoint") {
+            return Err(error("expected a code breakpoint"));
+        }
+        live.with_frozen(|live| {
+            let mut installed=Vec::new();
+            let mut private=u32::MAX;
+            for site in sites {
+                // Internal site IDs never escape in status, events or management commands.
+                while live.has_point(private) { private-=1; }
+                let id=if installed.is_empty(){args.id}else{private};
+                if let Err(issue)=live.add_point(id,&args.kind,site.0,&args) {
+                    let mut cleanup=Ok(());
+                    for id in installed.into_iter().rev() {
+                        cleanup=cleanup.and(live.update_point(id,None));
+                    }
+                    cleanup?;
+                    return Err(issue)
+                }
+                installed.push(id);
+            }
+            Ok(())
+        })
+    }
     pub fn inspect_point(&mut self, args: PointArgs) -> Result<()> {
         let live = self.live()?;
         let id = args.id;
@@ -477,30 +505,7 @@ impl Target {
             }
             return Ok(());
         }
-        let existing = live
-            .points
-            .get(&id)
-            .copied()
-            .ok_or_else(|| error("breakpoint no longer exists"))?;
-        if enable
-            && !existing.active
-            && existing.kind == Kind::Software
-            && live.points.values().any(|point| {
-                point.active && point.address == existing.address && point.kind == Kind::Software
-            })
-        {
-            return Err(error(
-                "a software breakpoint is already installed at this address",
-            ));
-        }
-        live.update_point(
-            id,
-            (!remove).then_some(Point {
-                active: enable,
-                ..existing
-            }),
-        )?;
-        Ok(())
+        live.change_group(id,remove,enable)
     }
     pub fn inspect_add_pending_point(&mut self, args: AddPendingPointArgs) -> Result<()> {
         let live = self.live()?;

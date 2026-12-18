@@ -33,12 +33,22 @@ pub(crate) fn cmd_list(ctx: &mut GdbContext<'_>, value: Option<Location<'_>>) ->
             }
             (aidbg_model::SourceLine { file: page.file.clone(), line: page.first - 1 }, PAGE_SIZE - 1, 0)
         }
-        _ => {
-            let at = match arg {
-                None | Some("." | "+" | "-") => ctx.backend.frame(ctx.backend.selected_frame())?.lookup_pc,
-                Some(loc) => ctx.backend.resolve_address(loc)?,
+        (Some(loc),_) if !matches!(loc,"."|"+"|"-") => {
+            let spec=LocationSpec::read(loc)?;
+            let location=if let Some(mut line)=spec.source(ctx.backend)? {
+                if let Ok(pcs)=spec.resolve(ctx.backend) && let Some(actual)=ctx.backend.source(pcs[0])? {
+                    line.file=actual.file;
+                }
+                line
+            } else {
+                let pc=spec.resolve(ctx.backend)?[0];
+                ctx.backend.source(pc)?.ok_or_else(||syntax("Source unavailable"))?
             };
-            let Some(location) = ctx.backend.source(at)? else {
+            if location.file.is_empty(){return Err(syntax("Source unavailable"))}
+            (location,CONTEXT,CONTEXT)
+        }
+        _ => {
+            let Some(location) = linespec::selected_source(ctx.backend)? else {
                 ctx.backend.emit("Source unavailable");
                 return Ok(());
             };
