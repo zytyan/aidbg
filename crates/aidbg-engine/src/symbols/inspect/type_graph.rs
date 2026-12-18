@@ -573,6 +573,9 @@ impl offline::DwarfImage {
                 }
             }
         } else {
+            if exact && !qualified && !cache::may_contain_name(&dwarf, pattern) {
+                return Ok((Vec::new(), 0));
+            }
             let _phase = crate::snapshot_timing::phase("dwarf_type_scan");
             let mut units = dwarf.units();
             let mut scanned = 0;

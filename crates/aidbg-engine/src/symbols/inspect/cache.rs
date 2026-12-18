@@ -150,6 +150,25 @@ pub(super) fn unscoped_unit(root: Option<&Die<'_>>) -> bool {
         gimli::DW_LANG_Mips_Assembler | gimli::DW_LANG_SUN_Assembler | gimli::DW_LANG_ALTIUM_Assembler))
 }
 
+// A cold search for an application name can exhaust the foreground DIE
+// budget in an unrelated debug companion before its index is published.
+// Plain DW_AT_name strings are contiguous, even when referenced by index.
+// Only absence is conclusive. Names assembled from scopes or decoded with
+// replacement characters still need the normal lookup.
+pub(super) fn may_contain_name(dwarf: &Dwarf<Reader<'_>>, name: &str) -> bool {
+    use gimli::Section;
+    if dwarf.debug_info.reader().len() < MAX_DIES || name.is_empty()
+        || name.contains("::") || name.contains(char::REPLACEMENT_CHARACTER)
+    {
+        return true;
+    }
+    let find = memchr::memmem::Finder::new(name.as_bytes());
+    let contains = |section: &Reader<'_>| find.find(section.slice()).is_some();
+    contains(dwarf.debug_str.reader()) || contains(dwarf.debug_info.reader())
+        || contains(dwarf.debug_line_str.reader())
+        || dwarf.sup().is_some_and(|sup| contains(sup.debug_str.reader()))
+}
+
 struct Part {
     index: Index,
     entries: usize,
@@ -594,6 +613,7 @@ impl Data {
                 }
             }
         } else {
+            if !may_contain_name(dwarf, target) { return Ok(None); }
             let _phase = crate::snapshot_timing::phase("dwarf_variable_scan");
             let mut units = dwarf.units();
             while let Some(header) = units.next()? {
@@ -980,7 +1000,9 @@ mod tests {
         assert!(exact(&libc, "std::vector<bool>", 0, 5)?.0.is_empty());
         assert_eq!(libc.data.unscoped_only.get(), Some(&true));
         assert_eq!(exact(&libc, "word", 0, 1)?.0[0].1.size(), Some(4));
-        assert!(exact(&libc, "missing", 0, 5).is_err());
+        // A single hit cannot prove uniqueness if the remaining units exceed the budget.
+        assert!(exact(&libc, "word", 0, 5).is_err());
+        assert_eq!(exact(&libc, "LookupFixtureType", 0, 5)?.1, 0);
 
         info.extend(unit(gimli::DW_LANG_C_plus_plus, 0, true));
         let mixed = test_image(ABBREV, info)?;
@@ -989,6 +1011,28 @@ mod tests {
         // An unspecified language cannot prove that the image has no scopes.
         let unknown = test_image(ABBREV, unit(gimli::DwLang(0), 0, true))?;
         assert_eq!(exact(&unknown, "app::Item", 0, 5)?.1, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_name_filter_keeps_inline_and_referenced_strings() -> Result<()> {
+        let sections = DwarfSections::load(|section| -> Result<_> {
+            Ok(match section {
+                gimli::SectionId::DebugInfo => {
+                    let mut bytes = vec![0; MAX_DIES];
+                    bytes.extend_from_slice(b"inline_word\0");
+                    bytes
+                }
+                gimli::SectionId::DebugStr => b"shared_word\0".to_vec(),
+                gimli::SectionId::DebugLineStr => b"line_word\0".to_vec(),
+                _ => vec![],
+            })
+        })?;
+        let dwarf = sections.borrow(|bytes| EndianSlice::new(bytes, LittleEndian));
+        for name in ["inline_word", "shared_word", "line_word", "app::Item", "lossy\u{fffd}"] {
+            assert!(may_contain_name(&dwarf, name), "{name}");
+        }
+        assert!(!may_contain_name(&dwarf, "LookupFixtureType"));
         Ok(())
     }
 
@@ -1111,8 +1155,9 @@ mod tests {
         );
 
         let large = variable_fixture(MAX_DIES)?;
+        assert!(large.variable_type_graph("absent", None, Instant::now() + Duration::from_secs(2))?.is_none());
         let stopped =
-            large.variable_type_graph("absent", None, Instant::now() + Duration::from_secs(2));
+            large.variable_type_graph("global_context", None, Instant::now() + Duration::from_secs(2));
         assert!(
             stopped
                 .err()

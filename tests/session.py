@@ -3766,6 +3766,8 @@ def validate_known_issues(client, fixture, owned, directory):
         const thread = dbg.thread(dbg.pid);
         console.log(thread.eval("local.length", {frame:1}).value, thread.eval("local.length", {frame:2}).value);
         await fmt.gdb("frame 1; p local.length; up; p/x local.length; down; p local.length");
+        if (m.typeOfVar("local")?.$size !== m.fromDwarf("Packet").$size || m.typeOfVar("argument") !== undefined)
+            throw Error("typeOfVar ignored the selected caller frame");
         await fmt.gdb("continue");
         const exit = await dbg.waitExit(3000);
         console.log(exit.kind === "exit" && exit.reason === "code" && exit.code);
@@ -3891,17 +3893,18 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
                 if (Number(hit.thread.eval("global_context.type").value) !== 42) {
                     throw Error("cross-module value lookup");
                 }
-                await fmt.gdb("up");
-                if (m.typeOfVar("library")?.$size !== 8 || m.typeOfVar("input") !== undefined) {
-                    throw Error("typeOfVar ignored the selected caller frame");
-                }
-                await fmt.gdb("down");
+                // GDB frame selection is scoped to the command batch in a hit.
+                const frames = await fmt.gdb("up; p sizeof(library); down");
+                if (!frames.split("\\n").includes("8") || m.typeOfVar("input")?.$size !== 4)
+                    throw Error("wrong caller or callback frame: " + frames);
             }
         };
         await fmt.gdb("continue");
         const exit = await dbg.waitExit(3000);
         console.log(exit.kind === "exit" && exit.reason === "code" && exit.code, point.address === null);
     """, [[True], [True, 1], [True, 2], [24, True]])
+    errors = [row["value"] for row in reply["output"] if row["value"]["kind"] == "callback_error"]
+    assert not errors, errors
     candidates = [line for row in reply["output"] if row["value"]["kind"] == "fmt"
                   for line in row["value"]["text"].splitlines() if "  duplicate_global  " in line]
     assert len(candidates) == 2 and {line.split("  ", 2)[2] for line in candidates} == {fixture, library}, reply
