@@ -11,9 +11,9 @@ fn shares_syntax_without_sharing_context_or_call_permission() {
     assert!(Arc::ptr_eq(&tree, &other));
     assert!(tree.needs_frame);
 
-    let text = "(T)*p";
+    let text = "(CastType)*p";
     assert!(matches!(syntax(text).unwrap().root.kind, Kind::Binary(..)));
-    let cast = syntax_with_types(text, &|name| name == "T").unwrap();
+    let cast = syntax_with_types(text, &|name| name == "CastType").unwrap();
     assert!(matches!(cast.root.kind, Kind::Cast(..)));
     assert!(Arc::ptr_eq(&cast, &syntax_with_types(text, &|_| true).unwrap()));
     assert!(matches!(syntax(text).unwrap().root.kind, Kind::Binary(..)));
@@ -38,6 +38,22 @@ fn shares_syntax_without_sharing_context_or_call_permission() {
     assert!(!skipped.needs_frame);
     skipped.check(Access::Read).unwrap();
     assert!(syntax("f(g())").unwrap().check(Access::AllowCalls).is_err());
+}
+
+#[test]
+fn concurrent_parses_share_the_same_resolved_tree() {
+    // Both readers miss the cache before either finishes resolving the typedef.
+    let barrier = std::sync::Barrier::new(2);
+    let parse = || syntax_with_types("(ConcurrentType)*p", &|name| {
+        assert_eq!(name, "ConcurrentType");
+        barrier.wait();
+        true
+    }).unwrap();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(parse);
+        let tree = parse();
+        assert!(Arc::ptr_eq(&tree, &peer.join().unwrap()));
+    });
 }
 
 #[test]

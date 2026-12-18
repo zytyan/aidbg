@@ -58,6 +58,11 @@ pub fn syntax_with_types(text: &str, known: &dyn Fn(&str) -> bool) -> Result<Arc
     });
     let mut trees = TREES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(i) = trees.iter().position(|(s, _)| s == text) {
+        // A concurrent parse may have published the same tree while we were
+        // resolving type names outside the lock. Different answers stay isolated.
+        if trees[i].1.probes == tree.probes {
+            return Ok(Arc::clone(&trees[i].1));
+        }
         trees.remove(i);
     } else if trees.len() == LIMIT {
         trees.pop_back();
