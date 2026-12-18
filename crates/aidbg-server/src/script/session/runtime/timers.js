@@ -10,7 +10,9 @@ function setTimeout(callback, ms = 0) {
     if (typeof callback !== "function") throw new TypeError("expected a timer callback");
     if (!Number.isFinite(ms) || ms < 0 || ms > 86400000) throw new RangeError("invalid timer duration");
     const id = host.setTimer(Math.ceil(ms));
-    timers.set(id,{callback});
+    // Timers are dispatched by Rust outside the JS job queue.
+    const key = host.contextId();
+    timers.set(id,{callback:key ? () => host.runInContext(key,callback) : callback});
     return id;
 }
 

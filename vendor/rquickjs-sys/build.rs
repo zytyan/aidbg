@@ -92,6 +92,8 @@ fn get_wasi_sdk_path() -> PathBuf {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=quickjs");
+    println!("cargo:rerun-if-changed=quickjs.bind.h");
     #[cfg(feature = "logging")]
     pretty_env_logger::init();
 

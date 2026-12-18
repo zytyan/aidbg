@@ -114,6 +114,30 @@ function scope(tid) {
 const warning = "I understand this thread will remain paused while I think";
 const activeScopes = new Set();
 
+// IDs live on QuickJS continuations, never on a global "last stopped" thread.
+// Keep the actual thread handle private, and revoke it after *each* callback.
+const boundThreads = new Map();
+function currentThread() {
+    const key = host.contextId();
+    if (!key) return undefined;
+    const thread = boundThreads.get(key);
+    if (!thread) throw new Error("The callback no longer controls this stop");
+    return thread;
+}
+function enter(context, thread, owner) {
+    const key = host.openContext({tid:thread.tid, ...owner});
+    context.binding = key;
+    boundThreads.set(key,thread);
+    return key;
+}
+function leave(context) {
+    if (context.binding === undefined) return;
+    const key = context.binding;
+    context.binding = undefined;
+    boundThreads.delete(key);
+    host.closeContext(key);
+}
+
 const pendingSteps = new Map();
 let nextStep = 0;
 function stepResult(id, issue) {
@@ -134,6 +158,7 @@ function expirePause() {
     for (const context of activeScopes) {
         if (context.input && inputs.has(context.input)) continue;
         context.active = false;
+        leave(context);
         activeScopes.delete(context);
         discardSteps(context);
         context.reject(new Error("PAUSE_TIMEOUT: move waits and expensive work outside the callback"));
@@ -157,8 +182,13 @@ async function scopedPause(tids, single, callback) {
     try {
         const expired = lifetime(context);
         const threads = Object.freeze(stopped.map(tid => makeThread(tid, true, context)));
-        return await Promise.race([callback(single ? threads[0] : threads), expired]);
+        const value = single
+            ? host.runInContext(enter(context, threads[0], {pause:id}), () => callback(threads[0]))
+            : callback(threads);
+        if (value == null || !["object","function"].includes(typeof value)) return value;
+        return await Promise.race([value, expired]);
     } finally {
+        leave(context);
         activeScopes.delete(context);
         discardSteps(context);
         if (context.active) {
@@ -212,7 +242,7 @@ function makeThread(tid, controlled = false, callback) {
     const step = fields => new Promise((resolve, reject) => {
         check();
         const id = ++nextStep;
-        host.step(id, {...fields, tid, locked:locksScheduler(fields.mode)});
+        host.step([id, {...fields, tid, locked:locksScheduler(fields.mode)}]);
         pendingSteps.set(id, {context:callback, resolve, reject});
     });
     const proxy = full => new Proxy(Object.create(null), {
@@ -736,17 +766,16 @@ async function dispatch(tid, token, events) {
     try {
         for (const event of events) {
             if (!context.active || jsState.targetGeneration() !== generation) return;
-            let result;
-            const previousTid = jsState.callbackTid;
-            jsState.callbackTid = tid;
             try {
+                const invoke = fn => host.runInContext(enter(context,thread,{sequence:event.sequence}), fn);
+                let result;
                 if (event.kind === "syscall") {
                     const installed = [syscallCatches.get(tid), syscallCatches.get("all")]
                         .find(catchpoint => catchpoint?.id === event.catchId);
                     if (!installed) continue;
-                    if (installed.callback != null) result = installed.callback(Object.freeze({
+                    if (installed.callback != null) result = invoke(() => installed.callback(Object.freeze({
                         ...stopEvent(event), thread,
-                    }));
+                    })));
                 } else if (event.breakpointId !== undefined) {
                     const installed = pointCallbacks.get(event.breakpointId);
                     if (!installed) continue;
@@ -761,11 +790,11 @@ async function dispatch(tid, token, events) {
                         if (event.access != null) hit.access = event.access;
                     }
                     Object.freeze(hit);
-                    result = installed.point.callback?.(hit);
+                    result = invoke(() => installed.point.callback?.(hit));
                 } else {
                     const callback = signals.get(event.signalNumber);
                     if (!callback) continue;
-                    result = callback(Object.freeze({
+                    result = invoke(() => callback(Object.freeze({
                         thread, signalNumber:event.signalNumber, signalName:event.signalName,
                         faultAddress:event.faultAddress,
                         setDecisionForCallbackEnd(decision) {
@@ -780,12 +809,12 @@ async function dispatch(tid, token, events) {
                         removeThisHandler() {
                             if (signals.get(event.signalNumber) === callback) dbg.onSignal(event.signalNumber, null);
                         },
-                    }));
+                    })));
                 }
+                if (result != null) await Promise.race([result, expired]);
             } finally {
-                jsState.callbackTid = previousTid;
+                leave(context);
             }
-            if (result != null) await Promise.race([result, expired]);
         }
     } catch (error) {
         if (jsState.targetGeneration() === generation) reportError(error);
@@ -799,4 +828,4 @@ async function dispatch(tid, token, events) {
     }
 }
 
-export { annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, frame, stopEvent, storageAddress };
+export { currentThread, annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, frame, stopEvent, storageAddress };

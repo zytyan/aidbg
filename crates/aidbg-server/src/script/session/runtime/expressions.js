@@ -1,4 +1,5 @@
 import { action, host, integer, jsState, memberOffset, memberType, typeInfo, valueKeys, valueStore } from "aidbg:runtime/index";
+import { currentThread } from "aidbg:runtime/dbg";
 import { bound } from "aidbg:runtime/types";
 import { makeValue } from "aidbg:runtime/value";
 import { dwarfType, expressionGraphs } from "aidbg:runtime/dwarf_types";
@@ -111,14 +112,32 @@ export function evaluate(tid,expr,{frame=0,locals:vars}={},allow) {
     if(row.called) action("call",tid);
     return row.result;
 }
-export function batch(args,vars) {
+export async function batch(args,vars) {
     if(vars!==undefined&&active.has(vars)) throw new Error("reentrant binding write");
     const [reads,writes]=vars===undefined?[[],[]]:host.bindingKeys(args.command);
     args.explicit=vars!==undefined;
     args.locals=locals(reads,vars,new Set(writes));
     if(vars!==undefined) active.add(vars);
     try {
-        const row=host.gdb(args);
+        let row=host.gdb(args);
+        let failure;
+        while(row.step) {
+            const [method,count] = row.step;
+            try {
+                const thread=currentThread();
+                if (!thread) throw new Error("No active single-thread callback");
+                // Use the very same methods, scheduler policy and cancellation as TS.
+                if (method==="finish") await thread.finish();
+                else if (method==="nexti") await thread.nexti(count);
+                else if (method==="stepi") await thread.stepi(count);
+                else throw new Error("Invalid controlled step");
+            } catch (error) {
+                failure=error;
+                try { row=host.resumeGdb(true); } catch { throw error; }
+                break;
+            }
+            row=host.resumeGdb(false);
+        }
         if(vars!==undefined) for(const change of row.changes){
             let value=change.value;
             if(change.graph){
@@ -131,6 +150,7 @@ export function batch(args,vars) {
             const descriptor=Object.hasOwn(vars,change.name)?{value}:{value,enumerable:true,writable:true,configurable:true};
             Object.defineProperty(vars,change.name,descriptor);
         }
+        if(failure) throw failure;
         if(row.error) throw new Error(row.error);
         return row.text;
     } finally { if(vars!==undefined) active.delete(vars); }

@@ -1,7 +1,7 @@
 // @ts-check
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
-import { create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
+import { currentThread, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
 import { create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
@@ -314,6 +314,7 @@ export default {
         jsState.backgroundSymbols = resolveSymbols;
         jsState.backgroundLookup = lookup;
         host = Object.fromEntries(Object.entries(bindings).map(([key, fn]) => [key, guarded(fn)]));
+        Object.defineProperty(jsState,"callbackTid",{get:()=>currentThread()?.tid});
         jsState.arch = architecture; jsState.targetGeneration = generation; jsState.addressGeneration = addressSpace;
         const scope = new Proxy(exports,{
             get(target,key) { return target[key]?.[key]; },

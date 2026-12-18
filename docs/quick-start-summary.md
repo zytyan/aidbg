@@ -134,6 +134,7 @@ console.log(frames);
 ## Short pauses · no sleep, wait or ask inside
 
 - Selected threads · `await dbg.withPauseSome([tid1, tid2], ts => ts.map(t => t.backtrace(4)))`
+- GDB si / ni / finish · `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`
 - stepi · `await dbg.thread(tid).withPauseThis(t => t.stepi())`
 - nexti · `await dbg.thread(tid).withPauseThis(t => t.nexti())`
 - finish in a breakpoint callback · `await hit.thread.finish()`

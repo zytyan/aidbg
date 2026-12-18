@@ -256,7 +256,26 @@ Share declarations using `export const Loop = ...` and read `$.Loop` in later
 scripts on the same target. After `await dbg.kill()` or `await dbg.detach()`,
 the target is released. Use `status` before issuing another target operation.
 
-## GDB commands disabled in AI tools
+## GDB stepping in script_run
+
+```ts
+const tid = dbg.pid; // main thread
+async function stepAndInspect() {
+    await fmt.gdb("ni; x/i $pc");
+}
+await dbg.thread(tid).withPauseThis(stepAndInspect);
+```
+
+Use `si [N]`, `ni [N]` or `finish` at frame 0 inside `withPauseThis`, a breakpoint
+callback or a watchpoint callback. Helpers and `await` keep the same thread.
+Await each batch before starting another. Steps are silent. Append `x/i $pc` or
+`p/x $pc` to see the result. The binding expires when the callback ends.
+
+The MCP `gdb` tool rejects all steps, even with `thread TID`. In scripts,
+`withPauseAll`, `withPauseSome`, syscall and signal callbacks cannot authorize
+GDB steps. For several paused threads, call `await t.nexti()` on the chosen handle.
+
+## Other GDB execution controls
 
 The following restrictions also apply to aliases and unambiguous prefixes.
 If any command is disabled, the entire batch is rejected before it runs.
@@ -264,8 +283,8 @@ If any command is disabled, the entire batch is rejected before it runs.
 | Disabled command | Use in `script_run` |
 |---|---|
 | `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
-| `step`, `stepi`, `next`, `nexti` | `await dbg.thread(dbg.pid).withPauseThis(t => t.nexti())` or `t.stepi()` for one **instruction** |
-| `finish`, `until` | `await dbg.thread(dbg.pid).withPauseThis(t => t.finish())` or `t.until(address)` |
+| `step`, `next` | `await dbg.thread(dbg.pid).withPauseThis(t => t.nexti())` or `t.stepi()` for one **instruction** |
+| `until` | `await dbg.thread(tid).withPauseThis(t => t.until(address))` |
 | `break`, `tbreak`, `hbreak` | [`dbg.softwareBreakpoint` or `dbg.hardwareBreakpoint` with `createCompletion()`](#collect-breakpoint-results) |
 
 Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with

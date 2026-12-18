@@ -21,3 +21,6 @@ opt-level = 2
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

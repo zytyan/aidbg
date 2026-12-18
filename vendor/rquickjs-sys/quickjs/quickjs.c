@@ -323,6 +323,7 @@ struct JSRuntime {
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
 
+    uint64_t async_context_id; /* zero-initialized, owned by the host */
     struct list_head job_list; /* list of JSJobEntry.link */
 
     bool module_normalize_has_attr;
@@ -992,6 +993,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    uint64_t async_context_id;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -2134,9 +2136,25 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
     rt->sab_funcs = *sf;
 }
 
-/* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+uint64_t JS_GetAsyncContextID(JSRuntime *rt)
+{
+    return rt->async_context_id;
+}
+
+JSValue JS_CallWithAsyncContextID(JSContext *ctx, uint64_t id,
+                                  JSValueConst func, JSValueConst this_val,
+                                  int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = ctx->rt;
+    uint64_t saved = rt->async_context_id;
+    rt->async_context_id = id;
+    JSValue result = JS_Call(ctx, func, this_val, argc, argv);
+    rt->async_context_id = saved;
+    return result;
+}
+
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                          int argc, JSValueConst *argv, uint64_t id)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2149,12 +2167,19 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         return -1;
     e->ctx = ctx;
     e->job_func = job_func;
+    e->async_context_id = id;
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, job_func, argc, argv, ctx->rt->async_context_id);
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2188,7 +2213,10 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
+    uint64_t saved = rt->async_context_id;
+    rt->async_context_id = e->async_context_id;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    rt->async_context_id = saved;
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -21046,6 +21074,7 @@ typedef struct JSAsyncGeneratorData {
     JSObject *generator; /* back pointer to the object (const) */
     JSAsyncGeneratorStateEnum state;
     JSAsyncFunctionState func_state;
+    uint64_t async_context_id;
     struct list_head queue; /* list of JSAsyncGeneratorRequest.link */
 } JSAsyncGeneratorData;
 
@@ -21252,6 +21281,9 @@ static void js_async_generator_resume_next(JSContext *ctx,
 {
     JSAsyncGeneratorRequest *next;
     JSValue func_ret, value;
+    /* Resuming a queued request must preserve its original context. */
+    uint64_t saved = ctx->rt->async_context_id;
+    ctx->rt->async_context_id = s->async_context_id;
 
     for(;;) {
         if (list_empty(&s->queue))
@@ -21346,7 +21378,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
             abort();
         }
     }
- done: ;
+ done:
+    ctx->rt->async_context_id = saved;
 }
 
 static JSValue js_async_generator_resolve_function(JSContext *ctx,
@@ -21396,9 +21429,10 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     promise = JS_NewPromiseCapability(ctx, resolving_funcs);
     if (JS_IsException(promise))
         return JS_EXCEPTION;
-    if (!s) {
+    if (!s || s->async_context_id != ctx->rt->async_context_id) {
         JSValue err, res2;
-        JS_ThrowTypeError(ctx, "not an AsyncGenerator object");
+        JS_ThrowTypeError(ctx, s ? "async generator belongs to another callback context"
+                                 : "not an AsyncGenerator object");
         err = JS_GetException(ctx);
         res2 = JS_Call(ctx, resolving_funcs[1], JS_UNDEFINED,
                        1, vc(&err));
@@ -21440,6 +21474,7 @@ static JSValue js_async_generator_function_call(JSContext *ctx,
     s = js_mallocz(ctx, sizeof(*s));
     if (!s)
         return JS_EXCEPTION;
+    s->async_context_id = ctx->rt->async_context_id;
     s->state = JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
     init_list_head(&s->queue);
     if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv)) {
@@ -54235,6 +54270,7 @@ typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
     JSValue resolving_funcs[2];
     JSValue handler;
+    uint64_t async_context_id;
 } JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
@@ -54382,7 +54418,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context_id);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -55154,6 +55190,8 @@ static __exception int perform_promise_then(JSContext *ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         rd->handler = js_dup(handler);
+        /* Capture the subscriber, even if another task resolves the promise. */
+        rd->async_context_id = ctx->rt->async_context_id;
         rd_array[i] = rd;
     }
 
@@ -55175,7 +55213,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context_id);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
@@ -61942,7 +61980,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                 JSValueConst args[2];
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
-                JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
+                /* Finalization has no authority from the triggering job. */
+                js_enqueue_job(fre->ctx, js_finrec_job, 2, args, 0);
             }
             js_finrec_free(rt, fre);
             break;

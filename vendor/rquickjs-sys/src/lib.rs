@@ -25,3 +25,11 @@ include!("inlines/ptr_64.rs");
 include!("inlines/ptr_32_nan_boxing.rs");
 
 include!("inlines/common.rs");
+
+// aidbg additions to the pinned QuickJS ABI.
+#[cfg(not(feature = "bindgen"))]
+extern "C" {
+    pub fn JS_GetAsyncContextID(rt: *mut JSRuntime) -> u64;
+    pub fn JS_CallWithAsyncContextID(ctx: *mut JSContext, id: u64,
+        func: JSValue, this_val: JSValue, argc: core::ffi::c_int, argv: *mut JSValue) -> JSValue;
+}

@@ -5,6 +5,7 @@ mod core_open;
 mod events;
 mod execution;
 mod pause;
+mod async_context;
 mod files;
 mod gdb;
 mod heap;
@@ -324,6 +325,7 @@ struct State {
     execution: Rc<Execution>,
     pause: Option<pause::Pause>,
     next_pause: u64,
+    contexts: async_context::Scopes,
     shared: gdb::SharedDebugState,
     gdb: aidbg_gdb::GdbFrontend,
     wake: Arc<Wake>,

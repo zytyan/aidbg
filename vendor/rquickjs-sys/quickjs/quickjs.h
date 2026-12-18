@@ -1197,6 +1197,11 @@ JS_EXTERN JSValue JS_GetModulePrivateValue(JSContext *ctx, JSModuleDef *m);
 /* JS Job support */
 
 typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
+/* ID zero means unbound. The host owns token lifetime and validation. */
+JS_EXTERN uint64_t JS_GetAsyncContextID(JSRuntime *rt);
+JS_EXTERN JSValue JS_CallWithAsyncContextID(JSContext *ctx, uint64_t id,
+                                            JSValueConst func, JSValueConst this_val,
+                                            int argc, JSValueConst *argv);
 JS_EXTERN int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                             int argc, JSValueConst *argv);
 

@@ -1,6 +1,6 @@
 use super::target::api::*;
 use super::target::expression::{Bindings,register};
-use super::{State, Target, no_target};
+use super::{State, Target, no_target, host::{GdbArgs,Batch}};
 use crate::{Result, error};
 use aidbg_gdb::{self as g, GdbHost, NextFallback, SchedulerLocking};
 
@@ -70,17 +70,63 @@ struct SessionGdbAdapter<'a> {
     detached: bool,
     scoped: bool,
     interactive: bool,
+    steps: bool,
 }
+// Exists only while a script has yielded to a controlled thread operation.
+// The continuation lives in the stop's grant, so timeout and detach drop it.
+pub(super) struct PendingBatch {
+    id: u64,
+    command: String,
+    plan: Option<g::ScriptPlan>,
+    explicit: Option<Bindings>,
+    text: Option<String>,
+}
+
 impl State {
-    pub(super) fn execute_gdb(
-        &mut self,
-        command: &str,
-        id: u64,
-        callback: Option<i32>,
-        interactive: bool,
-        capture: Option<&mut String>,
-        explicit: Option<&mut Bindings>,
-    ) -> Result<Value> {
+    pub(super) fn execute_gdb(&mut self, command:String, interactive:bool) -> Result<Value> {
+        let mut batch = PendingBatch { id:0, command, plan:None, explicit:None, text:None };
+        self.execute_batch(&mut batch,None,interactive,false)?;
+        Ok(serde_json::to_value(Status {status:"completed"}).expect("serializable Status"))
+    }
+
+    pub(super) fn host_gdb(&mut self, key:u64, args:GdbArgs) -> Result<Batch> {
+        if args.generation != self.generation { return Err(error("debugger target changed")); }
+        let explicit = if !args.explicit { None }
+            else if args.locals.is_empty() { Some(Bindings::default()) }
+            else { Some(Bindings::imports(self.target_mut()?,args.locals)?) };
+        let batch = PendingBatch { id:args.id, command:args.command, plan:None, explicit, text:Some(String::new()) };
+        self.script_batch(key,batch,false)
+    }
+
+    pub(super) fn resume_gdb(&mut self, key:u64, abort:bool) -> Result<Batch> {
+        let batch=self.contexts.get(key)?.pending.take().ok_or_else(||error("No pending GDB step"))?;
+        self.script_batch(key,batch,abort)
+    }
+
+    fn script_batch(&mut self, key:u64, mut batch:PendingBatch, abort:bool) -> Result<Batch> {
+        let (tid, steps) = if key == 0 { (None,false) } else {
+            let tid=self.check_context(key)?;
+            let scope=self.contexts.get(key)?;
+            if scope.pending.is_some() {return Err(error("This thread already has a pending GDB step. Await it first."));}
+            (Some(tid),scope.steps)
+        };
+        let result=if abort {Ok(None)} else { self.execute_batch(&mut batch,tid,false,steps) };
+        if let Ok(Some(request)) = result {
+            self.contexts.get(key)?.pending=Some(batch);
+            return Ok(Batch {text:String::new(),changes:vec![],error:None,step:Some((request.method,request.count))});
+        }
+        let changes=batch.explicit.map(|b|b.exports()).unwrap_or_default();
+        let issue=match result {
+            Err(e) if changes.is_empty() => return Err(e),
+            Err(e) => Some(e.to_string()),
+            _ => None,
+        };
+        Ok(Batch {text:batch.text.unwrap_or_default(),changes,error:issue,step:None})
+    }
+
+    fn execute_batch(&mut self, batch:&mut PendingBatch, callback:Option<i32>,
+                     interactive:bool, steps:bool) -> Result<Option<g::ScriptStep>> {
+        let id=batch.id;
         let saved = (self.shared.tid, self.shared.frame);
         if let Some(tid) = callback {
             self.shared.tid = Some(tid);
@@ -89,13 +135,14 @@ impl State {
         // Explicit JS records are isolated, including an empty record. Only
         // the CLI, MCP and fmt.gdb without a record share target-local state.
         let mut saved_bindings = std::mem::take(&mut self.shared.bindings);
-        let vars = explicit.unwrap_or(&mut saved_bindings);
+        let vars = batch.explicit.as_mut().unwrap_or(&mut saved_bindings);
         let mut adapter = SessionGdbAdapter {
             scoped: self.in_pause(),
             interactive,
             target: &mut self.target,
             shared: &mut self.shared,
-            capture,
+            capture:batch.text.as_mut().filter(|s|s.len() < super::MAX_OUTPUT),
+            steps,
             vars,
             output: &mut |row| {
                 Self::push_output(
@@ -109,7 +156,18 @@ impl State {
             partial: String::new(),
             detached: false,
         };
-        let result = self.gdb.execute(&mut adapter, command);
+        // Do not propagate errors before restoring the session selection.
+        let result = (|| {
+            if steps {
+                if batch.plan.is_none() {
+                    batch.plan = Some(g::ScriptPlan::new(&adapter,std::mem::take(&mut batch.command))?);
+                }
+                batch.plan.as_mut().unwrap().advance(&mut self.gdb,&mut adapter)
+            } else {
+                self.gdb.execute(&mut adapter,&batch.command)?;
+                Ok(None)
+            }
+        })();
         adapter.flush_fragment();
         let detached = adapter.detached;
         self.shared.bindings = saved_bindings;
@@ -121,14 +179,10 @@ impl State {
             self.target_change_script = Some(id);
         }
         match result {
-            Err(g::Error::Target(e)) => return Err(e),
-            Err(e) => return Err(e.into()),
-            Ok(_) => {}
+            Err(g::Error::Target(e)) => Err(e),
+            Err(e) => Err(e.into()),
+            Ok(step) => Ok(step),
         }
-        Ok(serde_json::to_value(Status {
-            status: "completed",
-        })
-        .expect("serializable Status"))
     }
 }
 #[path = "gdb_adapter.rs"]
@@ -165,6 +219,7 @@ mod tests {
             detached: false,
             scoped: false,
             interactive: false,
+            steps: false,
         };
         adapter.emit("first\n");
         adapter.emit(&"中".repeat(super::super::MAX_OUTPUT / 3));

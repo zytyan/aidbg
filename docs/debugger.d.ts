@@ -1127,7 +1127,9 @@ export interface Format {
     diff(before: unknown, after: unknown): void;
     /** 执行一次，打印并返回本次 GDB 输出。多段文本用换行连接，无输出时返回空字符串。
      * 返回文本超过 1 MiB 时附加截断提示。查询缺失数据时输出含 Error 行，继续执行后续命令。
-     * 与 MCP gdb 一样禁用 interrupt、步进和新建断点，包含别名和缩写。请用 withPauseThis 或脚本断点。
+     * await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); });
+     * si/stepi、ni/nexti 和第 0 帧的 finish 仅可在 withPauseThis、断点和观察点回调中逐次 await。
+     * 跨 await 保持当前回调的线程，回调结束即失效。MCP gdb 禁止步进。两者都禁止 interrupt、step、next、until 和新建断点。
      * continue 和 detach 仅能在回调外执行。 */
     /** const vars = {}; await fmt.gdb("set $p = conns[0]; p $p->rbytes", vars);
      * With vars, set writes only to that record. Without vars, share $name and print history with gdb on the current target. */

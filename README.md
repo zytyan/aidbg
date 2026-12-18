@@ -158,7 +158,9 @@ console.log(frames);
 
 Web 人工调试的 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-MCP 的 `gdb` 与脚本的 `fmt.gdb` 都禁用 `interrupt`、`step`、`next`、`stepi`、`nexti`、`finish`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。请用 `withPauseThis` 做短时检查或指令步进，用脚本断点回调采集命中。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
+MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 只在 `withPauseThis`、断点和观察点回调内支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
+
+两个入口都禁用 `interrupt`、`step`、`next`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
 
 Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
 

@@ -85,6 +85,7 @@ pub(super) fn tick(
                     state.lookup_generation += 1;
                     state.events.follow_fork(old_threads);
                     state.dispatches.clear();
+                    state.contexts.clear();
                     state.reported_signals.clear();
                     state.dropped_signals = 0;
                     let sequence = state.events.push(
@@ -103,6 +104,7 @@ pub(super) fn tick(
                     }
                 }
                 Event::Exec { tid, executable } => {
+                    state.contexts.clear();
                     state.shared.reset();
                     state.gdb.reset();
                     state.lookup_generation += 1;
@@ -216,6 +218,7 @@ pub(super) fn tick(
                 } => {
                     if process {
                         exited = true;
+                        state.contexts.clear();
                         state.shared.reset();
                         state.gdb.reset();
                     } else {
@@ -242,6 +245,7 @@ pub(super) fn tick(
                         }
                     }
                     state.events.push(row, true);
+                    state.contexts.revoke(tid);
                     if let Some(sequences) = state.dispatches.remove(&tid) {
                         for sequence in sequences {
                             state.events.complete(sequence, false);

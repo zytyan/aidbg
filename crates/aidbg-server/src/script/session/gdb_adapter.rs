@@ -29,16 +29,19 @@ finally {{ if (!removed) bp.remove(); }}"#);
         _ => return None,
     };
     let note = match name {
+        "stepi" | "nexti" | "finish" => r#" Inside withPauseThis or a breakpoint/watchpoint callback you can also use await fmt.gdb("ni; x/i $pc")."#,
         "step" | "next" => " This example advances by one machine instruction.",
         "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol in the running target.",
         "until" => " Replace target_fn with your destination symbol.",
         _ => "",
     };
-    Some(format!("aidbg deliberately disables GDB '{name}' in AI tools. A thread left stopped while the model thinks can stall the service and trigger a watchdog restart. You must use script_run with automatic resume.{note}\n{sample}"))
+    Some(format!("aidbg AI tools reject GDB '{name}' here. A thread left stopped while the model thinks can stall the service and trigger a watchdog restart. You must use script_run with automatic resume.{note}\n{sample}"))
 }
 
 impl GdbHost for SessionGdbAdapter<'_> {
+    fn script_steps(&self) -> bool { self.steps }
     fn disabled_command(&self, name: &str) -> Option<String> {
+        if self.steps && matches!(name, "stepi" | "nexti" | "finish") { return None; }
         if !self.interactive && let Some(message) = ai_command_error(name) {
             return Some(message);
         }

@@ -1775,9 +1775,76 @@ def validate_event_queue(client, fixture, owned):
     owned.remove(pid)
 
 
+def validate_bound_gdb(client, fixture, owned):
+    pid = client.tool("run", path=fixture, arg=["steps"], pause=True)["result"]["pid"]
+    owned.add(pid)
+    # Verify the same commands through the public MCP and TS paths.
+    denied = client.tool("gdb", command=f"thread {pid}; ni; p/x $pc", error=True)
+    assert not denied["output"] and "nexti()" in denied["error"], denied
+    reply = client.script(stop_on_call("step_driver") + r"""
+        const run = fmt.gdb;
+        const vars = {saved:0};
+        async function helper() {
+            await Promise.resolve();
+            const text = await run("set $saved=17; si; p/x $pc; finish; p/x $pc", vars);
+            const pc = text.split("\n").map(s => BigInt(s));
+            if (pc.length !== 2 || pc[0] === before.pc || pc[1] !== dest || vars.saved !== 17)
+                throw Error("bad GDB continuation: " + text);
+        }
+        async function reject(cmd: string) {
+            try { await run(cmd); } catch { return; }
+            throw Error("accepted " + cmd);
+        }
+        await reject("si");
+        await dbg.withPauseSome([t.tid], () => reject("ni"));
+        await dbg.withPauseAll(() => reject("finish"));
+        let wake: any;
+        const later = new Promise<void>(resolve => {wake=resolve});
+        let stale: any;
+        await t.withPauseThis(async thread => {
+            stale = later.then(async () => {
+                await reject("p/x $pc");
+                await reject("si");
+                return true;
+            });
+            await reject("si; thread 2147483647");
+            await reject("ni; if 0; interrupt; end");
+            await reject("si; ni 0");
+            await reject("si; continue");
+            await reject("ni; thread apply all bt");
+            await reject("si; frame 1; finish");
+            await reject("si; frame 1; if 0; frame 0; end; finish");
+            if (frame().pc !== before.pc) throw Error("partial step before preflight");
+            await helper();
+            checkReturn();
+        });
+        await t.withPauseThis(async () => {
+            wake();
+            if (!(await stale)) throw Error("stale callback");
+            checkReturn();
+        });
+        const nop = dbg.disassemble("step_line").find(i => i.mnemonic === "nop")!;
+        await runTo(nop.address);
+        await t.withPauseThis(async () => {
+            await run("si 3; nexti 2");
+            if (frame().pc !== nop.address + 5n * BigInt(nop.bytes.length)) throw Error("step count");
+        });
+        console.log("completed");
+    """, result_wait_ms=5000)
+    assert logs(reply) == [["completed"]] and reply["paused_threads"] == [pid], reply
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+
+
 def validate_next_call(client, fixture, owned):
     checks = {
         "await thread.nexti();": "pc + BigInt(call.bytes.length)",
+        '''const first = fmt.gdb("ni");
+            let busy = false;
+            try { await fmt.gdb("si"); } catch (e) { busy = String(e).includes("pending GDB step"); }
+            await first;
+            if (!busy) throw Error("concurrent stepping");''': "pc + BigInt(call.bytes.length)",
+        'await fmt.gdb("stepi 1");': "callee.address",
         "await thread.stepi();": "callee.address",
         "await thread.runToAndEnterCall(1);": "callee.address",
     }
@@ -1913,7 +1980,12 @@ def validate_parallel_steps(client, fixture, owned):
     # A call longer than the pause budget is fine while all threads run.
     cases.append(("finish", True, "step-long"))
     cases.append(("finish", True, "step-exit"))
+    cases.extend(product(("gdb-finish", "gdb-nexti"), (False, True), ("step-parallel",)))
+    cases.append(("gdb-finish", True, "step-exit"))
     for mode, full, arg in cases:
+        via_gdb = mode.startswith("gdb-")
+        mode = mode.removeprefix("gdb-")
+        action = 'await stepAndRead(t.tid);' if via_gdb else 'await t.' + mode + ("(dest);" if mode == "until" else "();")
         pid = client.tool("run", path=fixture, arg=[arg], pause=True)["result"]["pid"]
         owned.add(pid)
         reply = client.script("""
@@ -1922,6 +1994,13 @@ def validate_parallel_steps(client, fixture, owned):
             const beat = (await dbg.getSymbol("parallel_beat"))!.address;
             const patched = (await dbg.getSymbol("parallel_patched"))!.address;
         """ + (FULL_BANK if full else "") + """
+            const run = fmt.gdb;
+            async function stepAndRead(tid: number) {
+                await Promise.resolve();
+                if (dbg.selection().tid !== tid) throw Error("wrong callback before GDB step");
+                const pc = await run(""" + json.dumps(mode + "; p/x $pc") + """);
+                if (dbg.selection().tid !== tid || BigInt(pc) !== dest) throw Error("wrong callback after GDB step");
+            }
             const results: number[] = [];
             const expectExit = """ + str(arg == "step-exit").lower() + """;
             const finished = createCompletion();
@@ -1936,7 +2015,7 @@ def validate_parallel_steps(client, fixture, owned):
                 threads.add(t.tid);
                 peak = Math.max(peak, ++active);
                 try {
-                    await t.""" + mode + ("(dest)" if mode == "until" else "()") + """;
+                    """ + action + """
                     const ret = Number(dbg.arch === "aarch64" ? r.x0 : r.rax);
                     if (ret !== 100 + arg || t.backtrace(1)[0].pc !== dest)
                         throw Error("wrong thread or return PC");
@@ -2280,6 +2359,20 @@ def validate_stepping(client, fixture, owned):
             if (!await arrived.wait(1000)) throw Error("wrong breakpoint");
             if (t.backtrace(2)[1].pc !== dest) throw Error("wrong caller");
         """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.withPauseThis(thread => thread.until(dest)); checkReturn();")
+    for arg, reason in (("step-timeout", "deadline"), ("step-signal", "interrupted")):
+        reply = check(arg, stop_on_call("step_blocked") + FULL_BANK + """
+            const vars = {stage:0};
+            try {
+                await t.withPauseThis(async () => {
+                    await fmt.gdb("set $stage=1; ni; set $stage=2", vars);
+                });
+            } catch (e) { console.log(String(e), vars.stage); }
+            checkCode();
+        """)
+        [[message, stage]] = logs(reply)
+        assert reason in message and stage == 1, reply
+        if arg == "step-signal":
+            assert any(s.get("signalName") == "SIGUSR1" for s in reply["paused_stops"]), reply
     stops = (("step-timeout", "deadline"), ("step-signal", "interrupted"))
     for (arg, reason), bank in product(stops, ("", FULL_BANK, FULL_BANK + 'await fmt.gdb("set next-fallback scratchpad");')):
         reply = check(arg, stop_on_call("step_blocked") + bank + """
@@ -2570,6 +2663,9 @@ def validate_signal_policy(client, fixture, owned):
         dbg.onSignal("SIGUSR1", async hit => {
             hit.setDecisionForCallbackEnd("discardAndResume");
             await Promise.resolve();
+            let denied = false;
+            try { await fmt.gdb("si"); } catch (e) { denied = String(e).includes("must use script_run"); }
+            if (!denied) throw Error("GDB stepped inside a signal handler");
             console.log(hit.thread.backtrace(1).length);
         });
     """ + resume_and_wait, result_wait_ms=5000)
@@ -2940,11 +3036,11 @@ if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
             request(b"3")
             # Make an outer timer due while a real asynchronous hit still owns
             # the stop. A timer continuation must not inherit the hit's ban on waits.
-            for wait in (
+            for finish, wait in product(("await hit.thread.finish();", 'await fmt.gdb("finish");'), (
                 """const end = dbg.monotonicMs() + 2000;
                    while (!returned && dbg.monotonicMs() < end) await sleep(4);""",
                 """if (!await done.wait(2000)) throw Error("completion timed out");""",
-            ):
+            )):
                 reply = client.script("""
                     const done = createCompletion();
                     let returned = false;
@@ -2952,7 +3048,7 @@ if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
                         const until = dbg.monotonicMs() + 15;
                         while (dbg.monotonicMs() < until) {}
                         done.complete();
-                        await hit.thread.finish();
+                        """ + finish + """
                         for (const wait of [() => sleep(1), () => done.wait(0)]) {
                             try { await wait(); } catch (e) {
                                 if (String(e).includes("finish the pause or hit callback")) continue;
@@ -3452,7 +3548,8 @@ def validate_debug_cases(client, fixtures, owned):
             import type {{Value}} from "aidbg";
             const at = (await dbg.getSymbol("{symbol}"))!.address + {offset}n;
             const done = createCompletion();
-            dbg.hardwareWatchpoint(at, stop => {{
+            dbg.hardwareWatchpoint(at, async stop => {{
+                await fmt.gdb("si");
                 console.log((stop.before as Value.Scalar<number>).$read(),
                             (stop.after as Value.Scalar<number>).$read(), dbg.memory.readUint32(at));
                 done.complete();
@@ -3788,6 +3885,7 @@ def main():
                     validate_variable_query_budget(client, os.path.abspath(args.stripped), directory, owned)
                 validate_event_queue(client, fixtures[0], owned)
                 validate_saturated_exit(client, fixtures[0], owned)
+                validate_bound_gdb(client, fixtures[0], owned)
                 validate_next_call(client, fixtures[0], owned)
                 validate_stepping(client, fixtures[0], owned)
                 validate_parallel_steps(client, fixtures[0], owned)

@@ -146,6 +146,7 @@ impl State {
         self.signals.clear();
         self.events.reset();
         self.dispatches.clear();
+        self.contexts.clear();
         self.pause = None;
         self.execution.set_pause_deadline(None);
         self.reported_signals.clear();
@@ -226,6 +227,7 @@ impl State {
             return;
         };
         crate::audit::record(||crate::audit::Event::Callback{tid,callback:token,probe:None,state:"end"});
+        self.contexts.revoke(tid);
         if let Err(err) = live.finish_callback(tid, decision) {
             self.target_error = Some(err.to_string());
         }

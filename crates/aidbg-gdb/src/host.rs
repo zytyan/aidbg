@@ -14,6 +14,8 @@ impl From<m::ModelError> for Error {
 }
 
 pub trait GdbHost {
+    /// Only a script with a live, single-thread stop may yield to TS stepping.
+    fn script_steps(&self) -> bool { false }
     /// The host may restrict commands by their resolved root name. Checked
     /// during preflight, before evaluating arguments or executing any command.
     fn disabled_command(&self, _name: &str) -> Option<String> { None }

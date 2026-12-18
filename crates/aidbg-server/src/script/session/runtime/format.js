@@ -208,7 +208,7 @@ function makeFormat(id, generation) {
             print(rows.join("\n"));
         },
         diff(before, after) { print(diffData(before,after).join("\n") || "No changes"); },
-        async gdb(command,vars) { return batch({command,id,generation,tid:jsState.callbackTid},vars); },
+        gdb(command,vars) { return batch({command,id,generation},vars); },
     };
     return Object.freeze(fmt);
 }

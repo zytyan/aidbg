@@ -1,6 +1,7 @@
 mod backend;
 mod script_guard;
 mod control;
+pub use control::{ScriptPlan, ScriptStep};
 use aidbg_expr::Prepared;
 pub use backend::*;
 mod args;
@@ -351,6 +352,9 @@ impl GdbFrontend {
     }
 
     pub fn execute(&mut self, backend: &mut dyn GdbHost, input: &str) -> Result<()> {
+        if backend.script_steps() {
+            return Err(syntax("Controlled callbacks require an asynchronous ScriptPlan"));
+        }
         control::compile(backend, input)?.run(self, backend)
     }
     fn lookup(

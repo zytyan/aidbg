@@ -6,7 +6,13 @@ use super::serde_qjs::Js;
 use gdb::Selection;
 use target::expression::{Import,Bindings,Export};
 #[derive(serde::Serialize)]
-pub(super) struct Batch {text:String, changes:Vec<Export>,error:Option<String>}
+pub(super) struct Batch {
+    pub text:String,
+    pub changes:Vec<Export>,
+    pub error:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub step:Option<(&'static str,usize)>,
+}
 
 pub(super) fn throw<T>(ctx: &Ctx<'_>, err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> rquickjs::Result<T> {
     let err = err.into();
@@ -44,8 +50,7 @@ pub(super) struct GdbArgs {
     pub command: String,
     pub explicit: bool,
     pub locals: Vec<Import>,
-    pub id: Option<u64>,
-    pub tid: Option<i32>,
+    pub id: u64,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct SubstitutePathArgs {
@@ -124,6 +129,19 @@ fn bind<'js, A: serde::de::DeserializeOwned + 'js, T: serde::Serialize + 'js>(
     })?)
 }
 
+// Obtain the calling flow from QuickJS, never from a script argument.
+fn bind_scoped<'js, A: serde::de::DeserializeOwned + 'js, T: serde::Serialize + 'js>(
+    api:&Object<'js>, state:&Rc<RefCell<State>>, name:&'static str,
+    call: impl Fn(&mut State, u64, A) -> Result<T> + 'js,
+) -> rquickjs::Result<()> {
+    let state = state.clone();
+    api.set(name, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<A>| {
+        let result = measured(&ctx, || call(&mut state.borrow_mut(),async_context::current(&ctx),args));
+        crate::audit::record(||crate::audit::Event::Api{name,ok:result.is_ok()});
+        result
+    })?)
+}
+
 fn bind2<'js, A: serde::de::DeserializeOwned + 'js, B: serde::de::DeserializeOwned + 'js, T: serde::Serialize + 'js>(
     api: &Object<'js>, state: &Rc<RefCell<State>>, name: &'static str,
     call: impl Fn(&mut State, A, B) -> Result<T> + 'js,
@@ -152,6 +170,9 @@ pub(super) fn bindings<'js>(
     ctx: &Ctx<'js>, state: &Rc<RefCell<State>>, meter: &Rc<execution::Execution>,
 ) -> rquickjs::Result<Object<'js>> {
     let api = Object::new(ctx.clone())?;
+    async_context::install(&api,ctx)?;
+    bind(&api,state,"openContext", State::open_context)?;
+    bind(&api,state,"closeContext", |s,id| { s.contexts.close(id); Ok(()) })?;
     bind(&api,state,"action",State::action)?;
     bind0(&api, state, "pid", |s| Ok(s.target_mut()?.pid()))?;
     bind(&api, state, "identity", |s, tid| s.target_mut()?.inspect_identity(tid))?;
@@ -229,7 +250,10 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
     bind(&api, state, "addPendingPoint", |s, a| s.target_mut()?.inspect_add_pending_point(a))?;
     bind(&api, state, "pendingPointAddress", |s, id| s.target_mut()?.inspect_pending_point_address(id))?;
-    bind2(&api, state, "step", |s, id: u64, mut a: StepArgs| {
+    bind_scoped(&api, state, "step", |s, key, (id,mut a):(u64,StepArgs)| {
+        if key != 0 && s.check_context(key)? != a.tid {
+            return Err(error("Cannot step another callback's thread"));
+        }
         a.deadline = s.execution.pause_deadline.get();
         s.target_mut()?.live()?.start_step(id, a)
     })?;
@@ -245,7 +269,8 @@ pub(super) fn bindings<'js>(
     bind2(&api, state, "attachDwarf", |s, file: String, position| s.target_mut()?.inspect_attach_dwarf(&file, position))?;
     bind(&api, state, "fromDwarf", |s, name: String| s.target_mut()?.inspect_from_dwarf(&name))?;
     bind(&api, state, "types", |s, a| s.target_mut()?.inspect_types(a))?;
-    bind(&api, state, "gdb", State::host_gdb)?;
+    bind_scoped(&api, state, "gdb", State::host_gdb)?;
+    bind_scoped(&api, state, "resumeGdb", State::resume_gdb)?;
     bind0(&api, state, "selection", State::host_selection)?;
     bind0(&api, state, "pointId", State::host_point_id)?;
     bind0(&api, state, "sourcePaths", State::host_source_paths)?;
@@ -273,7 +298,7 @@ pub(super) fn bindings<'js>(
 }
 
 impl State {
-    fn target_mut(&mut self) -> Result<&mut Target> {
+    pub(super) fn target_mut(&mut self) -> Result<&mut Target> {
         self.target.as_mut().ok_or_else(no_target)
     }
 
@@ -290,21 +315,6 @@ impl State {
             );
         }
         Ok(result.graph)
-    }
-    pub(super) fn host_gdb(&mut self, args: GdbArgs) -> Result<Batch> {
-        if args.generation != self.generation {
-            return Err(error("debugger target changed"));
-        }
-        let mut text = String::new();
-        if !args.explicit {
-            self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text), None)?;
-            return Ok(Batch{text,changes:vec![],error:None});
-        }
-        let mut vars=if args.locals.is_empty(){Bindings::default()}else{Bindings::imports(self.target_mut()?,args.locals)?};
-        let result=self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text),Some(&mut vars));
-        let changes=vars.exports();
-        if changes.is_empty(){result?;return Ok(Batch{text,changes,error:None})}
-        Ok(Batch{text,changes,error:result.err().map(|e|e.to_string())})
     }
     pub(super) fn host_selection(&mut self) -> Result<Selection> {
         Ok(self.shared.selection())

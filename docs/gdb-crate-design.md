@@ -1,6 +1,6 @@
 # `aidbg-gdb` 原生 GDB 兼容层设计文档
 
-> 以下为原生命令层能力。MCP `gdb` 和脚本 `fmt.gdb` 通过 `GdbHost::disabled_command` 在执行前按解析后的根命令名检查整批命令。AI 入口禁用 `interrupt`、`step`、`stepi`、`next`、`nexti`、`finish`、`until`、`break`、`tbreak`、`hbreak` 及其别名和无歧义缩写。Web 人工调试保留这些命令。`continue` 和 `detach` 在回调之外仍可用。
+> 以下为原生命令层能力。MCP `gdb` 禁止步进，脚本 `fmt.gdb` 仅在受控单线程回调中开放第 8 节列出的步进命令。两个入口都预检整批命令，禁止中断和新建断点。Web 人工调试保留原有权限。
 
 > 命令表、类型化 AST 和扁平执行计划已实现。第 1、2、5、7 节中原型阶段的路径、依赖和迁移步骤作为历史记录保留。
 > **参考原型**：`artifacts/gdb-mvp/`（已验证核心宏、词法、前缀缩写与编译速度）  
@@ -339,14 +339,14 @@ bash tests/run.sh --lease
 npm --prefix tests/types test
 ```
 
-## 8. 回调内的执行控制评估（提案，尚未开放）
+## 8. 回调内的受控步进
 
 原生 GDB 16.3 的 `help running`、`help until`、`help advance` 和 `help finish` 是以下语义的对照。优先考虑能在一次回调中执行完、停回同一线程并继续采样的命令。
 
 | 命令 | 建议 | 需要保证的语义 |
 |---|---|---|
-| `si`、`ni` 和次数参数 | 第一批 | 直接复用受控线程的异步 `stepi`、`nexti`，支持单步后读取新 PC |
-| `finish` | 第一批先支持第 0 帧 | 用异步返回任务识别本次调用。原生 GDB 还会将可用返回值写入打印历史，需单独验证 ABI 和类型 |
+| `si`、`ni` 和次数参数 | 已开放 | 直接复用受控线程的异步 `stepi`、`nexti`，支持单步后读取新 PC |
+| `finish` | 已开放第 0 帧 | 用异步返回任务识别本次调用。暂不自动打印返回值或写入打印历史 |
 | `s`、`n` | 补齐源码单步后开放 | 结合行表、当前帧、内联帧和返回位置，区分进入调用和跨过调用。缺少行号时明确报错 |
 | `until`、`until LOCATION` | 补齐帧边界后开放 | 无参数时越过当前源码行，有参数时在当前栈帧内匹配位置。递归调用中相同 PC 不能误命中 |
 | `advance LOCATION` | 与 `until` 共用位置解析 | 允许进入被调函数，在指定位置或当前帧退出时结束。仅等待某个地址不足以实现这两种命令 |
@@ -361,22 +361,23 @@ AI 只能在 `script_run` 的脚本内发起受控步进。MCP `gdb` 工具必�
 
 服务端根据可信入口和受控线程令牌授权。MCP `gdb` 的请求不能声明自己来自脚本。解析别名和缩写后，在执行第一条语句前检查整棵 AST，包括未执行分支和 `thread apply` 的子命令。拒绝时不改变选择、变量或目标状态，报错给出 `script_run` 配合 `withPauseThis` 的示例。用 `thread 1234; ni` 和 `set $i=1; if 0; si; end` 验证整批拒绝。
 
-### 8.2 脚本内显式指定线程
+### 8.2 单线程回调决定线程归属
 
-下面是候选写法。线程的选择只对本次调用或本次命令批次生效。
+```ts
+const run = fmt.gdb;
+async function stepAndInspect() {
+    await run("ni; x/i $pc");
+}
+await dbg.thread(tid).withPauseThis(stepAndInspect);
+```
 
-| 上下文 | 候选写法 | 选择规则 |
-|---|---|---|
-| `withPauseThis` 或单线程命中回调 | `await t.gdb("ni; x/i $pc")` | 从回调交付的受控线程取得唯一身份 |
-| 多线程暂停 | `await threads[i].gdb("si")` | 脚本明确选取当前作用域中的一个受控线程 |
-| 独立脚本 | `await dbg.thread(tid).withPauseThis(t => t.gdb("si"))` | 只为指定的 TID 建立临时暂停 |
-| 脚本内通过命令选线程 | `await fmt.gdb("thread 1234; ni; x/i $pc")` | 在脚本本次调用中明确指定一个 TID，整批预检后借用或取得该线程的临时控制权 |
+`withPauseThis`、断点和观察点回调把唯一受控线程绑定到本次调用。辅助函数、方法别名、Promise 和 `await` 都沿用该绑定。信号和系统调用回调可按当前线程查询，但不授予 GDB 步进权限。`withPauseAll` 和 `withPauseSome` 即使只有一个线程也不授予该权限。需要明确选择其中一个线程时使用 TS 的受控线程方法。禁止通过 PID、已有停点、全局选择或 `thread TID` 获取控制权。步进批次禁止切换线程、混用 `thread apply` 或在命令块内步进。
 
-执行控制不能回退到 PID、当前选中线程、上次命令的 `thread` 选择或恰好已经暂停的线程。多线程作用域即使只剩一个线程，也必须显式选择。绑定目标代次、线程身份和回调令牌，跨 `await` 复核。别的回调持有该线程、TID 复用、令牌失效、存在待决致命信号或目标为 core 时拒绝步进。绑定后拒绝换线程、冲突的线程选择和 `thread apply all` 内的执行控制。普通只读查询继续遵守现有选择规则。
+[QuickJS 补丁](../vendor/rquickjs-sys/AIDBG.md) 只传递 64 位编号，0 表示无绑定。Promise 按注册回调时的上下文捕获编号，每个作业退出时恢复上层编号。异步生成器拒绝跨上下文推进。[服务端](../crates/aidbg-server/src/script/session/async_context.rs) 在进入、步进和续执行时核验回调、目标代次与线程身份。回调结束、超时、线程退出和目标切换都会撤销权限。即使同一 TID 再次暂停，旧任务也不能借用新停点。
 
 ### 8.3 共享 TS 执行路径
 
-GDB 只负责命令解析、位置解析和输出。将执行节点交给 TS 受控线程使用的同一套暂停与异步单步接口，共享 [任务调度和撤销](../crates/aidbg-engine/src/script/session/target/script_step.rs)、硬件槽位不足时的回退、超时和信号处理。禁止为 AI 解禁现有 [同步 GDB 路径](../crates/aidbg-engine/src/script/session/target/view.rs)，它设置 `all_stop`，可能恢复其他回调持有的线程。不能依靠全局 `callbackTid` 推断所有权，该值会在异步回调返回 Promise 时还原。
+GDB 只负责命令解析、位置解析和输出。将执行节点交给 TS 受控线程使用的同一套暂停与异步单步接口，共享 [任务调度和撤销](../crates/aidbg-engine/src/script/session/target/script_step.rs)、硬件槽位不足时的回退、超时和信号处理。禁止为 AI 解禁现有 [同步 GDB 路径](../crates/aidbg-engine/src/script/session/target/view.rs)，它设置 `all_stop`，可能恢复其他回调持有的线程。每次执行或续执行时临时选择绑定线程，返回时还原原有选择。未传变量包时沿用共享便利变量和打印历史。
 
 默认只暂停指定线程。跨越软件断点所需的短暂停顿由底层按原状态恢复。任何会扩大暂停范围的调度设置都需要显式选择，不能静默改变其他线程的运行状态。回调内借用现有控制权，脚本中按 TID 建立的临时作用域只释放自己取得的暂停。不得在等候下一次工具调用时继续持有临时暂停。
 
