@@ -737,7 +737,9 @@ def validate_quick_start(client, fixture, owned):
 
 
 def validate_once(client, fixture, owned):
-    for method in ("softwareBreakpointOnce", "hardwareBreakpointOnce", "pendingBreakpointOnce"):
+    # Removing the last pending point also freezes peers to disarm the loader.
+    # Exercise both orders of the interrupt and the concurrent INT3 delivery.
+    for method in ("softwareBreakpointOnce", "hardwareBreakpointOnce") + ("pendingBreakpointOnce",) * 16:
         pid = client.tool("run", path=fixture, arg=["once-race"])["result"]["pid"]
         owned.add(pid)
         reply = client.script("""

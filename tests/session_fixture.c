@@ -568,7 +568,11 @@ static void *remove_peer(void *arg) {
     ++remove_ready;
     if (id == 5) {
         pid_t child = fork();
-        if (child == 0) _exit(remove_site(9) == 46 && !genuine_traps ? 0 : 95);
+        if (child == 0) {
+            // fork may have copied the parent's legitimate raise(SIGTRAP).
+            genuine_traps = 0;
+            _exit(remove_site(9) == 46 && !genuine_traps ? 0 : 95);
+        }
         int status;
         if (child < 0 || waitpid(child, &status, 0) != child ||
             !WIFEXITED(status) || WEXITSTATUS(status)) return (void *)1;

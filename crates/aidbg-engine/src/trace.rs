@@ -127,7 +127,7 @@ pub struct Thread {
     pub newborn: bool,
     private_fork: bool,
     // A running thread can already have hit an instruction we just restored.
-    // Its next wait status retires this list (or transfers it to a fork child).
+    // An interrupt may precede delivery of that trap even after a full freeze.
     removed: Vec<(u64, Rc<Patch>)>,
     stepping: bool,
     delivering_step: bool,
@@ -700,7 +700,16 @@ impl Trace {
                 }
             };
             if let Some(stop)=thread.stop {
-                if !thread.newborn { thread.removed.clear(); }
+                if !thread.newborn && !thread.removed.is_empty() {
+                    // PTRACE_INTERRUPT can win the wait race with a synchronous
+                    // SIGTRAP. Only a matching PC can still report that trap.
+                    if matches!(stop, Stop::Interrupt) && delayed_site.is_none() {
+                        let pc = software::trap_address(tid);
+                        thread.removed.retain(|(address, _)| Some(*address) == pc);
+                    } else {
+                        thread.removed.clear();
+                    }
+                }
                 if let Some(address)=delayed_site {
                     crate::audit::record(||crate::audit::Event::Thread {
                         pid:self.pid.as_raw(),tid,identity:thread.identity,state:"stopped",
@@ -799,8 +808,8 @@ impl Trace {
         match result {
             Ok(()) => {
                 thread.stop = None;
+                if thread.newborn { thread.removed.clear(); }
                 thread.newborn = false;
-                thread.removed.clear();
                 Ok(())
             }
             Err(Errno::ESRCH) => {
@@ -942,21 +951,28 @@ impl Trace {
             }
         }
         software::write_instruction(tid,address,patch.original)?;
-        let patch=Rc::new(self.patches.remove(&address).unwrap());
-        for t in self.threads.values_mut() {
-            if t.stop.is_none() {
+        self.retire_patch(address);
+        Ok(true)
+    }
+
+    fn retire_patch(&mut self, address: u64) {
+        let patch = Rc::new(self.patches.remove(&address).unwrap());
+        for (&tid, t) in &mut self.threads {
+            // An interrupt stop does not prove that the instruction has not
+            // trapped. Do not rewind until siginfo, bytes and mapping agree.
+            if t.stop.is_none() || (matches!(t.stop, Some(Stop::Interrupt))
+                && !t.newborn && software::trap_address(tid) == Some(address)) {
                 t.removed.push((address,patch.clone()));
             } else if matches!(t.stop,Some(Stop::Software{address:pc}) if pc==address) {
                 t.stop=Some(Stop::Interrupt);
             }
         }
-        Ok(true)
     }
 
     pub fn unpatch(&mut self, address: u64) -> Result<()> {
         let tid = self.stopped_tid()?;
         self.restore_byte(tid, address, &self.patches[&address], &self.root)?;
-        self.patches.remove(&address);
+        self.retire_patch(address);
         Ok(())
     }
 
