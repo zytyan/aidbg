@@ -791,6 +791,14 @@ def validate_help_live(client, pid, request):
 def validate_once(client, fixture, owned):
     pid = client.tool("run", path=fixture, arg=["child"])["result"]["pid"]
     owned.add(pid)
+    blocked = client.script("""
+        const bp = dbg.hardwareBreakpointOnce("fixture_stop", async ({thread}) => {
+            await Promise.race([thread.finish(), sleep(3000).then(() => { throw Error("timeout"); })]);
+        });
+        await bp.waitHit(10000);
+    """, invalid=True)
+    assert "SCRIPT_WAIT_IN_CALLBACK" in str(blocked) and "waitHit" in str(blocked), blocked
+    assert " enabled " not in str(client.tool("gdb", command="info breakpoints")["output"])
     reply = client.script("""
         const bp = dbg.softwareBreakpointOnce("fixture_stop", () => { throw Error("stale"); });
         const early = bp.waitHit(20), late = bp.waitHit(30000);
@@ -1140,6 +1148,17 @@ def validate_session_extensions(client, fixture, owned):
     client.script("Promise.resolve(1);", invalid=True)
     assert logs(client.script("const pending = Promise.resolve(7); console.log(await pending);")) == [[7]]
     assert logs(client.script("Promise.resolve(2).then(n => console.log(n));")) == [[2]]
+    client.script("Promise.all([sleep(0), sleep(1)]);", invalid=True)
+    assert logs(client.script("""
+        const first = Promise.resolve(7), tasks = [first, Promise.resolve(8)];
+        const [a,b] = await Promise.all(tasks);
+        const win = await Promise.race([Promise.resolve(a), sleep(1)]);
+        const any = await Promise.any([Promise.reject("ignore"), Promise.resolve(b)]);
+        const [ok, bad] = await Promise.allSettled([Promise.resolve(9), Promise.reject("expected")]);
+        if (ok.status === "fulfilled" && bad.status === "rejected")
+            console.log(win, any, ok.value, String(bad.reason));
+        await sleep(2);
+    """)) == [[7, 8, 9, "expected"]]
 
     source = f"""
         import {{ accessSync, readFileSync, statSync }} from "node:fs";
@@ -1600,7 +1619,6 @@ def validate_deferred_snapshot(client, fixture, owned):
     assert logs(restore) == [[str(original + 1)]], restore
 
     script = client.tool("script_run", result_wait_ms=10000, src='''
-        "I intentionally allow unawaited Promises";
         let timerRan = false;
         setTimeout(() => {timerRan = true;},0);
         const tasks = [dbg.snapshot(), dbg.snapshot()];

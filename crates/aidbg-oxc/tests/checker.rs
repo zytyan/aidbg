@@ -638,3 +638,72 @@ fn catch_types_require_narrowing_unless_explicit_any() {
     reject("try {throw 1} catch(e:unknown) {console.log(e.message)}", "18046");
     reject("try {throw 1} catch(e:Error) {console.log(e.message)}", "1196");
 }
+
+#[test]
+fn promise_operations_transfer_the_top_level_wait() {
+    for method in ["all", "allSettled", "race", "any"] {
+        let setup = "const a = sleep(1); const group = [a, sleep(2)]; const alias = group;";
+        let call = format!("Promise.{method}([...alias, sleep(3)])");
+        pass(&format!("{setup} const p = {call}; await (p!);"));
+        pass(&format!("{setup} await Promise.{method}(alias);"));
+        let report = check(&format!("{setup} {call};"));
+        assert_eq!(report.diagnostics.len(), 1, "{:?}",report.diagnostics);
+        assert_eq!(report.diagnostics[0].code, "SCRIPT_UNAWAITED_PROMISE");
+    }
+    pass("const p = (sleep(1) as Promise<void>); const q = p; await Promise.resolve(q);");
+    pass("await Promise.all([Promise.race([sleep(1), sleep(2)]), Promise.all([sleep(3)])])");
+    pass("const p = sleep(1); await p.catch(() => {}).finally(() => {});");
+    pass("const p = sleep(1); p.then(() => {});");
+    pass("const p = Promise.resolve(1).then(async n => n + 1); const n:number = await p; console.log(n);");
+    pass("const a = [1,2].map(async n => n+1); const ns:number[] = await Promise.all(a); console.log(ns);");
+    pass("const p = import('node:path'); await Promise.all([p]);");
+    for src in [
+        "await [sleep(1)]",
+        "await Promise.resolve([sleep(1)])",
+        "await Promise.all([[sleep(1)]])",
+        "await Promise.reject(sleep(1))",
+        "await Promise.all([console.log(sleep(1))])",
+        "const p=sleep(1); function neverCalled(){p.then(()=>{});} await sleep(2)",
+        "const p=sleep(1); const other={all(xs:unknown){}}; await other.all([p]);",
+        "const Promise = {race(xs:unknown){}}; await Promise.race([sleep(1)])",
+        "const a=sleep(1); const b=sleep(2); await Promise.all([a]);",
+        "sleep(1).finally(() => {})",
+    ] { reject(src, "SCRIPT_UNAWAITED_PROMISE"); }
+}
+
+#[test]
+fn promise_result_types_follow_each_input() {
+    pass(r#"
+        const [s, text] = await Promise.all([dbg.requireSymbol("main"), fmt.gdb("bt")]);
+        const addr:bigint = s.address;
+        const [sym, sample] = await Promise.all([dbg.requireSymbol("packet"), dbg.snapshot()] as const);
+        console.log(sym.address, sample.threads.length);
+        const peers = [["A", 1n], ["B", 2n]] as [string, bigint][];
+        for (const pair of peers) console.log(pair[1] + 48n);
+        const output:string = text;
+        const n:number = await Promise.any([Promise.resolve(1), 2]);
+        const x:number = await Promise.race([Promise.resolve(1), Promise.resolve(2)]);
+        const rows = await Promise.allSettled([dbg.requireSymbol("main"), sleep(1)]);
+        const first = rows[0];
+        if (first.status === "fulfilled") console.log(first.value.address);
+        else console.log(String(first.reason));
+    "#);
+    reject("const n:string = await Promise.race([Promise.resolve(1)]);", "2322");
+    reject("const [a,b] = await Promise.all([sleep(1),fmt.gdb('bt')]); a.trim();", "2339");
+    reject("const a = await Promise.allSettled([sleep(1)]); console.log(a[0].value);", "2339");
+    reject("await Promise.any(123)", "2345");
+    reject("await Promise.race()", "2554");
+}
+
+#[test]
+fn callback_timers_fail_before_starting_a_step() {
+    diagnostic(r#"const bp = dbg.hardwareBreakpointOnce("process_command_ascii", async ({thread}) => {
+        await Promise.race([thread.finish(), sleep(3000).then(() => { throw Error("timeout"); })]);
+    }); await bp.waitHit(10000);"#, "SCRIPT_WAIT_IN_CALLBACK", "await point.waitHit");
+    reject("await dbg.withPauseAll(async () => { await createCompletion().wait(10); });","SCRIPT_WAIT_IN_CALLBACK");
+    reject("await dbg.thread(1).withPauseThis(function () { setTimeout(() => {}, 10); });","SCRIPT_WAIT_IN_CALLBACK");
+    reject("const bp=dbg.softwareBreakpointOnce('foo', async () => { await bp.waitHit(1); });", "SCRIPT_WAIT_IN_CALLBACK");
+    pass("await dbg.withPauseSome([1], async ts => { await Promise.all(ts.map(t => t.nexti())); }); await sleep(1);");
+    pass("const sleep = (n:number) => n; await dbg.withPauseAll(() => sleep(1));");
+    pass("const later = await dbg.withPauseAll(() => () => sleep(1)); await later();");
+}

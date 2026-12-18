@@ -1,6 +1,7 @@
 pub(crate) mod hints;
 mod exports;
 mod native;
+mod promises;
 mod shape;
 mod suggest;
 use crate::{compiler::Report, types::*};
@@ -37,8 +38,9 @@ pub struct Checker<'s> {
     returns: Vec<Ty>,
     depth: usize,
     member_depth:usize,
+    controlled_depth: Option<usize>,
     operation: bool,
-    pending: HashMap<Span, Option<SymbolId>>,
+    pending: HashSet<Span>,
 }
 
 impl<'s> Checker<'s> {
@@ -64,9 +66,9 @@ impl<'s> Checker<'s> {
             env: Env::default(),
             signal_owners: HashMap::new(),
             returns: vec![],
-            depth: 0,member_depth:0,
+            depth: 0,member_depth:0,controlled_depth:None,
             operation: false,
-            pending: HashMap::new(),
+            pending: HashSet::new(),
         }
     }
     fn err(&mut self, span: Span, code: &str, msg: impl Into<String>) -> Ty {
@@ -128,6 +130,7 @@ impl<'s> Checker<'s> {
                 args.first().cloned().unwrap_or(Ty::Unknown)
             }
             Ty::Union(items)=>Ty::union(items.iter().map(|v|self.element_at(v,span,depth+1))),
+            Ty::Named(n, items) if n == "Tuple" => Ty::union(items),
             Ty::Named(n, _) if n == "Uint8Array" => Ty::Number,
             Ty::Named(n, _) if n == "Map" => Ty::of("Array", Ty::Any),
             Ty::Any => Ty::Any,
@@ -173,6 +176,8 @@ impl<'s> Checker<'s> {
                 a.starts_with(b.split('.').next().unwrap())
             }
             (Named(a, _), Named(b, _)) if a == "Array" && b == "Tuple" => true,
+            (Named(a, items), Named(b, arg)) if a == "Tuple" && b == "Array" =>
+                arg.first().is_some_and(|t| items.iter().all(|item| fits(item, t))),
             (Named(a,_), Named(b,_)) if a=="Promise" && b=="PromiseLike"=>true,
             (Named(a, v), Named(b, w)) => a == b && v.iter().zip(w).all(|(a, b)| fits(a, b)),
             (Object(o), Object(p)) => {
@@ -292,8 +297,11 @@ impl<'s> Checker<'s> {
             }));
         }
         if let Named(n, args) = &t {
-            if n == "Tuple" && key == "[]" {
-                return Ty::union(args.clone());
+            if n == "Tuple" {
+                if let Ok(index) = key.parse::<usize>() {
+                    return args.get(index).cloned().unwrap_or(Undefined);
+                }
+                return self.property_at(&Ty::of("Array", Ty::union(args.clone())), key, span, optional, site);
             }
             if n == "Record" {
                 return args.get(1).cloned().unwrap_or(Gap);
@@ -396,6 +404,14 @@ impl<'s> Checker<'s> {
             self.operation = true
         }
         let mut usage = "";
+        let mut promise_method = None;
+        let mut debugger_method = false;
+        if self.controlled_depth == Some(self.depth)
+            && let Expression::Identifier(id) = c.callee.get_inner_expression()
+            && matches!(id.name.as_str(), "sleep" | "setTimeout") && self.symbol(id).is_none()
+        {
+            self.wait_in_callback(c.span);
+        }
         let missing = std::cell::Cell::new(None);
         let callee=if let Expression::Identifier(id)=&c.callee && id.name=="Array" && self.symbol(id).is_none(){
             Ty::Fn(Box::new(Signature{args:vec![],required:0,rest:Some(Ty::Any),result:Ty::of("Array",Ty::Any)}))
@@ -432,6 +448,15 @@ impl<'s> Checker<'s> {
                     }
                 }
             }
+            if let Ty::Named(owner, _) = &base {
+                match (owner.as_str(), key) {
+                    ("PromiseConstructor", _) | ("Promise", "then" | "catch" | "finally") => promise_method = Some(key),
+                    ("Debugger" | "Thread" | "PausedThread" | "ControlledThread", _) => debugger_method = true,
+                    ("Completion", "wait") | ("BreakpointOnce" | "PendingBreakpointOnce", "waitHit")
+                        if self.controlled_depth == Some(self.depth) => self.wait_in_callback(c.span),
+                    _ => {}
+                }
+            }
             if let Some(result)=self.native_call(&base,key,c,binding) {return result}
             if let Ty::Named(name,_) = &base {usage = hints::usage(name,key);}
             let argument = match c.arguments.first() {
@@ -443,11 +468,6 @@ impl<'s> Checker<'s> {
             self.member_of(m,base,site)
         }else{ self.expr(&c.callee) };
         let callee=self.callable(&callee).unwrap_or(callee);
-        let then = if let Expression::StaticMemberExpression(m)=&c.callee && m.property.name=="then" {
-            self.pending.remove(&m.object.span());
-            if let Expression::Identifier(id)=&m.object && let Some(k)=self.symbol(id) {self.pending.retain(|_,v|*v!=Some(k));}
-            true
-        } else {false};
         let mut evaluated=HashMap::new();
         let callee = if let Ty::Overloads(options) = callee {
             for (i,arg) in c.arguments.iter().enumerate() {
@@ -503,6 +523,7 @@ impl<'s> Checker<'s> {
             self.err(c.span, "2554", format!("{method} expects {count} argument(s), got {}.{}",c.arguments.len(),usage));
         }
         let mut vars = Fields::new();
+        let mut positions = None;
         for (i, arg) in c.arguments.iter().enumerate() {
             let Some(e) = arg.as_expression() else {
                 if let Argument::SpreadElement(a)=arg {
@@ -518,7 +539,25 @@ impl<'s> Checker<'s> {
                 Ty::Fn(f) => Some(f.clone()),
                 _ => None,
             });
-            let actual = if let Some(t)=evaluated.remove(&i){t}else if let Expression::ArrowFunctionExpression(f) = e {
+            // A nested closure may run later, outside its parent's pause.
+            let outer = self.controlled_depth;
+            if debugger_method && callback.as_deref().is_some_and(Self::controlled_callback)
+                && matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+            {
+                self.controlled_depth = Some(self.depth + 1);
+            }
+            let actual = if let Some(t) = evaluated.remove(&i) { t }
+            else if i == 0 && matches!(promise_method, Some("all" | "allSettled"))
+                && let Expression::ArrayExpression(array) = match e.without_parentheses() {
+                    Expression::TSAsExpression(a) if a.type_annotation.span().source_text(self.src) == "const" =>
+                        a.expression.without_parentheses(),
+                    other => other,
+                }
+            {
+                let (ty, items) = self.array_type(array, true);
+                positions = items;
+                ty
+            } else if let Expression::ArrowFunctionExpression(f) = e {
                 if let Some(symbol) = binding {
                     self.env.types.insert(symbol, sig.result.clone());
                 }
@@ -528,6 +567,7 @@ impl<'s> Checker<'s> {
             } else {
                 self.expr(e)
             };
+            self.controlled_depth = outer;
             if i==0 && let Expression::Identifier(id)=&c.callee && self.symbol(id).is_none() && matches!(id.name.as_str(),"Number"|"BigInt")
                 && let Some(desc)=self.descriptor(&actual) && let Some(scalar)=Self::scalar(&desc) {
                 let field = hints::Site::new(self.src,e,None).field();
@@ -587,16 +627,22 @@ impl<'s> Checker<'s> {
         {
             return Ty::of("Array", Ty::Number);
         }
+        if let Some(method) = promise_method {
+            self.promise_inputs(c, method, &mut vars);
+        }
         let mut result = sig.result.substitute(&vars);
         if let Expression::StaticMemberExpression(m)=&c.callee && m.property.name=="flatMap" && let Some(Ty::Named(n,e))=vars.get("U") && n=="Array" {
             result=Ty::Named(n.clone(),e.clone());
         }
-        if let Expression::StaticMemberExpression(m)=&c.callee && m.property.name=="all" && let Ty::Named(n,items)=&result && n=="Promise"
-            && let Some(Ty::Named(a,inner))=items.first() && a=="Array" && let Some(item)=inner.first(){
-            result=Ty::of("Promise",Ty::of("Array",item.clone().awaited()));
+        if let Some(items) = positions {
+            let values = items.into_iter().map(|t| {
+                if promise_method == Some("allSettled") { Ty::of("PromiseSettledResult", t.awaited()) }
+                else { t.awaited() }
+            });
+            result = Ty::of("Promise", Ty::Named("Tuple".into(), values.collect()));
         }
-        if !then && self.depth == 0 && matches!(&result,Ty::Named(n,_) if n=="Promise") {
-            self.pending.insert(c.span, binding);
+        if self.depth == 0 && promise_method != Some("then") && matches!(&result,Ty::Named(n,_) if n=="Promise") {
+            self.pending.insert(c.span);
         }
         result
     }
@@ -713,14 +759,7 @@ impl<'s> Checker<'s> {
             }
             AwaitExpression(a) => {
                 let t = self.expr(&a.argument).awaited();
-                let e = a.argument.without_parentheses();
-                self.pending.remove(&e.span());
-                if self.depth == 0
-                    && let Identifier(id) = e
-                    && let Some(k) = self.symbol(id)
-                {
-                    self.pending.retain(|_, v| *v != Some(k));
-                }
+                self.handle_promise(&a.argument, false);
                 t
             }
             StaticMemberExpression(m) => self.static_field(m),
@@ -759,20 +798,7 @@ impl<'s> Checker<'s> {
                 }
                 Ty::Object(fields)
             }
-            ArrayExpression(a) => {
-                let mut ts = vec![];
-                for elem in &a.elements {
-                    if let Some(x) = elem.as_expression() {
-                        ts.push(self.expr(x).wide())
-                    } else {
-                        if let ArrayExpressionElement::SpreadElement(e)=elem {
-                            let array=self.expr(&e.argument);
-                            ts.push(self.element(&array,e.span));
-                        } else {ts.push(Ty::Undefined)}
-                    }
-                }
-                Ty::of("Array", if ts.is_empty() { Ty::Any } else { Ty::union(ts) })
-            }
+            ArrayExpression(a) => self.array_type(a, false).0,
             NewExpression(n) => {
                 if n.callee.span().source_text(self.src)=="Promise" && let Some(Argument::ArrowFunctionExpression(f))=n.arguments.first() {
                     let t=n.type_arguments.as_ref().and_then(|a|a.params.first()).map_or(Ty::Unknown,|t|read_type(self.src,t));
@@ -916,7 +942,7 @@ impl<'s> Checker<'s> {
                         .unwrap_or_else(|| self.err(i.span,"2307","Unknown module")),
                     e=>{self.expr(e);Ty::Any}
                 };
-                if self.depth==0 {self.pending.insert(i.span,None);}
+                if self.depth==0 {self.pending.insert(i.span);}
                 Ty::of("Promise",module)
             }
             SequenceExpression(seq)=>seq.expressions.iter().map(|v|self.expr(v)).last().unwrap_or(Ty::Void),
@@ -945,6 +971,7 @@ impl<'s> Checker<'s> {
         self.expr(&m.expression);
         let key = match &m.expression {
             Expression::StringLiteral(s) => s.value.as_str().unwrap_or("[]"),
+            Expression::NumericLiteral(n) if matches!(&base, Ty::Named(name, _) if name == "Tuple") => n.span.source_text(self.src),
             _ => "[]",
         };
         self.property_at(&base,key,m.span,m.optional,hints::Site::new(self.src,&m.object,None))
@@ -1212,7 +1239,7 @@ impl<'s> Checker<'s> {
             .iter()
             .any(|d| d.expression.value == "I intentionally allow unawaited Promises")
         {
-            for span in std::mem::take(&mut self.pending).into_keys() {
+            for span in std::mem::take(&mut self.pending) {
                 self.err(span, "SCRIPT_UNAWAITED_PROMISE", "Await this top-level Promise before the script ends. For a deferred wait, save the Promise and await it after setup in the same script.");
             }
         }

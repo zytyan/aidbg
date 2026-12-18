@@ -156,7 +156,16 @@ declare function RangeError(message?:string): Error
 declare function TypeError(message?:string): Error
 declare const Reflect: {apply(f:unknown, receiver:unknown, args:unknown[]):any;  ownKeys(x:object): (string|symbol)[]; get(x:object,key:string):any; set(x:object,key:string,value:unknown):boolean; has(x:object,key:string):boolean; }
 declare const Uint8Array: {from(a:number[]|Uint8Array):Uint8Array;of(...a:number[]):Uint8Array}
-declare const Promise: {resolve<T>(x?:T):Promise<T>; reject(e?:unknown):Promise<never>; all<T>(xs:T[]):Promise<T[]>}
+declare const Promise: PromiseConstructor
+interface PromiseConstructor {
+  resolve<T>(x?:T):Promise<T>
+  reject(e?:unknown):Promise<never>
+  all<T>(xs:T[]):Promise<T[]>
+  race<T>(xs:T[]):Promise<T>
+  any<T>(xs:T[]):Promise<T>
+  allSettled<T>(xs:T[]):Promise<PromiseSettledResult<T>[]>
+}
+type PromiseSettledResult<T> = {status:"fulfilled", value:T} | {status:"rejected", reason:unknown}
 interface Promise<T> {
   then<U>(fn:(v:T)=>U, rejected?:(e:unknown)=>unknown):Promise<U>
   catch<U>(fn:(e:unknown)=>U):Promise<T|U>

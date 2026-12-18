@@ -90,9 +90,10 @@ replaces the previous ID. Use `await dbg.snapshotSymbols(sample.snapshotId)` to 
 The server checks a TypeScript subset and erases types before execution.
 Use plain functions, interfaces, type aliases and `import type` for aidbg types.
 Use `dbg`, `m` and `fmt` directly. Runtime imports support `node:fs`,
-`node:fs/promises` and `node:path`. Scripts execute at the top level. A function executes
-when called. Await Promise-returning operations at the top level when the
-script needs their result. Addresses and 64-bit integers use `bigint`.
+`node:fs/promises` and `node:path`. Await concurrent operations together, e.g.
+`const [sym, sample] = await Promise.all([dbg.requireSymbol("packet"), dbg.snapshot()]);`
+`Promise.race` leaves the other operations running. For a one-shot probe use
+`await point.waitHit(1000)` outside its callback. Addresses and 64-bit integers use `bigint`.
 Named exports from successful scripts become available on `$` until the target
 changes. Start with `fmt` for variables, stack frames, memory and disassembly.
 Use structured `dbg` results when JavaScript needs to filter, compare or
