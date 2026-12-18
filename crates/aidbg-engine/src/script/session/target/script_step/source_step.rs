@@ -4,26 +4,32 @@ use super::*;
 use aidbg_model::{SourceLine,SourceRange,VAddr};
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct FrameId { caller:u64, caller_sp:u64 }
+pub(super) struct FrameId { caller:u64, caller_sp:u64 }
 
 impl Live {
-    // Use the unwind registers directly. Materializing locals on every
-    // recursive hit is expensive and the current SP may change within a frame.
-    fn frame_id(&self,tid:i32,deadline:Instant)->Result<FrameId>{
+    // The return PC plus the caller's SP identifies an invocation across
+    // prologue, alloca and cleanup code. Don't evaluate locals during a step.
+    pub(super) fn step_frames(&self, tid:i32, deadline:Instant) -> Result<Vec<FrameId>> {
         let mut registers=regs::read(tid)?.stack;
         registers.set(regs::PC,Some(self.step_position(tid)?.0));
         let mut images=self.symbol_source().frame_images()?;
-        let mut sp=None;
+        let mut pointers=Vec::new();
         let stack=images.images.walk_registers(&self.trace,registers,&images.modules,&self.root,
-            images.executable.as_ref(),deadline,|i,r|if i==1 {sp=r.get(regs::SP).ok()});
-        let caller=stack.frames.get(1).filter(|f|matches!(f.method,"cfi"|"frame_pointer"))
-            .ok_or_else(||error("Cannot identify caller for source stepping. Use stepi or nexti."))?;
-        Ok(FrameId {caller:VAddr::parse_hex_or_dec(&caller.pc)?.0,caller_sp:sp.ok_or_else(||error("caller SP unavailable"))?})
+            images.executable.as_ref(),deadline,|_,r|pointers.push(r.get(regs::SP).ok()));
+        stack.frames.iter().zip(pointers).skip(1)
+            .take_while(|(f,sp)|sp.is_some() && matches!(f.method,"cfi"|"frame_pointer"))
+            .map(|(f,sp)|Ok(FrameId {caller:VAddr::parse_hex_or_dec(&f.pc)?.0,caller_sp:sp.unwrap()}))
+            .collect::<Result<Vec<_>>>()
+    }
+
+    fn frame_id(&self,tid:i32,deadline:Instant)->Result<FrameId>{
+        self.step_frames(tid,deadline)?.first().copied()
+            .ok_or_else(||error("Cannot identify caller for source stepping. Use stepi or nexti."))
     }
 }
 
 pub(super) struct UntilPlan {
-    frame: FrameId,
+    pub(super) frame: FrameId,
     pub(super) sites:Vec<u64>,
     pub(super) hardware:Option<usize>,
     software:Vec<u64>,
@@ -223,6 +229,8 @@ impl Live {
         let flow=disassembly::instruction_flow(regs::ARCH,first.id());
         match flow {
             Flow::Call=>{
+                self.guard_transfers(task)?;
+                let plan=task.line.as_mut().unwrap();
                 let ret=Destination{pc:pc+first.bytes().len() as u64,sp:Some(sp),call:None};
                 if into {plan.entered=Some(ret)}
                 else {task.destination=Some(ret);return Ok(None)}

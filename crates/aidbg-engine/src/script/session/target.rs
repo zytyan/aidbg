@@ -263,6 +263,7 @@ pub struct Live {
     steps: BTreeMap<i32, script_step::StepTask>,
     inline_stops: BTreeMap<i32,(u64,u64,usize,aidbg_model::SourceLine)>,
     step_sites: BTreeMap<u64, usize>,
+    runtime_probes: script_step::RuntimeProbes,
     watch_values: BTreeMap<u32, u64>,
     branch_record: BTreeMap<i32, (u64, bool)>,
     branches: Vec<Value>,

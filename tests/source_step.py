@@ -56,10 +56,49 @@ def compare(client, binary, start, commands, expected, ts=None, full=False):
         client.script("await dbg.kill();")
 
 
+def transfer(client,binary,start,cmd,lines,full=False):
+    client.tool("run",path=str(binary),pause=True)
+    ext = ".c" if binary.name=="jump" else ".cc"
+    try:
+        reply=client.script("""
+            const done = createCompletion();
+            const slots = [];
+            const start = dbg.softwareBreakpoint({file:"%s",line:%d}, async hit=>{
+                hit.breakpoint.remove();
+                const t = hit.thread;
+                await t.fmt.gdb(%s);
+                const f = t.backtrace(1)[0];
+                console.log(f.line, f.pc.toString(16),Number(await t.fmt.gdb("p/d seen")),f.symbol);
+                for (const slot of slots) slot.remove();
+                done.complete();
+            });
+            if (%s) {
+                for (let i=0;i<=32;i++) {
+                    try { slots.push(dbg.hardwareBreakpoint(start.address+BigInt(512+i*4))); }
+                    catch (e) { if (!String(e).includes("slots exhausted")) throw e; break; }
+                }
+            }
+            await fmt.gdb("continue");
+            if (!await done.wait(2000)) throw Error("lost transfer");
+            await dbg.waitExit(2000);
+        """ % (binary.name+ext,start,json.dumps(cmd),str(full).lower()),result_wait_ms=5500)
+        print("transfer",binary.name,start,cmd,logs(reply),flush=True)
+        line,pc,seen,symbol = logs(reply)[0]
+        expected = {7:("inner",0),16:("outer",52),22:("main",94)} if binary.name=="nested" else {}
+        fn,value = expected.get(start,("main",0))
+        assert symbol.split("(")[0]==fn and seen==value,reply
+        # Clang may emit line 0 for the landing pad before the catch body.
+        assert line in lines or (line is None and ext==".cc"),reply
+        return int(pc,16),seen
+    finally:
+        if client.tool("status")["paused_threads"]:
+            client.script("await dbg.kill();")
+
+
 def check(client, tmp):
     src = Path(__file__).parent/"source-step"
-    for name, flags in [("probe",["-O0"]),("inline",["-O2"]),("opt",["-O2"]),("multi",["-O0"]),("exception",["-O0"])]:
-        cpp = name in ("multi","exception")
+    for name, flags in [("probe",["-O0"]),("inline",["-O2"]),("opt",["-O2"]),("multi",["-O0"]),("exception",["-O0"]),("nested",["-O0"]),("jump",["-O0"]),("shared",["-O0","-pthread"])]:
+        cpp = name in ("multi","exception","nested","shared")
         subprocess.run([os.environ.get("CXX","g++") if cpp else os.environ.get("CC","gcc"),
                         "-g","-no-pie",*flags,str(src/(name+(".cc" if cpp else ".c"))),"-o",str(tmp/name)],check=True)
     for start,cmd,line in [(15,"step",3),(16,"next",17),(18,"next",17),(18,"until",17),
@@ -105,13 +144,40 @@ def check(client, tmp):
     """,result_wait_ms=5000)
     assert logs(reply)==[[True]],reply
 
-    # An exception bypasses the call's return address. A user's catch-site
-    # breakpoint must still be dispatched, with no live temporary return trap.
+    for start,cmd in [(14,"next"),(14,"ni"),(14,"until 15"),(8,"next"),(5,"finish"),(5,"step")]:
+        transfer(client,tmp/"jump",start,cmd,[12],cmd=="until 15")
+    for start,cmd in [(7,"next"),(7,"until 8"),(7,"until"),(3,"finish")]:
+        transfer(client,tmp/"exception",start,cmd,[9],cmd=="next")
+    for start,line in [(22,23),(16,17),(7,9)]:
+        transfer(client,tmp/"nested",start,"next",[line])
+    # Four asynchronous steps use the same runtime hooks and landing pads.
+    # Inside nested() the handler must be crossed before rethrow reaches worker().
+    client.tool("run",path=str(tmp/"shared"),pause=True)
+    reply=client.script("""
+        const done = createCompletion();
+        const stopped = new Set<number>();
+        const point = dbg.softwareBreakpoint({file:"shared.cc",line:19},async hit=>{
+            await hit.thread.next();
+            const frame = hit.thread.backtrace(1)[0];
+            if (!frame.symbol?.includes("worker")) throw Error("stopped in inner catch");
+            stopped.add(hit.thread.tid);
+            if (stopped.size===4) {
+                point.remove();
+                done.complete();
+            }
+        });
+        await fmt.gdb("continue");
+        if (!await done.wait(4000)) throw Error("lost shared landing pad");
+        const result=await dbg.waitExit(3000);
+        console.log(stopped.size,result.kind==="exit" && result.reason==="code" && result.code);
+    """,result_wait_ms=8000)
+    assert logs(reply)==[[4,0]],reply
+    # User breakpoints on the throwing path take priority over internal traps.
     client.tool("run",path=str(tmp/"exception"),pause=True)
     reply=client.script("""
         const done = createCompletion();
         let interrupted = false;
-        const caught = dbg.softwareBreakpoint({file:"exception.cc",line:10}, hit=>{
+        const caught = dbg.softwareBreakpoint({file:"exception.cc",line:3}, hit=>{
             hit.breakpoint.remove();
             done.complete();
         });

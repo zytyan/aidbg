@@ -405,4 +405,10 @@ GDB 只负责命令解析、位置解析和输出。将执行节点交给 TS 受
 
 [源码步进任务](../crates/aidbg-engine/src/script/session/target/script_step/source_step.rs)参考 GDB 16.3 的 `infcmd.c`、`infrun.c`、`breakpoint.c` 和 `symtab.c`。同一 PC 可以先停在内联调用行，再进入内联体。直线代码只加速到已解码的安全边界。跨调用时检查返回地址和栈指针，带位置的 `until` 同时监视调用者的返回点。缺少可靠的帧信息时拒绝按帧运行。
 
-异常展开和 `longjmp` 可能绕过返回点。目前没有为它们自动设置运行库探针。用户在 `catch` 等位置设置的断点仍会打断步进并交给原回调处理。若没有其他停点，任务可能等到线程退出或超时。
+### 8.5 异常展开与非局部跳转
+
+[运行库探针](../crates/aidbg-engine/src/script/session/target/script_step/probes.rs)优先读取 `libgcc:unwind` 和 `libc:longjmp` 的 SDT 描述。只解析明确支持的寄存器操作数。缺少探针时，使用 GCC 的 `_Unwind_DebugHook` 或可识别的 libgcc 空钩子。支持的 glibc 实现还可以在恢复栈和解码目标地址后单步执行最终跳转。探针按映射实例缓存，开始受保护的步进时重新核对映射。
+
+[运行中的步进任务](../crates/aidbg-engine/src/script/session/target/script_step/escape.rs)保留原返回点，跟随运行库到达实际落点后再检查栈帧。参考帧还在更深调用的下方时，继续处理清理函数、内部捕获和重抛。回到参考帧或已经越过它时结束步进。`finish` 的参考帧为调用者。`pthread_exit` 内部的恢复跳转仍由线程退出事件结束。调试器会在结束、取消和超时路径释放共享的临时探针。用户断点可以中断步进。
+
+审计日志中的 `guard` 事件记录本次检测到的保护能力，`landed` 记录实际落点。系统库版本、目标架构和可用符号会影响覆盖面。无法识别的运行库、任务开始后才加载的库或不能设置探针的位置可能绕过正常返回点，此时仍可能等到其他停点、任务超时或线程退出。

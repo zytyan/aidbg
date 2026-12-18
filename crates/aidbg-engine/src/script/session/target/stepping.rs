@@ -25,9 +25,10 @@ impl Live {
                     live.continue_threads(Some(peer))?;
                 }
             }
-            if matches!(mode,"stepLine"|"nextLine"|"untilLine") {
+            if matches!(mode,"stepLine"|"nextLine"|"untilLine") || (all_stop && matches!(mode,"next"|"untilFrame")) {
                 if live.has_steps() {return Err(error("Cannot start interactive stepping during a script step"))}
                 let mut request=args.clone();
+                if mode=="untilFrame" { request.mode="finish".into(); }
                 request.deadline=Some(deadline);
                 live.start_step(0,request)?;
                 let result=(||loop {

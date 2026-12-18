@@ -4,6 +4,9 @@
 use super::*;
 use disassembly::Flow;
 mod source_step;
+mod probes;
+mod escape;
+pub(super) use probes::RuntimeProbes;
 use source_step::{LinePlan,UntilPlan};
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -27,6 +30,7 @@ pub(super) struct StepTask {
     trap: Option<ReturnTrap>,
     line:Option<LinePlan>,
     until:Option<UntilPlan>,
+    escape: Option<escape::Guard>,
     instruction: Option<Instruction>,
     awaiting_exit: bool,
     frozen: Option<BTreeSet<i32>>,
@@ -155,7 +159,7 @@ impl Live {
             _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
         },address:destination.as_ref().map(|d| d.pc)});
         self.steps.insert(tid, StepTask {
-            id, tid, identity, line, until, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
+            id, tid, identity, line, until, escape: None, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
             deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
         });
         Ok(())
@@ -208,7 +212,7 @@ impl Live {
             }
             self.release_step_trap(task)
         })();
-        let result=result.and(self.release_until(task));
+        let result=result.and(self.release_until(task)).and(self.release_guard(task));
         if let Some(previous) = &task.frozen { self.restore_temporary_stops(previous)?; }
         result
     }
@@ -257,7 +261,11 @@ impl Live {
                 return Err(error("step interrupted by a signal, breakpoint or target event"));
             }
         }
-        if task.until.is_some(){return self.advance_until(task,stop,signals)}
+        if let Some(done)=self.transfer_stop(task,stop)? {return Ok(done)}
+        if task.until.is_some(){
+            self.guard_transfers(task)?;
+            return self.advance_until(task,stop,signals)
+        }
         if let Some(trap) = task.trap {
             if let Some(number) = delivery_number(stop)
                 && self.delivery(tid, number, signals) == Delivery::Forward
@@ -315,6 +323,7 @@ impl Live {
 
         loop {
             if let Some(dest) = task.destination {
+                if dest.sp.is_some() { self.guard_transfers(task)?; }
                 let (pc, sp) = self.step_position(tid)?;
                 if pc == dest.pc && dest.sp.is_none_or(|expected| expected == sp) {
                     task.destination = None;
@@ -339,6 +348,7 @@ impl Live {
                 return self.single_instruction(task);
             }
             if task.remaining == 0 { return Ok(true); }
+            if task.args.mode=="finish" { self.guard_transfers(task)?; }
             if task.line.is_some() {
                 if let Some(done)=self.advance_line(task)? {return Ok(done)}
                 continue;
@@ -455,6 +465,7 @@ impl Live {
         self.program(tid)?;
         if let (Some(call), Some(sp)) = (dest.call, dest.sp)
             && self.trace.redirected.is_none()
+            && !task.escape.as_ref().is_some_and(escape::Guard::may_unwind)
         {
             if pc == call { return Ok(false); }
             let point = ReturnPoint {tid, identity:task.identity, target:dest.pc, trap:ReturnTrap::Scratch};
