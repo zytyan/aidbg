@@ -49,7 +49,7 @@ dbg.onSignal("SIGUSR1", null);
                 c.script('await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(1));')
                 dangerous = c.script('await dbg.snapshot({dangerResolveSymbolsWhilePaused:true});')
                 assert any(row["value"].get("action")=="symbols" for row in dangerous["output"]), dangerous
-                sample = c.script('const p = (await dbg.getSymbol("fixture_stop"))!.address; console.log(dbg.memory.readUint8(p));')
+                sample = c.script('const p = (await dbg.requireSymbol("fixture_stop")).address; console.log(dbg.memory.readUint8(p));')
                 assert not any(row["value"]["kind"]=="action" for row in sample["output"]), sample
                 script = '''const done = createCompletion();
 const bp = dbg.softwareBreakpoint("fixture_stop", hit => { console.log(hit.thread.tid); done.complete(); });

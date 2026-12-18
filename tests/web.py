@@ -221,7 +221,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert code == 200, body
             http_req(base, "POST", "/api/refresh")
             refreshed = json.loads(http_req(base, "GET", "/api/state")[1])
-            assert any(s["status"] == "compile_error" and 'dbg.getSymbol("settings")' in (s.get("error") or "")
+            assert any(s["status"] == "compile_error" and 'dbg.requireSymbol("settings")' in (s.get("error") or "")
                        for s in refreshed["scripts"]), refreshed["scripts"]
 
             # Test ask() + reply_to_ask() round-trip via Web API

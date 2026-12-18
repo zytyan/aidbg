@@ -7,16 +7,15 @@
 
 ## MCP · TypeScript at module scope · p packet.length · no pause
 
-`script_run({src: "const s = await dbg.getSymbol('packet'); if (s) console.log(m.fromDwarf('Packet').at(s.address).length.$read());"})`
+`script_run({src: "const s = await dbg.requireSymbol('packet'); console.log(m.fromDwarf('Packet').at(s.address).length.$read());"})`
 
-## script_run · p packet.length
+## script_run · p packet.length · p packet.tail[1]
 
 ```ts
-const s = await dbg.getSymbol("packet");
-if (s) {
-    const packet = m.fromDwarf("Packet").at(s.address);
-    console.log(packet.length.$read());
-}
+const s = await dbg.requireSymbol("packet");
+const packet = m.fromDwarf("Packet").at(s.address);
+console.log(packet.length.$read());
+console.log(packet.tail[1].$read());
 ```
 
 ## Use GDB in scripts · prints and returns a string
@@ -62,53 +61,47 @@ try {
 ## p packet.node->value
 
 ```ts
-const s = await dbg.getSymbol("packet");
-if (s) {
-    const packet = m.fromDwarf("Packet").at(s.address);
-    if (packet.node.$read() !== 0n) console.log(packet.node.$deref().value.$read());
-}
+const s = await dbg.requireSymbol("packet");
+const packet = m.fromDwarf("Packet").at(s.address);
+if (packet.node.$read() !== 0n) console.log(packet.node.$deref().value.$read());
 ```
 
 ## p *(struct Node *)addr · read a pointer from its storage address
 
 ```ts
-const s = await dbg.getSymbol("packet");
-if (s) {
-    const slot = m.fromDwarf("Packet").at(s.address).node.$address();
-    const addr = dbg.memory.readPointer(slot);
-    if (addr !== 0n) console.log(m.fromDwarf("Node").at(addr).value.$read());
-}
+const s = await dbg.requireSymbol("packet");
+const slot = m.fromDwarf("Packet").at(s.address).node.$address();
+const addr = dbg.memory.readPointer(slot);
+if (addr !== 0n) console.log(m.fromDwarf("Node").at(addr).value.$read());
 ```
 
 ## x/16xb packet · x/wu packet · x/gx packet
 
 ```ts
-const s = await dbg.getSymbol("packet");
-if (s) {
-    const addr = s.address;
-    console.log(fmt.hexdump(dbg.memory.readBytes(addr, 16)));
-    console.log(dbg.memory.readUint32(addr), dbg.memory.readUint64(addr));
-    console.log(m.u32().at(addr).$read(), m.u64().at(addr).$read());
-}
+const s = await dbg.requireSymbol("packet");
+const addr = s.address;
+console.log(fmt.hexdump(dbg.memory.readBytes(addr, 16)));
+console.log(dbg.memory.readUint32(addr), dbg.memory.readUint64(addr));
+console.log(m.u32().at(addr).$read(), m.u64().at(addr).$read());
 ```
 
 ## ptype struct Packet · p packet · JSON
 
 ```ts
-const s = await dbg.getSymbol("packet");
-if (s) {
-    const Packet = m.fromDwarf("Packet");
-    fmt.pType(Packet);
-    const packet = Packet.at(s.address);
-    fmt.print(packet);
-    console.log(packet.$toJson());
-    console.log(dbg.stringify(packet.$toJS()));
-}
+const s = await dbg.requireSymbol("packet");
+const Packet = m.fromDwarf("Packet");
+fmt.pType(Packet);
+const packet = Packet.at(s.address);
+fmt.print(packet);
+console.log(packet.$toJson());
+console.log(dbg.stringify(packet.$toJS()));
 ```
 
 ## info functions · info address · disassemble
 
 ```ts
+const fn = await dbg.findSymbol("fixture_stop");
+if (fn) console.log(fn.address);
 await fmt.symbols({pattern: "fixture_stop", functionsOnly: true, limit: 10});
 await fmt.address("main");
 fmt.disassemble("main", 8);

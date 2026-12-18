@@ -99,6 +99,10 @@ impl Checker<'_>{
             "$deref" if pointer=>Ty::function(vec![],self.value_of(&inner)),
             "$atUnchecked" if indexed=>Ty::function(vec![Number],self.value_of(&inner)),
             key if indexed && (key=="[]" || key.parse::<usize>().is_ok())=>self.value_of(&inner),
+            "$index"|"index" if indexed => {
+                let field=site.field();
+                self.err(span,"2339",format!("No member '{key}'. Use {field}[i] to access a C array or pointer element. Read scalar elements with {field}[i].$read()."))
+            }
             _ if kind=="Type.Base" && name=="Value.At"=>self.skip(span,"target type unavailable"),
             _ if kind=="Type.Aggregate" && let Object(fields)=&inner => {
                 let field=site.path.unwrap_or("value");

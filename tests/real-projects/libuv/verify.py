@@ -16,9 +16,9 @@ from server_fixture import wait_for_socket
 from session import Client, logs
 
 PROBE = """
-const loop = (await dbg.getSymbol("service_loop"))!;
-const callback = (await dbg.getSymbol("consume"))!;
-const timer = (await dbg.getSymbol("ready"))!;
+const loop = await dbg.requireSymbol("service_loop");
+const callback = await dbg.requireSymbol("consume");
+const timer = await dbg.requireSymbol("ready");
 const loopType = !!m.typeOfVar("service_loop");
 console.log(dbg.stringify(await dbg.thread(dbg.pid).withPauseThis(thread => {
     const frames = thread.backtrace(10);

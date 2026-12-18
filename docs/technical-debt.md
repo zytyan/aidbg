@@ -25,7 +25,7 @@
 
 | 调用路径 | 现在共用的实现 |
 | --- | --- |
-| 会话前台按名取地址、后台 `dbg.getSymbol`、列同名候选 | [符号查询](../crates/aidbg-engine/src/script/session/symbol_lookup.rs) 负责模块限定、精确名和 C++ 名称的优先级、动态装入的符号、歧义与枚举去重。后台仍在独立作业执行。 |
+| 会话前台按名取地址、后台 `dbg.findSymbol` / `dbg.requireSymbol`、列同名候选 | [符号查询](../crates/aidbg-engine/src/script/session/symbol_lookup.rs) 负责模块限定、精确名和 C++ 名称的优先级、动态装入的符号、歧义与枚举去重。后台仍在独立作业执行。 |
 | core 线程列表、按线程快照和身份校验 | [core 线程表](../crates/aidbg-engine/src/script/core.rs) 提供有序 TID 遍历和成员查询，消费方直接使用整数 TID。 |
 | 查询存储位置、按规则重定位后复核 build ID | [目标层的 storage_location](../crates/aidbg-engine/src/script/session/target.rs) 统一选择 live/core 后端，并在 live 查询前核验目标身份。 |
 | 本地会话验收与 Linux 发布产物验收 | [tests/run.sh](../tests/run.sh) 统一编译夹具并调用会话测试。发布工作流通过 `AIDBG_TEST_BIN_DIR` 指向刚构建的二进制。 |

@@ -249,7 +249,9 @@ Use `tools/list` to discover tools. In breakpoint callbacks call
 for the target process.
 
 List same-name symbols with `await fmt.symbols({pattern: "open", all: true})`.
-Select one with `await dbg.getSymbol("libapp.so!app::open(int)")`.
+Select one with `await dbg.requireSymbol("libapp.so!app::open(int)")`.
+For optional symbols, `await dbg.findSymbol(name)` returns `null` on a miss.
+Both methods throw on ambiguity.
 Find type candidates with `m.findTypes("Header")` and select one with
 `m.fromDwarf("libapp.so!app::Header")`.
 
@@ -340,7 +342,7 @@ from your target. `typeOfVar` checks the selected frame for locals first and sea
 ```ts
 const Header = m.struct({type: m.u32(), length: m.u32(), data: m.pointer(m.void())});
 fmt.pType(Header);
-const symbol = await dbg.getSymbol("global_context");
+const symbol = await dbg.findSymbol("global_context");
 if (symbol) {
     const header = Header.at(symbol.address);
     fmt.print(header);
@@ -549,6 +551,6 @@ export const Header = m.struct({type: m.u32(), length: m.u32()});
 Then run this script in the same session, before switching targets.
 
 ```ts
-const symbol = await dbg.getSymbol("global_context");
+const symbol = await dbg.findSymbol("global_context");
 if (symbol) fmt.print($.Header.at(symbol.address));
 ```

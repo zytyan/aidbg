@@ -126,7 +126,7 @@ class Client:
 # preserves that pre-existing stop, including the trip to a source location.
 RUN_TO = """
 async function runTo(at: string | bigint) {
-    const address = typeof at === "string" ? (await dbg.getSymbol(at))!.address : at;
+    const address = typeof at === "string" ? (await dbg.requireSymbol(at)).address : at;
     await dbg.thread(dbg.pid).withPauseThis(t => t.until(address));
     if (dbg.thread(dbg.pid).backtrace(1)[0]?.pc !== address) throw Error("wrong destination");
 }
@@ -678,7 +678,7 @@ def validate_quick_start(client, fixture, owned):
                   if 't.eval("local.length"' in src)
     # This launch has an initial exec stop. The published example assumes a running service.
     sample = sample.replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
-    reply = client.script('const packet = await dbg.getSymbol("packet");\n' + sample +
+    reply = client.script('const packet = await dbg.findSymbol("packet");\n' + sample +
                           '\nconsole.log(String(packet?.address), (await dbg.waitExit(3000)).kind);',
                           result_wait_ms=6000)
     assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
@@ -908,7 +908,7 @@ def validate_presentation(client, fixture, owned):
     assert "<puts@plt>" in formatted and "resolved:" not in formatted, unresolved
     reply = client.tool("script_run", result_wait_ms=3000, src="""
         const Packet = m.fromDwarf("Packet");
-        const packetSymbol = await dbg.getSymbol("packet");
+        const packetSymbol = await dbg.findSymbol("packet");
         if (Packet !== m.fromDwarf("Packet") || packetSymbol === null) throw new Error("DWARF identity");
         if (dbg.symbolAt(packetSymbol.address)?.name !== "packet") throw new Error("symbolAt");
         const integer = m.i32().value(42);
@@ -1067,11 +1067,11 @@ def validate_spec03(client, fixture, owned):
             Type.offsetOf("type"), Type.offsetOf("ptr"), packed.$size, packed.$align, packed.offsetOf("length"),
             zero.$size, zero.$align, zero.offsetOf("b"), unnamed.$size, unnamed.$align, unnamed.offsetOf("b"),
             union.$size, union.$align];
-        const abi = m.array(m.u32(), actual.length).at((await dbg.getSymbol("spec03_layout"))!.address);
+        const abi = m.array(m.u32(), actual.length).at((await dbg.requireSymbol("spec03_layout")).address);
         for (let i = 0; i < actual.length; i++) if (abi[i].$read() !== actual[i]) throw new Error(Type.layout());
         if (Type.offsetOf("ipv6[3]") !== 7 || Type.layout().includes("$anonymous")) throw new Error("layout");
         await runTo("fixture_stop");
-        const address = (await dbg.getSymbol("spec03_packet"))!.address;
+        const address = (await dbg.requireSymbol("spec03_packet")).address;
         const {resources} = dbg;
         if (!resources.fds().items.some(item => item.fd === 1) || !resources.fd(1).target ||
             !resources.fd(2147483647).issues?.length) throw Error("fd resources");
@@ -1089,7 +1089,7 @@ def validate_spec03(client, fixture, owned):
         const process = resources.context();
         if (!process.namespaces?.mnt || !process.limits?.["Max open files"] || !process.fdCount ||
             !resources.thread(dbg.pid).state) throw Error("process resource sample");
-        const global = (await dbg.getSymbol("global_context"))!;
+        const global = await dbg.requireSymbol("global_context");
         const locator = m.storageLocation(global.address);
         const raw = m.fromDwarf("Header");
         const identity = m.dwarfIdentity(raw)!;
@@ -1104,14 +1104,14 @@ def validate_spec03(client, fixture, owned):
         if (!stale) throw Error("old build ID accepted");
         const value = Type.at(address);
         if (Type.fromField("type", address + BigInt(Type.offsetOf("type"))).ack.$read() !== 1) throw Error("fromField");
-        const flexValue = m.fromDwarf("FlexibleRecord").at((await dbg.getSymbol("flexible_record"))!.address) as import("aidbg").Value.Base;
+        const flexValue = m.fromDwarf("FlexibleRecord").at((await dbg.requireSymbol("flexible_record")).address) as import("aidbg").Value.Base;
         const flex = flexValue.$format();
         if (!flex.includes("count: 7") || !flex.includes("data: <array length unknown>")) throw Error(flex);
         const extended = m.typeOfVar("extended_number")!;
         if (extended.$size !== 16 || !extended.layout().includes("long double")) throw Error(extended.layout());
-        const wide = m.typeOfVar("wide_character")!.at((await dbg.getSymbol("wide_character"))!.address) as import("aidbg").Value.Base;
+        const wide = m.typeOfVar("wide_character")!.at((await dbg.requireSymbol("wide_character")).address) as import("aidbg").Value.Base;
         if (wide.$format({wchar:"character"}) !== '"λ"' || wide.$format() !== "955") throw Error(wide.$format());
-        const atomic = m.typeOfVar("atomic_counter")!.at((await dbg.getSymbol("atomic_counter"))!.address) as import("aidbg").Value.Base;
+        const atomic = m.typeOfVar("atomic_counter")!.at((await dbg.requireSymbol("atomic_counter")).address) as import("aidbg").Value.Base;
         if (atomic.$format() !== "19") throw Error(atomic.$format());
         if (value.ack.$read() !== 1 || value.req.$read() !== 13 || value.ipv4.$read() !== 0x12345678) throw new Error("read bits");
         const original = Type.$readBytes(address);
@@ -1119,16 +1119,16 @@ def validate_spec03(client, fixture, owned):
         value.type.$write("ERR");
         if (Type.$readBytes(address)[0] !== 5 || value.type.$read() !== 2) throw new Error("write bits");
         Type.$writeBytes(address,original);
-        const string = m.cStr().at((await dbg.getSymbol("spec03_string"))!.address);
+        const string = m.cStr().at((await dbg.requireSymbol("spec03_string")).address);
         if (string.$deref() !== "old") throw new Error("read C string");
-        const chars = m.typeOfVar("spec03_text")!.at((await dbg.getSymbol("spec03_text"))!.address) as
+        const chars = m.typeOfVar("spec03_text")!.at((await dbg.requireSymbol("spec03_text")).address) as
             ReturnType<ReturnType<typeof m.char>["at"]>;
         if (chars.$format() !== '"old"' || chars.$format({maxStringLength: 2}) !== '"ol" … (truncated)') {
             throw new Error("character array formatting");
         }
-        const bounded = m.array(m.char(), 3).at((await dbg.getSymbol("spec03_text"))!.address);
+        const bounded = m.array(m.char(), 3).at((await dbg.requireSymbol("spec03_text")).address);
         if (bounded.$format() !== '"old"') throw new Error("unterminated character array");
-        const statusAddress = (await dbg.getSymbol("spec03_status"))!.address;
+        const statusAddress = (await dbg.requireSymbol("spec03_status")).address;
         const status = m.fromDwarf("enum Spec03Status").at(statusAddress);
         if (status.$format() !== "SPEC03_NEGATIVE" || status.$format({enums:"raw"}) !== "-3") {
             throw new Error("DWARF enum formatting");
@@ -1136,7 +1136,7 @@ def validate_spec03(client, fixture, owned):
         dbg.memory.writeInt32(statusAddress, 12);
         if (status.$format() !== "12") throw new Error("unknown enum value");
         if (!string.$writeContents("中文").warning || string.$deref() !== "中文") throw new Error("long C string write");
-        const edge = m.cStr().at((await dbg.getSymbol("spec03_edge"))!.address);
+        const edge = m.cStr().at((await dbg.requireSymbol("spec03_edge")).address);
         let failed = false;
         try { edge.$writeContents("1234"); } catch { failed = true; }
         if (!failed) throw new Error("write into protected page");
@@ -1155,7 +1155,7 @@ def validate_spec03(client, fixture, owned):
     assert len(output) == 1 and output[0][0][:9] == [48, 16, 1, 4, 20, 32, 5, 1, 1], (reply, output)
     connection = client.script("""
         const Conn = m.fromDwarf("fixture_conn");
-        const v = Conn.at((await dbg.getSymbol("fixture_connection"))!.address);
+        const v = Conn.at((await dbg.requireSymbol("fixture_connection")).address);
         console.log(v.rbytes.$read(), v.queue.$deref().count.$read(),
             m.fromDwarf("struct fixture_conn").offsetOf("rbytes"),
             m.typeOfVar("fixture_connections")?.$size,
@@ -1232,7 +1232,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         output += logs(final)
     assert output == [[True, "cfi", True, True]], (result, output)
     no_dwarf = client.script("""
-        const address = (await dbg.getSymbol("fixture_stop"))!.address;
+        const address = (await dbg.requireSymbol("fixture_stop")).address;
         const moduleStart = dbg.mappings().find(row => row.offset === 0n &&
             row.name.endsWith("/stripped-fixture"))!.start;
         const hit = dbg.symbolAt(moduleStart);
@@ -1241,7 +1241,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
     """, result_wait_ms=5000)
     assert logs(no_dwarf) == [[True, "module", "0", None, "exact"]], no_dwarf
     attached = client.script(f"""
-        const address = (await dbg.getSymbol("fixture_stop"))!.address;
+        const address = (await dbg.requireSymbol("fixture_stop")).address;
         dbg.attachDwarf({json.dumps(debug_image)});
         console.log((await dbg.addrToLine(address))?.file.endsWith("session_fixture.c"),
             m.findTypes("Spec03Packet").some(row => row.module.endsWith("manual.debug")),
@@ -1250,7 +1250,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
     assert logs(attached) == [[True, True, True]], attached
     dwarf = client.script("""
         const Packet = m.fromDwarf("struct Spec03Packet");
-        const packet = Packet.at((await dbg.getSymbol("spec03_packet"))!.address);
+        const packet = Packet.at((await dbg.requireSymbol("spec03_packet")).address);
         console.log(Packet.$size, Packet.offsetOf("ipv4"), packet.ipv4.$read());
     """, result_wait_ms=5000)
     assert logs(dwarf) == [[48, 4, 0x12345678]], dwarf
@@ -1260,7 +1260,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
     text_section = next(line.split() for line in sections if ".text" in line.split())
     link_text = int(text_section[text_section.index(".text") + 2], 16)
     relocated = client.script(f"""
-        const address = (await dbg.getSymbol("fixture_stop"))!.address;
+        const address = (await dbg.requireSymbol("fixture_stop")).address;
         const bias = address - {link_symbol}n;
         dbg.attachDwarf({json.dumps(debug_image)}, bias);
         const byBias = (await dbg.addrToLine(address))?.line;
@@ -1284,19 +1284,26 @@ def validate_automatic_dwarf(client, binaries, debug_image, directory, owned):
         owned.add(pid)
         result = client.tool("script_run", result_wait_ms=6000, src=RUN_TO + """
             await runTo("fixture_stop");
-            const address = (await dbg.getSymbol("fixture_stop"))!.address;
+            const address = (await dbg.requireSymbol("fixture_stop")).address;
             const [resolved, repeated, missing] = await Promise.all(
                 [address, address, 0n].map(pc => dbg.addrToLine(pc)));
             const module = dbg.mappings().find(row => row.start <= address && address < row.end)!.name!;
-            const qualified = await dbg.getSymbol(module + "!fixture_stop");
+            const qualified = await dbg.requireSymbol(module + "!fixture_stop");
             const located = dbg.symbolAt(address);
-            const checks = await Promise.all(Array.from({length:24}, () => dbg.getSymbol("fixture_stop")));
+            try {
+                await dbg.requireSymbol("aidbg_symbol_that_does_not_exist");
+                throw Error("expected missing symbol");
+            } catch (error) {
+                if (!String(error).includes("aidbg_symbol_that_does_not_exist") ||
+                    !String(error).includes("dbg.findSymbol")) throw error;
+            }
+            const checks = await Promise.all(Array.from({length:24}, () => dbg.findSymbol("fixture_stop")));
             console.log(m.typeOfVar("spec03_packet") !== undefined,
                 resolved?.file === repeated?.file && resolved?.line === repeated?.line && missing === null,
                 resolved === null ? false : resolved.file.endsWith("session_fixture.c") && resolved.line > 0,
-                qualified?.address === address && located?.name === "fixture_stop" &&
+                qualified.address === address && located?.name === "fixture_stop" &&
                     checks.every(row => row?.address === address),
-                await dbg.getSymbol("aidbg_symbol_that_does_not_exist") === null);
+                await dbg.findSymbol("aidbg_symbol_that_does_not_exist") === null);
         """)
         assert result["result"]["status"] == "completed" and logs(result) == [[expected, True, expected, True, True]], result
         assert not any(row["value"]["kind"] == "diagnostic" for row in result["output"]), result
@@ -1331,12 +1338,12 @@ def validate_variable_query_budget(client, binary, directory, owned):
 
 def validate_xref(client):
     reply = client.script("""
-        const nodes = (await dbg.getSymbol("nodes"))!;
+        const nodes = await dbg.requireSymbol("nodes");
         const target = dbg.memory.readPointer(nodes.address);
         const pointers = dbg.memory.xref(target, {start:nodes.address, end:nodes.address+8n});
         console.log(pointers.kind, pointers.matches.length === 1 && pointers.matches[0] === nodes.address);
-        const main = (await dbg.getSymbol("main"))!;
-        const stop = (await dbg.getSymbol("fixture_stop"))!;
+        const main = await dbg.requireSymbol("main");
+        const stop = await dbg.requireSymbol("fixture_stop");
         const options = {instructionReferences:true as const, start:main.address,
                          end:main.address+BigInt(main.size!), limit:1};
         const page = dbg.memory.xref(stop.address, options);
@@ -1503,7 +1510,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     client.script('m.fromDwarf("Packet").at(1n).noSuchMember', invalid=True)
     reply = client.script("""
         const Packet = m.fromDwarf("Packet");
-        const packet = Packet.at((await dbg.getSymbol("packet"))!.address);
+        const packet = Packet.at((await dbg.requireSymbol("packet")).address);
         packet.length = 8;
         packet.tail[1] = 22;
         packet.flag = 6;
@@ -1524,7 +1531,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     # whole script before the first write. Read back through a separate module.
     view = """
         const name = "Packet";
-        const packet = m.fromDwarf(name).at((await dbg.getSymbol("packet"))!.address);
+        const packet = m.fromDwarf(name).at((await dbg.requireSymbol("packet")).address);
     """
     for bad_write in ("packet.length += 1", "packet.tail[1]++", "packet.length = 8n", "packet.flag = 'x'"):
         rejected = client.script(view + "packet.length = 11; " + bad_write, invalid=True)
@@ -1544,9 +1551,9 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     reply = client.script("""
         const thread = dbg.thread(dbg.pid);
         const fn = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
-        const addr = (await dbg.getSymbol("fixture_sum"))!.address;
+        const addr = (await dbg.requireSymbol("fixture_sum")).address;
         console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), thread.evalAllowTargetCalls("fixture_sum(30, -1)").value);
-        const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
+        const packet = m.fromDwarf("Packet").at((await dbg.requireSymbol("packet")).address);
         console.log(packet.node.$deref().next.$deref().value.$read());
     """, result_wait_ms=5000)
     assert logs(reply) == [[19, 29], [29]], reply
@@ -1556,7 +1563,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
             const addr = await t.allocate(4096);
             await dbg.linkObjAt({json.dumps(object_file)},addr);
             await t.protect(addr,4096,"rx");
-            const linked = (await dbg.getSymbol("fixture_linked"))!;
+            const linked = await dbg.requireSymbol("fixture_linked");
             const fn = m.function({{args:[m.i32()],returns:m.i32()}}).at(linked.address,t.tid);
             console.log((await fn(8)).$read());
             await t.free(addr,4096);
@@ -1621,7 +1628,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     capture = client.tool("script_run", result_wait_ms=10000, src="""
         const a = await dbg.snapshot();
         const b = dbg.snapshotSync();
-        const {address} = (await dbg.getSymbol("fixture_stop"))!;
+        const {address} = await dbg.requireSymbol("fixture_stop");
         const line = await dbg.addrToLine(address);
         console.log(a.symbolStatus, b.symbolStatus, a.threads[0].frames[0].pc === b.threads[0].frames[0].pc,
                     line?.file.endsWith("session_fixture.c"));
@@ -1633,7 +1640,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     # The same explicitly loaded rule file can be replayed on another verified ELF instance.
     rule_file = directory / "global-context-rule.ts"
     location = logs(client.script("""
-        const symbol = (await dbg.getSymbol("global_context"))!;
+        const symbol = await dbg.requireSymbol("global_context");
         const loc = m.storageLocation(symbol.address);
         if (!m.storageAt(symbol.address)?.$format().includes("42")) throw Error("core global storage");
         console.log(loc.buildId, String(loc.offset));
@@ -1641,15 +1648,15 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     rule_file.write_text(f'm.annotate({{buildId:{json.dumps(location[0])},offset:{int(location[1])}n}},m.u32());')
     load = client.tool("script_run",server=str(rule_file),result_wait_ms=5000)
     assert load["result"]["status"] == "completed", load
-    assert logs(client.script('console.log(m.storageAt((await dbg.getSymbol("global_context"))!.address)?.$format());', result_wait_ms=5000)) == [["42"]]
+    assert logs(client.script('console.log(m.storageAt((await dbg.requireSymbol("global_context")).address)?.$format());', result_wait_ms=5000)) == [["42"]]
     validate_xref(client)
     reply = client.script("""
-        const packet = m.fromDwarf("Packet").at((await dbg.getSymbol("packet"))!.address);
-        console.log(m.u64().at((await dbg.getSymbol("fixture_wide"))!.address).$read());
+        const packet = m.fromDwarf("Packet").at((await dbg.requireSymbol("packet")).address);
+        console.log(m.u64().at((await dbg.requireSymbol("fixture_wide")).address).$read());
         console.log(packet.length.$read(), packet.flag.$read(),
                     packet.node.$deref().next.$deref().value.$read());
         console.log(dbg.disassemble("fixture_sum", 3).every(instruction => instruction.bytes.length > 0));
-        const symbol = (await dbg.getSymbol("fixture_sum"))!;
+        const symbol = await dbg.requireSymbol("fixture_sum");
         const instructions = dbg.disassemble("fixture_sum");
         const last = instructions[instructions.length - 1];
         console.log(instructions[0].address === symbol.address &&
@@ -1690,7 +1697,7 @@ def validate_event_queue(client, fixture, owned):
         const points: import("aidbg").Breakpoint[] = [];
         const observed = new Set<bigint>();
         for (const name of ["42", "0x2a"]) {
-            const symbol = await dbg.getSymbol(name);
+            const symbol = await dbg.findSymbol(name);
             if (!symbol || symbol.address === 42n || seen.has(symbol.address)) throw Error("missing distinct ELF symbol " + name);
             const addr = symbol.address;
             seen.add(addr);
@@ -1723,7 +1730,7 @@ def validate_event_queue(client, fixture, owned):
     assert len(rendered) == 12 and rendered[:3] == rendered[3:6] and rendered[6:9] == rendered[9:], numeric
     print("Verified numeric ELF names in breakpoint hits, disassembly and fmt", flush=True)
     reply = client.script("""
-        const addr = (await dbg.getSymbol("fixture_stop"))!.address;
+        const addr = (await dbg.requireSymbol("fixture_stop")).address;
         const line = (await dbg.addrToLine(addr))!;
         const roundtrip = dbg.lineToAddr(line.file,line.line);
         if (typeof roundtrip !== "bigint") throw Error("missing source address");
@@ -1993,7 +2000,7 @@ def validate_next_call(client, fixture, owned):
             await thread.runToCall();
             if (thread.backtrace(1)[0].pc !== pc) throw new Error("passed the call");
             const [call] = dbg.disassemble(pc, 1);
-            const callee = (await dbg.getSymbol("fixture_stop"))!;
+            const callee = await dbg.requireSymbol("fixture_stop");
             if (!["bl", "call"].includes(call.mnemonic)) throw new Error(call.mnemonic);
             {action}
             console.log(thread.backtrace(1)[0].pc === {expected});
@@ -2041,7 +2048,7 @@ STEP_CATCH_TIMING = stop_on_call("step_driver") + """
 
 # Discover the execution bank size on this CPU. Use addresses outside the call.
 FULL_BANK = """
-    const base = (await dbg.getSymbol("fixture_dense_disassembly"))!.address;
+    const base = (await dbg.requireSymbol("fixture_dense_disassembly")).address;
     const slots = [];
     for (let i = 0; i <= 32; ++i) {
         try { slots.push(dbg.hardwareBreakpoint(base + 4n * BigInt(i))); }
@@ -2124,8 +2131,8 @@ def validate_parallel_steps(client, fixture, owned):
         reply = client.script("""
             const call = dbg.disassemble("parallel_call").find(i => ["call", "blr"].includes(i.mnemonic))!;
             const dest = call.address + BigInt(call.bytes.length);
-            const beat = (await dbg.getSymbol("parallel_beat"))!.address;
-            const patched = (await dbg.getSymbol("parallel_patched"))!.address;
+            const beat = (await dbg.requireSymbol("parallel_beat")).address;
+            const patched = (await dbg.requireSymbol("parallel_patched")).address;
         """ + (FULL_BANK if full else "") + """
             const run = fmt.gdb;
             async function stepAndRead(tid: number) {
@@ -2193,12 +2200,12 @@ def validate_stepping(client, fixture, owned):
     check("step-threads", STEP_TIMING)
     start = stop_on_call("step_schedule") + """
         const peer = dbg.threads().find(row => row.tid !== dbg.pid)!.tid;
-        const ack = (await dbg.getSymbol("step_ack"))!.address;
+        const ack = (await dbg.requireSymbol("step_ack")).address;
     """
     check("step-schedule", start + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
     chain = """
         checkReturn();
-        const read = async (name: string) => dbg.memory.readUint64((await dbg.getSymbol(name))!.address);
+        const read = async (name: string) => dbg.memory.readUint64((await dbg.requireSymbol(name)).address);
         if (!dbg.memory.readUint32(ack) || await read("step_link") !== await read("step_outer_fp"))
             throw Error("peer blocked or frame chain corrupted");
         const seen = await read("step_observed_return");
@@ -2240,10 +2247,10 @@ def validate_stepping(client, fixture, owned):
     check("step-tail", tail + """
         await t.withPauseThis(thread => thread.stepi());
         for (const name of ["step_tail_head", "step_tail_hop"]) {
-            if (frame().pc !== (await dbg.getSymbol(name))!.address) throw Error("skipped " + name);
+            if (frame().pc !== (await dbg.requireSymbol(name)).address) throw Error("skipped " + name);
             await t.withPauseThis(thread => thread.nexti());
         }
-        if (frame().pc !== (await dbg.getSymbol("step_bare"))!.address) throw Error("missed tail target");
+        if (frame().pc !== (await dbg.requireSymbol("step_bare")).address) throw Error("missed tail target");
         await t.withPauseThis(thread => thread.finish()); checkReturn();
     """)
     check("step-tail-jump", tail + "await t.withPauseThis(thread => thread.stepi()); await t.withPauseThis(thread => thread.finish()); checkReturn();")
@@ -2366,7 +2373,7 @@ def validate_stepping(client, fixture, owned):
     check("step-threads", STEP_FULL_TIMING)
     check("step-identity", stop_on_call("step_identity") + FULL_BANK + """
         await t.withPauseThis(thread => thread.nexti()); checkReturn(); checkCode();
-        const seen = dbg.memory.readUint64((await dbg.getSymbol("step_caller"))!.address);
+        const seen = dbg.memory.readUint64((await dbg.requireSymbol("step_caller")).address);
         if (seen !== dest) throw Error("changed callee's return address");
     """)
     check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
@@ -2515,7 +2522,7 @@ def validate_stepping(client, fixture, owned):
             if (!t.backtrace(4).some(f => f.pc === dest)) throw Error("missing caller after timeout");
             const arrived = createCompletion();
             dbg.softwareBreakpoint("step_line", arrived.complete);
-            dbg.memory.writeUint32((await dbg.getSymbol("step_release"))!.address, 1);
+            dbg.memory.writeUint32((await dbg.requireSymbol("step_release")).address, 1);
             await fmt.gdb("continue");
             if (!await arrived.wait(1000)) throw Error("stale return point");
         """ if arg == "step-timeout" else ""))
@@ -2536,7 +2543,7 @@ def validate_pause_scopes(client, fixture, owned):
         console.log(await thread.withPauseThis(async t => {
             stale = t;
             await Promise.resolve();
-            return [t.tid, !!(await dbg.getSymbol("main")), t.backtrace(1).length];
+            return [t.tid, !!(await dbg.findSymbol("main")), t.backtrace(1).length];
         }));
         console.log(ids, await dbg.withPauseSome(ids, ts => ts.map(t => t.tid)));
         console.log(await dbg.withPauseAll(ts => ts.length));
@@ -2648,9 +2655,12 @@ def validate_callback_filtering(client, fixture, owned):
         "src": 'const s = m.global("packet"); await fmt.gdb("continue");'})
     text = rejected["content"][0]["text"]
     assert "Threads are paused" in text and "This script did not run" in text, rejected
-    assert 'await dbg.getSymbol("packet")' in text, rejected
+    assert 'await dbg.requireSymbol("packet")' in text, rejected
     assert client.tool("status")["paused_threads"] == [pid], rejected
     for obsolete, hint in (
+        ('await dbg.getSymbol("packet");', 'await dbg.requireSymbol("packet")'),
+        ('const p = m.fromDwarf("Packet").at(0n); p.tail.$index(1);', "p.tail[i]"),
+        ('const p = m.fromDwarf("Packet").at(0n); p.node.$index(0);', "p.node[i]"),
         ('dbg.softwareBreakpoint("fixture_stop").waitHits(1);', "createCompletion()"),
         ('dbg.softwareBreakpoint("fixture_stop", hit => console.log(hit.hitCount));', "++hits"),
         ('dbg.softwareBreakpoint("fixture_stop", null, {condition: () => false});', "Filter inside"),
@@ -2672,7 +2682,7 @@ def validate_callback_filtering(client, fixture, owned):
     reply = client.script("""
         dbg.onSignal("SIGUSR1", hit => hit.setDecisionForCallbackEnd("deliverAndResume"));
         let hits = 0;
-        const packet = await dbg.getSymbol("packet");
+        const packet = await dbg.findSymbol("packet");
         if (!packet) throw Error("packet missing");
         const expected = packet.address;
         const second = createCompletion(), third = createCompletion();
@@ -2755,7 +2765,7 @@ def validate_signal_policy(client, fixture, owned):
 
     def heartbeat():
         reply = client.script("""
-            const beat = (await dbg.getSymbol("signal_beat"))!.address;
+            const beat = (await dbg.requireSymbol("signal_beat")).address;
             console.log(dbg.memory.readUint32(beat));
         """)
         return logs(reply)[0][0]
@@ -2943,7 +2953,7 @@ def validate_signal_policy(client, fixture, owned):
                 all.listMatchingThreadIdsNow().includes(tid), before.includes(tid), Object.isFrozen(before));
         } finally { point.remove(); all.remove(); }
         console.log(all.listMatchingThreadIdsNow());
-        dbg.memory.writeUint32((await dbg.getSymbol("signal_go"))!.address, 1);
+        dbg.memory.writeUint32((await dbg.requireSymbol("signal_go")).address, 1);
     """, result_wait_ms=4000)
     assert logs(reply) == [[True, [worker], True], [False, True, [], False, True, True], [[]]], reply
     stopped = await_state(client, lambda r: len(r["paused_threads"]) == 2)
@@ -2978,7 +2988,7 @@ def validate_signal_policy(client, fixture, owned):
     peer, = previous["paused_threads"]
     assert peer != pid, previous
     check_progress()
-    client.script('dbg.memory.writeUint32((await dbg.getSymbol("signal_go"))!.address, 1);')
+    client.script('dbg.memory.writeUint32((await dbg.requireSymbol("signal_go")).address, 1);')
     stopped = await_state(client, lambda r: len(r["paused_threads"]) == 3)
     assert any(s["reason"] == "fatal_signal" and s.get("signalName") == "SIGSEGV"
                for s in stopped["paused_stops"]), stopped
@@ -3015,7 +3025,7 @@ def validate_signal_policy(client, fixture, owned):
             for sig in (signal.SIGUSR2, signal.SIGUSR1):
                 os.kill(target.pid, sig)
                 check_progress()
-            result = client.script('console.log(dbg.memory.readUint32((await dbg.getSymbol("signal_count"))!.address));')
+            result = client.script('console.log(dbg.memory.readUint32((await dbg.requireSymbol("signal_count")).address));')
             assert logs(result) == [[1]] and not result["paused_threads"] and not result["pending_events"], result
             os.kill(target.pid, signal.SIGABRT)
             stopped = await_state(client, lambda r: bool(r["paused_threads"]))
@@ -3211,7 +3221,9 @@ if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
             for snippet in [src, *snippets]:
                 reply = client.script(snippet, result_wait_ms=4000)
                 assert reply["result"]["status"] == "completed" and not reply["paused_threads"], reply
-                if snippet in (src, snippets[0]):
+                if snippet == snippets[0]:
+                    assert "packet.tail[1].$read()" in snippet and logs(reply) == [[3], [9]], (snippet, reply)
+                if snippet == src:
                     assert logs(reply) == [[3]], (snippet, reply)
                 if "packet.node.$deref()" in snippet or "dbg.memory.readPointer(" in snippet:
                     assert logs(reply) == [[12]], (snippet, reply)
@@ -3348,7 +3360,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
         owned.add(pid)
         reply = client.tool("script_run", result_wait_ms=15000, src=RUN_TO + '''
             await runTo("fixture_stop");
-            const slots = (await dbg.getSymbol("storage_words"))!.address;
+            const slots = (await dbg.requireSymbol("storage_words")).address;
             const firstWord = dbg.memory.readPointer(slots);
             const locator = m.storageLocation(firstWord);
             console.log(String(firstWord),locator.buildId,String(locator.offset));
@@ -3373,7 +3385,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
     assert logs(replay) == [[str(stripped), "305419896"]], replay
     finish(pid)
     multi_probe = '''
-        const slots = (await dbg.getSymbol("storage_words"))!.address;
+        const slots = (await dbg.requireSymbol("storage_words")).address;
         const a = dbg.memory.readPointer(slots), b = dbg.memory.readPointer(slots+8n);
         const loc = m.storageLocation(a), locB = m.storageLocation(b);
         if (!loc.offset || loc.buildId !== locB.buildId || loc.offset !== locB.offset || a === b) throw Error("fixture layout");
@@ -3448,7 +3460,7 @@ def validate_known_issues(client, fixture, owned, directory):
     pid = launched["result"]["pid"]
     owned.add(pid)
     large = client.tool("script_run", result_wait_ms=5000, src="""
-        const at = (await dbg.getSymbol("fixture_disassembly"))!.address;
+        const at = (await dbg.requireSymbol("fixture_disassembly")).address;
         const rows = dbg.disassemble(at, 1024);
         let rejected = false;
         try { dbg.disassemble(at, 1025); }
@@ -3462,7 +3474,7 @@ def validate_known_issues(client, fixture, owned, directory):
     formatted = "\n".join(row["value"]["text"] for row in output if row["value"]["kind"] == "fmt")
     assert len(re.findall(r"(?m)^0x[\da-f]+  ", formatted)) == 1024, large
     whole = client.tool("script_run", result_wait_ms=5000, src="""
-        const symbol = (await dbg.getSymbol("fixture_disassembly"))!;
+        const symbol = await dbg.requireSymbol("fixture_disassembly");
         const rows = dbg.disassemble("fixture_disassembly");
         const last = rows[rows.length - 1];
         console.log(rows.length, rows[0].address === symbol.address,
@@ -3501,12 +3513,12 @@ def validate_known_issues(client, fixture, owned, directory):
         rejected = client.rpc("tools/call", name="gdb", arguments={"command": f"disassemble /m {name}"})
         assert rejected["content"][0]["text"].startswith("Error: ") and limit in rejected["content"][0]["text"], rejected
     reply = client.tool("script_run", result_wait_ms=5000, src="""
-        const at = (await dbg.getSymbol("fixture_sum"))!.address;
+        const at = (await dbg.requireSymbol("fixture_sum")).address;
         const instructions = dbg.disassemble(at, 3);
         console.log(instructions.map(row => "0x" + row.address.toString(16)));
         fmt.disassemble(at, 3);
 
-        const loader = await dbg.getSymbol("_dl_debug_state");
+        const loader = await dbg.findSymbol("_dl_debug_state");
         const loaderBytes = () => loader && String(dbg.memory.readBytes(loader.address, 4));
         const original = loaderBytes();
         try {
@@ -3611,7 +3623,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         await waitForNativeStop(() => stale(childView));
         if (!stale(childView)) throw Error("child view survived exec");
         const sum = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
-        const address = (await dbg.getSymbol("fixture_sum"))!.address;
+        const address = (await dbg.requireSymbol("fixture_sum")).address;
         try {
             await sum.at(address, dbg.pid)(7, 12);
             throw Error("scratchpad opt-out lost across fork/exec");
@@ -3635,14 +3647,16 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
             const i = ++hits;
             console.log(hit.breakpoint.id === point.id && hit.breakpoint.address === point.address, i);
             if (i === 1) {
-                try {
-                    await dbg.getSymbol("duplicate_global");
-                    throw Error("expected ambiguous symbol");
-                } catch (error) {
-                    if (!String(error).includes("all: true")) throw error;
+                for (const lookup of [dbg.findSymbol, dbg.requireSymbol]) {
+                    try {
+                        await lookup("duplicate_global");
+                        throw Error("expected ambiguous symbol");
+                    } catch (error) {
+                        if (!String(error).includes("all: true")) throw error;
+                    }
                 }
-                const qualified = await dbg.getSymbol("session-test.so!duplicate_global");
-                if (!qualified || dbg.memory.readInt32(qualified.address) !== 1) throw Error("wrong qualified symbol");
+                const qualified = await dbg.requireSymbol("session-test.so!duplicate_global");
+                if (dbg.memory.readInt32(qualified.address) !== 1) throw Error("wrong qualified symbol");
                 const types = m.findTypes("LookupFixtureType", {exact:true});
                 let ambiguousType = false;
                 try { m.fromDwarf("LookupFixtureType"); }
@@ -3741,7 +3755,7 @@ def validate_debug_cases(client, fixtures, owned):
         pid = launch(case)
         script(f"""
             import type {{Value}} from "aidbg";
-            const at = (await dbg.getSymbol("{symbol}"))!.address + {offset}n;
+            const at = (await dbg.requireSymbol("{symbol}")).address + {offset}n;
             const done = createCompletion();
             dbg.hardwareWatchpoint(at, async stop => {{
                 await fmt.gdb("si");
@@ -3757,15 +3771,15 @@ def validate_debug_cases(client, fixtures, owned):
 
     pid = launch("D09")
     script("""
-        const mangled = await dbg.getSymbol("_ZL14schedule_retryv");
-        const short = await dbg.getSymbol("schedule_retry");
-        const full = await dbg.getSymbol("schedule_retry()");
+        const mangled = await dbg.findSymbol("_ZL14schedule_retryv");
+        const short = await dbg.findSymbol("schedule_retry");
+        const full = await dbg.findSymbol("schedule_retry()");
         console.log(short?.demangledName, short?.address === mangled?.address,
                     full?.address === mangled?.address);
-        const one = await dbg.getSymbol("D09!lookup_one::locate(int)");
-        const two = await dbg.getSymbol("lookup_two::locate(int)");
+        const one = await dbg.findSymbol("D09!lookup_one::locate(int)");
+        const two = await dbg.findSymbol("lookup_two::locate(int)");
         let ambiguous = false;
-        try { await dbg.getSymbol("locate"); } catch (error) { ambiguous = String(error).includes("ambiguous"); }
+        try { await dbg.findSymbol("locate"); } catch (error) { ambiguous = String(error).includes("ambiguous"); }
         console.log(one?.demangledName, two?.demangledName, one?.address !== two?.address, ambiguous);
     """, [["schedule_retry()", True, True], ["lookup_one::locate(int)", "lookup_two::locate(int)", True, True]])
     client.script("await dbg.kill();")
@@ -3773,7 +3787,7 @@ def validate_debug_cases(client, fixtures, owned):
 
     pid = launch("D02")
     reply = client.tool("script_run", result_wait_ms=5000, src="""
-        const at = (await dbg.getSymbol("push"))!.address;
+        const at = (await dbg.requireSymbol("push")).address;
         const done = createCompletion();
         let count = 0;
         const point = dbg.softwareBreakpoint(at, async () => {
@@ -3799,7 +3813,7 @@ def validate_debug_cases(client, fixtures, owned):
 
     pid = launch("D10")
     script("""
-        const at = (await dbg.getSymbol("Reader::read"))!.address;
+        const at = (await dbg.requireSymbol("Reader::read")).address;
         const done = createCompletion();
         let count = 0;
         const point = dbg.softwareBreakpoint(at, async hit => {
@@ -3879,14 +3893,14 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
         import type { Value } from "aidbg";
         await runTo("main");
         async function preview(type: string, symbol: string, maxStringLength = 256) {
-            const value = m.fromDwarf(type).at((await dbg.getSymbol(symbol))!.address) as Value.Base;
+            const value = m.fromDwarf(type).at((await dbg.requireSymbol(symbol)).address) as Value.Base;
             return value.$format({maxStringLength});
         }
         if (await preview("std::vector<bool>", "stdlib_bits") !== "[true, false, true, false, false, true, false, true, true]") {
             throw Error("bit-packed vector: " + await preview("std::vector<bool>", "stdlib_bits"));
         }
-        const object = (await dbg.getSymbol("stdlib_poly"))!.address;
-        const secondary = dbg.memory.readPointer((await dbg.getSymbol("stdlib_secondary"))!.address);
+        const object = (await dbg.requireSymbol("stdlib_poly")).address;
+        const secondary = dbg.memory.readPointer((await dbg.requireSymbol("stdlib_secondary")).address);
         const dynamic = dbg.rtti(secondary);
         if (secondary === object || dynamic?.object !== object || dynamic.typeName !== "app::Derived" ||
             dynamic.offsetToTop !== object - secondary || dbg.rtti(object)?.offsetToTop !== 0n)
@@ -3910,7 +3924,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
         }
         const hashSet = await preview("std::unordered_set<int>", "stdlib_hash_set");
         if (!["[7, 19]", "[19, 7]"].includes(hashSet)) throw Error(hashSet);
-        const deque = m.fromDwarf("std::deque<int>").at((await dbg.getSymbol("stdlib_deque"))!.address) as Value.Base;
+        const deque = m.fromDwarf("std::deque<int>").at((await dbg.requireSymbol("stdlib_deque")).address) as Value.Base;
         if (deque.$format({maxElements:2}) !== "[1022, 1023, … 6 more elements]") throw Error("deque truncation");
         const unique = await preview("std::unique_ptr<int>", "stdlib_unique");
         const shared = await preview("std::shared_ptr<int>", "stdlib_shared");
@@ -3949,7 +3963,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
     oracle = client.tool("script_run", result_wait_ms=10000, src="""
         const values = [];
         for (const symbol of ["main","stdlib_poly","stdlib_secondary"]) {
-            const row = (await dbg.getSymbol(symbol))!;
+            const row = await dbg.requireSymbol(symbol);
             values.push(String(m.storageLocation(row.address).offset));
         }
         console.log(values);

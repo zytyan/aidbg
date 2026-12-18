@@ -41,11 +41,11 @@ fn reject(src: &str, code: &str) {
 #[test]
 fn branch_scope_and_guards() {
     pass(
-        "const s=await dbg.getSymbol('x'); if (!s) throw Error('missing'); const p:bigint=s.address; console.log(p)",
+        "const s=await dbg.findSymbol('x'); if (!s) throw Error('missing'); const p:bigint=s.address; console.log(p)",
     );
-    pass("const s=await dbg.getSymbol('x'); console.log(s?s.address:0n,s?.address)");
+    pass("const s=await dbg.findSymbol('x'); console.log(s?s.address:0n,s?.address)");
     reject(
-        "const s=await dbg.getSymbol('x'); if(s) console.log(s.address); console.log(s.address)",
+        "const s=await dbg.findSymbol('x'); if(s) console.log(s.address); console.log(s.address)",
         "18047",
     );
     reject("dbg.stringify(1).slice(0,8)", "18048");
@@ -129,8 +129,8 @@ fn erase_keeps_utf16_positions_and_does_not_execute() {
 }
 #[test]
 fn promises_and_scopes() {
-    reject("const x=dbg.getSymbol('f'); console.log(x)", "SCRIPT_UNAWAITED_PROMISE");
-    pass("const x=dbg.getSymbol('f'); console.log(await x)");
+    reject("const x=dbg.findSymbol('f'); console.log(x)", "SCRIPT_UNAWAITED_PROMISE");
+    pass("const x=dbg.findSymbol('f'); console.log(await x)");
     reject("export default function f(){console.log(1)}", "SCRIPT_NO_OP");
     reject("const a:any=dbg; a.typo(); dbg.typo()", "2339");
     pass("const x:unknown=1; if(typeof x==='number') console.log(x+2)");
@@ -391,13 +391,24 @@ fn diagnostic(src:&str, code:&str, expected:&str) {
 }
 
 #[test]
+fn native_indexing_diagnostics_show_the_receiver() {
+    for desc in ["m.pointer(m.u32())", "m.array(m.u32(), 4)"] {
+        let setup = format!("const c=m.struct({{connections:{desc}}}).at(0n); const i=1;");
+        pass(&format!("{setup} const n:number=c.connections[i].$read(); console.log(n)"));
+        for key in ["$index", "index"] {
+            diagnostic(&format!("{setup} c.connections.{key}(i)"),"2339","c.connections[i]");
+        }
+    }
+}
+
+#[test]
 fn model_mistakes_lead_to_checked_read_only_examples() {
     for callee in ["m.global","m.sym","dbg.symbol"] {
-        diagnostic(&format!(r#"const addr={callee}("settings");"#),"2339",r#"await dbg.getSymbol("settings")"#);
+        diagnostic(&format!(r#"const addr={callee}("settings");"#),"2339",r#"await dbg.requireSymbol("settings")"#);
     }
-    pass(r#"const sym=await dbg.getSymbol("settings"); if (sym) console.log(sym.address);"#);
-    diagnostic("const c=await dbg.getSymbol('conns');console.log(c.address)","18047","if (c == null)");
-    pass("const c=await dbg.getSymbol('conns'); if (c == null) throw Error('missing c'); console.log(c.address)");
+    pass(r#"const sym=await dbg.requireSymbol("settings"); console.log(sym.address);"#);
+    diagnostic("const c=await dbg.findSymbol('conns');console.log(c.address)","18047","if (c == null)");
+    pass("const c=await dbg.findSymbol('conns'); if (c == null) throw Error('missing c'); console.log(c.address)");
     diagnostic("console.log(new TextDecoder().decode(dbg.memory.read(0n,8)))","2304","fmt.hexdump(bytes)");
     pass("const bytes=dbg.memory.readBytes(0n,8);console.log(fmt.hexdump(bytes))");
     diagnostic("const ins=dbg.disassemble(0n,1)[0]; console.log(ins.sourceLine)","2339","await dbg.addrToLine(ins.address)");
@@ -485,30 +496,31 @@ fn quickjs_numeric_text_array_and_global_members() {
 
 #[test]
 fn similar_names_are_scoped_to_the_receiver() {
-    diagnostic("dbg.findSymbol('x')","2339","Similar members: getSymbol");
-    diagnostic("const addr=0n;dbg.findSymbol(addr)","2339","Similar members: symbolAt");
-    diagnostic("m.findSymbol('settings')","2339","Similar members: dbg.getSymbol");
+    diagnostic("dbg.getSymbol('x')","2339","dbg.requireSymbol('x')");
+    diagnostic("dbg.getSymbol('x')","2339","dbg.findSymbol('x')");
+    diagnostic("const addr=0n;dbg.lookupSymbol(addr)","2339","Similar members: symbolAt");
+    diagnostic("m.findSymbol('settings')","2339","Similar members: dbg.findSymbol");
     diagnostic("dbg.eval('x')","2339","Similar members: dbg.thread(tid).eval");
     diagnostic("m.readBytes(0n,16)","2339","Similar members: dbg.memory.readBytes");
     diagnostic("dbg.memory.readTargetPointer(0n)","2339","Similar members: readPointer");
     diagnostic("dbg.memory.readU64(0n)","2339","readUint64");
-    diagnostic("m.resolveSymbol('settings')","2339","dbg.getSymbol('settings')");
+    diagnostic("m.resolveSymbol('settings')","2339","dbg.requireSymbol('settings')");
     diagnostic("dbg.thread(1).getRegisters()","2339","registers as a property");
     diagnostic("dbg.setBreakpoint('f')","2339","dbg.softwareBreakpoint");
     diagnostic("dbg.sleep(1)","2339","await sleep");
     let r=check("const obj={first: 0, second: 1}; obj.findSymbol('name')");
-    assert!(r.diagnostics.iter().all(|d| !d.message.contains("getSymbol") && !d.message.contains("Similar members")));
+    assert!(r.diagnostics.iter().all(|d| !d.message.contains("requireSymbol") && !d.message.contains("Similar members")));
 }
 
 #[test]
 fn method_hints_use_argument_types_and_keep_the_original_error() {
     diagnostic("const addr = dbg.memory.readPointer(0n); dbg.lookupSymbol(addr)", "2339", "Similar members: symbolAt");
-    diagnostic("const sym='packet'; dbg.lookupSymbol(sym)", "2339", "Similar members: getSymbol");
+    diagnostic("const sym='packet'; dbg.lookupSymbol(sym)", "2339", "Similar members: findSymbol");
     diagnostic("const o={fetchRecord:(n:number)=>n, queryRecord:(s:string)=>s};o.loadRecord('a')", "2339", "Similar members: queryRecord.");
     diagnostic("const o={getPacket:(addr:bigint,len:number)=>addr};o.loadPacket(0n,2)", "2339", "Similar members: getPacket.");
     diagnostic("const o={decodeELFHeader:(n:number)=>n};o.parseElfHeader(1)", "2339", "Similar members: decodeELFHeader.");
     for src in [
-        "dbg.findSymbol(false)", "dbg.findSymbol(1n, 2, 3)",
+        "dbg.lookupSymbol(false)", "dbg.lookupSymbol(1n, 2, 3)",
         "const o={getPacket:(addr:bigint,len:number)=>addr};o.loadPacket(0n)",
         "const o={writeBytes:(addr:bigint)=>addr};o.readBytes(0n)",
         "const o={readUint32:(addr:bigint)=>addr};o.readU64(0n)",

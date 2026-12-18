@@ -330,8 +330,8 @@ def validate(client, directory):
               if warning["code"] == "CORE_NOTE_UNAVAILABLE"]
     assert len(issues) == 2 and any("NT_PRSTATUS" in issue for issue in issues), info
     reply = client.tool("script_run", result_wait_ms=5000, src=f"""
-        const main = await dbg.getSymbol("sparse_main");
-        const external = await dbg.getSymbol("sparse_external");
+        const main = await dbg.findSymbol("sparse_main");
+        const external = await dbg.findSymbol("sparse_external");
         console.log(dbg.pid, main?.address === {ENTRY}n, external?.address === {ENTRY}n);
     """)
     assert reply["result"]["status"] == "completed", reply

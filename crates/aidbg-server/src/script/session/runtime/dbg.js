@@ -467,6 +467,14 @@ function create_processIo() {
     });
 }
 
+async function findSymbol(name) {
+    if (typeof name !== "string") throw new TypeError("expected a symbol name");
+    const row = await queryInBackground("symbol", name);
+    if (row === null) return null;
+    const found = symbol(row);
+    const rule = annotationAt(found.address);
+    return rule ? Object.freeze({...found,annotation:rule.location}) : found;
+}
 /** @returns {Debugger} */
 function create_dbg() {
     /** @type {Debugger} */
@@ -707,13 +715,13 @@ function create_dbg() {
             return host.listSource({address:checkedWord(typeof at === "bigint" ? at : at.lookupPc),
                 radius:integer(radius,"invalid source context"), sourcePaths:[...sourcePaths, ...host.sourcePaths()]});
         },
-        async getSymbol(name) {
-            if (typeof name !== "string") throw new TypeError("expected a symbol name");
-            const row = await queryInBackground("symbol", name);
-            if (row === null) return null;
-            const found = symbol(row);
-            const rule = annotationAt(found.address);
-            return rule ? Object.freeze({...found,annotation:rule.location}) : found;
+        findSymbol,
+        async requireSymbol(name) {
+            const found = await findSymbol(name);
+            if (found === null) {
+                throw new Error(`Symbol ${JSON.stringify(name)} not found. Use await dbg.findSymbol(name) for optional symbols or await fmt.symbols({pattern: name, all: true}) to list candidates.`);
+            }
+            return found;
         },
         async *iterSymbols(pattern) {
             if (!(pattern instanceof RegExp)) throw new TypeError("expected a regular expression");

@@ -822,8 +822,11 @@ export interface Debugger {
      * Look up an ELF name or full C++ signature such as "app::open(int)".
      * Qualify a module as "libapp.so!app::open(int)" or use its full path.
      * Ambiguous matches throw. List candidates with fmt.symbols({pattern: name, all: true}).
+     * Return null if no symbol matches.
      */
-    getSymbol(name: string): Promise<SymbolInfo | null>;
+    findSymbol(name: string): Promise<SymbolInfo | null>;
+    /** Same lookup as findSymbol. Throw if the name is missing or ambiguous. */
+    requireSymbol(name: string): Promise<SymbolInfo>;
     /** 流式遍历符号（模糊搜索、全量扫描） */
     iterSymbols(pattern: RegExp): AsyncIterableIterator<SymbolInfo>;
 

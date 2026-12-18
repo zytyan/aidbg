@@ -34,11 +34,11 @@ impl<'a> Site<'a> {
     pub(super) fn member(self, receiver:&str, key:&str) -> String {
         let hit = self.path.unwrap_or("hit");
         match (receiver,key) {
-            ("Debugger","symbol"|"lookupSymbol"|"getSymbolAddress"|"resolveSymbol") |
+            ("Debugger","getSymbol"|"symbol"|"lookupSymbol"|"getSymbolAddress"|"resolveSymbol") |
             ("TypeSystem","sym"|"global"|"symbol"|"getSymbol"|"resolveSymbol")
                 if self.argument.is_some() || self.missing_call.is_none() || key == "global" => {
                 let name = self.argument.unwrap_or("name");
-                return format!(" Use const sym = await dbg.getSymbol({name}); if (sym) console.log(sym.address); For typed fields use m.fromDwarf(typeName).at(sym.address) inside the guard.");
+                return format!(" Use const sym = await dbg.requireSymbol({name}); For typed fields use m.fromDwarf(typeName).at(sym.address). For optional symbols use await dbg.findSymbol({name}) and check for null.");
             }
             ("Instruction","line"|"file"|"sourceLine"|"fileLine"|"source") => {
                 let insn = self.path.unwrap_or("instruction");
@@ -58,7 +58,7 @@ impl<'a> Site<'a> {
             ("Debugger","frames"|"backtrace"|"bt"|"inspect") =>
                 " Use console.log((await dbg.backtraceAll()).threads) for stacks. Temporary stops are released before symbol lookup.",
             ("Debugger","signal") => " To inspect a pending signal use console.log(dbg.thread(tid).pendingSignal()). To observe future deliveries use dbg.onSignal(name, callback) and choose at most one action per hit.",
-            ("Debugger","globals") => " Use await dbg.getSymbol(name) for a target symbol. Use $.name for an earlier script export.",
+            ("Debugger","globals") => " Use await dbg.requireSymbol(name) for a target symbol. Use $.name for an earlier script export.",
             ("Debugger"|"BreakpointHit"|"WatchpointHit"|"SignalHit","emit"|"print") |
             ("Console","error") => " Use console.log(value) for script output, including bigint. Use dbg.stringify(value) for JSON text.",
             ("Console"|"Debugger","hexdump") => " Use console.log(fmt.hexdump(bytes)) with a Uint8Array.",
@@ -126,7 +126,7 @@ pub(super) fn unknown(name:&str, exported:bool)->String {
         "print" => " Use console.log(value) or fmt.print(value).",
         "Buffer"|"TextDecoder" => " Use console.log(fmt.hexdump(bytes)) for a Uint8Array. For a C string use dbg.memory.readCString(address, maxLen).",
         "require" => " Use the shell tool for source files and logs. For debugger file APIs see docs({section: \"all\"}).",
-        "target"|"proc"|"sym" => " For a target symbol use const s = await dbg.getSymbol(name); if (s) console.log(s.address);",
+        "target"|"proc"|"sym" => " For a target symbol use const s = await dbg.requireSymbol(name); console.log(s.address);",
         "process" => " Use dbg.pid for the target PID and await dbg.waitExit(1000) to observe its exit.",
         "BreakpointHit" => " Use import type { BreakpointHit } from 'aidbg', or let the callback infer its parameter.",
         "gdb" => " Use const text = await fmt.gdb(\"info threads\") to print and return the output.",
@@ -167,7 +167,8 @@ pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
         ("Debugger","onSignal") => " Use a callback with one hit parameter. Read hit.signalName and hit.thread. A signal left undecided stays pending.",
         ("SignalHit","setDecisionForCallbackEnd") => " Choose one of \"deliverAndResume\", \"discardAndStayPaused\" or \"discardAndResume\". Delivery may terminate the target.",
         ("Completion","wait") => " Supply a timeout in milliseconds. Outside the callback use if (await done.wait(1000)) { console.log(result) } else { console.log('timeout') }.",
-        ("Debugger","getSymbol") => " Use const s = await dbg.getSymbol(name); if (s) console.log(s.address);",
+        ("Debugger","findSymbol") => " Use const s = await dbg.findSymbol(name); if (s) console.log(s.address);",
+        ("Debugger","requireSymbol") => " Use const s = await dbg.requireSymbol(name); console.log(s.address);",
         ("MemoryView","readBytes") => " Use dbg.memory.readBytes(address, length) with a bigint address and a number of bytes.",
         (n,"at") if n.starts_with("Type.") => " For a C descriptor use type.at(address) with a bigint address from a checked symbol or pointer.",
         ("TypeSystem","fromDwarf") => " Use m.fromDwarf(\"TypeName\").at(address). Check names with m.findTypes(\"TypeName\").",

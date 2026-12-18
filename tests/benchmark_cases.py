@@ -15,14 +15,13 @@ from session import STEP_CATCH_TIMING, STEP_FULL_TIMING, STEP_TIMING, Client, lo
 from snapshot_timing import memory_kib, run_round
 
 HIT = """
-const address = (await dbg.getSymbol("fixture_stop"))!.address;
+const address = (await dbg.requireSymbol("fixture_stop")).address;
 const hit = await dbg.measure(() => dbg.thread(dbg.pid).withPauseThis(thread => thread.until(address)));
 console.log(dbg.thread(dbg.pid).backtrace(1)[0].pc === address, hit.elapsedMs);
 """
 INSPECT = """
 const Packet = m.fromDwarf("Packet");
-const symbol = await dbg.getSymbol("packet");
-if (!symbol) throw new Error("packet missing");
+const symbol = await dbg.requireSymbol("packet");
 const value = Packet.at(symbol.address);
 const batch = dbg.measure(() => {
     for (let i=0; i<100; i++) {
@@ -118,7 +117,7 @@ def workload(c, socket, fixture, dump):
     assert c.execute(
         "memory.write_read",
         """
-        const address = (await dbg.getSymbol("packet"))!.address;
+        const address = (await dbg.requireSymbol("packet")).address;
         dbg.memory.writeUint32(address, 42);
         console.log(dbg.memory.readUint32(address));
         dbg.memory.writeUint32(address, 3);

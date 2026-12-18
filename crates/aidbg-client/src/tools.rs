@@ -156,7 +156,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "TypeScript · p packet.length · script_run({src: \"const s = await dbg.getSymbol('packet'); if (s) console.log(m.fromDwarf('Packet').at(s.address).length.$read());\"}). One of src, client or server. Session exports: $.name. More examples: docs({})."
+        description = "TypeScript · p packet.length · script_run({src: \"const s = await dbg.requireSymbol('packet'); console.log(m.fromDwarf('Packet').at(s.address).length.$read());\"}). One of src, client or server. Session exports: $.name. More examples: docs({})."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
         let client_file=args.client.as_ref().map(|p|p.to_string_lossy().into_owned());

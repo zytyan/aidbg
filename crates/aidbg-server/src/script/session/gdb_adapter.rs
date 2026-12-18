@@ -25,7 +25,7 @@ finally {{ if (!removed) bp.remove(); }}"#);
         "step" | "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.stepi(); console.log(t.backtrace(1)); });",
         "next" | "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.nexti(); console.log(t.backtrace(1)); });",
         "finish" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.finish(); console.log(t.backtrace(1)); });",
-        "until" => r#"const dest = await dbg.getSymbol("target_fn"); if (dest) await dbg.thread(dbg.pid).withPauseThis(t => t.until(dest.address));"#,
+        "until" => r#"const dest = await dbg.findSymbol("target_fn"); if (dest) await dbg.thread(dbg.pid).withPauseThis(t => t.until(dest.address));"#,
         _ => return None,
     };
     let note = match name {

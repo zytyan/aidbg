@@ -8,8 +8,8 @@ aidbg 服务端用这个 crate 检查调试脚本并生成 JavaScript。服务�
 
 ~~~sh
 cargo run --locked -q -p aidbg-oxc --example replay <<'JSONL'
-{"id":1,"src":"const s=await dbg.getSymbol('main'); if(s) console.log(s.address)"}
-{"id":2,"src":"const s=await dbg.getSymbol('main'); console.log(s.address)"}
+{"id":1,"src":"const s=await dbg.requireSymbol('main'); console.log(s.address)"}
+{"id":2,"src":"const s=await dbg.findSymbol('main'); console.log(s.address)"}
 JSONL
 ~~~
 
@@ -40,7 +40,7 @@ const Packet = m.struct({
     length: m.u32(),
     data: m.pointer(m.u8(), ctx => ctx.length),
 });
-const sym = await dbg.getSymbol("packet");
+const sym = await dbg.findSymbol("packet");
 if (sym) {
     const packet = Packet.at(sym.address);
     console.log(packet.length.$read());

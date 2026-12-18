@@ -13,7 +13,7 @@
 ## v0.9.1 补充修复
 
 - Quick Start 和诊断给出工具发现、断点回调栈、恢复执行、脚本输出及目标进程操作的具体写法。
-- `await fmt.symbols({pattern: "open", all: true})` 列出同名符号的地址和模块。`dbg.getSymbol("libapp.so!app::open(int)")` 可以限定模块和完整 C++ 签名。`m.findTypes("Header")` 列出类型候选，`m.fromDwarf("libapp.so!app::Header")` 选定定义。
+- `await fmt.symbols({pattern: "open", all: true})` 列出同名符号的地址和模块。`await dbg.requireSymbol("libapp.so!app::open(int)")` 可以限定模块和完整 C++ 签名。`m.findTypes("Header")` 列出类型候选，`m.fromDwarf("libapp.so!app::Header")` 选定定义。
 - GDB 的 `frame 1; p local.field` 及脚本的 `thread.eval("local.field", {frame: 1})` 使用所选栈帧的寄存器和 DWARF 作用域读取字段。
 
 ## 复测记录

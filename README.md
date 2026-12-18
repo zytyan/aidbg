@@ -150,7 +150,7 @@ console.log(frames);
 
 `m.findTypes()` 查询 DWARF 类型及模块。同步 `dbg.attachDwarf(file, position?)` 可加载额外的 ELF 调试文件。`position` 支持 ELF 加载偏移或节起始地址映射，省略时要求唯一匹配模块。加载后可在下一次 `script_run` 中用 `m.fromDwarf()` 获取静态类型检查。调用栈提供 `missingDebugSections` 以标识缺少的符号和 DWARF 节。
 
-`await dbg.addrToLine(addr)` 在后台查询源码行，找不到行号时返回 `null`。`await dbg.getSymbol(name)` 在后台查找符号。
+`await dbg.addrToLine(addr)` 在后台查询源码行，找不到行号时返回 `null`。`await dbg.requireSymbol(name)` 在后台查找符号，找不到时抛错。可选符号用 `await dbg.findSymbol(name)`，找不到时返回 `null`。两者遇到同名歧义都会抛错。
 
 `dbg.coredump` 将压缩 core 写到服务端路径。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
 
