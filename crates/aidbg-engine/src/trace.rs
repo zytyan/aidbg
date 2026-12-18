@@ -587,9 +587,11 @@ impl Trace {
                     let info = ptrace::getsiginfo(Pid::from_raw(tid)).ok();
                     let code = info.as_ref().map(|info| info.si_code);
                     match code {
-                        // Linux x86 reports TRAP_UNK at signal-handler entry
-                        // when the tracer injects a signal with SINGLESTEP.
-                        Some(libc::TRAP_UNK) if cfg!(target_arch = "x86_64") && thread.delivering_step => Some(Stop::Step),
+                        // signal_setup_done() calls ptrace_notify(SIGTRAP)
+                        // on handler entry during SINGLESTEP. Its si_code is
+                        // TRAP_UNK on both x86_64 and arm64. Do not consume
+                        // user-sent SIGTRAP or traps outside this delivery.
+                        Some(libc::TRAP_UNK) if thread.delivering_step => Some(Stop::Step),
                         Some(libc::TRAP_TRACE) if thread.stepping && !self.monitored => {
                             Some(Stop::Step)
                         }

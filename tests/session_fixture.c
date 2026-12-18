@@ -289,6 +289,11 @@ static int signal_fixture(const char *mode) {
     if (sigaction(SIGSEGV, &once, NULL) || signal(SIGUSR1, on_signal) == SIG_ERR ||
         signal(SIGRTMAX, on_signal) == SIG_ERR || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         return 90;
+    if (!strcmp(mode, "signal-trap")) {
+        raise(SIGUSR1);
+        raise(SIGTRAP);
+        return signal_count == 1 ? 38 : 92;
+    }
     if (!strcmp(mode, "signal-repeat")) {
         raise(SIGUSR1);
         if (signal_count != 0) return 91;

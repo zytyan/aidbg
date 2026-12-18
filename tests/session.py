@@ -2853,6 +2853,22 @@ def validate_signal_policy(client, fixture, owned):
     assert logs(result) == [["stepped",1], ["stepped",2], [38]] and not result["paused_threads"], result
     owned.remove(pid)
 
+    # The synthetic handler-entry SIGTRAP completes delivery, but a
+    # subsequent SIGTRAP from the application still reaches its callback.
+    pid = launch("signal-trap")
+    result = client.script("""
+        dbg.onSignal("SIGUSR1", async hit => {
+            await hit.deliverSignalAndStep();
+            console.log(hit.thread.backtrace(1)[0].symbol);
+        });
+        dbg.onSignal("SIGTRAP", hit => {
+            console.log("application trap");
+            hit.setDecisionForCallbackEnd("discardAndResume");
+        });
+    """ + resume_and_wait, result_wait_ms=5000)
+    assert logs(result) == [["on_signal"], ["application trap"], [38]] and not result["paused_threads"], result
+    owned.remove(pid)
+
     # Delivery can end the process instead of stopping in a handler.
     pid = launch("step-signal")
     result = client.script("""
