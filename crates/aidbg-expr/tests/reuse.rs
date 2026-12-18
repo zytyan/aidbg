@@ -82,3 +82,16 @@ fn plans_only_reachable_implicit_call_checks() {
     assert_eq!(reach, Never);
     assert_eq!(probes, ["a.x", "b.y", "c.z", "d.w"]);
 }
+
+#[test]
+fn prepared_operands_preserve_read_checks_and_type_dependencies() {
+    use aidbg_expr::Prepared;
+    let args = Prepared::arguments("conns[$i]->rbytes, (T)*p, 0 && f()").unwrap();
+    assert_eq!(args[0].source(), "conns[$i]->rbytes");
+    assert!(args[0].unambiguous().is_some());
+    assert!(args[1].unambiguous().is_none());
+    assert!(!args[2].unambiguous().unwrap().needs_frame);
+    assert!(Prepared::arguments("1, f()").is_err());
+    assert!(Prepared::read("visits++").is_err());
+    assert!(aidbg_expr::printf::parse(r#""%d" + 1, i"#).is_err());
+}

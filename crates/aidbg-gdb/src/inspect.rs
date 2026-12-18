@@ -92,34 +92,53 @@ pub(crate) fn cmd_down(ctx: &mut GdbContext<'_>, count: Option<usize>) -> Result
             .ok_or_else(|| syntax("frame unavailable"))?,
     ))
 }
+pub(super) struct PrintOperand<'a>(Prepared<'a>);
+impl<'a> ParseArg<'a> for PrintOperand<'a> {
+    fn parse(c: &mut Cursor<'a>) -> Result<Self> {
+        let source = if c.is_empty() { "$" } else { c.take_rest() };
+        Ok(Self(Prepared::read(source).map_err(Error::Syntax)?))
+    }
+}
+
 pub(crate) fn cmd_print(
     ctx: &mut GdbContext<'_>,
     fmt: Slash<PrintFmt>,
-    expr: Expr<'_>,
+    expr: &PrintOperand<'_>,
 ) -> Result<()> {
-    if expr.0.starts_with('$')
-        && expr.0.split_once('=').is_some_and(|(left, right)| {
-            !right.starts_with('=')
-                && left
-                    .trim_end()
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-        })
-    {
-        return Err(syntax("Use script_run for assignments"));
-    }
-    let text = ctx.backend.eval_print(expr.0, fmt.0)?;
+    let text = ctx.backend.eval_print(&expr.0, fmt.0)?;
     ctx.backend.emit(&text);
+    Ok(())
+}
+
+pub(crate) fn output(ctx:&mut GdbContext<'_>,fmt:Slash<PrintFmt>,expr:&Prepared<'_>)->Result<()> {
+    let text = crate::address::print(ctx.backend,expr,fmt.0,false)?;
+    ctx.backend.fragment(&text);
     Ok(())
 }
 
 pub(crate) fn unsupported(_: &mut GdbContext<'_>, _: Expr<'_>) -> Result<()> {
     Err(aidbg_model::ModelError::not_support("use script_run").into())
 }
+pub(super) enum ExamineAddress<'a> {
+    Location(&'a str),
+    Value(Prepared<'a>),
+}
+impl<'a> ParseArg<'a> for ExamineAddress<'a> {
+    fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {
+        let s = Expr::parse(cursor)?.0;
+        let expr = Prepared::read(s).map_err(Error::Syntax)?;
+        // Plain symbols denote addresses here, unlike the lvalue read by p.
+        if s.contains(['(', '[']) || s.starts_with('$') || s.contains("->") {
+            Ok(Self::Value(expr))
+        } else {
+            Ok(Self::Location(s))
+        }
+    }
+}
 pub(crate) fn cmd_examine(
     ctx: &mut GdbContext<'_>,
     spec: Slash<ExamineSpec>,
-    addr: Option<Location<'_>>,
+    addr: &Option<ExamineAddress<'_>>,
 ) -> Result<()> {
     let spec = spec.0.unwrap_or(ExamineSpec {
         count: None,
@@ -135,11 +154,11 @@ pub(crate) fn cmd_examine(
         ));
     }
     let at = match addr {
-        Some(l) if l.0.contains('(') => {
-            let value=ctx.backend.eval_expr(l.0)?;
+        Some(ExamineAddress::Value(l)) => {
+            let value=ctx.backend.eval_prepared(l)?;
             aidbg_model::VAddr(value.int_value.ok_or_else(||Error::Backend("expected address expression".into()))?)
         }
-        Some(l) => ctx.backend.resolve_address(l.0)?,
+        Some(ExamineAddress::Location(s)) => ctx.backend.resolve_address(s)?,
         None => match ctx.examine.next_addr {
             Some(a) => a,
             None => ctx.backend.resolve_address("$pc")?,
@@ -155,15 +174,29 @@ pub(crate) fn cmd_examine(
     Ok(())
 }
 
-pub(crate) fn assign(ctx:&mut GdbContext<'_>,args:Expr<'_>)->Result<()>{
-    let (key,rhs)=aidbg_expr::assignment(args.0).map_err(Error::Syntax)?;
-    ctx.backend.assign(key,rhs)
+pub(super) struct Assignment<'a> {
+    pub key: &'a str,
+    value: Prepared<'a>,
 }
-pub(crate) fn printf(ctx:&mut GdbContext<'_>,args:Expr<'_>)->Result<()>{
-    let plan=aidbg_expr::printf::parse(args.0).map_err(Error::Syntax)?;
-    let src:Vec<_>=plan.args.iter().map(|a|&args.0[a.span.clone()]).collect();
-    let values=ctx.backend.eval_list(&src)?;
-    let text=plan.render(|i,kind,limit|{
+impl<'a> ParseArg<'a> for Assignment<'a> {
+    fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {
+        let (key, rhs) = aidbg_expr::assignment(cursor.take_rest()).map_err(Error::Syntax)?;
+        Ok(Self { key, value: Prepared::read(rhs).map_err(Error::Syntax)? })
+    }
+}
+pub(crate) fn assign(ctx: &mut GdbContext<'_>, arg: &Assignment<'_>) -> Result<()> {
+    ctx.backend.assign(arg.key, &arg.value)
+}
+
+pub(super) type Printf<'a> = aidbg_expr::printf::Format<'a>;
+impl<'a> ParseArg<'a> for Printf<'a> {
+    fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {
+        aidbg_expr::printf::parse(cursor.take_rest()).map_err(Error::Syntax)
+    }
+}
+pub(crate) fn printf(ctx: &mut GdbContext<'_>, args: &Printf<'_>) -> Result<()> {
+    let values = ctx.backend.eval_list(&args.args)?;
+    let text = args.render(|i,kind,limit|{
         if matches!(kind,'f'|'e'){return Ok(values[i].text.clone())}
         let word=values[i].int_value.ok_or("expected integer or pointer")?;
         if kind!='s'{return Ok(word.to_string())}
@@ -174,6 +207,17 @@ pub(crate) fn printf(ctx:&mut GdbContext<'_>,args:Expr<'_>)->Result<()>{
         if end==0 && bytes.is_empty(){return Err("unreadable printf string".into())}
         Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
     }).map_err(Error::Backend)?;
-    ctx.backend.emit(&text);
+    ctx.backend.fragment(&text);
+    Ok(())
+}
+
+pub(super) struct Echo(String);
+impl<'a> ParseArg<'a> for Echo {
+    fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {
+        aidbg_expr::unquote(&format!(r#""{}""#, cursor.take_rest())).map(Self).map_err(Error::Syntax)
+    }
+}
+pub(crate) fn echo(ctx: &mut GdbContext<'_>, text: &Echo) -> Result<()> {
+    if !text.0.is_empty() { ctx.backend.fragment(&text.0); }
     Ok(())
 }

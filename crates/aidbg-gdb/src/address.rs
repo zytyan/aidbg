@@ -61,8 +61,9 @@ pub(crate) fn resolve(h: &mut (impl GdbHost + ?Sized), s: &str) -> Result<aidbg_
 }
 pub(crate) fn print(
     h: &mut (impl GdbHost + ?Sized),
-    s: &str,
+    expr: &Prepared<'_>,
     fmt: Option<PrintFmt>,
+    history: bool,
 ) -> Result<String> {
     let f = match fmt {
         Some(PrintFmt::Signed) => 'd',
@@ -73,10 +74,9 @@ pub(crate) fn print(
         Some(PrintFmt::Address) => 'a',
         _ => 'x',
     };
-    if fmt.is_some() && let Ok(n) = integer(s) {
-        return crate::examine::number(h, n, f, 8);
-    }
-    let v = match eval(h, s) {
+    let s = expr.source();
+    let result = if history { h.print_value(expr) } else { h.eval_prepared(expr) };
+    let v = match result {
         Ok(v) => v,
         Err(_) if s.starts_with('&') && aidbg_expr::identifier(s[1..].trim()) => {
             let n = h.resolve_address(s[1..].trim())?.0;

@@ -1130,7 +1130,7 @@ export interface Format {
      * 与 MCP gdb 一样禁用 interrupt、步进和新建断点，包含别名和缩写。请用 withPauseThis 或脚本断点。
      * continue 和 detach 仅能在回调外执行。 */
     /** const vars = {}; await fmt.gdb("set $p = conns[0]; p $p->rbytes", vars);
-     * set $name writes to vars only. Without vars, bindings expire after this batch. */
+     * With vars, set writes only to that record. Without vars, share $name and print history with gdb on the current target. */
     gdb(command: string, vars?: object): Promise<string>;
 }
 

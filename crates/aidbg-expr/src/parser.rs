@@ -150,11 +150,14 @@ fn check_depth(e: &Expr, depth: u8) -> Res<()> {
     Ok(())
 }
 pub fn arguments(s: &str) -> Res<Vec<Expr>> {
+    arguments_with_types(s, &|_| false)
+}
+pub(super) fn arguments_with_types(s: &str, known: &dyn Fn(&str) -> bool) -> Res<Vec<Expr>> {
     let mut p = Parser {
         s,
         v: lex(s)?,
         i: 0,
-        known: &|_| false,
+        known,
         nodes: 0,
     };
     let args = p.args("", 0)?;

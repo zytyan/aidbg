@@ -19,12 +19,31 @@ pub trait GdbHost {
     fn disabled_command(&self, _name: &str) -> Option<String> { None }
     fn view(&mut self) -> Result<&mut dyn m::DebugTarget>;
     fn eval_expr(&mut self,s:&str)->Result<m::EvalValue>{self.evaluate(s)}
-    fn eval_list(&mut self,src:&[&str])->Result<Vec<m::EvalValue>>{src.iter().map(|s|self.eval_expr(s)).collect()}
+    fn eval_list(&mut self, src: &[Prepared<'_>]) -> Result<Vec<m::EvalValue>> {
+        src.iter().map(|s| self.eval_expr(s.source())).collect()
+    }
+    fn eval_prepared(&mut self, expr: &Prepared<'_>) -> Result<m::EvalValue> {
+        Ok(self.eval_list(std::slice::from_ref(expr))?.remove(0))
+    }
+    fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool>;
+    fn print_value(&mut self, expr: &Prepared<'_>) -> Result<m::EvalValue> { self.eval_prepared(expr) }
+    fn history(&mut self, _center:Option<usize>) -> Result<String> { Ok(String::new()) }
+    fn automatic(&mut self, _name:&str, _value:u64, _width:usize) {}
+    fn fragment(&mut self, text:&str) { self.emit(text); }
+    fn proc_info(&mut self, _what:ProcQuery) -> Result<String> {
+        Err(error("Process information unavailable"))
+    }
+    fn binding_names(&self) -> Vec<String> { vec![] }
     fn check_binding(&self,_key:&str)->Result<()>{Ok(())}
-    fn assign(&mut self,_key:&str,_s:&str)->Result<()>{Err(syntax("bindings unavailable"))}
+    fn assign(&mut self,_key:&str,_s:&Prepared<'_>)->Result<()>{Err(syntax("bindings unavailable"))}
     fn selected_tid(&self) -> Option<i32>;
     fn selected_frame(&self) -> usize;
     fn select(&mut self, tid: i32, frame: usize);
+    fn swap_selection(&mut self, selection: (Option<i32>,usize)) -> (Option<i32>,usize) {
+        let saved = (self.selected_tid(), self.selected_frame());
+        if let Some(tid) = selection.0 { self.select(tid,selection.1); }
+        saved
+    }
     fn locking(&mut self, value: Option<SchedulerLocking>) -> SchedulerLocking;
     fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback;
     fn unset_paths(&mut self, from: Option<&str>) -> bool;
@@ -54,8 +73,8 @@ pub trait GdbHost {
             format!("{name}+{offset:#x}")
         })
     }
-    fn eval_print(&mut self, s: &str, fmt: Option<PrintFmt>) -> Result<String> {
-        crate::address::print(self, s, fmt)
+    fn eval_print(&mut self, s: &Prepared<'_>, fmt: Option<PrintFmt>) -> Result<String> {
+        crate::address::print(self, s, fmt, true)
     }
     fn examine_memory(&mut self, at: VAddr, n: i32, f: char, u: char) -> Result<(String, VAddr)> {
         crate::examine::examine(self, at, n, f, u)
@@ -110,10 +129,9 @@ pub(crate) trait HostTools: GdbHost {
     fn symbols(&mut self, pattern: &str, data: bool) -> Result<Vec<m::SymbolRow>> {
         Ok(self.view()?.search_symbols(pattern, data, 512)?)
     }
-    fn mappings(&mut self, pattern: Option<&str>) -> Result<Vec<m::Mapping>> {
+    fn mappings(&mut self, pattern: Option<&regex::Regex>) -> Result<Vec<m::Mapping>> {
         let mut rows = self.view()?.mappings()?;
-        if let Some(p) = pattern {
-            let re = regex::Regex::new(p).map_err(|e| error(e.to_string()))?;
+        if let Some(re) = pattern {
             rows.retain(|r| r.name.as_ref().is_some_and(|s| re.is_match(s)));
         }
         Ok(rows)
@@ -304,8 +322,7 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         Frames(tid, full, n) => trace(h, tid, full, n)?,
         SelectFrame(i) => select_frame(h, i)?,
         FrameVariables { arguments, pattern } => {
-            let re = pattern.map(regex::Regex::new).transpose().map_err(|e| syntax(&e.to_string()))?;
-            format::variables(&h.frame(index)?, arguments, re.as_ref())
+            format::variables(&h.frame(index)?, arguments, pattern)
         }
         Registers(names) => {
             let map = h.registers()?;
@@ -362,7 +379,7 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         Modules { libraries, pattern } => {
             let mut seen = std::collections::HashSet::new();
             let lines = h
-                .mappings(Some(pattern))?
+                .mappings(pattern)?
                 .into_iter()
                 .filter_map(|r| {
                     let name = r.name?;

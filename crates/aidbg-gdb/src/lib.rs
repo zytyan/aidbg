@@ -1,5 +1,7 @@
 mod backend;
 mod script_guard;
+mod control;
+use aidbg_expr::Prepared;
 pub use backend::*;
 mod args;
 mod breakpoint;
@@ -131,17 +133,27 @@ pub struct GdbContext<'a> {
     pub backend: &'a mut dyn GdbHost,
 }
 
-pub type HandlerFn = for<'a> fn(&mut GdbContext<'_>, &mut Cursor<'a>) -> Result<()>;
+type ParseFn = for<'a> fn(&mut Cursor<'a>) -> Result<Op<'a>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect { Local, Query, Output, Probe, Control, Resume }
+impl Effect {
+    fn per_thread(self) -> bool { matches!(self, Self::Query | Self::Output) }
+}
+
+#[derive(Clone, Copy)]
+enum Parser {
+    Group, Leaf(ParseFn), If, While, Else, End, LoopBreak, LoopContinue, ThreadApply,
+}
 
 #[derive(Clone, Copy)]
 pub struct CommandEntry {
-    pub resumes_target: bool,
-    pub query: bool,
+    effect: Effect,
     pub name: &'static str,
     pub aliases: &'static [&'static str],
     pub help: &'static str,
     pub subcommands: &'static [CommandEntry],
-    pub handler: Option<HandlerFn>,
+    parser: Parser,
 }
 
 impl fmt::Debug for CommandEntry {
@@ -151,55 +163,6 @@ impl fmt::Debug for CommandEntry {
             .field("aliases", &self.aliases)
             .finish()
     }
-}
-
-/// Flat, zero-recursion declarative command table macro.
-/// Compiles in milliseconds: generates plain `const` tables and non-generic `fn invoke` thunks.
-#[macro_export]
-macro_rules! gdb_table {
-    (
-        $(
-             $name:literal $(| $alias:literal)* $([$flag:ident])?
-            $( ( $($arg:ident : $ty:ty),* $(,)? ) => $handler:path )?
-            $( => group($sub:expr) )?
-            , $help:literal
-        );* $(;)?
-    ) => {
-        &[
-            $(
-                $crate::CommandEntry {
-                    name: $name, resumes_target:$crate::gdb_table!(@flag $($flag)?),
-                    query: $crate::gdb_table!(@query $($flag)?),
-                    aliases: &[$($alias),*],
-                    help: $help,
-                    subcommands: $crate::gdb_table!(@sub $($sub)?),
-                    handler: $crate::gdb_table!(@handler $( ( $($arg : $ty),* ) => $handler )?),
-                },
-            )*
-        ]
-    };
-
-    (@flag) => {false}; (@flag resumes) => {true}; (@flag query) => {false};
-    (@query) => {false}; (@query resumes) => {false}; (@query query) => {true};
-    (@sub) => { &[] };
-    (@sub $sub:expr) => { $sub };
-
-    (@handler) => { None };
-    (@handler ( $($arg:ident : $ty:ty),* ) => $handler:path) => {
-        Some({
-            fn invoke<'a>(
-                ctx: &mut $crate::GdbContext<'_>,
-                cursor: &mut $crate::Cursor<'a>,
-            ) -> $crate::Result<()> {
-                $(
-                    let $arg: $ty = <$ty as $crate::ParseArg<'a>>::parse(cursor)?;
-                )*
-                cursor.finish()?;
-                $handler(ctx $(, $arg)*)
-            }
-            invoke
-        })
-    };
 }
 
 pub const MAX_ERROR_CANDIDATES: usize = 8;
@@ -237,17 +200,24 @@ fn help(table: &[CommandEntry]) -> String {
         .collect::<Vec<_>>();
     bounded(&rows, MAX_HELP_ITEMS, "\n")
 }
-fn cmd_apropos(ctx: &mut GdbContext<'_>, query: Expr<'_>) -> Result<()> {
-    let mut args = Cursor::new(query.0);
-    let verbose = args.peek_word() == Some("-v");
-    if verbose {
-        args.next_word();
+struct SearchHelp { re: regex::Regex, verbose: bool }
+impl<'a> ParseArg<'a> for SearchHelp {
+    fn parse(args: &mut Cursor<'a>) -> Result<Self> {
+        let verbose = args.peek_word() == Some("-v");
+        if verbose {
+            args.next_word();
+        }
+        let pattern = Expr::parse(args)?;
+        let re = regex::RegexBuilder::new(pattern.0)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| Error::Syntax(format!("invalid search pattern: {e}")))?;
+        Ok(Self { re, verbose })
     }
-    let pattern = Expr::parse(&mut args)?;
-    let re = regex::RegexBuilder::new(pattern.0)
-        .case_insensitive(true)
-        .build()
-        .map_err(|e| Error::Syntax(format!("invalid search pattern: {e}")))?;
+}
+
+fn cmd_apropos(ctx: &mut GdbContext<'_>, query: &SearchHelp) -> Result<()> {
+    let SearchHelp { re, verbose } = query;
     fn search(table: &[CommandEntry], prefix: &str, re: &regex::Regex, verbose: bool, rows: &mut Vec<String>) {
         for entry in table {
             let path = format!("{prefix}{}", entry.name);
@@ -259,7 +229,9 @@ fn cmd_apropos(ctx: &mut GdbContext<'_>, query: Expr<'_>) -> Result<()> {
                 }
                 rows.push(row);
             }
-            if !entry.subcommands.is_empty() {
+            if matches!(entry.parser, Parser::ThreadApply) {
+                search(&inspection_commands(), &format!("{path} "), re, verbose, rows);
+            } else if !entry.subcommands.is_empty() {
                 search(entry.subcommands, &format!("{path} "), re, verbose, rows);
             }
         }
@@ -267,7 +239,7 @@ fn cmd_apropos(ctx: &mut GdbContext<'_>, query: Expr<'_>) -> Result<()> {
     let mut rows = Vec::new();
     let available: Vec<_> = ROOT.iter().copied()
         .filter(|entry| ctx.backend.disabled_command(entry.name).is_none()).collect();
-    search(&available, "", &re, verbose, &mut rows);
+    search(&available, "", re, *verbose, &mut rows);
     if rows.is_empty() {
         ctx.backend.emit("No matching commands.");
     } else {
@@ -280,7 +252,12 @@ fn cmd_apropos(ctx: &mut GdbContext<'_>, query: Expr<'_>) -> Result<()> {
     }
     Ok(())
 }
+fn inspection_commands() -> Vec<CommandEntry> {
+    ROOT.iter().copied().filter(|e| e.effect.per_thread() || e.name == "info").collect()
+}
+
 fn cmd_help(ctx: &mut GdbContext<'_>, topic: Option<Expr<'_>>) -> Result<()> {
+    let inspections = std::cell::OnceCell::new();
     let mut table = ROOT;
     let mut selected = None;
     let mut path = vec![];
@@ -299,7 +276,9 @@ fn cmd_help(ctx: &mut GdbContext<'_>, topic: Option<Expr<'_>>) -> Result<()> {
         };
         path.push(e.name);
         selected = Some(e);
-        table = e.subcommands;
+        table = if matches!(e.parser, Parser::ThreadApply) {
+            inspections.get_or_init(inspection_commands)
+        } else { e.subcommands };
     }
     if let Some(e) = selected {
         if let Some(message) = ctx.backend.disabled_command(path[0]) {
@@ -372,65 +351,7 @@ impl GdbFrontend {
     }
 
     pub fn execute(&mut self, backend: &mut dyn GdbHost, input: &str) -> Result<()> {
-        if input.len() > 4096 {
-            return Err(syntax("GDB command exceeds 4096 bytes"));
-        }
-        let commands = cursor::split_commands(input)?;
-        if commands.is_empty() {
-            return Err(syntax("expected a nonempty command"));
-        }
-        let mut plan = Vec::new();
-        for cmd in &commands {
-            let mut cursor = Cursor::new(cmd);
-            let (entry, path) = Self::lookup(ROOT, &mut cursor)?;
-            if let Some(message) = backend.disabled_command(path[0]) {
-                return Err(Error::Backend(message));
-            }
-            let mut probe=cursor.clone();
-            let rest=probe.take_rest();
-            let expr=if rest.starts_with('/') {rest.split_once(char::is_whitespace).map_or("",|p|p.1.trim())}else{rest};
-            let check=|s:&str|aidbg_expr::syntax(s).and_then(|e|e.check(aidbg_expr::Access::Read)).map_err(Error::Syntax);
-            match entry.name {
-                "set"=>{
-                    let (key,rhs)=aidbg_expr::assignment(rest).map_err(Error::Syntax)?;
-                    backend.check_binding(key)?;
-                    check(rhs)?;
-                }
-                "printf"=>{aidbg_expr::printf::parse(rest).map_err(Error::Syntax)?;}
-                "print"=>check(expr)?,
-                "x" if !expr.is_empty()=>check(expr)?,
-                "find"=>{find::operands(expr)?;}
-                _=>{}
-            }
-            plan.push((entry, cursor, path));
-        }
-        if plan[..plan.len() - 1].iter().any(|(entry, _, _)| entry.resumes_target) {
-            return Err(syntax(
-                "Execution control must be last. Wait for a stop before inspecting the target.",
-            ));
-        }
-        for (entry, mut cursor, path) in plan {
-            let query = entry.query || (entry.name == "frame" && cursor.is_empty());
-            let result = (entry.handler.unwrap())(
-                &mut GdbContext {
-                    examine: &mut self.examine,
-                    page: &mut self.page,
-                    backend,
-                },
-                &mut cursor,
-            );
-            if query && let Err(err) = &result && err.is_inspection_error() && !err.to_string().contains(aidbg_expr::DENIED) {
-                backend.emit(&format!("Error: {err}"));
-                continue;
-            }
-            result.map_err(|e| match e {
-                Error::Syntax(msg) => {
-                    Error::Syntax(format!("{msg}. Usage: {} {}", path.join(" "), entry.help))
-                }
-                e => e,
-            })?;
-        }
-        Ok(())
+        control::compile(backend, input)?.run(self, backend)
     }
     fn lookup(
         mut table: &'static [CommandEntry],
@@ -456,11 +377,11 @@ impl GdbFrontend {
                     )));
                 }
                 if let Some(next) = cursor.peek_word() {
-                    if entry.handler.is_none() || resolve(entry.subcommands, next).is_ok() {
+                    if matches!(entry.parser, Parser::Group) || resolve(entry.subcommands, next).is_ok() {
                         table = entry.subcommands;
                         continue;
                     }
-                } else if entry.handler.is_none() {
+                } else if matches!(entry.parser, Parser::Group) {
                     let sub_names: Vec<_> = entry.subcommands.iter().map(|e| e.name).collect();
                     return Err(Error::Syntax(format!(
                         "\"{}\" requires a subcommand: {}.",
@@ -470,9 +391,6 @@ impl GdbFrontend {
                 }
             }
 
-            entry.handler.ok_or_else(|| {
-                Error::Syntax(format!("\"{}\" requires a subcommand", entry.name))
-            })?;
             return Ok((entry, path));
         }
     }
@@ -487,6 +405,7 @@ mod tests {
     struct FakeBackend {
         paths: Vec<(String, String)>,
         steps: u64,
+        selected: Option<(i32, usize)>,
         core: bool,
         stack: Vec<m::Frame>,
         output: Vec<String>,
@@ -598,6 +517,7 @@ mod tests {
 
         #[allow(unused_variables)]
         fn eval(&mut self, tid: i32, frame: u32, expr: &str) -> m::Result<m::EvalValue> {
+            if expr == "$sp" { return Ok(m::EvalValue { text: "0x7fff0000".into(), int_value: Some(0x7fff0000) }); }
             Err(m::ModelError::not_support("fixture unavailable"))
         }
 
@@ -789,15 +709,22 @@ mod tests {
         assert_eq!(b.steps, 128);
     }
     impl GdbHost for FakeBackend {
+        fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool> {
+            match expr.source() {
+                "1" => Ok(true),
+                "0" => Ok(false),
+                _ => Err(syntax("fixture expects a literal condition")),
+            }
+        }
         fn selected_frame(&self) -> usize {
-            usize::from(self.stack.is_empty())
+            self.selected.map_or_else(|| usize::from(self.stack.is_empty()), |s| s.1)
         }
         #[allow(unused_variables)]
         fn view(&mut self) -> Result<&mut dyn aidbg_model::DebugTarget> {
             Ok(self)
         }
         #[allow(unused_variables)]
-        fn select(&mut self, tid: i32, frame: usize) {}
+        fn select(&mut self, tid: i32, frame: usize) { self.selected = Some((tid, frame)); }
         #[allow(unused_variables)]
         fn locking(&mut self, value: Option<SchedulerLocking>) -> SchedulerLocking {
             value.unwrap_or_default()
@@ -829,7 +756,7 @@ mod tests {
         }
         #[allow(unused_variables)]
         fn selected_tid(&self) -> Option<i32> {
-            Some(1001)
+            Some(self.selected.map_or(1001, |s| s.0))
         }
         fn resolve_address(&mut self, expr: &str) -> Result<m::VAddr> {
             match expr {
@@ -840,7 +767,8 @@ mod tests {
                 _ => Ok(m::VAddr(0x1234)),
             }
         }
-        fn eval_print(&mut self, expr: &str, fmt: Option<PrintFmt>) -> Result<String> {
+        fn eval_print(&mut self, prepared: &Prepared<'_>, fmt: Option<PrintFmt>) -> Result<String> {
+            let expr = prepared.source();
             Ok(format!("PRINT(fmt={fmt:?}, expr={expr})"))
         }
         fn examine_memory(
@@ -1054,7 +982,7 @@ mod tests {
         }
         let group = Box::leak(Box::new([CommandEntry {
             name: "group",
-            handler: None,
+            parser: Parser::Group,
             subcommands: table,
             ..ROOT[0]
         }]));
@@ -1100,17 +1028,11 @@ mod tests {
         }
         g.execute(&mut b, "b main; c").unwrap();
         assert_eq!(b.output.len(), 1);
+        b.select(1001, 1);
         g.execute(&mut b, "thread apply all bt full 2").unwrap();
         assert!(b.output.last().unwrap().contains("unwind"));
         assert_eq!((b.selected_tid(), b.selected_frame()), (Some(1001), 1));
-        for cmd in [
-            "if 1",
-            "while 1",
-            "define f",
-            "commands",
-            "python",
-
-        ] {
+        for cmd in ["define f", "commands", "python", "shell true", "source file"] {
             assert!(
                 g.execute(&mut b, cmd)
                     .unwrap_err()
@@ -1130,6 +1052,57 @@ mod tests {
         g.execute(&mut b, "help pr").unwrap();
         assert!(b.output.last().unwrap().contains("printf"));
     }
+    #[test]
+    fn block_preflight_and_nearest_loop() {
+        let mut g = GdbFrontend::default();
+        let mut b = FakeBackend::default();
+        for cmd in ["if 1", "while 1", "else", "end", "loop_continue", "loop_break",
+                    "if 1; else; else; end", "while 0; if 0; c; end; end", "if 0; si; end",
+                    "while 0; b main; end", "if 0; set $i += counted(); end"] {
+            assert!(g.execute(&mut b,&format!("echo earlier; {cmd}")).is_err(),"{cmd}");
+            assert!(b.output.is_empty(),"{cmd}");
+        }
+        g.execute(&mut b, "while 1; while 1; loop_break; end; if 0; echo no; else; echo yes; end; loop_break; end; echo done").unwrap();
+        assert_eq!(b.output, ["yes","done"]);
+        assert!(g.execute(&mut b,"while 1; loop_continue; end").unwrap_err().to_string().contains("budget"));
+        g.execute(&mut b,"thread apply all p 4").unwrap();
+        assert_eq!(b.output[2], "Thread 1001:");
+        assert_eq!(b.output[4], "Thread 1002:");
+    }
+    #[test]
+    fn all_operands_checked_before_effects() {
+        let mut g = GdbFrontend::default();
+        let mut b = FakeBackend::default();
+        for bad in [
+            "bt bad", "if 0; x/zz main; end", "disas main,+bad", "x/-2s main", "if 0; else; frame -1; end",
+            "thread apply all i args [", "thread apply all set $n=2",
+            "thread apply all c", "thread apply all b main", "thread apply all thread apply all p 1",
+            "while 0; thread apply all printf \"%d\", f(); end", "if 0; apropos [; end",
+            "set may-call-functions on", "find/w main,+4", "if 1; echo ok; else; bt/x; end",
+        ] {
+            let input = format!("set substitute-path /a /b; echo before; {bad}");
+            assert!(g.execute(&mut b, &input).is_err(), "{bad}");
+            assert!(b.paths.is_empty() && b.output.is_empty(), "{bad}");
+        }
+        let nested = |n| format!("{}echo leaf;{}", "if 1;".repeat(n), "end;".repeat(n));
+        assert!(g.execute(&mut b, &nested(65)).is_err());
+        g.execute(&mut b, &nested(64)).unwrap();
+        assert_eq!(b.output, ["leaf"]);
+    }
+
+    #[test]
+    fn apply_reuses_normal_commands_and_restores_selection() {
+        let mut g = GdbFrontend::default();
+        let mut b = FakeBackend::default();
+        b.select(1002, 3);
+        g.execute(&mut b, "thr app all i sym main").unwrap();
+        assert_eq!(b.output, ["Thread 1001:", "0x401000: sym@0x401000", "Thread 1002:", "0x401000: sym@0x401000"]);
+        assert!(g.execute(&mut b, "thread apply all x/gx bad").is_err());
+        assert_eq!(b.selected, Some((1002, 3)));
+        g.execute(&mut b, "help thread apply all info symbol").unwrap();
+        assert!(b.output.last().unwrap().contains("symbol"));
+    }
+
     #[test]
     fn operands() {
         for name in ["foo(int, int)", "ns::bar<int, long>"] {

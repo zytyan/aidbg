@@ -83,7 +83,9 @@ MCP 普通调试文本响应上限为 32 KiB，`docs` 直接返回所选文档�
 
 栈回溯复用已验证调试镜像的 DWARF 数据。源码行号和内联帧按镜像内地址缓存，可在后续回溯中复用。
 
-GDB 兼容指令与脚本共享目标和断点。支持 `bt`、`thread apply all bt`、`thread TID`、`frame`、`up`、`down`、常用 `info` 查询、`delete`、`disable`、`enable`、`c`、`detach` 和 `disassemble`。`p` 和 `ptype` 接受当前帧的变量名。`x` 支持默认的十六进制字和显式 `x/16xb`。源代码重映射可通过 `set substitute-path FROM TO` 或 `dbg.substitutePath(from, to)` 注册。用 `show substitute-path [PATH]` 列出全部规则或查询指定路径首个匹配的规则。`list` 读取重映射后的路径。
+GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象的 `fmt.gdb` 还共享当前目标的便利变量和打印历史，例如先执行 `set $p=&packet`，下次执行 `p $p->length; p $`。支持单批提交的 [条件和有界循环](docs/quick-start.md#gdb-convenience-variables--set-p--printf)。
+
+支持 `bt`、`thread apply all bt`、`thread TID`、`frame`、`up`、`down`、常用 `info` 查询、`delete`、`disable`、`enable`、`c`、`detach` 和 `disassemble`。`p` 和 `ptype` 接受当前帧的变量名。`x` 支持默认的十六进制字和显式 `x/16xb`。源代码重映射可通过 `set substitute-path FROM TO` 或 `dbg.substitutePath(from, to)` 注册。用 `show substitute-path [PATH]` 列出全部规则或查询指定路径首个匹配的规则。`list` 读取重映射后的路径。
 
 `info threads` 每行显示 TID、线程名、栈顶 PC，以及可解析的函数和源码行。当前线程以 `*` 标记，线程名缺失时显示 `?`。用 `info locals ^req` 或 `info args ^arg` 按名称正则过滤当前帧的变量或参数。
 

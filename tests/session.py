@@ -699,6 +699,16 @@ def validate_native_gdb(client, fixture, owned):
     pid = client.tool("run", pause=True, path=fixture, arg=["frame-fields"])["result"]["pid"]
     owned.add(pid)
     client.tool("gdb", command="c; bt", error=True)
+    # An exec stop and an explicit TID still give the MCP tool no stepping authority.
+    pc = gdb("set $guard=0; p/x $pc")
+    assert len(pc) == 1 and int(pc[0], 16) != 0, pc
+    denied = client.tool("gdb", command=f"set $guard=1; thread {pid}; ni", error=True)
+    assert "t.nexti()" in denied["error"] and not denied["output"], denied
+    assert gdb("p/x $pc; p $guard") == [pc[0], "0"]
+    proc = gdb("info proc; info proc cmdline; info proc cwd; info proc exe; info proc status; info proc stat; info proc files; show args")
+    assert f"process {pid}" in proc[0] and "frame-fields" in proc[1] and "cwd =" in proc[2], proc
+    assert "exe =" in proc[3] and "Name:" in proc[4] and str(pid) in proc[5], proc
+    assert "FD  File" in proc[6] and "frame-fields" in proc[7], proc
     start = int(gdb("x/xb packet")[0].split(":")[0], 16)
     assert "session_fixture.c" in "\n".join(gdb("info sources session_fixture[.]c$"))
     # Query a function that has no frame on this stack yet.
@@ -778,6 +788,11 @@ def validate_native_gdb(client, fixture, owned):
     assert numbers(first)[-1] + 1 == numbers(second)[0], (first, second)
     rows = gdb("frame 1; p &local; p $pc == 0")
     assert rows[1].startswith("0x") and rows[2] == "0", rows
+    assert str(pid) in gdb("thread")[0]
+    rows = gdb("thread apply all info args ^arg; thread apply all p $pc != 0")
+    assert rows[0] == f"Thread {pid}:" and "argument:" in rows[1] and rows[-1] == "1", rows
+    gdb("thread apply all p missing_aidbg_local")
+    assert "17" == gdb("p local.length")[0]  # restored the caller even on lookup failure
     locals_rows = gdb("info locals ^loc; info locals ^missing$")
     assert "local:" in locals_rows[0] and "No matches." in locals_rows[1], locals_rows
     frame = output(client.script('fmt.frame(); await fmt.gdb("p local.length");'))
@@ -787,7 +802,7 @@ def validate_native_gdb(client, fixture, owned):
     assert '"replay"' in gdb("show sch")[0]
 
 
-def validate_disabled_gdb(client):
+def validate_disabled_gdb(client, pid):
     groups = {
         "backtrace": ["interrupt", "interr"],
         "t.stepi()": ["step", "s", "stepi 2", "si"],
@@ -813,10 +828,12 @@ def validate_disabled_gdb(client):
         """)
         assert hint in logs(script)[0][0] and not script["paused_threads"], script
     # A rejected batch must not change settings or run a preceding command.
-    result = client.tool("gdb", command="set scheduler-locking on; info threads\nni; bt", error=True)
+    result = client.tool("gdb", command=f"set scheduler-locking on; info threads\nthread {pid}; ni; bt", error=True)
     assert "t.nexti()" in result["error"] and not result["output"], result
     assert '"replay"' in str(client.tool("gdb", command="show scheduler-locking")["output"])
-    assert "t.stepi()" in client.tool("gdb", command="c; si", error=True)["error"]
+    for cmd in ["c; si", "if 0; thread apply all si; end", "thr app all stepi"]:
+        denied = client.tool("gdb", command=cmd, error=True)
+        assert "t.stepi()" in denied["error"] and not denied["output"], denied
     assert "No matching commands" in str(client.tool("gdb", command="apropos ^stepi$")["output"])
     help_text = client.tool("gdb", command="help si")["output"][0]["value"]["text"]
     assert "AI tools" in help_text and "t.stepi()" in help_text, help_text
@@ -836,7 +853,7 @@ def validate_presentation(client, fixture, owned):
     assert not partial["threads"] and any(row.get("tid") == pid for row in partial["incomplete"]), partial
     snapshot = client.tool("snapshot")
     assert not snapshot["paused_threads"] and snapshot["result"]["threads"], snapshot
-    validate_disabled_gdb(client)
+    validate_disabled_gdb(client, pid)
     assert not client.tool("status")["paused_threads"]
     client.script('await dbg.kill(15); fmt.print("released"); console.log("released");')
     owned.remove(pid)
@@ -1583,6 +1600,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', result_wait_ms=15000)
     assert saved["result"]["status"] == "completed" and Path(dump).is_file(), saved
     reply = client.tool("core_open", path=dump, executable=fixture)
+    assert "unavailable for a core file" in str(client.tool("gdb", command="info proc cmdline"))
     core_threads = client.tool("gdb", command="info threads; bt 2; x/i $pc")
     core_scope = client.tool("gdb", command="info scope fixture_stop")
     assert any("argument argument: Packet *" in r["value"].get("text", "") for r in core_scope["output"]), core_scope
@@ -2860,6 +2878,26 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             client.script("await dbg.preloadDwarf();")
             assert not client.tool("attach", pid=service.pid)["result"]["scratchpad"]
             request(b"b")
+            client.tool("gdb", command="set $probe=&packet; p $probe->length")
+            reply = client.script('console.log(await fmt.gdb("p $probe->tail[1]"));')
+            assert logs(reply) == [["9"]] and not reply["paused_threads"], reply
+            request(b"k")
+            # A looping command cannot wait for a second request to release this thread.
+            reply = client.script("""
+                try {
+                    await dbg.thread(dbg.pid).withPauseThis(async () => {
+                        await fmt.gdb("while 1; end");
+                    });
+                } catch (e) { console.log(String(e).includes("budget")); }
+            """)
+            assert logs(reply) == [[True]] and not reply["paused_threads"], reply
+            request(b"l")
+            client.tool("gdb", command="detach")
+            request(b"m")
+            client.tool("attach", pid=service.pid, scratchpad=False)
+            reply = client.tool("gdb", command="p $probe; p $")
+            assert "unknown binding $probe" in str(reply) and "no such value" in str(reply), reply
+            request(b"n")
             # The service is blocked in read(), but the debugger has not stopped it.
             # The same thread handle inside withPauseThis must see the actual stop.
             reply = client.script("""const t = dbg.thread(dbg.pid);

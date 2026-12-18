@@ -93,6 +93,7 @@ impl State {
 
     pub(super) fn launch(&mut self, args: RunProcessRequest) -> Result<Value> {
         let pause = args.pause.unwrap_or(true);
+        let launch_args = args.arg.join(" ");
         let enabled = args.scratchpad.unwrap_or(true);
         let mut target =
             crate::snapshot_timing::measure("launch_to_exec", || Live::launch(args.into()))?;
@@ -104,6 +105,7 @@ impl State {
         let pid = target.pid;
         let current = target.execution_state();
         let released = self.replace(Some(Target::Live(target)));
+        self.shared.launch_args = Some(launch_args);
         Ok(serde_json::to_value(LaunchStatus {
             pid,
             state: current,

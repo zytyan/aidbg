@@ -2,7 +2,7 @@
 
 > 以下为原生命令层能力。MCP `gdb` 和脚本 `fmt.gdb` 通过 `GdbHost::disabled_command` 在执行前按解析后的根命令名检查整批命令。AI 入口禁用 `interrupt`、`step`、`stepi`、`next`、`nexti`、`finish`、`until`、`break`、`tbreak`、`hbreak` 及其别名和无歧义缩写。Web 人工调试保留这些命令。`continue` 和 `detach` 在回调之外仍可用。
 
-> **状态**：设计定稿（待实现）  
+> 命令表、类型化 AST 和扁平执行计划已实现。第 1、2、5、7 节中原型阶段的路径、依赖和迁移步骤作为历史记录保留。
 > **参考原型**：`artifacts/gdb-mvp/`（已验证核心宏、词法、前缀缩写与编译速度）  
 > **关联文档**：[子系统规约](subsystem-design.md) · [技术债清单](technical-debt.md) · [脚本声明](debugger.d.ts)
 
@@ -22,7 +22,7 @@
 - **产品定位（双轨互补）**：
   - **GDB 入口**：承接 AI 预训练中的交互式调试直觉（单步、看栈、看内存、查符号、`info`、`p`、`break`），支持 GDB 风格无歧义前缀缩写与强引导式报错。
   - **TypeScript (`script_run`) 入口**：唯一的程序化调试入口（循环、条件分支、复杂结构体视图、回调、批量采样），强制走 `tsrs` 编译期验证左移。
-  - **严格禁止 GDB 脚本化语法**：绝不支持 `if` / `while` / `define` / `commands` / `python` / 便利变量赋值（`$x = ...`），避免绕过静态检查在线上目标裸奔；AI 误用时显式报错并导流至 `script_run`。
+  - **命令块** 支持便利变量、只读条件、分支和有界循环，整批预检覆盖未执行分支。块内禁止目标执行控制和断点变更。
 - **工程目标**：
   1. 拆出零第三方依赖的独立 Workspace crate：`crates/aidbg-gdb`（纯 `std`，单 crate 编译与单测 `< 1s`）。
   2. 采用**扁平非递归 `macro_rules!` 声明表**（零 proc-macro、零泛型体操、零 `Rc<RefCell<...>>`），保证严格静态类型检查与极快编译速度。
@@ -79,44 +79,42 @@
 
 ## 3. 声明式命令树 DSL 规范
 
-### 3.1 核心数据结构
+### 3.1 从输入到执行计划
 
-参考已验证原型 [`artifacts/gdb-mvp/src/lib.rs`](../artifacts/gdb-mvp/src/lib.rs)：
-
-```rust
-pub type HandlerFn = for<'a> fn(&mut GdbContext<'_>, &mut Cursor<'a>) -> Result<()>;
-
-pub struct CommandEntry {
-    pub name: &'static str,               // 完整规范名，如 "threads"、"sharedlibrary"
-    pub aliases: &'static [&'static str], // 显式短别名（优先精确匹配，避免前缀歧义）
-    pub help: &'static str,               // 单行简要用法/说明（同时用于 Usage 纠偏）
-    pub resumes_target: bool,             // 判定标准：命令成功返回时，目标仍可能在运行（如 c/continue/resume/step/next/ni/until/finish），只能出现在复合命令行末尾
-    pub subcommands: &'static [CommandEntry],
-    pub handler: Option<HandlerFn>,       // 可与 subcommands 共存（支持 `thread 123` + `thread apply all bt`）
-}
+```text
+GdbFrontend::execute
+  split_commands → lookup → ParseArg
+  Statement  (Command, ThreadApply, If, While, Break, Continue)
+  Program    (Command, ThreadApply, Test, Jump)
+  GdbContext → GdbHost
 ```
 
-### 3.2 `gdb_table!` 宏约束
-
-- **必须保持扁平非递归 `macro_rules!`**（禁止引入 proc-macro、`syn`/`quote`、TT-muncher 递归或泛型闭包 trait 推导）。
-- 每条叶子命令在 `const` 表中展开为**块内局部 `fn invoke<'a>(...)`** 并自动转为 `HandlerFn` 函数指针，确保零闭包推导开销、零命名冲突、毫秒级编译：
+[命令表](../crates/aidbg-gdb/src/commands.rs) 统一声明规范名、别名、子命令、参数、权限类别和帮助。宏为每个叶子生成解析函数、带类型的 `Op` 变体和对应的执行分支。`Cursor` 只在解析时使用。允许同一个词条兼有自己的参数和子命令，例如 `thread 123` 和 `thread apply all bt`。
 
 ```rust
-pub const ROOT: &[CommandEntry] = gdb_table! {
-    "print" | "p"          (fmt: Slash<PrintFmt>, expr: Expr<'_>)               => inspect::cmd_print,        "p[/xduotac] EXPR";
-    "ptype"                (expr: Expr<'_>)                                     => inspect::cmd_ptype,        "ptype NAME_OR_EXPR";
-    "whatis"               (expr: Expr<'_>)                                     => inspect::cmd_whatis,       "whatis NAME_OR_EXPR";
-    "x"                    (spec: Slash<ExamineSpec>, addr: Option<Location<'_>>) => inspect::cmd_examine,    "x/[COUNT][FMT][UNIT] [ADDR]";
-    "disassemble" | "disas" (mode: Slash<DisasMode>, range: DisasRange<'_>)     => disasm::cmd_disassemble,   "disassemble [/r|/b|/m|/s] [START[,END|,+LEN]]";
-    "info" | "i"                                                                => group(info::COMMANDS),     "Inspect target state (threads, registers, locals, ...)";
-    "set"                                                                       => group(set_show::SET),      "Modify debugger settings";
-    "show"                                                                      => group(set_show::SHOW),     "Show debugger settings";
-    "thread"               (tid: i32)                                           => exec::cmd_thread, group(exec::THREAD_SUB), "Switch thread or run `thread apply all bt`";
-    // ...
-};
+"output" [Query] Output(fmt: Slash<PrintFmt>, expr: Prepared<'a> as borrow) => inspect::output, "[/xduotac] EXPR";
+"printf" [Output] Printf(args: inspect::Printf<'a> as borrow) => inspect::printf, "FORMAT, EXPR...";
+"if" @If, "EXPR; COMMANDS; [else; COMMANDS;] end";
 ```
 
-> 混合节点（同时有自身 `handler` 和 `subcommands`，如 `thread`）的展开规则与纯叶子/纯命令组共享同一 `gdb_table!` 宏；子模块（`info.rs`、`set_show.rs`、`exec.rs` 等）各自导出 `pub const COMMANDS: &[CommandEntry]`，在顶层 1 行挂接。
+[命令编译器](../crates/aidbg-gdb/src/control.rs) 先构造整批语句树，检查所有分支，包括从未进入的分支。输入最多 4096 字节，块最多嵌套 64 层。编译时将条件分支和循环降为跳转，执行时只维护程序计数器。每一层循环单独记录出口，`loop_break` 和 `loop_continue` 始终作用于最近的循环。含循环的批次共享 4096 步和 250 ms 预算，逐步检查，不会强行中断正在执行的单条命令。
+
+例如 `while $i < 10; p/x array[$i]; set $i++; end` 生成以下计划。
+
+```text
+0   Test     $i < 10           false → 4
+1   Print    Hex, array[$i]
+2   Set      i, $i + 1
+3   Jump     0
+4   Exit
+```
+
+### 3.2 检查边界与动态数据
+
+- 解析别名和无歧义缩写后检查入口限制。`thread apply all` 从根表重新解析内部命令，只接收 `Query` 和 `Output`。每个线程从第 0 帧开始，共享同一份已解析操作。命令成功或出错后均恢复原线程和栈帧。
+- `Probe`、`Control`、`Resume` 在块内禁用。`Resume` 在顶层必须排在最后。AI 入口的限制先于执行生效，Web、MCP 和脚本共用语法。
+- `Prepared` 持有只读表达式树和原文。条件使用表达式引擎的标量真值规则。`printf` 复用格式和参数树，`find` 复用固定字节和动态值的位置。每次执行仍读取当前线程、帧、变量、寄存器和内存。依赖 typedef 的表达式在当前目标复核语法和权限。
+- 参数解析失败时整批都不执行。符号是否存在、内存是否可读和需要当前现场的类型判断在运行时处理，已执行的命令不会因此回滚。执行计划只在本次请求内有效。
 
 ### 3.3 词法器与强类型参数原语（`cursor.rs` / `args.rs`）
 
@@ -142,7 +140,8 @@ pub const ROOT: &[CommandEntry] = gdb_table! {
 
 | 文件 | 职责 |
 |---|---|
-| `lib.rs` | `ROOT` 表、`GdbFrontend`、`GdbContext`、`CommandEntry`、`gdb_table!`、`resolve()`、静态表无重名/无冲突单测 |
+| `lib.rs` | `GdbFrontend`、`GdbContext`、`CommandEntry`、查找、帮助和测试 |
+| `commands.rs` | `gdb_table!`、`ROOT` 和子命令声明、类型化 `Op` |
 | `cursor.rs` | `split_commands`、`Cursor<'a>`、`ParseArg`、`ParseSlash`、`Slash<T>` |
 | `args.rs` | 通用参数原语（`Expr`、`Location`、`Word`、`PrintFmt`、`ExamineSpec`、`DisasMode`、`DisasRange`、`IdRanges`、`Kw`、`OptKw`、`Rest`） |
 | `error.rs` | 结构化 `Error`、AI 友好错误格式化、**有界候选截断格式化器** |
@@ -153,7 +152,8 @@ pub const ROOT: &[CommandEntry] = gdb_table! {
 | `disasm.rs` | `disassemble` |
 | `breakpoint.rs` | `break`/`tbreak`/`hbreak`/`delete`/`disable`/`enable` |
 | `exec.rs` | `thread`（含 `thread apply all bt`）、`continue`/`interrupt`/`resume`/`step`/`next`/`si`/`ni`/`until`/`finish`/`detach` |
-| `script_guard.rs` | GDB 脚本化关键字（`if`/`while`/`define`/`commands`/`python`/`document`/`end`）拦截与 `script_run` 导流 |
+| `script_guard.rs` | 拦截外部脚本、宿主命令与用户命令定义 |
+| `control.rs` | 解析语句树，检查控制权限，生成和执行扁平跳转计划，管理循环预算和逐线程查询 |
 
 ---
 
@@ -207,8 +207,7 @@ pub const MAX_HELP_ITEMS: usize = 16;
 ### 4.3 AI 纠偏导向规则
 
 - **参数错误自动附带 `Usage`**：叶子命令中任意 `ParseArg` 或 `cursor.finish()` 失败时，外层分发器统一拼入 `Usage: <entry.help>`，让 AI 下一轮直接照抄正确格式。
-- **脚本化命令显式导流**：命中 `if`、`while`、`define`、`commands`、`python`、`document`、`end` 时，返回专属错误：
-  `GDB scripting ("while") is intentionally disabled to keep automation type-checked. Use script_run with TypeScript instead.`
+- **命令块** 使用 `if EXPR; …; else; …; end` 或 `while EXPR; …; end`。遇到不完整的块立即报错，避免等待下一次请求。循环批次共享 4096 步、250 ms 预算。`define`、`commands`、`source`、`python` 和 `shell` 保持禁用。
 - **避免原生 GDB 自身 Bug**：如 `pr/x 32` 必须先剥离 `/x` 再对 `"pr"` 做前缀解析，清晰输出 `Ambiguous command "pr": print, print-object, printf.`，绝不输出原生 GDB 那种空白候选列表。
 
 ---
@@ -250,8 +249,8 @@ pub const MAX_HELP_ITEMS: usize = 16;
   - `gdb` MCP 工具与 `await fmt.gdb("c")` 语义完全一致；需要等待下一次停点时，由调用方通过 `status` 查看停点。
   - 对于 `next`、`until`、`finish` 等可能涉及内部临时断点或多次步进的命令，同样遵守**不无限阻塞事件循环**原则：要么在短有界预算内完成，要么移交 `Session` 接管后续步进与临时断点清理并通过事件报告最终停点/错误。
 - **恢复/续跑命令末位预检（执行前整行校验）**：
-  - **`resumes_target = true` 的统一判定标准**：**命令成功返回时，目标仍可能在运行**（涵盖 `c`/`continue`/`cont`/`resume`，以及可能将后续步进移交 `Session` 的 `step`/`s`、`next`/`n`、`nexti`/`ni`、`until`/`u`、`finish`）。
-  - 任何 `resumes_target = true` 的命令**只能出现在复合命令行的最后一段**，禁止在后面继续拼接其他命令。
+  - **`Effect::Resume` 的统一判定标准**：**命令成功返回时，目标仍可能在运行**（涵盖 `c`/`continue`/`cont`/`resume`，以及可能将后续步进移交 `Session` 的 `step`/`s`、`next`/`n`、`nexti`/`ni`、`until`/`u`、`finish`）。
+  - 任何 `Effect::Resume` 的命令**只能出现在复合命令行的最后一段**，禁止在后面继续拼接其他命令。
   - 执行前对整行拆出的所有命令段做动词解析（含别名与前缀缩写）预检：
     - `b main; c`、`b main; n` → 合法；
     - `b main; c; bt`、`b main; n; bt` → **在执行 `b main`（设置任何断点）之前直接整行报错**，明确提示该命令返回时目标仍可能在运行，请待目标停下后再执行 `bt`（杜绝部分执行副作用或竞态不确定性）。
@@ -282,13 +281,17 @@ pub const MAX_HELP_ITEMS: usize = 16;
 | **内存检查** | `x [/[COUNT][xduotacfis][bhwg]] [ADDR]` | `inspect.rs` | 修复 `x/s` 逐字节 RPC 改为 `read_c_string` 一次前缀读；支持反向负数计数与状态延续 |
 | **反汇编** | `disassemble` (`disas`) `[/r\|/b\|/m\|/s] [START[,END\|,+LEN]]` | `disasm.rs` | 修复 C++ 签名含逗号被切碎的问题（如 `disassemble foo(int, int)`） |
 | **栈与帧** | `backtrace` (`bt`, `where`) `[full] [N]`、`frame` (`f`) `[N]`、`up [N]`、`down [N]` | `inspect.rs` | 读写 Rust 共享 `selected_frame`，与 JS `fmt.frame()` 一致 |
-| **线程** | `thread TID`、`thread apply all bt [full] [N]` | `exec.rs` | 混合节点；`thread apply all` 执行完毕或报错均须恢复原 `selected_tid`/`selected_frame` |
+| **线程** | `thread TID`、`thread apply all bt [full] [N]`、`thread apply all info locals`、`thread apply all p/x $pc` | `control.rs` | 混合节点，`thread apply all` 执行完毕或报错均须恢复原 `selected_tid`/`selected_frame` |
 | **信息查询** | `info` (`i`) `threads` / `registers` (`r`) `[REG...]` / `args` / `locals` / `frame` / `files` / `sharedlibrary [PAT]` / `proc mappings` / `line [LOC]` / `breakpoints` / `symbol ADDR` / `address ADDR` / `functions [PAT]` / `variables [PAT]` | `info.rs` | 全部自动支持无歧义前缀缩写（如 `i th`、`i reg`、`i sh`、`i sym`）；多候选时按 `MAX_ERROR_CANDIDATES` 有界截断 |
 | **源码** | `list` (`l`) `[LOCATION]` | `inspect.rs` | 复用 Rust `source_paths` 重映射 |
 | **断点** | `break` (`b`, `br`) / `tbreak` / `hbreak` `[LOC] [thread TID]`、`enable` / `disable` / `delete` (`del`) `ID...` | `breakpoint.rs` | 统一落入 `Live::points`，`tbreak` 命中自动移除，与 JS 断点 ID 完全同步 |
 | **执行控制** | `continue` (`c`, `cont`, `resume`)、`interrupt`、`step` (`s`) `[N]`、`next` (`n`) `[N]`、`stepi` (`si`) `[N]`、`nexti` (`ni`) `[N]`、`until` (`u`) `LOC`、`finish`、`detach` | `exec.rs` | `c`/`continue`/`resume` 统一为即时恢复不等待且只能位于命令行末尾（`b main; c; bt` 执行前直接整行报错）；源码 `step`/`next` 在 Rust 内推进，不阻塞事件循环 |
 | **配置** | `set` / `show` `scheduler-locking` (`off\|on\|step\|replay`)、`set` / `show` `next-fallback` (`software\|scratchpad`)、`set substitute-path FROM TO` | `set_show.rs` | 修复原 `reset()` 漏清 `schedulerLocking` 的 bug；枚举值支持前缀缩写 |
-| **脚本拦截** | `if` / `while` / `define` / `commands` / `python` / `document` / `end` | `script_guard.rs` | 显式拒绝并导流至 `script_run`（TypeScript） |
+| **进程** | `info proc [cmdline/cwd/exe/status/stat/files/mappings/all]`、`show args` | `info.rs`、`gdb_adapter.rs` | 只查当前在线目标的进程信息。core 仅使用已保存的映射。`show args` 显示启动时的参数 |
+| **变量和历史** | `set $i=0`、`set $i++`、`show convenience`、`show values`、`p $`、`p $$`、`p $1` | `bindings.rs`、`set_show.rs` | 默认按目标隔离，显式 JS 记录单独绑定。保留最近 64 项 |
+| **输出** | `echo`、`output`、`printf` | `inspect.rs`、`gdb_adapter.rs` | 支持拼接片段，不计入打印历史 |
+| **命令块** | `if` / `else` / `while` / `loop_break` / `loop_continue` / `end` | `control.rs` | 分支和有界循环 |
+| **脚本拦截** | `define` / `commands` / `python` / `document` | `script_guard.rs` | 显式拒绝并导流至 `script_run`（TypeScript） |
 
 ---
 
@@ -299,7 +302,7 @@ pub const MAX_HELP_ITEMS: usize = 16;
 - **扩充命令表前优先完成三项底座**：
   1. 统一有界候选截断与帮助限长（`MAX_ERROR_CANDIDATES` / `MAX_HELP_ITEMS`），覆盖未知命令、歧义、缺子命令和 `help`，并用 >20 条命令的测试表验收集成截断；
   2. `x` 的精确 `next_addr` 语义（覆盖正向、`x/-2xb 0x5000` 反向、`x/i`、`x/s`，明确拒绝 `x/-N` 与 `i`/`s` 组合，且失败不污染 `ExamineState`）；
-  3. 复合命令执行前预检：`resumes_target`（命令成功返回时目标仍可能在运行，含 `c`/`continue`/`resume` 及 `step`/`next`/`ni`/`until`/`finish` 等）仅允许出现在命令行末尾，`b main; c` 合法，`b main; c; bt` 与 `b main; n; bt` 在执行任何一段（如设断点）前即整行报错。
+  3. 复合命令执行前预检：`Effect::Resume`（命令成功返回时目标仍可能在运行，含 `c`/`continue`/`resume` 及 `step`/`next`/`ni`/`until`/`finish` 等）仅允许出现在命令行末尾，`b main; c` 合法，`b main; c; bt` 与 `b main; n; bt` 在执行任何一段（如设断点）前即整行报错。
 - 完成 `gdb_table!`、词法与全部 `ParseArg` 原子类型、脚本化关键字拦截及第 6 节全部命令模块。
 - 使用 `FakeBackend` 编写完整单元测试，必须覆盖：
   1. `p / x 209`、`p /x 209`、`p/x 209`、`pr/x 32`、`pri/x 32`、`prin/x 32`、`print/x 32`；
@@ -335,3 +338,48 @@ bash tests/run.sh --lease
 # 4. TypeScript 声明测试
 npm --prefix tests/types test
 ```
+
+## 8. 回调内的执行控制评估（提案，尚未开放）
+
+原生 GDB 16.3 的 `help running`、`help until`、`help advance` 和 `help finish` 是以下语义的对照。优先考虑能在一次回调中执行完、停回同一线程并继续采样的命令。
+
+| 命令 | 建议 | 需要保证的语义 |
+|---|---|---|
+| `si`、`ni` 和次数参数 | 第一批 | 直接复用受控线程的异步 `stepi`、`nexti`，支持单步后读取新 PC |
+| `finish` | 第一批先支持第 0 帧 | 用异步返回任务识别本次调用。原生 GDB 还会将可用返回值写入打印历史，需单独验证 ABI 和类型 |
+| `s`、`n` | 补齐源码单步后开放 | 结合行表、当前帧、内联帧和返回位置，区分进入调用和跨过调用。缺少行号时明确报错 |
+| `until`、`until LOCATION` | 补齐帧边界后开放 | 无参数时越过当前源码行，有参数时在当前栈帧内匹配位置。递归调用中相同 PC 不能误命中 |
+| `advance LOCATION` | 与 `until` 共用位置解析 | 允许进入被调函数，在指定位置或当前帧退出时结束。仅等待某个地址不足以实现这两种命令 |
+| `continue`、`detach`、`interrupt` | 维持现有入口限制 | 前两者会释放控制权，后者会增加新的暂停。回调结束时由所有者统一清理 |
+| `jump`、`return`、`signal`、`queue-signal`、`handle` | 不随单步开放 | 改写控制流或信号处置，需要独立的显式权限和消费规则 |
+| `run`、`start`、`starti`、`attach`、`kill` 和切换目标 | 保持在会话层 | 这些操作会改变目标或生命周期，回调不能替换其所属目标 |
+| 反向执行命令 | 暂缓 | 需要有执行记录和可恢复的目标状态 |
+
+### 8.1 受控步进仅限脚本
+
+AI 只能在 `script_run` 的脚本内发起受控步进。MCP `gdb` 工具必须主动拒绝 `ni`、`si`、`next`、`step`、`finish`、`until` 和将来支持的同类命令。即使目标已暂停、只有一个线程或命令显式指定 TID，规则仍然生效。Web 人工入口沿用现有权限。
+
+服务端根据可信入口和受控线程令牌授权。MCP `gdb` 的请求不能声明自己来自脚本。解析别名和缩写后，在执行第一条语句前检查整棵 AST，包括未执行分支和 `thread apply` 的子命令。拒绝时不改变选择、变量或目标状态，报错给出 `script_run` 配合 `withPauseThis` 的示例。用 `thread 1234; ni` 和 `set $i=1; if 0; si; end` 验证整批拒绝。
+
+### 8.2 脚本内显式指定线程
+
+下面是候选写法。线程的选择只对本次调用或本次命令批次生效。
+
+| 上下文 | 候选写法 | 选择规则 |
+|---|---|---|
+| `withPauseThis` 或单线程命中回调 | `await t.gdb("ni; x/i $pc")` | 从回调交付的受控线程取得唯一身份 |
+| 多线程暂停 | `await threads[i].gdb("si")` | 脚本明确选取当前作用域中的一个受控线程 |
+| 独立脚本 | `await dbg.thread(tid).withPauseThis(t => t.gdb("si"))` | 只为指定的 TID 建立临时暂停 |
+| 脚本内通过命令选线程 | `await fmt.gdb("thread 1234; ni; x/i $pc")` | 在脚本本次调用中明确指定一个 TID，整批预检后借用或取得该线程的临时控制权 |
+
+执行控制不能回退到 PID、当前选中线程、上次命令的 `thread` 选择或恰好已经暂停的线程。多线程作用域即使只剩一个线程，也必须显式选择。绑定目标代次、线程身份和回调令牌，跨 `await` 复核。别的回调持有该线程、TID 复用、令牌失效、存在待决致命信号或目标为 core 时拒绝步进。绑定后拒绝换线程、冲突的线程选择和 `thread apply all` 内的执行控制。普通只读查询继续遵守现有选择规则。
+
+### 8.3 共享 TS 执行路径
+
+GDB 只负责命令解析、位置解析和输出。将执行节点交给 TS 受控线程使用的同一套暂停与异步单步接口，共享 [任务调度和撤销](../crates/aidbg-engine/src/script/session/target/script_step.rs)、硬件槽位不足时的回退、超时和信号处理。禁止为 AI 解禁现有 [同步 GDB 路径](../crates/aidbg-engine/src/script/session/target/view.rs)，它设置 `all_stop`，可能恢复其他回调持有的线程。不能依靠全局 `callbackTid` 推断所有权，该值会在异步回调返回 Promise 时还原。
+
+默认只暂停指定线程。跨越软件断点所需的短暂停顿由底层按原状态恢复。任何会扩大暂停范围的调度设置都需要显式选择，不能静默改变其他线程的运行状态。回调内借用现有控制权，脚本中按 TID 建立的临时作用域只释放自己取得的暂停。不得在等候下一次工具调用时继续持有临时暂停。
+
+执行计划在步进处保存程序计数器和剩余预算，收到同一任务的完成通知后才执行后续查询。遇到异常停点、令牌失效、超时或回调退出时放弃后续语句，沿用原回调的清理逻辑。
+
+验收应覆盖两个线程同时命中并交错等待、同一线程新旧令牌、递归调用、硬件槽耗尽后的软件回退、致命信号中断、循环预算与断连。核对每个线程的 PC、执行顺序、临时探针清理和业务进度。

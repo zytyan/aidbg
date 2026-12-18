@@ -41,11 +41,11 @@ pub(crate) fn cmd_info_target(ctx: &mut GdbContext<'_>) -> Result<()> {
 pub(crate) fn cmd_info_tasks(_ctx: &mut GdbContext<'_>) -> Result<()> {
     Err(aidbg_model::ModelError::not_support("Ada runtime tasks").into())
 }
-pub(crate) fn cmd_info_args(ctx: &mut GdbContext<'_>, pattern: Option<Expr<'_>>) -> Result<()> {
-    ctx.perform(Command::FrameVariables { arguments: true, pattern: pattern.map(|p| p.0) })
+pub(crate) fn cmd_info_args(ctx: &mut GdbContext<'_>, pattern: &Option<regex::Regex>) -> Result<()> {
+    ctx.perform(Command::FrameVariables { arguments: true, pattern: pattern.as_ref() })
 }
-pub(crate) fn cmd_info_locals(ctx: &mut GdbContext<'_>, pattern: Option<Expr<'_>>) -> Result<()> {
-    ctx.perform(Command::FrameVariables { arguments: false, pattern: pattern.map(|p| p.0) })
+pub(crate) fn cmd_info_locals(ctx: &mut GdbContext<'_>, pattern: &Option<regex::Regex>) -> Result<()> {
+    ctx.perform(Command::FrameVariables { arguments: false, pattern: pattern.as_ref() })
 }
 pub(crate) fn cmd_info_frame(ctx: &mut GdbContext<'_>) -> Result<()> {
     ctx.perform(Command::SelectFrame(ctx.backend.selected_frame()))
@@ -53,7 +53,7 @@ pub(crate) fn cmd_info_frame(ctx: &mut GdbContext<'_>) -> Result<()> {
 pub(crate) fn cmd_info_files(ctx: &mut GdbContext<'_>) -> Result<()> {
     ctx.perform(Command::Modules {
         libraries: false,
-        pattern: "",
+        pattern: None,
     })
 }
 pub(crate) fn cmd_info_breakpoints(ctx: &mut GdbContext<'_>) -> Result<()> {
@@ -71,10 +71,10 @@ pub(crate) fn cmd_variables(ctx: &mut GdbContext<'_>, value: Option<Expr<'_>>) -
         pattern: value.map_or(".*", |s| s.0),
     })
 }
-pub(crate) fn cmd_sharedlibrary(ctx: &mut GdbContext<'_>, value: Option<Expr<'_>>) -> Result<()> {
+pub(crate) fn cmd_sharedlibrary(ctx: &mut GdbContext<'_>, value: &Option<regex::Regex>) -> Result<()> {
     ctx.perform(Command::Modules {
         libraries: true,
-        pattern: value.map_or("", |s| s.0),
+        pattern: value.as_ref(),
     })
 }
 pub(crate) fn cmd_line(ctx: &mut GdbContext<'_>, value: Option<Expr<'_>>) -> Result<()> {
@@ -150,4 +150,41 @@ pub(crate) fn cmd_source(ctx: &mut GdbContext<'_>) -> Result<()> {
     }
     ctx.backend.emit(&rows.join("\n"));
     Ok(())
+}
+
+fn process(ctx: &mut GdbContext<'_>, query: ProcQuery) -> Result<()> {
+    let text = ctx.backend.proc_info(query)?;
+    ctx.backend.emit(&text);
+    Ok(())
+}
+
+pub(crate) fn proc_all(ctx: &mut GdbContext<'_>) -> Result<()> {
+    for query in [ProcQuery::Summary, ProcQuery::Status, ProcQuery::Stat, ProcQuery::Files] {
+        process(ctx,query)?;
+    }
+    cmd_mappings(ctx)
+}
+pub(crate) fn proc_summary(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Summary)
+}
+pub(crate) fn launch_args(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::LaunchArgs)
+}
+pub(crate) fn proc_cmdline(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Cmdline)
+}
+pub(crate) fn proc_cwd(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Cwd)
+}
+pub(crate) fn proc_exe(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Exe)
+}
+pub(crate) fn proc_status(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Status)
+}
+pub(crate) fn proc_stat(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Stat)
+}
+pub(crate) fn proc_files(ctx: &mut GdbContext<'_>) -> Result<()> {
+    process(ctx,ProcQuery::Files)
 }

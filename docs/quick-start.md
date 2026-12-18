@@ -167,6 +167,10 @@ with newlines. A silent command returns `""`. A failed query can produce an
 `Error:` line alongside successful results. The return value marks truncation
 after 1 MiB.
 
+`info proc cmdline; info proc cwd; info proc exe` · live target
+`info proc status; info proc files; info proc mappings` · process and resources
+`show args` · arguments supplied to `run`
+
 ### GDB convenience variables · set $p · printf
 
 ```ts
@@ -178,7 +182,32 @@ console.log(r.type, r.value, r.text);
 await fmt.gdb('printf "length=%u", $p->length', vars);
 ```
 
-`set $p` updates `vars.p` only. Without a record, bindings last one batch.
+With an explicit record, `set $p` updates `vars.p` only. Even `{}` isolates the call.
+Without a record, `fmt.gdb` and the `gdb` tool share variables and print history
+until the target changes.
+
+```ts
+await fmt.gdb("set $p = &packet");
+await fmt.gdb("p $p->length; p $ + 1; show values");
+await fmt.gdb("set $i=0; while $i<3; if $p->tail[$i]; p $p->tail[$i]; end; set $i=$i+1; end");
+await fmt.gdb("show convenience");
+```
+
+- `p $` shows the last print result, `p $$` the previous one, `p $1` the first.
+  The last 64 results are retained. For structures and arrays the saved result is display text.
+- `x/3uh &packet.tail[0]; p $_; p $__` shows the last examined address and integer word.
+  `find/h &packet.tail[0], +6, 9; p $numfound; p $_` shows the count and last match.
+- Send a complete `if … else … end` or `while … end` block in one request.
+  `loop_break` and `loop_continue` apply to the innermost loop. Loop batches share
+  4096 execution steps and a 250 ms budget, checked between steps.
+  Blocks nest up to 64 levels. All branches are parsed before execution.
+  Execution control and breakpoint changes are unavailable inside blocks.
+- `thread apply all info locals`, `thread apply all info registers` and
+  `thread apply all p/x $pc` inspect frame 0 and restore the original selection.
+  Use `help thread apply all` for supported queries.
+- `set $i++` and `set $i += 2` update debugger variables. `set pagination off`,
+  `set confirm off` and `set may-call-functions off` match the fixed session settings.
+
 Pass JS values explicitly, e.g. `await fmt.gdb("p conns[$i]->rbytes", {i: 1})`.
 A failed assignment stops the batch and keeps earlier successful assignments.
 Registers are read-only.

@@ -1,9 +1,8 @@
 //! Host-side formatting. Validate the entire plan before asking for any values.
 use super::*;
-#[derive(Debug)]
-pub struct Format {
+pub struct Format<'a> {
     parts: Vec<Part>,
-    pub args: Vec<Expr>,
+    pub args: Vec<Prepared<'a>>,
 }
 #[derive(Debug)]
 enum Part {
@@ -27,19 +26,18 @@ fn digits(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<usize, St
     }
     Ok(n)
 }
-pub fn parse(s: &str) -> Result<Format, String> {
-    let mut args = arguments(s)?.into_iter();
-    let Some(Expr {
-        kind: Kind::Literal(fmt),
-        ..
-    }) = args.next()
-    else {
+pub fn parse(s: &str) -> Result<Format<'_>, String> {
+    let mut args = Prepared::arguments(s)?.into_iter();
+    let Some(literal) = args.next() else {
+        return Err("printf requires a literal format string".into());
+    };
+    let Kind::Literal(fmt) = &literal.tree.root.kind else {
         return Err("printf requires a literal format string".into());
     };
     if !fmt.starts_with('"') {
         return Err("expected printf format string".into());
     }
-    let fmt = unquote(&fmt)?;
+    let fmt = unquote(fmt)?;
     let mut it = fmt.chars().peekable();
     let mut parts = vec![];
     let mut count = 0;
@@ -113,12 +111,9 @@ pub fn parse(s: &str) -> Result<Format, String> {
             args.len()
         ));
     }
-    for a in &args {
-        a.check(Access::Read)?
-    }
     Ok(Format { parts, args })
 }
-impl Format {
+impl Format<'_> {
     pub fn render(
         &self,
         mut arg: impl FnMut(usize, char, usize) -> Result<String, String>,

@@ -114,6 +114,7 @@ export function evaluate(tid,expr,{frame=0,locals:vars}={},allow) {
 export function batch(args,vars) {
     if(vars!==undefined&&active.has(vars)) throw new Error("reentrant binding write");
     const [reads,writes]=vars===undefined?[[],[]]:host.bindingKeys(args.command);
+    args.explicit=vars!==undefined;
     args.locals=locals(reads,vars,new Set(writes));
     if(vars!==undefined) active.add(vars);
     try {

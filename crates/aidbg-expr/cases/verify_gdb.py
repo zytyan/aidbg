@@ -29,6 +29,13 @@ def check():
                 print(f"{ident} {command} => {text!r} visits +{diff}")
                 failures += 1
     assert seen and not failures, (len(seen), failures)
+    if os.path.basename(os.environ["EXPR_CASES"]) == "c.tsv":
+        import sys
+        sys.path.insert(0,os.path.dirname(os.environ["EXPR_CASES"]))
+        from command_cases import verify_commands
+        gdb.execute("set may-call-functions off")
+        verify_commands(lambda cmd: gdb.execute(cmd, to_string=True))
+        print("Verified GDB command blocks, convenience variables and history")
     print(f"Verified {len(seen)} cases using GDB {gdb.VERSION}")
 
 try:

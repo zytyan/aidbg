@@ -38,62 +38,88 @@ impl ParseSlash for Spec {
     }
 }
 
-pub(crate) fn operands(input:&str)->Result<Vec<&str>>{
-    let nodes=aidbg_expr::arguments(input).map_err(Error::Syntax)?;
-    nodes.into_iter().map(|e|{
-        e.check(aidbg_expr::Access::Read).map_err(Error::Syntax)?;
-        Ok(&input[e.span])
-    }).collect()
+enum Address {
+    Location(String),
+    Value(usize),
+    Length(u64),
 }
 
-pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -> Result<()> {
-    let spec = spec.0.unwrap_or_default();
-    let parts = operands(args.0)?;
-    let [start, end, values @ ..] = parts.as_slice() else {
-        return Err(syntax("expected range and values"));
+pub(super) struct Search<'a> {
+    start: Address,
+    end: Address,
+    inputs: Vec<Prepared<'a>>,
+    bytes: Vec<u8>,
+    patches: Vec<(usize, usize, usize)>,
+    limit: usize,
+}
+
+impl<'a> ParseArg<'a> for Search<'a> {
+    fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {
+        let spec = Slash::<Spec>::parse(cursor)?.0.unwrap_or_default();
+        let source = cursor.take_rest();
+        let mut values = Prepared::arguments(source).map_err(Error::Syntax)?.into_iter();
+        if values.len() < 3 { return Err(syntax("expected range and values")); }
+        let mut inputs = Vec::new();
+        let mut address = |arg: Prepared<'a>, end: bool| -> Result<_> {
+            let text = arg.source();
+            if end && let Some(length) = text.strip_prefix('+') {
+                return Ok(Address::Length(VAddr::parse_hex_or_dec(length.trim())
+                    .map_err(|_| syntax("invalid search length"))?.0));
+            }
+            if text.starts_with(['&','$','(']) || text.contains(['[','>']) {
+                inputs.push(arg);
+                Ok(Address::Value(inputs.len()-1))
+            } else {
+                Ok(Address::Location(text.into()))
+            }
+        };
+        let start = address(values.next().unwrap(), false)?;
+        let end = address(values.next().unwrap(), true)?;
+        let mut bytes = Vec::new();
+        let mut patches = Vec::new();
+        for arg in values {
+            let value = arg.source();
+            if value.starts_with('"') {
+                let value: String = serde_json::from_str(value).map_err(|_| syntax("invalid quoted string"))?;
+                bytes.extend_from_slice(value.as_bytes());
+                bytes.push(0);
+            } else if let Ok(n) = integer(value) {
+                let small = n <= u32::MAX as u64 || (value.starts_with('-') && (n as i64) >= i32::MIN as i64);
+                let width = spec.width.unwrap_or(if small { 4 } else { 8 });
+                bytes.extend_from_slice(&n.to_le_bytes()[..width]);
+            } else {
+                let width = spec.width.ok_or_else(|| syntax("specify b/h/w/g to search for an integer expression"))?;
+                patches.push((bytes.len(), width, inputs.len()));
+                bytes.resize(bytes.len()+width, 0);
+                inputs.push(arg);
+            }
+        }
+        Ok(Self { start, end, inputs, bytes, patches, limit: spec.limit.unwrap_or(512) })
+    }
+}
+
+pub(crate) fn run(ctx: &mut GdbContext<'_>, search: &Search<'_>) -> Result<()> {
+    let results = if search.inputs.is_empty() { vec![] } else { ctx.backend.eval_list(&search.inputs)? };
+    let value = |index: usize| results[index].int_value
+        .ok_or_else(|| Error::Backend("find expects an integer expression".into()));
+    let mut address = |operand: &Address| match operand {
+        Address::Value(index) => value(*index),
+        Address::Location(name) => Ok(ctx.backend.resolve_address(name)?.0),
+        Address::Length(_) => unreachable!(),
     };
-    if values.is_empty() || parts.contains(&"") {
-        return Err(syntax("expected range and values"));
-    }
-    // Evaluate every non-literal operand in one read scope.
-    let mut input=vec![];
-    for &addr in [start,end] {
-        if !addr.starts_with('+') && (addr.starts_with(['&','$','('])||addr.contains(['[','>'])) { input.push(addr) }
-    }
-    for &value in values{
-        if !value.starts_with('"')&&integer(value).is_err(){
-            if spec.width.is_none(){return Err(syntax("specify b/h/w/g to search for an integer expression"))}
-            input.push(value)
+    let start = address(&search.start)?;
+    let last = match search.end {
+        Address::Length(0) => {
+            ctx.backend.automatic("numfound", 0, 8);
+            ctx.backend.emit("Pattern not found.");
+            return Ok(());
         }
-    }
-    let mut results=if input.is_empty(){vec![]}else{ctx.backend.eval_list(&input)?}.into_iter();
-    let mut next=||results.next().and_then(|r|r.int_value).ok_or_else(||Error::Backend("find expects an integer expression".into()));
-    let mut address=|addr:&str|if addr.starts_with(['&','$','('])||addr.contains(['[','>']){next()}else{Ok(ctx.backend.resolve_address(addr)?.0)};
-    let start=address(start)?;
-    let last=if let Some(length)=end.strip_prefix('+'){
-        let length=VAddr::parse_hex_or_dec(length.trim()).map_err(|_|syntax("invalid search length"))?.0;
-        if length==0{ctx.backend.emit("Pattern not found.");return Ok(())}
-        start.checked_add(length-1).ok_or_else(||syntax("search range overflow"))?
-    }else{address(end)?};
-    let mut needle = Vec::new();
-    for &value in values {
-        if value.starts_with('"') {
-            let value: String =
-                serde_json::from_str(value).map_err(|_| syntax("invalid quoted string"))?;
-            needle.extend_from_slice(value.as_bytes());
-            needle.push(0);
-        } else {
-            let n=integer(value).or_else(|_|next())?;
-            let width = spec.width.unwrap_or(
-                if n <= u32::MAX as u64 || (value.starts_with('-') && (n as i64) >= i32::MIN as i64)
-                {
-                    4
-                } else {
-                    8
-                },
-            );
-            needle.extend_from_slice(&n.to_le_bytes()[..width]);
-        }
+        Address::Length(n) => start.checked_add(n-1).ok_or_else(|| syntax("search range overflow"))?,
+        _ => address(&search.end)?,
+    };
+    let mut needle = std::borrow::Cow::Borrowed(search.bytes.as_slice());
+    for &(offset, width, index) in &search.patches {
+        needle.to_mut()[offset..offset+width].copy_from_slice(&value(index)?.to_le_bytes()[..width]);
     }
     let span = last
         .checked_sub(start)
@@ -102,8 +128,9 @@ pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -
         return Err(syntax("find range exceeds 64 MiB"));
     }
     let finder = memchr::memmem::Finder::new(&needle);
-    let limit = spec.limit.unwrap_or(512);
+    let limit = search.limit;
     let mut rows = Vec::new();
+    let mut last_match = None;
     let mut offset = 0;
     let length = span as usize + 1;
     // Overlap reads so a match can straddle two windows.
@@ -115,6 +142,7 @@ pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -
         let mut from = 0;
         while let Some(index) = finder.find(&bytes[from..]) {
             let i = from + index;
+            last_match = Some(at + i as u64);
             rows.push(format!("{:#x}", at + i as u64));
             if rows.len() == limit {
                 break;
@@ -126,6 +154,8 @@ pub(crate) fn run(ctx: &mut GdbContext<'_>, spec: Slash<Spec>, args: Expr<'_>) -
         }
         offset += count - needle.len() + 1;
     }
+    ctx.backend.automatic("numfound", rows.len() as u64, 8);
+    if let Some(addr) = last_match { ctx.backend.automatic("_", addr, 1); }
     if rows.is_empty() {
         rows.push("Pattern not found.".into());
     } else if rows.len() == limit {

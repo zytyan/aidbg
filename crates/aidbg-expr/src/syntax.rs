@@ -67,3 +67,39 @@ pub fn syntax_with_types(text: &str, known: &dyn Fn(&str) -> bool) -> Result<Arc
 }
 
 pub fn needs_frame(e: &Expr) -> bool { e.plan.value_frame }
+
+/// A read-only operand. Keep the source for expressions whose parse depends
+/// on whether a name denotes a type in the current target.
+pub struct Prepared<'a> {
+    source: std::borrow::Cow<'a, str>,
+    pub(super) tree: Arc<Syntax>,
+}
+
+impl<'a> Prepared<'a> {
+    pub fn read(source: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, String> {
+        let source = source.into();
+        let tree = syntax(&source)?;
+        tree.check(Access::Read)?;
+        Ok(Self { source, tree })
+    }
+
+    /// Reuse the argument parser's trees, including their execution plans.
+    /// If it asked about a typedef, isolate that dependency per operand.
+    pub fn arguments(source: &'a str) -> Result<Vec<Self>, String> {
+        let ambiguous = std::cell::Cell::new(false);
+        let nodes = parser::arguments_with_types(source, &|_| { ambiguous.set(true); false })?;
+        nodes.into_iter().map(|root| {
+            let text = &source[root.span.clone()];
+            if ambiguous.get() { return Self::read(text); }
+            root.check(Access::Read)?;
+            let tree = Arc::new(Syntax { needs_frame: needs_frame(&root), root, probes: vec![] });
+            Ok(Self { source: text.into(), tree })
+        }).collect()
+    }
+
+    pub fn source(&self) -> &str { &self.source }
+
+    pub fn unambiguous(&self) -> Option<&Arc<Syntax>> {
+        self.tree.probes.is_empty().then_some(&self.tree)
+    }
+}

@@ -48,17 +48,54 @@ def contracts(client):
     assert evaluate(client,"p 0 && counted()")=="0"
     assert evaluate(client,"p 1 ? 12 : counted()")=="12"
     assert evaluate(client,"set $p = &first; p $p->rbytes")=="9"
-    assert "unknown binding" in evaluate(client,"p $p")
+    assert evaluate(client,"p $p->rbytes")=="9"
+    assert evaluate(client,"set variable $limit=3; set var $i=0")==""
+    assert evaluate(client,"# skip ' ; p counted()\np $limit; # skip ; p visits")=="3"
+    assert "$" in evaluate(client,"show values")
+    assert evaluate(client,"set pagination off; set confirm off; set may-call-functions off")==""
+    assert evaluate(client,"set may-call-functions on").startswith("ERROR")
+    assert "$limit = 3" in evaluate(client,"show convenience")
+    from command_cases import verify_commands
+    verify_commands(lambda cmd: evaluate(client,cmd))
+    assert evaluate(client,"p $i")=="3"
+    assert evaluate(client,'echo bytes=; output first.rbytes; printf " state=%d", first.state')=="bytes=9 state=1"
+    assert evaluate(client,"p 23; p 45; p $$ + $")=="23\n45\n68"
+    assert evaluate(client,"p")=="68"
+    assert evaluate(client,"p &first; p $->rbytes").splitlines()[-1]=="9"
+    assert evaluate(client,"p first; p $").splitlines()[0]==evaluate(client,"p $")
+    assert evaluate(client,"x/2ub storage; p $__; p $_ == &storage[1]").splitlines()[-2:]==["101","1"]
+    assert evaluate(client,"find/b &storage, +9, 114; p $numfound; p $_ == &storage[2]").splitlines()[-2:]==["1","1"]
+    assert evaluate(client,"set $i=0; while 1; set $i=$i+1; if $i==1; loop_continue; end; if $i==3; loop_break; end; p $i; end")=="2"
+    assert evaluate(client,"if 0; p *conns[2]; else; output 7; end")=="7"
+    for cmd in ["if 0; continue; end", "while 0; si; end", "if 1; else; else; end",
+                "if 0; p counted(); end", "while counted(); end", "while 1", "end",
+                "if 0; bt nonsense; end", "while 0; thread apply all x/zz; end",
+                "thread apply all set $j=0", "thread apply all p counted()", "info args [",
+                "set variable $pc=0", "loop_break", "loop_continue", "if 1; b main; end", "set $i+=counted()", "set $pc++", "set $i->state++"]:
+        value=evaluate(client,"set $i=123; "+cmd)
+        assert value.startswith("ERROR"),(cmd,value)
+        assert evaluate(client,"p $i")=="3"
+    assert "budget" in evaluate(client,"while 1; end")
+    assert evaluate(client,"p visits")==baseline
     assert evaluate(client,"set $m=(unsigned int)0xffffffff; p ~$m")=="0"
     assert evaluate(client,"set $i = 1; p conns[$i]->rbytes")=="9"
     assert evaluate(client,"p visits")==baseline
-    for bad in ['t.eval("counted()")','t.evalAllowTargetCalls("counted()+4")','t.evalAllowTargetCalls("counted(visits++)")',
+    for bad in ['await fmt.gdb("while counted(); end")','await fmt.gdb("if 1; set $i += counted(); end")','t.eval("counted()")','t.evalAllowTargetCalls("counted()+4")','t.evalAllowTargetCalls("counted(visits++)")',
                 'await fmt.gdb("p counted()")','await fmt.gdb(\'printf "%n", &visits\')']:
         result=client.script('const t = dbg.thread(dbg.pid); '+bad+';',invalid=True)
         assert 'EXPRESSION' in str(result),result
     def test(src,expected):
         result=client.script('const t = dbg.thread(dbg.pid);\n'+src,result_wait_ms=5000)
         assert logs(result)==expected,(src,result)
+    test("""
+console.log(await fmt.gdb("p $p->rbytes"));
+const vars={limit:3, i:0};
+await fmt.gdb("while $i<$limit; set $i=$i+1; end; if 0; set $i=0; end; set $total=$i",vars);
+console.log(vars.i,vars.total);
+console.log((await fmt.gdb("p $p",{})).includes("unknown binding"));
+await fmt.gdb("set $limit=12");
+""",[["9"],[3,3],[True]])
+    assert evaluate(client,"p $limit")=="12"
     test("""
 const vars = {i:1};
 await fmt.gdb("set $p = conns[$i]; set $bytes = $p->rbytes",vars);
@@ -140,6 +177,8 @@ def main():
                     pid=client.tool("run",pause=True,path=exe,arg=[])["result"]["pid"]
                     addr=next(r.split()[0] for r in subprocess.check_output(['nm',exe],text=True).splitlines() if r.endswith(' expr_stop_case'))
                     client.script(RUN_TO+f'await runTo(0x{addr}n);',result_wait_ms=6000)
+                    assert evaluate(client,"p 41; p $1")=="41\n41"
+                    assert "no such history entry" in evaluate(client,"p $99")
                     print('visits',evaluate(client,'p visits'),flush=True)
                     failures.extend(cases(client,lang))
                     if lang=='c':contracts(client)

@@ -70,6 +70,7 @@ pub(crate) fn examine(
                 pos,
                 String::from_utf8_lossy(&bytes[..len])
             ));
+            h.automatic("_",pos.0,1);
             pos = pos.checked_add(len as u64 + 1).ok_or_else(overflow)?;
             if pos.0 - at.0 > 65536 {
                 return Err(error("string display exceeds 64 KiB"));
@@ -99,5 +100,9 @@ pub(crate) fn examine(
             number(h, u64::from_le_bytes(buf), f, size)?
         ));
     }
+    let mut raw = [0u8; 8];
+    raw[..size].copy_from_slice(&bytes[len-size..]);
+    h.automatic("_", start.0 + (len - size) as u64, size);
+    h.automatic("__", u64::from_le_bytes(raw), size);
     Ok((lines.join("\n"), next))
 }

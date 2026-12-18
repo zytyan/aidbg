@@ -19,6 +19,7 @@ impl<'a> ParseArg<'a> for i32 {
         Ok(n as i32)
     }
 }
+#[derive(Clone)]
 pub struct Rest<T>(pub Vec<T>);
 impl<'a> ParseArg<'a> for Rest<Word<'a>> {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
@@ -28,6 +29,7 @@ impl<'a> ParseArg<'a> for Rest<Word<'a>> {
 pub trait Keyword {
     const NAME: &'static str;
 }
+#[derive(Clone, Copy)]
 pub struct Full;
 impl Keyword for Full {
     const NAME: &'static str = "full";
@@ -36,6 +38,7 @@ pub struct Thread;
 impl Keyword for Thread {
     const NAME: &'static str = "thread";
 }
+#[derive(Clone, Copy)]
 pub struct OptKw<K>(pub bool, std::marker::PhantomData<K>);
 impl<'a, K: Keyword> ParseArg<'a> for OptKw<K> {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
@@ -55,6 +58,7 @@ impl<'a, K: Keyword, T: ParseArg<'a>> ParseArg<'a> for Kw<K, T> {
         Ok(Self(T::parse(c)?, std::marker::PhantomData))
     }
 }
+#[derive(Clone, Copy)]
 pub struct BreakLocation<'a>(pub &'a str, pub Option<i32>);
 impl<'a> ParseArg<'a> for BreakLocation<'a> {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
@@ -70,6 +74,7 @@ impl<'a> ParseArg<'a> for BreakLocation<'a> {
         }
     }
 }
+#[derive(Clone)]
 pub struct IdRanges(pub Vec<u32>);
 impl<'a> ParseArg<'a> for IdRanges {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
@@ -92,7 +97,7 @@ impl<'a> ParseArg<'a> for IdRanges {
         Ok(Self(ids.into_iter().collect()))
     }
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub struct DisasRange<'a>(pub &'a str, pub Option<&'a str>);
 impl<'a> ParseArg<'a> for DisasRange<'a> {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
@@ -115,6 +120,7 @@ impl<'a> ParseArg<'a> for DisasRange<'a> {
         Ok(Self(s, None))
     }
 }
+#[derive(Clone, Copy)]
 pub enum DisasMode {
     Bytes,
     Mixed,
@@ -172,5 +178,17 @@ impl<'a> ParseArg<'a> for isize {
             .ok()
             .filter(|n| *n != 0)
             .ok_or_else(|| syntax("expected nonzero frame count"))
+    }
+}
+
+impl<'a> ParseArg<'a> for Prepared<'a> {
+    fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {
+        Self::read(Expr::parse(cursor)?.0).map_err(Error::Syntax)
+    }
+}
+
+impl<'a> ParseArg<'a> for regex::Regex {
+    fn parse(c: &mut Cursor<'a>) -> Result<Self> {
+        Self::new(Expr::parse(c)?.0).map_err(|err| syntax(&err.to_string()))
     }
 }

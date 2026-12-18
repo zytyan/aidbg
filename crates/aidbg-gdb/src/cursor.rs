@@ -266,10 +266,9 @@ impl ParseSlash for ExamineSpec {
                 }
             }
         }
-        Ok(Self {
-            count,
-            format,
-            unit,
-        })
+        if count.is_some_and(|n| n.unsigned_abs() > 4096 || n < 0 && matches!(format, Some('i' | 's'))) {
+            return Err(Error::Syntax("x supports up to 4096 items and reverse counts only for fixed-size data".into()));
+        }
+        Ok(Self { count, format, unit })
     }
 }

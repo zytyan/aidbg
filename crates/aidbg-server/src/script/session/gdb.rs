@@ -10,6 +10,8 @@ use serde_json::Value;
 pub(super) struct SharedDebugState {
     tid: Option<i32>,
     frame: usize,
+    bindings: Bindings,
+    pub(super) launch_args: Option<String>,
     locking: SchedulerLocking,
     fallback: NextFallback,
     pub(super) locked: bool,
@@ -64,6 +66,7 @@ struct SessionGdbAdapter<'a> {
     shared: &'a mut SharedDebugState,
     output: &'a mut dyn FnMut(Value),
     capture: Option<&'a mut String>,
+    partial: String,
     detached: bool,
     scoped: bool,
     interactive: bool,
@@ -76,13 +79,17 @@ impl State {
         callback: Option<i32>,
         interactive: bool,
         capture: Option<&mut String>,
-        vars: &mut Bindings,
+        explicit: Option<&mut Bindings>,
     ) -> Result<Value> {
         let saved = (self.shared.tid, self.shared.frame);
         if let Some(tid) = callback {
             self.shared.tid = Some(tid);
             self.shared.frame = 0;
         }
+        // Explicit JS records are isolated, including an empty record. Only
+        // the CLI, MCP and fmt.gdb without a record share target-local state.
+        let mut saved_bindings = std::mem::take(&mut self.shared.bindings);
+        let vars = explicit.unwrap_or(&mut saved_bindings);
         let mut adapter = SessionGdbAdapter {
             scoped: self.in_pause(),
             interactive,
@@ -99,10 +106,13 @@ impl State {
                     row,
                 )
             },
+            partial: String::new(),
             detached: false,
         };
         let result = self.gdb.execute(&mut adapter, command);
+        adapter.flush_fragment();
         let detached = adapter.detached;
+        self.shared.bindings = saved_bindings;
         if callback.is_some() {
             (self.shared.tid, self.shared.frame) = saved;
         }
@@ -151,6 +161,7 @@ mod tests {
             shared: &mut SharedDebugState::default(),
             output: &mut |row| rows.push(row),
             capture: Some(&mut text),
+            partial: String::new(),
             detached: false,
             scoped: false,
             interactive: false,

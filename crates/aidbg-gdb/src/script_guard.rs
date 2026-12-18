@@ -2,12 +2,9 @@ use crate::*;
 pub(crate) fn check(verb: &str) -> Result<()> {
     if matches!(
         verb,
-        "if" | "while"
-            | "define"
+        "define"
             | "commands"
             | "python"
-            | "end"
-            | "else"
             | "source"
             | "document"
             | "shell"

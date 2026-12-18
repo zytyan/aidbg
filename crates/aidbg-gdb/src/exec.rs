@@ -1,16 +1,8 @@
 use crate::*;
-pub(crate) fn cmd_select_thread(ctx: &mut GdbContext<'_>, value: i32) -> Result<()> {
-    ctx.perform(Command::SelectThread(value))
-}
-pub(crate) fn cmd_trace_all(
-    ctx: &mut GdbContext<'_>,
-    full: OptKw<Full>,
-    limit: Option<isize>,
-) -> Result<()> {
-    // Query each TID directly. Even a failed unwind cannot change selection.
-    for tid in ctx.backend.threads()? {
-        ctx.perform(Command::Frames(tid, full.0, limit))?;
-    }
+pub(crate) fn cmd_select_thread(ctx: &mut GdbContext<'_>, value: Option<i32>) -> Result<()> {
+    if let Some(tid) = value { return ctx.perform(Command::SelectThread(tid)); }
+    let tid = ctx.backend.tid()?;
+    ctx.backend.emit(&format!("[Current thread is {tid}]"));
     Ok(())
 }
 pub(crate) fn cmd_step(ctx: &mut GdbContext<'_>, count: Option<usize>) -> Result<()> {

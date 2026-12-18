@@ -4,7 +4,7 @@ mod parser;
 mod syntax;
 mod plan;
 pub use plan::Plan;
-pub use syntax::{Syntax, syntax, syntax_with_types, needs_frame};
+pub use syntax::{Prepared, Syntax, syntax, syntax_with_types, needs_frame};
 pub use parser::{arguments, parse, parse_with_types, unquote};
 pub mod printf;
 
@@ -96,16 +96,32 @@ impl Expr {
         Ok(())
     }
 }
-pub fn assignment(s: &str) -> Result<(&str, &str), String> {
-    let (key, value) = s
-        .trim()
-        .split_once('=')
-        .ok_or("expected set $name = expression")?;
-    let name = key.trim().strip_prefix('$').ok_or(WRITE)?;
+/// Only a bare debugger variable can be updated. Lower compound operators
+/// to a read-only RHS so that every caller uses the same effect checks.
+pub fn assignment(s: &str) -> Result<(&str, std::borrow::Cow<'_,str>), String> {
+    let s = s.trim();
+    let s = match s.split_once(char::is_whitespace) {
+        Some(("var" | "variable", rest)) => rest.trim_start(),
+        _ => s,
+    };
+    let body = s.strip_prefix('$').ok_or(WRITE)?;
+    let end = body.find(|c:char| !c.is_ascii_alphanumeric() && c!='_').unwrap_or(body.len());
+    let name = &body[..end];
     if !identifier(name) || matches!(name, "__proto__" | "constructor" | "prototype") {
         return Err(WRITE.into());
     }
-    Ok((name, value.trim()))
+    let suffix = body[end..].trim();
+    if let Some(rhs) = suffix.strip_prefix('=') {
+        return Ok((name, rhs.trim().into()));
+    }
+    if matches!(suffix,"++"|"--") {
+        return Ok((name, format!("${name} {} 1", &suffix[..1]).into()));
+    }
+    if let Some((op,rhs)) = suffix.split_once('=')
+        && matches!(op, "+"|"-"|"*"|"/"|"%"|"&"|"|"|"^"|"<<"|">>") {
+        return Ok((name, format!("${name} {op} ({rhs})").into()));
+    }
+    Err(WRITE.into())
 }
 pub fn identifier(s: &str) -> bool {
     !s.is_empty()
@@ -122,7 +138,11 @@ pub struct Batch {
 /// settings are not variable references.
 pub fn batch(text: &str) -> Result<Batch, String> {
     let mut out = Batch::default();
-    for cmd in split_commands(text)? {
+    let commands = split_commands(text)?;
+    let structured = commands.iter().any(|s| matches!(s.split_whitespace().next(), Some("if"|"while")));
+    for cmd in commands {
+        // Only the inspection subset accepted by the GDB thread table.
+        let cmd = cmd.strip_prefix("thread apply all ").unwrap_or(cmd).trim_start();
         let Some((verb, args)) = cmd.split_once(char::is_whitespace) else {
             continue;
         };
@@ -130,14 +150,16 @@ pub fn batch(text: &str) -> Result<Batch, String> {
         let args = args.trim();
         let mut key = None;
         let mut access = Access::Read;
+        let assignment_rhs;
         let rhs = match root {
-            "set" if args.starts_with('$') => {
+            "set" if args.starts_with('$') || matches!(args.split_whitespace().next(),Some("var"|"variable")) => {
                 let (name, value) = assignment(args)?;
                 if register(name) {
                     return Err(format!("register ${name} is read-only"));
                 }
                 key = Some(name);
-                value
+                assignment_rhs = value;
+                assignment_rhs.as_ref()
             }
             "set" if args.starts_with(['*', '{']) => return Err(WRITE.into()),
             "call" => return Err(DENIED.into()),
@@ -145,8 +167,8 @@ pub fn batch(text: &str) -> Result<Batch, String> {
                 access = Access::Type;
                 args.strip_prefix("/o ").unwrap_or(args)
             }
-            "printf" | "find" => args,
-            "x" | "p" | "print" | "pri" | "prin" => {
+            "printf" | "find" | "if" | "while" => args,
+            "x" | "p" | "print" | "pri" | "prin" | "output" => {
                 if args.starts_with('/') {
                     args.split_once(char::is_whitespace).map_or("", |a| a.1)
                 } else {
@@ -155,31 +177,30 @@ pub fn batch(text: &str) -> Result<Batch, String> {
             }
             _ => continue,
         };
-        fn collect(e: &Expr, out: &mut Batch) {
+        fn collect(e: &Expr, out: &mut Batch, structured: bool) {
             if let Kind::Name(n) = &e.kind
                 && let Some(key) = n.strip_prefix('$')
-                && !out.writes.iter().any(|k| k == key)
+                && (structured || !out.writes.iter().any(|k| k == key))
                 && !out.reads.iter().any(|k| k == key)
             {
                 out.reads.push(key.into())
             }
             for x in e.children() {
-                collect(x, out)
+                collect(x, out, structured)
             }
         }
         match root {
             "printf" | "find" => {
-                let nodes = if root == "printf" { printf::parse(rhs)?.args } else { arguments(rhs)? };
+                let nodes = if root == "printf" { printf::parse(rhs)?.args } else { Prepared::arguments(rhs)? };
                 for e in nodes {
-                    e.check(access)?;
-                    collect(&e, &mut out);
+                    collect(&e.tree.root, &mut out, structured);
                 }
             }
             _ if rhs.is_empty() => continue,
             _ => match syntax(rhs) {
                 Ok(tree) => {
                     tree.check(access)?;
-                    collect(&tree.root, &mut out);
+                    collect(&tree.root, &mut out, structured);
                 }
                 Err(_) if access == Access::Type => {}
                 Err(err) => return Err(err),
@@ -198,8 +219,17 @@ pub fn split_commands(line: &str) -> Result<Vec<&str>, String> {
     let mut quote: Option<u8> = None;
     let mut escaped = false;
     let bytes = line.as_bytes();
+    let mut comment = false;
 
     for (i, &b) in bytes.iter().enumerate() {
+        if comment {
+            if b == b'\n' { comment = false; start = i + 1; }
+            continue;
+        }
+        if quote.is_none() && b == b'#' && line[start..i].trim().is_empty() {
+            comment = true;
+            continue;
+        }
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -234,7 +264,7 @@ pub fn split_commands(line: &str) -> Result<Vec<&str>, String> {
         return Err("unterminated string literal".into());
     }
     let tail = line[start..].trim();
-    if !tail.is_empty() {
+    if !comment && !tail.is_empty() {
         out.push(tail);
     }
     Ok(out)

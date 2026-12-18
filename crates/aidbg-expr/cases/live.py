@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import median
 from compare import Client, BIN, ROOT, wait_for_socket, evaluate, logs
 sys.path.insert(0,str(ROOT/'tests/real-projects/live'))
-from run import Lab
+from run import Lab, CASES
 
 def check(client,lab):
     target='worker' if lab.case=='N02' else 'cache'
@@ -51,12 +51,27 @@ for (let i = 0; i < 6; i++) {{
             prefix+=("set $uscf=((ngx_http_upstream_srv_conf_t **)$um->upstreams.elts)[0]; "
                      "set $peers=(ngx_http_upstream_rr_peers_t *)$uscf->peer.data; ")
             assert int(read(prefix+"p $peers->number"))==3
+            # The next request should still have the typed nginx peer pointer.
+            assert read("p $peers->number")=="3"
+            assert read("p $peers->peer[2].max_conns")=="1"
+            assert read("p $peers->peer[2].conns")=="1"
             assert read(prefix+'set $p=$peers->peer; printf "%u %u %u", $p->max_conns, $p->next->max_conns, $p->next->next->max_conns')=='1 1 1'
         else:
             assert read("p settings.reqs_per_event")=="4"
             assert read("p settings.reqs_per_event * 2 - settings.reqs_per_event")=="4"
             read("ptype /o conn")
             assert "conn" in read("ptype conns")  # M446
+            # Verbatim scan from DS Flash. It should run across null slots and
+            # leave the final index available to a later tool call.
+            scan = read(r"""set $i=45
+while $i<60
+if conns[$i]
+printf "idx=%d sfd=%d state=%d rbytes=%d rcurr-rbuf=%ld ev_flags=%d ev_events=%d\n", $i, conns[$i]->sfd, conns[$i]->state, conns[$i]->rbytes, conns[$i]->rcurr-conns[$i]->rbuf, conns[$i]->ev_flags, conns[$i]->event.ev_events
+end
+set $i=$i+1
+end""")
+            assert "idx=" in scan and "ev_events=" in scan and "Error:" not in scan, scan
+            assert read("p $i")=="60"
             for i in range(3,64):
                 if evaluate(client,f"p conns[{i}] != 0")=="1" and evaluate(client,f"p conns[{i}]->rbuf != 0")=="1":
                     read(f"set $i={i}; p conns[$i]->rcurr-conns[$i]->rbuf")
@@ -80,6 +95,10 @@ def main(cache):
                     root=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="expr-service-")))
                     lab=Lab(SimpleNamespace(case=case,control=False,cache=cache),root,stack)
                     lab.start()
+                    work=CASES[case](lab)
+                    stack.callback(work.close)
+                    next(work)
+                    lab.check()
                     client=Client(BIN/'aidbg',socket,'integration-'+os.urandom(16).hex())
                     stack.callback(client.close)
                     check(client,lab)

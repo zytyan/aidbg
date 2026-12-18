@@ -46,7 +46,7 @@ impl Reader<'_> {
         }
         self.eval(e, false)
     }
-    fn truth(&self, v: &Val) -> Result<bool> {
+    pub(super) fn truth(&self, v: &Val) -> Result<bool> {
         if v.aggregate() {
             return Err(error(format!(
                 "{DENIED}: C++ condition may require operator bool"

@@ -42,6 +42,7 @@ pub struct Output {
 pub(super) struct GdbArgs {
     pub generation: u64,
     pub command: String,
+    pub explicit: bool,
     pub locals: Vec<Import>,
     pub id: Option<u64>,
     pub tid: Option<i32>,
@@ -295,8 +296,12 @@ impl State {
             return Err(error("debugger target changed"));
         }
         let mut text = String::new();
+        if !args.explicit {
+            self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text), None)?;
+            return Ok(Batch{text,changes:vec![],error:None});
+        }
         let mut vars=if args.locals.is_empty(){Bindings::default()}else{Bindings::imports(self.target_mut()?,args.locals)?};
-        let result=self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text),&mut vars);
+        let result=self.execute_gdb(&args.command, args.id.unwrap_or_default(), args.tid, false, Some(&mut text),Some(&mut vars));
         let changes=vars.exports();
         if changes.is_empty(){result?;return Ok(Batch{text,changes,error:None})}
         Ok(Batch{text,changes,error:result.err().map(|e|e.to_string())})

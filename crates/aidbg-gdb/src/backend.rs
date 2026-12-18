@@ -1,14 +1,16 @@
 use crate::*;
 pub use aidbg_model::{PointKind,PointAction};
+#[derive(Clone, Copy)]
+pub enum ProcQuery { Summary, Cmdline, Cwd, Exe, Status, Stat, Files, LaunchArgs }
 pub(crate) enum Command<'a> {
     Identity,
     FrameVariables {
         arguments: bool,
-        pattern: Option<&'a str>,
+        pattern: Option<&'a regex::Regex>,
     },
     Modules {
         libraries: bool,
-        pattern: &'a str,
+        pattern: Option<&'a regex::Regex>,
     },
     BreakpointStatus,
     SearchSymbols {

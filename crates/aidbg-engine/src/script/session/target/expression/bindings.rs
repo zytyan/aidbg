@@ -4,6 +4,10 @@ pub use aidbg_expr::register;
 pub struct Bindings {
     values: BTreeMap<String, Val>,
     changed: BTreeSet<String>,
+    // Keep snapshots bounded and separate from user variables and JS writeback.
+    history: std::collections::VecDeque<Val>,
+    last: u64,
+    automatic: BTreeMap<String, Val>,
 }
 #[derive(serde::Deserialize)]
 pub struct Import {
@@ -22,7 +26,18 @@ pub struct Export {
 }
 impl Bindings {
     pub(super) fn get(&self, k: &str) -> Result<Val> {
-        self.values.get(k).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 in this batch")))
+        let offset = match k {
+            "" => Some(0),
+            "$" => Some(1),
+            _ if k.starts_with('$') => k[1..].parse::<u64>().ok(),
+            _ if k.bytes().all(|b| b.is_ascii_digit()) => Some(self.last.checked_sub(k.parse()?).ok_or("no such history entry")?),
+            _ => None,
+        };
+        if let Some(offset) = offset {
+            return self.history.iter().rev().nth(usize::try_from(offset)?).cloned()
+                .ok_or_else(|| error("no such value in the last 64 print results"));
+        }
+        self.values.get(k).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 before reading it")))
     }
     pub fn imports(target: &Target, rows: Vec<Import>) -> Result<Self> {
         let mut vars = Self::default();
@@ -89,13 +104,57 @@ impl Bindings {
             })
             .collect()
     }
-    pub fn assign(&mut self, t: &mut Target, a: &EvalArgs, key: &str) -> Result<()> {
+    pub fn print_value(&mut self, t: &mut Target, a: &EvalArgs, expr: &Prepared<'_>) -> Result<Evaluation> {
+        let mut types = Types::default();
+        let tree = bind_read(t, expr, &mut types)?;
+        let ((result, snapshot), _) = t.read_scope(a.tid, a.frame, self, types, tree.needs_frame, |r| {
+            let mut v = r.read(&tree.root)?;
+            if v.aggregate() || matches!(node(&v.g), Node::Array { .. }) || v.text.is_some() {
+                // Keep the display, never a stale lvalue into a previous stack frame.
+                let result = v.display(r.target)?;
+                let snapshot = Val { text: Some(result.text.clone()), ..Val::typed(v.g) };
+                return Ok((result, snapshot));
+            }
+            v = Val::immediate(v.g.clone(), v.read(r.target)?);
+            Ok((v.display(r.target)?, v))
+        })?;
+        if self.history.len() == 64 { self.history.pop_front(); }
+        self.history.push_back(snapshot);
+        self.last += 1;
+        Ok(result)
+    }
+    pub fn history(&self, t: &Target, center: Option<usize>) -> Result<String> {
+        let first = self.last + 1 - self.history.len() as u64;
+        let start = center.map_or(self.last.saturating_sub(9), |n| (n as u64).saturating_sub(5)).max(first);
+        let mut rows = vec![];
+        for (n,v) in (first..).zip(&self.history).filter(|(n,_)| *n >= start).take(10) {
+            rows.push(format!("${n} = {}",v.display(t)?.text));
+        }
+        Ok(rows.join("\n"))
+    }
+    pub fn automatic(&mut self, key: &str, value: u64, width: usize) {
+        let ty = match width { 1 => "u8", 2 => "u16", 4 => "u32", _ => "u64" };
+        let v = match key {
+            "_" => Val::immediate(ptr(scalar(ty)), N::Pointer(value)),
+            "__" => Val::immediate(scalar(ty), if width == 8 { N::U64(value) } else { N::U32(value as u32) }),
+            _ => Val::number(N::U64(value)),
+        };
+        self.values.remove(key);
+        self.changed.remove(key);
+        self.automatic.insert(key.into(),v);
+    }
+    pub fn names(&self) -> impl Iterator<Item=&str> {
+        self.values.keys().chain(self.automatic.keys()).map(String::as_str)
+    }
+    pub fn assign(&mut self, t: &mut Target, a: &EvalArgs, key: &str, expr: &Prepared<'_>) -> Result<()> {
         if register(key) {
             return Err(error("registers are read-only"));
         }
+        if self.values.len() >= 256 && !self.values.contains_key(key) {
+            return Err(error("limit of 256 convenience variables reached"));
+        }
         let mut types = Types { export: true, ..Default::default() };
-        let e = parse(t, &a.expr, &mut types)?;
-        e.check(Access::Read)?;
+        let e = bind_read(t, expr, &mut types)?;
         let (v, _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
             let v = r.read(&e.root)?;
             if v.aggregate() || v.text.is_some() {
@@ -111,6 +170,7 @@ impl Bindings {
             };
             Ok(Val::immediate(g, n))
         })?;
+        self.automatic.remove(key);
         self.values.insert(key.into(), v);
         self.changed.insert(key.into());
         Ok(())

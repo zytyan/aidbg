@@ -54,96 +54,78 @@ pub(super) fn size(g: &Graph) -> Result<u64> {
         .ok_or_else(|| error("incomplete or dynamic type has no fixed size"))
 }
 pub(super) fn typename(g: &Graph) -> String {
-    fn name(g: &Graph, i: usize, d: usize) -> String {
-        if d > 32 {
-            return "…".into();
-        }
-        if let Some((id, alias)) = &g.display_alias && *id == i {
-            return alias.clone();
-        }
-        if let Some(alias) = g.info.aliases.get(&i) {
-            return alias.clone();
-        }
-        match &g.nodes[i] {
-            Node::Void => "void".into(),
-            Node::Scalar {
-                scalar,
-                boolean,
-                character,
-                ..
-            } => if *boolean {
-                "bool"
-            } else if *character {
-                "char"
-            } else {
-                match scalar.as_str() {
-                    "i8" => "signed char",
-                    "u8" => "unsigned char",
-                    "i16" => "short",
-                    "u16" => "unsigned short",
-                    "i32" => "int",
-                    "u32" => "unsigned int",
-                    "i64" => "long",
-                    "u64" => "unsigned long",
-                    "f32" => "float",
-                    "f64" => "double",
-                    s => s,
-                }
-            }
-            .into(),
-            Node::Pointer { element } => {
-                let n = name(g, *element, d + 1);
-                format!("{}{}*", n, if n.ends_with('*') { "" } else { " " })
-            }
-            Node::Array {
-                element,
-                dimensions,
-            } => format!(
-                "{}{}",
-                name(g, *element, d + 1),
-                dimensions
-                    .iter()
-                    .map(|n| format!("[{n}]"))
-                    .collect::<String>()
-            ),
-            Node::Aggregate { name, .. }
-            | Node::Incomplete { name, .. }
-            | Node::Opaque { name, .. } => name.clone().unwrap_or_else(|| "<anonymous>".into()),
-            Node::Function { .. } => "function".into(),
-            Node::BtfReference { .. } => "BTF".into(),
-        }
-    }
-    name(g, g.root, 0)
+    let mut text = String::new();
+    append_name(&mut text, g, g.root, 0);
+    text
 }
-pub(super) fn layout(g: &Graph, full: bool) -> String {
-    let mut s = typename(g);
-    if full
-        && let Node::Aggregate {
-            fields,
-            size,
-            union,
-            ..
-        } = node(g)
-    {
-        s = format!("{} {s} {{", if *union { "union" } else { "struct" });
-        for f in fields {
-            let field_type = g
-                .info
-                .fields
-                .get(&(g.root, f.name.clone().unwrap_or_default()))
-                .cloned()
-                .unwrap_or_else(|| typename(&at(g.clone(), f.ty)));
-            let bit = f.bit.map(|(_, n)| format!(" : {n}")).unwrap_or_default();
-            s.push_str(&format!(
-                "\n  /* +{} */ {} {}{};",
-                f.offset,
-                field_type,
-                f.name.as_deref().unwrap_or("<anonymous>"),
-                bit
-            ))
-        }
-        s.push_str(&format!("\n  /* total size: {size} bytes */\n}}"));
+
+// Render directly from the field's node. Changing the root of a cloned
+// graph for every field also copies the graph's display metadata.
+fn append_name(out: &mut String, g: &Graph, i: usize, depth: usize) {
+    use std::fmt::Write;
+    if depth > 32 { return out.push('…'); }
+    if let Some((id, alias)) = &g.display_alias && *id == i {
+        return out.push_str(alias);
     }
+    if let Some(alias) = g.info.aliases.get(&i) { return out.push_str(alias); }
+    let name = match &g.nodes[i] {
+        Node::Void => "void",
+        Node::Scalar { boolean: true, .. } => "bool",
+        Node::Scalar { character: true, .. } => "char",
+        Node::Scalar { scalar, .. } => match scalar.as_str() {
+            "i8" => "signed char",
+            "u8" => "unsigned char",
+            "i16" => "short",
+            "u16" => "unsigned short",
+            "i32" => "int",
+            "u32" => "unsigned int",
+            "i64" => "long",
+            "u64" => "unsigned long",
+            "f32" => "float",
+            "f64" => "double",
+            s => s,
+        },
+        Node::Pointer { element } => {
+            append_name(out, g, *element, depth + 1);
+            if !out.ends_with('*') { out.push(' '); }
+            return out.push('*');
+        }
+        Node::Array { element, dimensions } => {
+            append_name(out, g, *element, depth + 1);
+            for n in dimensions { write!(out, "[{n}]").unwrap(); }
+            return;
+        }
+        Node::Aggregate { name, .. }
+        | Node::Incomplete { name, .. }
+        | Node::Opaque { name, .. } => name.as_deref().unwrap_or("<anonymous>"),
+        Node::Function { .. } => "function",
+        Node::BtfReference { .. } => "BTF",
+    };
+    out.push_str(name);
+}
+
+pub(super) fn layout(g: &Graph, full: bool) -> String {
+    use std::fmt::Write;
+    let Node::Aggregate { fields, size, union, .. } = node(g) else { return typename(g) };
+    if !full { return typename(g); }
+    let mut s = String::with_capacity(64 + fields.len() * 40);
+    s.push_str(if *union { "union " } else { "struct " });
+    append_name(&mut s, g, g.root, 0);
+    s.push_str(" {");
+    for f in fields {
+        write!(s, "\n  /* +{} */ ", f.offset).unwrap();
+        if !g.info.fields.is_empty()
+            && let Some(alias) = g.info.fields.get(&(g.root, f.name.clone().unwrap_or_default())) {
+            s.push_str(alias);
+        } else {
+            append_name(&mut s, g, f.ty, 0);
+        }
+        s.push(' ');
+        s.push_str(f.name.as_deref().unwrap_or("<anonymous>"));
+        if let Some((_, n)) = f.bit { write!(s, " : {n}").unwrap(); }
+        s.push(';');
+    }
+    write!(s, "\n  /* total size: {size} bytes */\n}}").unwrap();
     s
 }
 #[derive(Clone)]
@@ -253,7 +235,7 @@ impl Val {
     // Render aggregates from one bounded snapshot. Do not follow pointers or
     // re-read an array once per element while the service is changing.
     pub fn display(&self, t: &Target) -> Result<Evaluation> {
-        if !self.aggregate() && !matches!(node(&self.g), Node::Array { .. }) {
+        if self.text.is_some() || (!self.aggregate() && !matches!(node(&self.g), Node::Array { .. })) {
             return self.finish(t);
         }
         let base = self.addr.ok_or("expected target lvalue")?;

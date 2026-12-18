@@ -3,7 +3,7 @@
 use super::api::{EvalArgs, Evaluation, Graph, Node, TypeOfVarArgs};
 use super::*;
 use std::sync::Arc;
-use aidbg_expr::{Access, DENIED, Expr, Kind, Syntax, needs_frame};
+use aidbg_expr::{Prepared, Access, DENIED, Expr, Kind, Syntax, needs_frame};
 use aidbg_model::{VAddr, VarValue as V};
 use symbols::inspect::expression::{Number as N, arithmetic, literal};
 mod value;
@@ -111,7 +111,25 @@ fn parse(target: &Target, s: &str, types: &mut Types) -> Result<Arc<Syntax>> {
         true
     })?)
 }
+// Context-free syntax has already passed the read-only check. Ambiguous
+// casts must still bind and pass that check in the selected target.
+fn bind_read(t: &Target, expr: &Prepared<'_>, types: &mut Types) -> Result<Arc<Syntax>> {
+    if let Some(tree) = expr.unambiguous() { return Ok(tree.clone()); }
+    let tree = parse(t, expr.source(), types)?;
+    tree.check(Access::Read)?;
+    Ok(tree)
+}
+
 impl Target {
+    pub fn eval_condition(&mut self, tid: i32, frame: u32, vars: &Bindings, expr: &Prepared<'_>) -> Result<bool> {
+        let mut types = Types::default();
+        let tree = bind_read(self, expr, &mut types)?;
+        self.read_scope(tid, frame, vars, types, tree.needs_frame, |r| {
+            let value = r.read(&tree.root)?;
+            r.truth(&value)
+        }).map(|(value, _)| value)
+    }
+
     fn read_scope<R>(
         &mut self,
         tid: i32,
@@ -257,16 +275,12 @@ impl Target {
         tid: i32,
         frame: u32,
         vars: &Bindings,
-        src: &[&str],
+        src: &[Prepared<'_>],
     ) -> Result<Vec<Evaluation>> {
         let mut types = Types::default();
         let trees = src
             .iter()
-            .map(|s| {
-                let e = parse(self, s, &mut types)?;
-                e.check(Access::Read)?;
-                Ok(e)
-            })
+            .map(|expr| bind_read(self, expr, &mut types))
             .collect::<Result<Vec<_>>>()?;
         self.read_scope(tid, frame, vars, types, trees.iter().any(|e| e.needs_frame), |r| {
             trees.iter().map(|e| r.read(&e.root)?.display(r.target)).collect()
