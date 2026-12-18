@@ -156,8 +156,13 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             code, body = http_req(base, "POST", "/api/attach", {"pid": 0, "pause": True})
             assert code == 400 and "pause" in body, (code, body)
 
-            # Launch paused target
-            code, body = http_req(base, "POST", "/api/run", {"path": "/bin/sleep", "arg": ["30"]})
+            # A dynamically linked executable starts inside ld.so, which
+            # may have source lines when the host has libc debug symbols.
+            sleeper = tmp / "stripped-sleep"
+            subprocess.run(["cc", "-static", "-s", "-x", "c", "-", "-o", sleeper],
+                           input="#include <unistd.h>\nint main(void) { return sleep(30); }\n",
+                           text=True, check=True)
+            code, body = http_req(base, "POST", "/api/run", {"path": str(sleeper)})
             assert code == 200, body
             run_res = json.loads(body)
             assert run_res["ok"] is True, run_res
@@ -192,7 +197,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert code == 200, body
             assert json.loads(body)["ok"] is True, body
 
-            # On stripped /bin/sleep at entry, next should auto-fallback to nexti
+            # Without line information, next should auto-fallback to nexti.
             code, body = http_req(base, "POST", "/api/control", {"action": "next"})
             assert code == 200, body
             next_res = json.loads(body)
