@@ -5,7 +5,7 @@ mod shape;
 mod suggest;
 use crate::{compiler::Report, types::*};
 use oxc_ast::ast::*;
-use oxc_semantic::{Scoping, SymbolId};
+use oxc_semantic::{AstNodes, Scoping, SymbolId};
 use oxc_span::{GetSpan, Span};
 use std::collections::{HashMap, HashSet};
 
@@ -21,6 +21,10 @@ pub struct Checker<'s> {
     api: &'s Contract,
     local: &'s mut Contract,
     scope: &'s Scoping,
+    nodes: &'s AstNodes<'s>,
+    // A forward reference without a return annotation needs the body once.
+    // None marks an inference in progress, including mutual recursion.
+    inferred_functions: HashMap<SymbolId, Option<Ty>>,
     out: &'s mut Report,
     pub script:u64,
     default_export:Option<Ty>,
@@ -43,6 +47,7 @@ impl<'s> Checker<'s> {
         api: &'s Contract,
         local: &'s mut Contract,
         scope: &'s Scoping,
+        nodes: &'s AstNodes<'s>,
         out: &'s mut Report,
     ) -> Self {
         Self {
@@ -50,6 +55,8 @@ impl<'s> Checker<'s> {
             api,
             local,
             scope,
+            nodes,
+            inferred_functions: HashMap::new(),
             out,
             default_export:None,script:0,layouts:vec![],template_vars:vec![],
             targets: HashMap::new(),
@@ -262,6 +269,10 @@ impl<'s> Checker<'s> {
             }
             Any | Error => return t,
             Gap => return self.skip(span,"unresolved member"),
+            Unknown if key == "message" => {
+                let name = site.path.unwrap_or("e");
+                return self.err(span, "18046", format!("Use {name} instanceof Error ? {name}.message : String({name}) for an unknown error."));
+            }
             Unknown => return self.err(span, "18046", "Narrow unknown before member access"),
             _ => {}
         }
@@ -646,12 +657,18 @@ impl<'s> Checker<'s> {
         match e {
             Identifier(id) => {
                 if let Some(k) = self.symbol(id) {
-                    return self
-                        .env
-                        .types
-                        .get(&k)
-                        .cloned()
-                        .unwrap_or_else(|| self.skip(id.span,"unresolved local"));
+                    if let Some(t) = self.env.types.get(&k) { return t.clone(); }
+                    // Oxc already resolved block scope and shadowing. Only function
+                    // declarations are callable before their statement executes.
+                    if let oxc_ast::AstKind::Function(f) = self.nodes.kind(self.scope.symbol_declaration(k))
+                        && f.r#type == FunctionType::FunctionDeclaration
+                    {
+                        if let Some(ret) = &f.return_type {
+                            return signature(self.src, &f.params, Some(ret));
+                        }
+                        return self.infer_function(k, f, id.span);
+                    }
+                    return self.skip(id.span,"unresolved local");
                 }
                 match id.name.as_str() {
                     "undefined" => Ty::Undefined,
@@ -1045,11 +1062,28 @@ impl<'s> Checker<'s> {
             _ => {}
         }
     }
-    fn function(&mut self, f: &Function<'_>) {
-        let ty = self.regular_function(f, None);
-        if let Some(k) = f.id.as_ref().and_then(|id| id.symbol_id.get()) {
-            self.env.types.insert(k, ty);
+    fn infer_function(&mut self, k: SymbolId, f: &Function<'_>, span: Span) -> Ty {
+        if let Some(ty) = self.inferred_functions.get(&k) {
+            return ty.clone().unwrap_or_else(|| self.skip(span, "recursive return type"));
         }
+        // A long chain of forward calls can be much deeper than the AST.
+        if self.depth >= 32 { return self.skip(span, "function inference depth"); }
+        self.inferred_functions.insert(k, None);
+        let ty = self.regular_function(f, None);
+        self.inferred_functions.insert(k, Some(ty.clone()));
+        ty
+    }
+    fn function(&mut self, f: &Function<'_>) -> Ty {
+        let Some(k) = f.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+            return self.regular_function(f, None);
+        };
+        let ty = if f.return_type.is_none() {
+            self.infer_function(k, f, f.span)
+        } else {
+            self.regular_function(f, None)
+        };
+        self.env.types.insert(k, ty.clone());
+        ty
     }
     fn regular_function(&mut self, f: &Function<'_>, hint: Option<&Signature>) -> Ty {
         let Some(body) = &f.body else {
@@ -1071,6 +1105,12 @@ impl<'s> Checker<'s> {
             };
             self.bind(&p.pattern, t.clone());
             args.push(t);
+        }
+        if f.r#type == FunctionType::FunctionExpression
+            && let Some(k) = f.id.as_ref().and_then(|id| id.symbol_id.get())
+            && let Some(ret) = &f.return_type
+        {
+            self.env.types.insert(k, signature(self.src, &f.params, Some(ret)));
         }
         if !self.block(&body.statements) {
             self.returns.push(Ty::Void)
@@ -1112,6 +1152,22 @@ impl<'s> Checker<'s> {
                 Ty::Fn(f) => Some(f.clone()),
                 _ => None,
             });
+            // Only a function literal defers its body until after initialization.
+            // Never expose a const binding to an ordinary initializer or an IIFE.
+            if let Some(k) = symbol && let Some(init) = &v.init {
+                let literal = match init.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => Some((&f.params, &f.return_type)),
+                    Expression::FunctionExpression(f) => Some((&f.params, &f.return_type)),
+                    _ => None,
+                };
+                if let Some((params, ret)) = literal {
+                    if let Some(hint) = &hint {
+                        self.env.types.insert(k, Ty::Fn(hint.clone()));
+                    } else if let Some(ret) = ret {
+                        self.env.types.insert(k, signature(self.src, params, Some(ret)));
+                    }
+                }
+            }
             let got = match &v.init {
                 Some(Expression::CallExpression(c)) => self.call(c, symbol),
                 Some(Expression::ArrowFunctionExpression(f)) => self.arrow(f, hint.as_deref()),
@@ -1170,13 +1226,22 @@ impl<'s> Checker<'s> {
         }
     }
     fn block(&mut self, body: &[Statement<'_>]) -> bool {
-        body.iter().any(|s| self.statement(s))
+        let mut exited = false;
+        for statement in body {
+            // A call before return can enter a function declared after it.
+            if !exited {
+                exited = self.statement(statement);
+            } else if let Statement::FunctionDeclaration(f) = statement {
+                self.function(f);
+            }
+        }
+        exited
     }
     fn statement(&mut self, s: &Statement<'_>) -> bool {
         use Statement::*;
         match s {
             VariableDeclaration(d) => self.variables(d),
-            FunctionDeclaration(f) => self.function(f),
+            FunctionDeclaration(f) => { self.function(f); }
             ImportDeclaration(i) => {
                 let type_only=|spec:&ImportDeclarationSpecifier<'_>|matches!(spec, ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind==ImportOrExportKind::Type);
                 if i.import_kind == ImportOrExportKind::Type || i.specifiers.as_ref().is_some_and(|list|!list.is_empty() && list.iter().all(type_only)) {
@@ -1200,7 +1265,7 @@ impl<'s> Checker<'s> {
                 }
             }
             ExportDeclaration(e) => match &e.declaration {
-                Declaration::FunctionDeclaration(f) => self.function(f),
+                Declaration::FunctionDeclaration(f) => { self.function(f); }
                 Declaration::VariableDeclaration(d) => self.variables(d),
                 Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => {}
                 _ => self.out.skip(e.span,"export"),
@@ -1208,11 +1273,7 @@ impl<'s> Checker<'s> {
             ExportNamedDeclaration(_)=>{},
             ExportDefaultDeclaration(e) => {
                 self.default_export=match &e.declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(f)=>{
-                        let ty=self.regular_function(f,None);
-                        if let Some(k)=f.id.as_ref().and_then(|id|id.symbol_id.get()){self.env.types.insert(k,ty.clone());}
-                        Some(ty)
-                    }
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f)=>Some(self.function(f)),
                     expr=>expr.as_expression().map(|x|self.expr(x))
                 };
                 if self.default_export.is_none(){self.out.skip(e.span,"default export");}
@@ -1302,7 +1363,14 @@ impl<'s> Checker<'s> {
                 if let Some(c) = &t.handler {
                     self.env.decided.clone_from(&before);
                     if let Some(p) = &c.param {
-                        self.bind(&p.pattern, Ty::Unknown)
+                        let ty = if let Some(a) = &p.type_annotation {
+                            let t = self.annotation(&a.type_annotation);
+                            match self.resolve(&t) {
+                                t @ (Ty::Any | Ty::Unknown) => t,
+                                _ => self.err(a.span, "1196", "Catch variables must be any or unknown. Use catch (e) and narrow with e instanceof Error."),
+                            }
+                        } else { Ty::Unknown };
+                        self.bind(&p.pattern, ty)
                     }
                     self.block(&c.body.body);
                 }

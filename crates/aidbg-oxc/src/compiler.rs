@@ -279,7 +279,7 @@ impl Compiler {
                 local.parse(&defs)?
             }
         }
-        let mut checker = Checker::new(src, &self.api, &mut local, sem.scoping(), &mut out);
+        let mut checker = Checker::new(src, &self.api, &mut local, sem.scoping(), sem.nodes(), &mut out);
         checker.script=id;
         checker.expressions=expressions;
         for (end, i) in calls {

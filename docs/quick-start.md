@@ -325,7 +325,8 @@ If any command is disabled, the entire batch is rejected before it runs.
 | Disabled command | Use in `script_run` |
 |---|---|
 | `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
-| `break`, `tbreak`, `hbreak` | [`dbg.softwareBreakpointOnce` or `dbg.hardwareBreakpointOnce` with `createCompletion()`](#collect-breakpoint-results) |
+| `tbreak` | [`dbg.softwareBreakpointOnce` or `dbg.hardwareBreakpointOnce`](#collect-breakpoint-results) |
+| `break`, `hbreak` | [`dbg.hardwareBreakpoint` for repeated hits, `dbg.softwareBreakpoint` if slots run out](#repeated-hits) |
 
 Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with
 your own low-frequency symbol. For existing stops, check `status`. GDB
@@ -516,7 +517,7 @@ try {
 
 `Once` removes all locations before invoking the callback, even if the callback
 throws or awaits a step. A timeout alone leaves an unhit probe installed.
-Use the same pattern with `hardwareBreakpointOnce` or `pendingBreakpointOnce`.
+Use `hardwareBreakpointOnce` to leave code bytes unchanged, or `pendingBreakpointOnce` for a symbol that may load later.
 
 ### watch VARIABLE · first write
 
@@ -531,12 +532,15 @@ try {
 } finally { point.remove(); }
 ```
 
-`softwareWatchpointOnce` uses the same arguments. Software watchpoints
+For repeated writes use `dbg.hardwareWatchpoint` with the same arguments and
+remove it in `finally`. Both `softwareWatchpointOnce` and `softwareWatchpoint`
 single-step the target and can severely slow a running service.
 
 ### Repeated hits
 
-Replace `fixture_stop` with a low-frequency function that the service will call again.
+Prefer `dbg.hardwareBreakpoint` for repeated hits. If hardware slots run out,
+use `dbg.softwareBreakpoint` at a low-frequency site. For a library that may
+load later use `dbg.pendingBreakpoint`. All three stay installed until removed.
 Use `{tid}` to select a thread. `point.listMatchingThreadIdsNow()` returns a
 fresh snapshot of matching thread IDs. Read `hit.thread.tid` for the actual hit. Filter calls in the callback and keep the
 counter outside it. This example captures the second call on the main thread.
@@ -544,7 +548,7 @@ counter outside it. This example captures the second call on the main thread.
 ```ts
 const done = createCompletion();
 let calls = 0;
-const point = dbg.softwareBreakpoint("fixture_stop", hit => {
+const point = dbg.hardwareBreakpoint("fixture_stop", hit => {
     if (++calls !== 2) return;
     console.log(hit.thread.backtrace(4));
     done.complete();
@@ -571,7 +575,7 @@ This example waits for the first three successful returns.
 import type { ARM64Registers } from "aidbg";
 const done = createCompletion();
 let returns = 0;
-const point = dbg.softwareBreakpoint("fixture_sum", async hit => {
+const point = dbg.hardwareBreakpoint("fixture_sum", async hit => {
     if (returns >= 3) return;
     const t = hit.thread;
     const arg = (t.registers as ARM64Registers).x0;

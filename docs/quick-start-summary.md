@@ -9,7 +9,7 @@
 
 `script_run({src: "const s = await dbg.requireSymbol('packet'); console.log(m.fromDwarf('Packet').at(s.address).length.$read());"})`
 
-## script_run · p packet.length · p packet.tail[1]
+## script_run · p packet.tail[1]
 
 ```ts
 const s = await dbg.requireSymbol("packet");
@@ -26,7 +26,7 @@ console.log(packet.tail[1].$read());
 `const r = dbg.thread(dbg.pid).eval("$p->length", {locals: vars});`
 `await fmt.gdb('printf "length=%u", packet.length');`
 
-## tbreak FUNCTION · p/x $rdi or $x0 · frame 1; p local.length
+## tbreak FUNCTION or main.c:42 · p/x $rdi or $x0 · frame 1; p local.length
 
 ```ts
 import type { X86Registers, ARM64Registers } from "aidbg";
@@ -54,7 +54,24 @@ try {
 }
 ```
 
-`Once` removes every location before the first callback. Keep `finally` for timeout.
+`Once` removes all locations before the callback. Keep `finally` for timeout.
+
+## break · second hit
+
+```ts
+const done = createCompletion();
+let n = 0;
+const bp = dbg.hardwareBreakpoint("fixture_stop", hit => {
+    if (++n !== 2) return;
+    console.log(hit.thread.tid);
+    done.complete();
+});
+try {
+    if (!await done.wait(1000)) console.log("timeout", n);
+} finally { bp.remove(); }
+```
+
+No slots → `dbg.softwareBreakpoint`. watch → `dbg.hardwareWatchpointOnce` / `dbg.hardwareWatchpoint`.
 
 ## p packet.node->value
 
@@ -128,7 +145,6 @@ console.log(frames);
 - GDB si / ni / finish · `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`
 - Step one of several paused threads · `await dbg.withPauseSome([tid1, tid2], async ts => { await ts[0].fmt.gdb("ni"); })`
 - Source step / next / until · `await dbg.thread(tid).withPauseThis(t => t.fmt.gdb("next; info line"))`
-- Line breakpoint · `const bp = dbg.softwareBreakpointOnce("main.c:42", hit => console.log(hit.address));` · `bp.remove()`
 - stepi · `await dbg.thread(tid).withPauseThis(t => t.stepi())`
 - nexti · `await dbg.thread(tid).withPauseThis(t => t.nexti())`
 - finish in a breakpoint callback · `await hit.thread.finish()`

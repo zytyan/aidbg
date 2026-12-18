@@ -40,6 +40,10 @@ impl<'a> Site<'a> {
                 let name = self.argument.unwrap_or("name");
                 return format!(" Use const sym = await dbg.requireSymbol({name}); For typed fields use m.fromDwarf(typeName).at(sym.address). For optional symbols use await dbg.findSymbol({name}) and check for null.");
             }
+            ("StackFrame","function"|"address") => {
+                let frame = self.path.unwrap_or("frame");
+                return format!(" Use {frame}.symbol for the optional function name and {frame}.pc for the bigint address.");
+            }
             ("Instruction","line"|"file"|"sourceLine"|"fileLine"|"source") => {
                 let insn = self.path.unwrap_or("instruction");
                 return format!(" Use console.log(await dbg.addrToLine({insn}.address)); Missing source information returns null.");
@@ -71,7 +75,7 @@ impl<'a> Site<'a> {
                 return format!(" Use dbg.memory.readUint{}(address). For a pointer use dbg.memory.readPointer(address).",&key[5..]),
             ("Debugger","setBreakpoint"|"probe"|"bp"|"break"|"breakpoint"|"tbreak"|"hbreak") => {
                 let method = if key == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
-                return format!(r#" On a running target use const done = createCompletion(); const bp = dbg.{method}Once(name, hit => {{ console.log(hit.thread.tid); done.complete(); }}); try {{ if (!await done.wait(1000)) console.log("timeout"); }} finally {{ bp.remove(); }}"#);
+                return format!(r#" For repeated hits use dbg.hardwareBreakpoint and complete after the desired hit. For one hit on a running target use const done = createCompletion(); const bp = dbg.{method}Once(name, hit => {{ console.log(hit.thread.tid); done.complete(); }}); try {{ if (!await done.wait(1000)) console.log("timeout"); }} finally {{ bp.remove(); }}"#);
             }
             ("Debugger"|"Thread","interrupt"|"pause"|"withPause"|"pauseThread"|"pauseAll"|"resume"|"resumeAll"|"resumeThread"|"continue") =>
                 " Attached services normally keep running. For stacks use console.log(await dbg.backtraceAll()). For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). The callback releases its temporary stop. Only for a paused launch use await fmt.gdb(\"continue\") after setup.",
@@ -182,6 +186,7 @@ pub(crate) fn unsupported(reason:&str) -> String {
         "target type unavailable" => "Use a literal name in m.fromDwarf(\"TypeName\") or m.fromBtf(\"TypeName\"). Load debug information in a separate script first. For DWARF names use console.log(m.findTypes(\"TypeName\"));",
         "destructuring assignment" => "Declare new bindings with const {length} = packet; console.log(length.$read()); For existing locals assign each one separately.",
         "untyped parameter" => "Add a parameter type, e.g. (address: bigint) => dbg.memory.readUint32(address), or inline the callback where the debugger API can infer it.",
+        "recursive return type" => "Add an explicit return type, e.g. function walk(n: number): number { return n ? walk(n - 1) : 0; }",
         "unresolved local" => "Declare the local before using it. For earlier script exports use $.name.",
         "constructor" => "Use the supported QuickJS built-ins. For byte buffers use new Uint8Array(size).",
         "object spread"|"computed C field"|"unresolved C field spread"|"C field method" => "List fields explicitly. For a known C layout use m.fromDwarf(\"TypeName\").",

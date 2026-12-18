@@ -307,6 +307,14 @@ def validate_types_and_input(client):
     assert set(tools) == TOOLS
     for text in (client.instructions, client.quick_start, tools["gdb"]["description"]):
         assert "traceHit" not in text and "createCompletion()" in text and "dbg.softwareBreakpointOnce" in text, text
+        assert re.search(r"dbg\.hardwareBreakpoint\b", text), text
+    assert "dbg.hardwareWatchpointOnce" in client.instructions and "`dbg.hardwareWatchpoint`" in client.instructions
+    assert logs(client.script("""
+        console.log(count(3));
+        function count(n: number): number { return n ? 1 + count(n-1) : 0; }
+        const format = (x: any): string => typeof x === "object" ? format(x.pc) : String(x);
+        try { throw Error(format({pc: 42n})); } catch (e: any) { console.log(e.message); }
+    """)) == [[3], ["42"]]
     schema = {name: tool["inputSchema"]["properties"] for name, tool in tools.items()}
     assert set(schema["attach"]) == {"pid", "scratchpad", "output_format"}
     assert set(schema["docs"]["section"]["enum"]) == {
@@ -694,6 +702,18 @@ def validate_quick_start(client, fixture, owned):
     for snippet in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S):
         reply = client.tool("script_run", src=snippet, result_wait_ms=6000)
         assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
+    client.script("await dbg.kill();")
+    owned.remove(pid)
+
+    # Run the repeated-hit example against the two fixture_stop calls in main.
+    pid = client.tool("run", path=fixture)["result"]["pid"]
+    owned.add(pid)
+    repeated = next(src for src in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S)
+                    if "dbg.hardwareBreakpoint(" in src)
+    repeated = repeated.replace("if (!await done.wait", 'await fmt.gdb("continue"); if (!await done.wait', 1)
+    reply = client.script(repeated, result_wait_ms=5000)
+    assert logs(reply) == [[pid]] and not reply["paused_threads"], reply
+    assert " enabled " not in str(client.tool("gdb", command="info breakpoints")["output"])
     client.script("await dbg.kill();")
     owned.remove(pid)
 

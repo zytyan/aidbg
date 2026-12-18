@@ -445,7 +445,10 @@ fn hints_follow_actual_receiver_and_do_not_repeat_side_effects() {
 fn control_errors_explain_scope_and_callback_parameters() {
     diagnostic("dbg.interrupt()","2339","dbg.backtraceAll()");
     diagnostic("dbg.break('main')","2339","dbg.softwareBreakpoint");
-    diagnostic("dbg.hbreak('main')","2339","dbg.hardwareBreakpoint");
+    diagnostic("dbg.hbreak('main')","2339","dbg.hardwareBreakpointOnce");
+    diagnostic("dbg.break('main')","2339","repeated hits use dbg.hardwareBreakpoint");
+    diagnostic("for (const f of dbg.thread(1).backtrace(2)) console.log(f.function)", "2339", "f.symbol");
+    diagnostic("for (const f of dbg.thread(1).backtrace(2)) console.log(f.address)", "2339", "f.pc");
     diagnostic("dbg.waitHits(1)","2339","createCompletion()");
     diagnostic("dbg.thread(1).finish()","2339","withPauseThis(t => t.finish())");
     pass("await dbg.thread(1).withPauseThis(async t=>{await t.next(); await t.step(2); await t.until(); await t.until(42); await t.until('a.c:42'); await t.runToAddress(42n)})");
@@ -568,4 +571,67 @@ fn debugger_expression_permissions_and_writeback() {
         await fmt.gdb("ptype f(); whatis f()");
     "#);
     reject(r#"const a={i:1};dbg.thread(1).eval("$i",{locals:a});console.log(a.unknown);"#,"2339");
+}
+
+#[test]
+fn recursive_formatters_check_their_own_signatures() {
+    // Both forms were used to print a frame from inside a breakpoint callback.
+    pass(r#"const safe = (v: unknown): string => {
+        if (typeof v === "bigint") return "0x" + v.toString(16);
+        if (v && typeof v === "object") {
+            const o = v as Record<string, unknown>;
+            const out: string[] = [];
+            for (const k of Object.keys(o)) out.push(`${k}=${safe(o[k])}`);
+            return out.join(", ");
+        }
+        return String(v);
+    };
+    console.log(safe({pc:42n}));"#);
+    pass(r#"function safe(v:any):string {
+        if (v && typeof v === "object") {
+            const out: string[] = [];
+            for (const k of Object.keys(v)) out.push(k + "=" + safe(v[k]));
+            return out.join(", ");
+        }
+        return String(v);
+    }
+    console.log(safe({pc:42n}));"#);
+    pass("const f: (n:number)=>number = n => n ? f(n-1) : 0; console.log(f(1))");
+    pass("const f = function inner(n:number):number { return n ? inner(n-1) : 0 }; console.log(f(2))");
+    reject("function f(n:number):number {return n?f('oops'):0} console.log(f(2))","2345");
+    reject("const f=(n:number):number=>n?f():0; console.log(f(2))","2554");
+    reject("const f=(n:number):number=>n?f(n-1):'x'; console.log(f(2))","2322");
+    reject("const f=(n:number):number=>n?f(n-1).wrong:0; console.log(f(2))","2339");
+}
+
+#[test]
+fn function_hoisting_preserves_scope_and_return_types() {
+    pass("console.log(even(4)); function even(n:number):boolean{return !n||odd(n-1)} function odd(n:number):boolean{return !!n&&even(n-1)}");
+    pass("const n:number = f(1); console.log(n); function f(n:number){return n}");
+    pass("console.log(outer()); function outer(){return inner(1); function inner(n:number):number{return n}}");
+    pass("console.log(await f()); export async function f(){return 3}");
+    reject("console.log(f('x')); function f(n:number):number{return n}","2345");
+    reject("console.log(f(1).oops); function f(n:number){return n}","2339");
+    reject("function outer(){return inner(); function inner():number{return 'wrong'}} console.log(outer())","2322");
+    reject("function f(n:number):number{return n} { console.log(f(1)); function f(n:string):string{return n} }","2345");
+    reject("console.log(f()); { function f():number{return 1} }","2304");
+    reject("f(); async function f(){return 1}","SCRIPT_UNAWAITED_PROMISE");
+    for src in [
+        "console.log(f(3)); const f=(n:number):number=>n",
+        "const f = f(); console.log(f)",
+        "const f = (()=>f())(); console.log(f)",
+        "function f(n:number){return n ? f(n-1) : 1} console.log(f(2))",
+    ] {
+        let (errors, module) = compiler().session_compile(src,"",0,|_| unreachable!()).unwrap();
+        assert!(module.is_none() && errors.iter().any(|e| e.code=="unsupported"), "{src}: {errors:?}");
+    }
+}
+
+#[test]
+fn catch_types_require_narrowing_unless_explicit_any() {
+    pass("try {throw 1} catch(e:any) {console.log(e.message)}");
+    pass("try {throw 1} catch(e:unknown) {console.log(e instanceof Error ? e.message : String(e))}");
+    diagnostic("try {throw 1} catch(e) {console.log(e && e.message ? e.message : String(e))}", "18046", "e instanceof Error");
+    reject("try {throw 1} catch(e:unknown) {console.log(e.message)}", "18046");
+    reject("try {throw 1} catch(e:Error) {console.log(e.message)}", "1196");
 }

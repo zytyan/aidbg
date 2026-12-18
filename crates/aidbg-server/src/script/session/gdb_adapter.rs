@@ -29,7 +29,7 @@ finally {{ bp.remove(); }}"#);
     let note = match name {
         "stepi" | "nexti" | "finish" => r#" Inside a controlled callback you can also use await t.fmt.gdb("ni; x/i $pc") on its thread."#,
         "step" | "next" => " Inside a controlled callback use await t.fmt.gdb(\"next\") for a source line.",
-        "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol in the running target.",
+        "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol. For repeated hits use dbg.hardwareBreakpoint and complete after the desired hit. For one hit use this example.",
         "until" => " Use t.until(42) for a line or t.runToAddress(pc) for an unrestricted address.",
         _ => "",
     };

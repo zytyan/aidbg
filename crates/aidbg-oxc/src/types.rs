@@ -208,7 +208,7 @@ impl Contract {
 pub fn annotation(src: &str, a: Option<&TSTypeAnnotation<'_>>) -> Ty {
     a.map(|v| read_type(src, &v.type_annotation)).unwrap_or(Ty::Gap)
 }
-fn signature(src: &str, p: &FormalParameters<'_>, ret: Option<&TSTypeAnnotation<'_>>) -> Ty {
+pub(crate) fn signature(src: &str, p: &FormalParameters<'_>, ret: Option<&TSTypeAnnotation<'_>>) -> Ty {
     let args = p
         .items
         .iter()
