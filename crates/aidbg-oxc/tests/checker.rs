@@ -55,6 +55,9 @@ fn branch_scope_and_guards() {
 fn contextual_callbacks_and_result_inference() {
     pass("const b=dbg.softwareBreakpoint('f',async h=>{await h.thread.finish(); b.remove()}); b.remove()");
     reject("dbg.softwareBreakpoint('f',h=>{h.thread.notAMethod()})", "2339");
+    pass("dbg.softwareBreakpointOnce('f', async hit=>{ await hit.thread.finish(); hit.breakpoint.remove() })");
+    reject("dbg.softwareBreakpointOnce('f')", "2554");
+    reject("dbg.hardwareWatchpointOnce('x',hit=>hit.notAMethod(),{length:4,access:'write'})", "2339");
     reject("dbg.thread(1).finish()", "2339");
     pass("const xs=await dbg.withPauseAll(async ts=>ts.map(t=>t.tid)); const id:number=xs[0];console.log(id)");
     reject(

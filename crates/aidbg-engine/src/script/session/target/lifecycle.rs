@@ -455,9 +455,10 @@ impl Live {
         self.points.contains_key(&id) || self.pending_points.contains_key(&id)
     }
 
-    pub fn point_hit(&mut self, tid: i32, id: u32) -> Result<(u32,u64)> {
+    pub fn point_hit(&mut self, tid: i32, id: u32) -> Result<Option<(u32,u64)>> {
+        // Another thread or location in this batch may have consumed a one-shot group.
         let Some(point) = self.points.get_mut(&id) else {
-            return Ok((id,1));
+            return Ok(None);
         };
         let owner=point.owner;
         // Decide ownership before callbacks can remove a point that another
@@ -471,9 +472,13 @@ impl Live {
         *count += 1;
         let hits = *count;
         if point.temporary {
-            self.change_group(owner,true,false)?;
+            if self.pending_points.contains_key(&owner) {
+                self.remove_pending_point(owner)?;
+            } else {
+                self.change_group(owner,true,false)?;
+            }
         }
-        Ok((owner,hits))
+        Ok(Some((owner,hits)))
     }
 
     pub fn paused_stops(&self) -> Vec<Value> {

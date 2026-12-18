@@ -124,6 +124,8 @@ pub struct PointArgs {
 }
 #[derive(serde::Deserialize)]
 pub struct AddPendingPointArgs {
+    #[serde(default)]
+    pub temporary: bool,
     pub id: u32,
     pub name: String,
     pub module: Option<String>,

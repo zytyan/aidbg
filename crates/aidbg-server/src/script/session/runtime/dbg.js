@@ -378,10 +378,10 @@ function forgetPoints(ids = pointCallbacks.keys()) {
  * @param {BreakpointOptions & {module?:string}} [options]
  * @param {() => void} [onRemove]
  */
-function install(type, at, callback, options = {}, onRemove) {
-    if (callback != null && typeof callback !== "function") throw new TypeError("expected breakpoint callback");
+function install(type, at, callback, options = {}, onRemove, once = false) {
+    if ((once || callback != null) && typeof callback !== "function") throw new TypeError("expected breakpoint callback");
     if ("condition" in Object(options)) throw new TypeError("Filter hits inside the breakpoint callback with if (...) return.");
-    const targetOptions = {...options};
+    const targetOptions = {...options, temporary:once};
     const generation = jsState.targetGeneration();
     const id = host.pointId();
     const pending = type === "pending";
@@ -389,11 +389,11 @@ function install(type, at, callback, options = {}, onRemove) {
         ? host.lineLocations(at) : undefined;
     if (sites) host.addGroup({...targetOptions,id,kind:type,at:sites[0]},sites);
     const address = sites ? sites[0] : pending
-        ? host.addPendingPoint({id, name:at, ...targetOptions})
-        : host.addPoint({id, kind:type, ...targetOptions, at:checkedAddress(at)});
+        ? host.addPendingPoint({...targetOptions, id, name:at})
+        : host.addPoint({...targetOptions, id, kind:type, at:checkedAddress(at)});
     const change = (remove,enable = false) => {
+        if (remove && pointCallbacks.get(id)?.point !== point) return;
         if (generation !== jsState.targetGeneration()) throw new Error("breakpoint no longer exists");
-        if (remove && !pointCallbacks.has(id)) return;
         host.point({id, remove, enable});
         action(remove ? "removed" : enable ? "enabled" : "disabled",targetOptions.tid,id);
         if (remove) forgetPoints([id]);
@@ -429,8 +429,8 @@ function install(type, at, callback, options = {}, onRemove) {
         enable() { change(false,true); },
         remove() { change(true); },
     });
-    pointCallbacks.set(id, {point, onRemove});
-    action(onRemove ? "sample" : pending ? "pending" : "probe",targetOptions.tid,id,type);
+    pointCallbacks.set(id, {point, onRemove, once});
+    action(once ? "once" : onRemove ? "sample" : pending ? "pending" : "probe",targetOptions.tid,id,type);
     return point;
 }
 
@@ -787,6 +787,15 @@ function create_dbg() {
         },
         hardwareWatchpoint(at, callback, options) { return install("hardware_watchpoint",at,callback,options); },
         softwareWatchpoint(at, callback, options) { return install("software_watchpoint",at,callback,options); },
+        hardwareBreakpointOnce(at, callback, options) {
+            return install("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, undefined, true);
+        },
+        pendingBreakpointOnce(name, callback, options) { return install("pending",name,callback,options,undefined,true); },
+        softwareBreakpointOnce(at, callback, options) {
+            return install("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, undefined, true);
+        },
+        hardwareWatchpointOnce(at, callback, options) { return install("hardware_watchpoint",at,callback,options,undefined,true); },
+        softwareWatchpointOnce(at, callback, options) { return install("software_watchpoint",at,callback,options,undefined,true); },
         disassemble(at, count) {
             return nativeDisassembly("read", checkedAddress(at), instructionCount(count));
         },
@@ -812,7 +821,17 @@ async function dispatch(tid, token, events) {
     const context = {tid,token,active:true,decision:undefined};
     const expired = lifetime(context);
     const thread = makeThread(tid, true, context);
-    let probe;
+    // One instruction can trigger several watchpoints. Claim all one-shot
+    // handles before user code can inspect or remove a sibling from this stop.
+    if (events.length > 1) {
+        for (const event of events) {
+            const installed = pointCallbacks.get(event.breakpointId);
+            if (installed?.once) {
+                event.claimed = installed;
+                pointCallbacks.delete(event.breakpointId);
+            }
+        }
+    }
     const check = () => {
         if (!context.active || jsState.targetGeneration() !== generation) throw new Error("the callback no longer controls this stop");
     };
@@ -820,7 +839,6 @@ async function dispatch(tid, token, events) {
         for (const event of events) {
             if (!context.active || jsState.targetGeneration() !== generation) return;
             try {
-                probe = event.breakpointId;
                 const invoke = fn => host.runInContext(enter(context,thread,{sequence:event.sequence}), fn);
                 let result;
                 if (event.kind === "syscall") {
@@ -831,8 +849,9 @@ async function dispatch(tid, token, events) {
                         ...stopEvent(event), thread,
                     })));
                 } else if (event.breakpointId !== undefined) {
-                    const installed = pointCallbacks.get(event.breakpointId);
+                    const installed = event.claimed ?? pointCallbacks.get(event.breakpointId);
                     if (!installed) continue;
+                    if (installed.once) pointCallbacks.delete(event.breakpointId);
                     const hit = {
                         thread, address:event.address, breakpoint:installed.point,
                         preventOtherBreakpointOnThisThread() { check(); host.preventOtherStops(tid); },
@@ -884,12 +903,13 @@ async function dispatch(tid, token, events) {
                     })));
                 }
                 if (result != null) await Promise.race([result, expired]);
+            } catch (error) {
+                if (jsState.targetGeneration() === generation)
+                    reportError(error,"callback_error",{tid,token,probe:event.breakpointId});
             } finally {
                 leave(context);
             }
         }
-    } catch (error) {
-        if (jsState.targetGeneration() === generation) reportError(error,"callback_error",{tid,token,probe});
     } finally {
         activeScopes.delete(context);
         discardSteps(context);

@@ -9,16 +9,12 @@ fn ai_command_error(name: &str) -> Option<String> {
         "break" | "tbreak" | "hbreak" => {
             let method = if name == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
             breakpoint = format!(r#"const done = createCompletion();
-let removed = false;
-const bp = dbg.{method}("target_fn", hit => {{
-    if (removed) return;
-    hit.breakpoint.remove();
-    removed = true;
+const bp = dbg.{method}Once("target_fn", hit => {{
     console.log(hit.thread.tid);
     done.complete();
 }});
 try {{ if (!await done.wait(1000)) console.log("timeout"); }}
-finally {{ if (!removed) bp.remove(); }}"#);
+finally {{ bp.remove(); }}"#);
             &breakpoint
         }
         "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",

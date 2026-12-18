@@ -129,12 +129,17 @@ pub(super) fn tick(
                     address,
                     watch,
                 } => {
-                    let (id,hits) = state
+                    let Some((id,hits)) = state
                         .target
                         .as_mut()
                         .ok_or_else(no_target)?
                         .live()?
-                        .point_hit(tid, id)?;
+                        .point_hit(tid, id)? else {
+                            // The engine already marked this thread as in a callback.
+                            // Release it unless this same stop has another live watchpoint.
+                            by_tid.entry(tid).or_default();
+                            continue;
+                        };
                     let mut row = StopEvent {
                         kind: if watch.is_some() {
                             "watchpoint"
@@ -255,6 +260,9 @@ pub(super) fn tick(
                 }
             }
         }
+    }
+    for (tid, _) in by_tid.extract_if(.., |_, rows| rows.is_empty()) {
+        state.borrow_mut().target.as_mut().ok_or_else(no_target)?.live()?.finish_callback(tid, None)?;
     }
     let removed = std::mem::take(&mut state.borrow_mut().shared.removed_points);
     if exited {

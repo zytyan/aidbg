@@ -233,14 +233,30 @@ impl Presentation {
         let mut events: Vec<_> = session.events.iter().chain(&signals).collect();
         events.sort_by_key(|e| e.sequence);
         let mut newest = self.last_event;
-        if full && !events.is_empty() {
-            blocks.push("Pending event details".into());
-        }
+        // Completed probe hits are history. Reserve the critical budget for live
+        // stops and failures, and show the current command before this history.
+        let mut history = std::collections::BTreeMap::new();
+        let mut pending_header = false;
         for event in events {
             let sequence = event.sequence;
             if full || sequence.is_none_or(|seq| newest.is_none_or(|last| seq > last)) {
                 if full || sequence.is_none_or(|seq| !summarized.contains(&seq)) {
-                    blocks.push(event_text(event, full));
+                    if event.paused == Some(false)
+                        && matches!(event.kind.as_str(), "breakpoint" | "watchpoint")
+                        && let Some(id) = event.breakpoint_id
+                    {
+                        let (count, tids, last) = history.entry((event.kind.as_str(), id))
+                            .or_insert_with(|| (0usize, BTreeSet::new(), event));
+                        *count += 1;
+                        tids.extend(event.tid);
+                        *last = event;
+                    } else {
+                        if full && !pending_header {
+                            blocks.push("Pending event details".into());
+                            pending_header = true;
+                        }
+                        blocks.push(event_text(event, full));
+                    }
                 }
                 if let Some(tid) = event.tid {
                     summarized_threads.insert(tid);
@@ -305,6 +321,19 @@ impl Presentation {
             {
                 append_process_output(p, ordinary, blocks);
             }
+        }
+        let mut groups: Vec<_> = history.into_values().collect();
+        groups.sort_unstable_by_key(|(count, _, last)| std::cmp::Reverse((*count, last.sequence)));
+        const MAX_GROUPS: usize = 16;
+        for (count, tids, last) in groups.iter().take(MAX_GROUPS) {
+            let mut text = event_text(last, full);
+            if *count > 1 {
+                write!(text, "\n  {count} hits across {} thread{} in this history (latest shown).", tids.len(), if tids.len()==1 { "" } else { "s" }).unwrap();
+            }
+            ordinary.push(text);
+        }
+        if groups.len() > MAX_GROUPS {
+            ordinary.push(format!("* {} more probes in structured event history.", groups.len() - MAX_GROUPS));
         }
         if data.output_dropped || full && session.output_dropped {
             blocks.push("* Script output was dropped from its buffer.".into());

@@ -216,6 +216,25 @@ def check(client, tmp):
     """,result_wait_ms=5000)
     assert logs(reply)==[[True]],reply
 
+    for method in ("softwareBreakpointOnce", "hardwareBreakpointOnce"):
+        client.tool("run",path=str(tmp/"multi"),pause=True)
+        reply=client.script("""
+            let hits = 0;
+            const point = dbg.%s("multi.cc:2", async hit => {
+                ++hits;
+                if (hit.breakpoint.listLocationsNow().length) throw Error("group still installed");
+                hit.breakpoint.remove();
+                await hit.thread.next();
+                console.log(hit.thread.backtrace(1)[0].line);
+            });
+            if (point.listLocationsNow().length !== 2) throw Error("expected two sites");
+            point.disable(); point.enable();
+            await fmt.gdb("continue");
+            const exit = await dbg.waitExit(3000);
+            console.log(hits, exit.kind === "exit" && exit.reason === "code" && exit.code);
+        """ % method, result_wait_ms=5000)
+        assert logs(reply)==[[3],[1,5]],reply
+
     client.tool("run",path=str(tmp/"multi"),pause=True)
     try:
         reply=client.script("""

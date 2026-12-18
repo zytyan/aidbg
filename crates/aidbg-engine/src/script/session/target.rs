@@ -93,6 +93,7 @@ struct Point {
 }
 
 struct PendingPoint {
+    temporary: bool,
     hits: u64,
     name: String,
     module: Option<String>,

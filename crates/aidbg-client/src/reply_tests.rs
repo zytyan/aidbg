@@ -222,3 +222,27 @@ fn followups_distinguish_timeouts_and_input() {
     let text=&reply.content[0].as_text().unwrap().text;
     assert!(text.contains(r#"reply_to_ask({handler: "x\"7","#) && text.contains("reject_ask({handler:") && !text.contains("script_wait("),"{text}");
 }
+
+#[test]
+fn completed_probe_history_cannot_hide_the_result_or_live_stops() {
+    let mut p = Presentation::default();
+    let mut events: Vec<_> = (1..=4096).map(|n| json!({
+        "sequence":n, "kind":"breakpoint", "breakpointId":1, "tid":n%8+42, "paused":false
+    })).collect();
+    events.push(json!({"sequence":4097,"kind":"watchpoint","breakpointId":2,"tid":43,"paused":false,"after":"0x3"}));
+    events.push(json!({"sequence":4098,"kind":"watchpoint","breakpointId":2,"tid":43,"paused":false,"after":"0x4"}));
+    events.push(json!({"sequence":4099,"kind":"breakpoint","breakpointId":1,"tid":44,"paused":true}));
+    let reply = || document(json!({"output":[{"value":{"kind":"fmt","text":"Deleted breakpoint 1"}}], "dropped_events":15353,
+                                   "session":{"events":events}}));
+    let render = |p: &mut Presentation, tool| p.render(reply(), tool, None, false, None)
+        .content[0].as_text().unwrap().text.clone();
+    let answer = render(&mut p, "gdb");
+    assert!(answer.starts_with("Deleted breakpoint 1") && answer.contains("15353"),"{answer}");
+    assert!(answer.contains("Thread 44 stopped: breakpoint #1"));
+    assert!(answer.contains("4096 hits across 8 threads") && answer.contains("New value: 0x4"), "{answer}");
+    assert!(answer.len()<1024);
+    assert!(!render(&mut p, "gdb").contains("reported:"));
+    assert!(render(&mut p, "status").contains("[event 4096]"));
+    let raw=p.render(reply(), "status", None, true, None);
+    assert_eq!(raw.structured_content.unwrap()["session"]["events"].as_array().unwrap().len(),4099);
+}

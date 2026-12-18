@@ -25,6 +25,7 @@ impl State {
             "sample"=>("sample","Temporary probe installed. traceHits removes it when sampling ends."),
             "call"=>("call","Target function returned. Its side effects persist after the callback."),
             "syscall"=>("syscall","System call executed in the target. Check the return value."),
+            "once"=>("once","One-shot probe installed. Removed before the first callback. Use point.remove() in finally to cancel if no hit arrives."),
             "probe"=>("probe","Probe installed. It remains active after script completion until removed. Use point.remove() in finally."),
             "pending"=>("pending","Pending probe registered. It can bind when a module loads. Use point.remove() to cancel."),
             "removed"=>("removed","Probe removed."),

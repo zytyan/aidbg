@@ -306,7 +306,7 @@ def validate_types_and_input(client):
     tools = {tool["name"]: tool for tool in client.rpc("tools/list")["tools"]}
     assert set(tools) == TOOLS
     for text in (client.instructions, client.quick_start, tools["gdb"]["description"]):
-        assert "traceHit" not in text and "createCompletion()" in text and "dbg.softwareBreakpoint" in text, text
+        assert "traceHit" not in text and "createCompletion()" in text and "dbg.softwareBreakpointOnce" in text, text
     schema = {name: tool["inputSchema"]["properties"] for name, tool in tools.items()}
     assert set(schema["attach"]) == {"pid", "scratchpad", "output_format"}
     assert set(schema["docs"]["section"]["enum"]) == {
@@ -687,6 +687,31 @@ def validate_quick_start(client, fixture, owned):
     assert local == ["uint32_t", 17, "number", "17"], reply
     assert not any(row["value"].get("action") == "evalRunning" for row in reply["output"]), reply
     owned.remove(pid)
+
+
+def validate_once(client, fixture, owned):
+    for method in ("softwareBreakpointOnce", "hardwareBreakpointOnce", "pendingBreakpointOnce"):
+        pid = client.tool("run", path=fixture, arg=["once-race"])["result"]["pid"]
+        owned.add(pid)
+        reply = client.script("""
+            let hits = 0;
+            const point = dbg.%s("remove_site", hit => {
+                ++hits;
+                console.log(hit.breakpoint.listLocationsNow().length,
+                            hit.breakpoint.listMatchingThreadIdsNow().length);
+                hit.breakpoint.remove();
+                throw Error("intentional one-shot failure");
+            });
+            const unused = dbg.softwareBreakpointOnce("fixture_stop", () => { throw Error("unexpected hit"); });
+            unused.remove(); unused.remove();
+            await fmt.gdb("continue");
+            const exit=await dbg.waitExit(5000);
+            console.log(hits, exit.kind==="exit" && exit.reason==="code" && exit.code);
+        """ % method, result_wait_ms=6500)
+        errors = [r for r in reply["output"] if r["value"]["kind"] == "callback_error"]
+        assert len(errors)==1 and "intentional one-shot failure" in str(errors),reply
+        assert logs(reply)==[[0,0],[1,0]] and not reply["paused_threads"],reply
+        owned.remove(pid)
 
 
 def validate_native_gdb(client, fixture, owned):
@@ -1573,12 +1598,19 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         """, result_wait_ms=5000)
         assert logs(reply) == [[17]], reply
     reply = client.script("""
-        import type { Value } from "aidbg";
+        import type { Breakpoint, Value } from "aidbg";
+        let second: Breakpoint;
         dbg.softwareWatchpoint("watched", hit => {
             console.log("read", hit.access, hit.length, (hit.before as Value.Scalar<number>).$read());
             hit.breakpoint.remove();
         }, {length:4, access:"read"});
-        dbg.softwareWatchpoint("watched", hit => {
+        dbg.softwareWatchpointOnce("watched", hit => {
+            if (second.listLocationsNow().length) throw Error("sibling still installed");
+            second.remove();
+            throw Error("first watch failed");
+        }, {length:4, access:"write"});
+        second = dbg.softwareWatchpointOnce("watched", hit => {
+            if (hit.breakpoint.listLocationsNow().length) throw Error("watch still installed");
             console.log("write", hit.access, (hit.before as Value.Scalar<number>).$read(),
                         (hit.after as Value.Scalar<number>).$read());
             hit.breakpoint.remove();
@@ -1592,9 +1624,12 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         await fmt.gdb("continue");
     """)
     events = logs(reply)
+    output = list(reply["output"])
     if not reply["paused_threads"]:
         reply = await_state(client, lambda state: bool(state["paused_threads"]))
         events += logs(reply)
+        output.extend(reply["output"])
+    assert "first watch failed" in str(output),output
     assert events == [["read", "read", 4, 33], ["write", "write", 33, 44], ["SIGUSR1", pid]], reply
     assert not reply["waiting_inputs"], reply
     assert reply["paused_threads"] == [pid], reply
@@ -3248,6 +3283,7 @@ if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
                 request(b"c")
             # Run the guide verbatim against a live service, including its success path.
             section = client.quick_start.split("## Collect breakpoint results\n", 1)[1]
+            section = section.split("### Repeated hits", 1)[1]
             snippet = section.split("```ts\n", 1)[1].split("```", 1)[0]
             reply = client.script(snippet, result_wait_ms=20)
             script_id = reply["result"]["script_id"]
@@ -3657,6 +3693,20 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
     owned.remove(parent)
 
     child = launch("dlopen", library)
+    check("""
+        let calls = 0;
+        const bp = dbg.pendingBreakpointOnce("fixture_linked", hit => {
+            ++calls;
+            console.log(hit.breakpoint.listLocationsNow().length);
+        }, {module:"session-test.so"});
+        console.log(bp.address === null);
+        await fmt.gdb("continue");
+        const exit = await dbg.waitExit(4000);
+        console.log(calls, exit.kind === "exit" && exit.reason === "code" && exit.code);
+    """, [[True], [0], [1,24]])
+    owned.remove(child)
+
+    child = launch("dlopen", library)
     reply = check(f"const verifyFrameValues = {json.dumps(verify_frame_values)};\n" + """
         const point = dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});
         console.log(point.address === null);
@@ -3775,7 +3825,8 @@ def validate_debug_cases(client, fixtures, owned):
             import type {{Value}} from "aidbg";
             const at = (await dbg.requireSymbol("{symbol}")).address + {offset}n;
             const done = createCompletion();
-            dbg.hardwareWatchpoint(at, async stop => {{
+            dbg.hardwareWatchpointOnce(at, async stop => {{
+                if (stop.breakpoint.listLocationsNow().length) throw Error("watch still installed");
                 await fmt.gdb("si");
                 console.log((stop.before as Value.Scalar<number>).$read(),
                             (stop.after as Value.Scalar<number>).$read(), dbg.memory.readUint32(at));
@@ -4100,6 +4151,7 @@ def main():
                 validate_live_elf(client, fixtures[0], owned)
                 validate_types_and_input(client)
                 validate_quick_start(client, fixtures[0], owned)
+                validate_once(client, fixtures[0], owned)
                 validate_native_gdb(client, fixtures[0], owned)
                 validate_presentation(client, fixtures[0], owned)
                 validate_deferred_snapshot(client, fixtures[0], owned)

@@ -498,19 +498,18 @@ impl Target {
         let remove = args.remove;
         let enable = args.enable;
         if live.pending_points.contains_key(&id) {
+            if remove {
+                return live.remove_pending_point(id);
+            }
             if !enable && live.points.contains_key(&id) {
                 live.update_point(id, None)?;
             }
-            if remove {
-                live.pending_points.remove(&id);
+            let pending = live.pending_points.get_mut(&id).unwrap();
+            pending.enabled = enable;
+            if !enable {
+                pending.site = None;
             } else {
-                let pending = live.pending_points.get_mut(&id).unwrap();
-                pending.enabled = enable;
-                if !enable {
-                    pending.site = None;
-                } else {
-                    live.refresh_pending_points()?;
-                }
+                live.refresh_pending_points()?;
             }
             return Ok(());
         }
@@ -523,7 +522,7 @@ impl Target {
             .filter(|name| !name.is_empty() && name.len() <= 1024)
             .ok_or_else(|| error("expected a symbol name of up to 1024 bytes"))?;
         let module = args.module;
-        live.register_pending_point(id, name, module)?;
+        live.register_pending_point(id, name, module, args.temporary)?;
         Ok(())
     }
     pub fn inspect_pending_point_address(

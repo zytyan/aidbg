@@ -226,6 +226,8 @@ pub enum Command {
     Report { path: PathBuf },
 }
 
+mod impact;
+
 pub fn report(path:PathBuf)->Result<()> {
     use std::io::BufRead;
     let mut calls=0;
@@ -237,19 +239,19 @@ pub fn report(path:PathBuf)->Result<()> {
     let mut reply_error=None;
     let mut errors=BTreeMap::new();
     let mut gaps=0;
-    let mut stops=BTreeMap::new();
-    let mut longest:Option<(u64,i64,u64,u64)>=None;
+    let mut impact = impact::Impact::default();
     let mut ended=false;
     let mut previous=0;
     let mut holds=0;
     let mut exits=Vec::new();
     for line in io::BufReader::new(std::fs::File::open(path)?).lines(){
-        let Ok(row)=serde_json::from_str::<Value>(&line?) else {gaps+=1;ended=false;stops.clear();continue};
+        let Ok(row)=serde_json::from_str::<Value>(&line?) else {gaps+=1;ended=false;impact.gap();continue};
         let n=row["n"].as_u64().ok_or("missing audit record number")?;
-        if previous+1!=n {gaps+=1;stops.clear();}
+        if previous+1!=n {gaps+=1;impact.gap();}
         previous=n;
         let data=&row["data"];
         ended=row["kind"]=="end";
+        if row["kind"] == "engine" { impact.observe(data, n); }
         match row["kind"].as_str() {
             Some("start") if data["format"]!=1=>return Err("unknown audit format".into()),
             Some("mcp_in") if data["method"]=="tools/call"=>calls+=1,
@@ -266,7 +268,7 @@ pub fn report(path:PathBuf)->Result<()> {
                 }
             }
             Some("check") if data["result"]["compiled"]!=true=>check_errors+=1,
-            Some("gap")=>{gaps+=1;stops.clear();}
+            Some("gap")=>{gaps+=1;impact.gap();}
             Some("engine")=>match data["event"].as_str(){
                 Some("script") if data["state"]=="failed"=>failed+=1,
                 Some("callback") if data["state"]=="begin"=>callbacks+=1,
@@ -277,23 +279,9 @@ pub fn report(path:PathBuf)->Result<()> {
                 }
                 Some("memory") if data["write"]==true=>writes+=1,
                 Some("input") if data["state"]=="waiting" && data["tid"].is_number()=>holds+=1,
-                Some("thread")=>{
-                    let id=(data["session_id"].as_u64(),data["identity"].as_u64());
-                    let us=data["us"].as_u64().ok_or("missing server time")?;
+                Some("thread") if data["state"]=="exited" && data["tid"]==data["pid"] => {
                     let tid=data["tid"].as_i64().ok_or("missing TID")?;
-                    match data["state"].as_str(){
-                        Some("stopped")=>{stops.insert(id,(us,n));}
-                        Some("exited"|"vanished"|"resumed"|"listening"|"detached")=>{
-                            if let Some((begin,at))=stops.remove(&id) {
-                                let span=us.saturating_sub(begin);
-                                if longest.is_none_or(|(max,..)|span>max){longest=Some((span,tid,at,n));}
-                            }
-                            if data["state"]=="exited" && data["tid"]==data["pid"] {
-                                exits.push((n,tid,data["reason"].clone(),data["detail"].clone()));
-                            }
-                        }
-                        _=>{}
-                    }
+                    exits.push((n,tid,data["reason"].clone(),data["detail"].clone()));
                 }
                 _=>{}
             }
@@ -313,11 +301,9 @@ pub fn report(path:PathBuf)->Result<()> {
             session.unwrap_or_default(),tid.unwrap_or_default());
     }
     println!("Memory writes {writes}, input waits holding a thread {holds}");
-    if let Some((span,tid,from,to))=longest {
-        println!("Longest observed debugger stop {:.3} ms on TID {tid}, records {from}..{to}",span as f64/1000.);
-    }
+    let unpaired = impact.report();
     for (n,tid,reason,detail) in exits {println!("PID {tid} exited ({reason} {detail}), record {n}");}
-    println!("Unpaired stops {}, gaps {gaps}, end marker {ended}",stops.len());
+    println!("Unpaired stops {unpaired}, gaps {gaps}, end marker {ended}");
     if gaps>0 || !ended {println!("Incomplete audit. Missing events cannot establish target state.");}
     Ok(())
 }

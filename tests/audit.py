@@ -10,6 +10,38 @@ from server_fixture import wait_for_socket
 from session import Client, logs
 
 
+def hot_probe(c, fixture):
+    # Reproduce the model's mistaken local flag. The callback returns early,
+    # but the debugger still traps on every call after the script has ended.
+    c.tool("run", path=str(fixture), arg=["hot-probe"])
+    c.script("""
+        let removed = false;
+        dbg.softwareBreakpoint("remove_site", () => {
+            if (removed) return;
+            removed = true;
+        });
+        await fmt.gdb("continue");
+    """)
+    c.script('dbg.memory.writeUint32((await dbg.requireSymbol("remove_go")).address, 1);')
+    deadline = time.monotonic() + 5
+    while True:
+        text = c.rpc("tools/call", name="status", arguments={})["content"][0]["text"]
+        if "96 hits across 1 thread" in text:
+            break
+        assert time.monotonic() < deadline, text[:1000]
+        time.sleep(.03)
+    assert text.count("reported: breakpoint") == 1 and "truncated" not in text, text
+    answer = c.rpc("tools/call", name="gdb", arguments={"command":"clear remove_site; info breakpoints"})
+    result = answer["content"][0]["text"]
+    assert "Target:" in result and " enabled " not in result and "truncated" not in result, result
+    reply = c.script("""
+        dbg.memory.writeUint32((await dbg.requireSymbol("remove_go")).address, 2);
+        const exit=await dbg.waitExit(3000);
+        console.log(exit.kind==="exit" && exit.reason==="code" && exit.code);
+    """,result_wait_ms=4000)
+    assert logs(reply)==[[0]], reply
+
+
 def check(bins, fixture):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -86,6 +118,7 @@ await dbg.waitExit(2000);'''
                     console.log(calls, exit.kind==="exit" && exit.reason==="code" && exit.code);
                 """,result_wait_ms=5000)
                 assert logs(race)==[[1,0]],race
+                hot_probe(c, fixture)
                 # Four live workers wait for this return. A failure after the
                 # await must be visible even though the outer script succeeds.
                 for full in (False,True):
@@ -181,6 +214,9 @@ await dbg.waitExit(2000);'''
         report=subprocess.check_output([bins/"aidbg","audit","report",path],text=True)
         assert "gaps 0, end marker true" in report and "check errors 1" in report and "Longest observed" in report, report
         assert "recorded callback errors 2" in report and "HIGH callback error" in report and "audit failure after finish" in report,report
+        assert "96 hits on 1 TID" in report and "96 hits after script ended" in report, report
+        interrupts = sum(e.get("state")=="requested" and e.get("reason")=="interrupt" for e in events)
+        assert f"Interrupt requests {interrupts}," in report and "cumulative stopped thread-time" in report,report
         legacy=root/"old.jsonl"
         replies=[r for r in rows if r["kind"]=="raw_reply" and "callback_error" in json.dumps(r)]
         assert replies

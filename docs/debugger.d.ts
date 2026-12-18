@@ -411,6 +411,28 @@ export interface Debugger {
         cb: WatchpointCallback | null,
         opt: WatchpointOptions
     ): Breakpoint;
+    /** Once 系列在首个匹配的线程命中时撤销全部位置，再调用一次回调。超时未命中时用 finally { point.remove(); } 取消。 */
+    pendingBreakpointOnce(name: string, callback: BreakpointCallback, options?: { module?: string }): PendingBreakpoint;
+    hardwareBreakpointOnce(
+        at: AddressOrSymbol,
+        cb: BreakpointCallback,
+        options?: number | BreakpointOptions
+    ): Breakpoint;
+    softwareBreakpointOnce(
+        at: AddressOrSymbol,
+        cb: BreakpointCallback,
+        options?: number | BreakpointOptions
+    ): Breakpoint;
+    hardwareWatchpointOnce(
+        at: AddressOrSymbol,
+        cb: WatchpointCallback,
+        opt: WatchpointOptions
+    ): Breakpoint;
+    softwareWatchpointOnce(
+        at: AddressOrSymbol,
+        cb: WatchpointCallback,
+        opt: WatchpointOptions
+    ): Breakpoint;
 }
 
 export interface BreakpointOptions {

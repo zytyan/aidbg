@@ -26,17 +26,13 @@ console.log(packet.tail[1].$read());
 `const r = dbg.thread(dbg.pid).eval("$p->length", {locals: vars});`
 `await fmt.gdb('printf "length=%u", packet.length');`
 
-## break FUNCTION · p/x $rdi or $x0 · frame 1; p local.length
+## tbreak FUNCTION · p/x $rdi or $x0 · frame 1; p local.length
 
 ```ts
 import type { X86Registers, ARM64Registers } from "aidbg";
 
 const done = createCompletion();
-let removed = false;
-const point = dbg.softwareBreakpoint("fixture_stop", hit => {
-    if (removed) return;
-    hit.breakpoint.remove();
-    removed = true;
+const point = dbg.softwareBreakpointOnce("fixture_stop", hit => {
     try {
         const t = hit.thread;
         const regs = t.registers;
@@ -54,9 +50,11 @@ const point = dbg.softwareBreakpoint("fixture_stop", hit => {
 try {
     if (!await done.wait(1000)) console.log("timeout");
 } finally {
-    if (!removed) point.remove();
+    point.remove();
 }
 ```
+
+`Once` removes every location before the first callback. Keep `finally` for timeout.
 
 ## p packet.node->value
 
@@ -130,7 +128,7 @@ console.log(frames);
 - GDB si / ni / finish · `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`
 - Step one of several paused threads · `await dbg.withPauseSome([tid1, tid2], async ts => { await ts[0].fmt.gdb("ni"); })`
 - Source step / next / until · `await dbg.thread(tid).withPauseThis(t => t.fmt.gdb("next; info line"))`
-- Line breakpoint · `const bp = dbg.softwareBreakpoint("main.c:42", hit => console.log(hit.address));` · `bp.remove()`
+- Line breakpoint · `const bp = dbg.softwareBreakpointOnce("main.c:42", hit => console.log(hit.address));` · `bp.remove()`
 - stepi · `await dbg.thread(tid).withPauseThis(t => t.stepi())`
 - nexti · `await dbg.thread(tid).withPauseThis(t => t.nexti())`
 - finish in a breakpoint callback · `await hit.thread.finish()`

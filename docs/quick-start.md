@@ -296,7 +296,7 @@ const fn = await dbg.requireSymbol("fixture_stop");
 const site = await dbg.addrToLine(fn.address);
 if (site) {
     const done = createCompletion();
-    const bp = dbg.softwareBreakpoint(`${site.file}:${site.line}`, hit => {
+    const bp = dbg.softwareBreakpointOnce(`${site.file}:${site.line}`, hit => {
         console.log(hit.address);
         done.complete();
     });
@@ -329,7 +329,7 @@ If any command is disabled, the entire batch is rejected before it runs.
 | Disabled command | Use in `script_run` |
 |---|---|
 | `interrupt` | `console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)))` |
-| `break`, `tbreak`, `hbreak` | [`dbg.softwareBreakpoint` or `dbg.hardwareBreakpoint` with `createCompletion()`](#collect-breakpoint-results) |
+| `break`, `tbreak`, `hbreak` | [`dbg.softwareBreakpointOnce` or `dbg.hardwareBreakpointOnce` with `createCompletion()`](#collect-breakpoint-results) |
 
 Replace `dbg.pid` with the worker TID if needed. Replace `fixture_stop` with
 your own low-frequency symbol. For existing stops, check `status`. GDB
@@ -502,6 +502,43 @@ operation. Await it for an asynchronous operation. Exceptions and rejected
 promises propagate to the caller.
 
 ## Collect breakpoint results
+
+### tbreak FUNCTION · first matching thread
+
+```ts
+const done = createCompletion();
+const point = dbg.softwareBreakpointOnce("fixture_stop", async hit => {
+    try {
+        await hit.thread.finish();
+        console.log(hit.thread.tid, hit.thread.registers);
+    } finally { done.complete(); }
+});
+try {
+    if (!await done.wait(1000)) console.log("timeout");
+} finally { point.remove(); }
+```
+
+`Once` removes all locations before invoking the callback, even if the callback
+throws or awaits a step. A timeout alone leaves an unhit probe installed.
+Use the same pattern with `hardwareBreakpointOnce` or `pendingBreakpointOnce`.
+
+### watch VARIABLE · first write
+
+```ts
+const done = createCompletion();
+const point = dbg.hardwareWatchpointOnce("watched", hit => {
+    console.log(hit.thread.tid, hit.address, hit.before, hit.after);
+    done.complete();
+}, {length: 4, access: "write"});
+try {
+    if (!await done.wait(1000)) console.log("timeout");
+} finally { point.remove(); }
+```
+
+`softwareWatchpointOnce` uses the same arguments. Software watchpoints
+single-step the target and can severely slow a running service.
+
+### Repeated hits
 
 Replace `fixture_stop` with a low-frequency function that the service will call again.
 Use `{tid}` to select a thread. `point.listMatchingThreadIdsNow()` returns a

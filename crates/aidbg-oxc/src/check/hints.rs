@@ -71,7 +71,7 @@ impl<'a> Site<'a> {
                 return format!(" Use dbg.memory.readUint{}(address). For a pointer use dbg.memory.readPointer(address).",&key[5..]),
             ("Debugger","setBreakpoint"|"probe"|"bp"|"break"|"breakpoint"|"tbreak"|"hbreak") => {
                 let method = if key == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
-                return format!(r#" On a running target use const done = createCompletion(); let removed = false; const bp = dbg.{method}(name, hit => {{ if (removed) return; hit.breakpoint.remove(); removed = true; console.log(hit.thread.tid); done.complete(); }}); try {{ if (!await done.wait(1000)) console.log("timeout"); }} finally {{ if (!removed) bp.remove(); }}"#);
+                return format!(r#" On a running target use const done = createCompletion(); const bp = dbg.{method}Once(name, hit => {{ console.log(hit.thread.tid); done.complete(); }}); try {{ if (!await done.wait(1000)) console.log("timeout"); }} finally {{ bp.remove(); }}"#);
             }
             ("Debugger"|"Thread","interrupt"|"pause"|"withPause"|"pauseThread"|"pauseAll"|"resume"|"resumeAll"|"resumeThread"|"continue") =>
                 " Attached services normally keep running. For stacks use console.log(await dbg.backtraceAll()). For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)). The callback releases its temporary stop. Only for a paused launch use await fmt.gdb(\"continue\") after setup.",
@@ -162,7 +162,7 @@ pub(super) fn call<'a>(c:&'a CallExpression<'_>) -> &'a str {
 pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
     match (receiver,method) {
         ("Debugger","traceHits") => " Use const trace = await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}); console.log(trace.hits); Each hit contains only tid.",
-        ("Debugger","softwareBreakpoint"|"hardwareBreakpoint") => " The callback receives one hit. Read hit.thread.registers or hit.thread.backtrace() and return.",
+        ("Debugger","softwareBreakpoint"|"hardwareBreakpoint"|"softwareBreakpointOnce"|"hardwareBreakpointOnce"|"pendingBreakpointOnce") => " The callback receives one hit. Read hit.thread.registers or hit.thread.backtrace() and return.",
         ("Debugger","onSignal") => " Use a callback with one hit parameter. Read hit.signalName and hit.thread. A signal left undecided stays pending.",
         ("SignalHit","setDecisionForCallbackEnd") => " Choose one of \"deliverAndResume\", \"discardAndStayPaused\" or \"discardAndResume\". Delivery may terminate the target.",
         ("Completion","wait") => " Supply a timeout in milliseconds. Outside the callback use if (await done.wait(1000)) { console.log(result) } else { console.log('timeout') }.",

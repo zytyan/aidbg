@@ -577,13 +577,14 @@ static void *remove_peer(void *arg) {
     }
     return (void *)(intptr_t)(remove_site(id) != id + 37);
 }
-static int concurrent_remove(void) {
+static int concurrent_remove(int race) {
     pthread_t workers[6];
     alarm(6);
     if (signal(SIGTRAP, count_trap) == SIG_ERR) return 90;
     for (intptr_t i=0; i<6; i++)
         if (pthread_create(&workers[i], NULL, remove_peer, (void *)i)) return 91;
     while (remove_waiting != 6) usleep(100);
+    if (race) remove_go = 1;
     if (remove_site(6) != 43) return 92;
     for (int i=0; i<6; i++) {
         void *result;
@@ -611,7 +612,16 @@ int main(int argc, char **argv) {
         parallel_delay = 900000;
         return parallel_steps(0);
     }
-    if (argc > 1 && !strcmp(argv[1], "remove-race")) return concurrent_remove();
+    if (argc > 1 && !strcmp(argv[1], "remove-race")) return concurrent_remove(0);
+    if (argc > 1 && !strcmp(argv[1], "once-race")) return concurrent_remove(1);
+    if (argc > 1 && !strcmp(argv[1], "hot-probe")) {
+        alarm(10);
+        while (!remove_go) usleep(100);
+        for (int i = 0; i < 96; ++i)
+            if (remove_site(i) != i + 37) return 96;
+        while (remove_go == 1) usleep(100);
+        return remove_site(96) == 133 ? 0 : 97;
+    }
     if (argc > 1 && !strcmp(argv[1], "step-parallel")) return parallel_steps(0);
     if (argc > 1 && !strcmp(argv[1], "step-staggered")) return parallel_steps(30000);
     if (argc > 1 && !strcmp(argv[1], "step-tail")) return step_tail_call(0);

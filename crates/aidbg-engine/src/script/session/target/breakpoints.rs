@@ -335,7 +335,11 @@ impl Live {
             }
             Ok(())
         };
-        if sites.len()==1 {apply(self)} else {self.with_frozen(apply)}
+        if sites.len()==1 {apply(self)} else {self.with_frozen(apply)}?;
+        if remove {
+            for (id, _) in sites { self.watch_values.remove(&id); }
+        }
+        Ok(())
     }
 
     pub(super) fn refresh_pending_points(&mut self) -> Result<()> {
@@ -390,7 +394,7 @@ impl Live {
                 id,
                 "software_breakpoint",
                 address,
-                &api::AddPointArgs::default(),
+                &api::AddPointArgs { temporary: pending.temporary, ..Default::default() },
             )
             .map_err(|issue| error(format!("patch symbol at {}: {issue}", hex(address))))?;
             self.pending_points.get_mut(&id).unwrap().site = Some(site);
@@ -403,6 +407,7 @@ impl Live {
         id: u32,
         name: &str,
         module: Option<String>,
+        temporary: bool,
     ) -> Result<()> {
         let had_loader_hook = self.loader_hook.is_some();
         let symbol = module.as_ref().map_or_else(
@@ -415,6 +420,7 @@ impl Live {
             live.pending_points.insert(
                 id,
                 PendingPoint {
+                    temporary,
                     hits: 0,
                     name: name.to_owned(),
                     module,
@@ -431,7 +437,7 @@ impl Live {
                 live.verify()
             });
             if result.is_err() {
-                rollback = live.rollback_pending_point(id, had_loader_hook);
+                rollback = live.remove_pending_site(id, had_loader_hook);
             } else {
                 operation = "restore target threads";
             }
@@ -449,7 +455,7 @@ impl Live {
             } else {
                 if self.pending_points.contains_key(&id) && rollback.is_ok() {
                     rollback =
-                        self.with_frozen(|live| live.rollback_pending_point(id, had_loader_hook));
+                        self.with_frozen(|live| live.remove_pending_site(id, had_loader_hook));
                 }
                 self.execution_state()
             };
@@ -465,12 +471,22 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn rollback_pending_point(&mut self, id: u32, had_loader_hook: bool) -> Result<()> {
+    pub(super) fn remove_pending_point(&mut self, id: u32) -> Result<()> {
+        // The loader trap is shared. Leaving it armed after the last removal
+        // would keep stopping the process on unrelated dlopen/dlclose calls.
+        if self.pending_points.len() == 1 && self.loader_hook.is_some() {
+            self.with_frozen(|live| live.remove_pending_site(id, false))
+        } else {
+            self.remove_pending_site(id, true)
+        }
+    }
+
+    fn remove_pending_site(&mut self, id: u32, keep_loader_hook: bool) -> Result<()> {
         if self.points.contains_key(&id) {
             self.update_point(id, None)?;
         }
         self.pending_points.remove(&id);
-        if !had_loader_hook && let Some(address) = self.loader_hook {
+        if !keep_loader_hook && let Some(address) = self.loader_hook {
             self.trace.rewind_software_stops()?;
             self.trace.unpatch(address)?;
             for thread in self.trace.threads.values_mut() {
