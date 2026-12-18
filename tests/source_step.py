@@ -87,6 +87,15 @@ def transfer(client,binary,start,cmd,lines,full=False):
         expected = {7:("inner",0),16:("outer",52),22:("main",94)} if binary.name=="nested" else {}
         fn,value = expected.get(start,("main",0))
         assert symbol.split("(")[0]==fn and seen==value,reply
+        # GCC can attribute a landing pad's CET/BTI instruction to the
+        # preceding block. Keep the actual stop PC for the GDB comparison.
+        if ext==".cc" and line is not None and line not in lines:
+            at = int(pc,16)
+            insn = subprocess.check_output(["objdump","-d",f"--start-address={at}",
+                f"--stop-address={at+4}",binary],text=True)
+            assert re.search(rf"^\s*{at:x}:.*\b(endbr64|bti)\b",insn,re.M), (insn,reply)
+            loc = subprocess.check_output(["addr2line","-e",binary,hex(at+4)],text=True)
+            line = int(loc.rsplit(":",1)[1].split()[0])
         # Clang may emit line 0 for the landing pad before the catch body.
         assert line in lines or (line is None and ext==".cc"),reply
         return int(pc,16),seen
