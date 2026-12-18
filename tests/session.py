@@ -20,24 +20,33 @@ from server_fixture import wait_for_socket
 from sparse_elf import elf_header, validate as validate_sparse_elf
 from transport_mock import TransportMock, validate_transport_recovery
 
-TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "elf_info", "reply_to_ask", "reject_ask",
-         "snapshot", "snapshot_symbols", "status", "gdb", "ps", "set_fork_policy", "docs", "debug_args", "syscall_table"}
+from web import http_req
+
+TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "reply_to_ask", "reject_ask",
+         "shell", "status", "gdb", "docs"}
 
 
 class Client:
-    def initialize(self, executable, socket, use_env=False):
+    def initialize(self, executable, socket, use_env=False, web=False):
         environment = {**os.environ, "AIDBG_SERVER": socket} if use_env else None
+        args = [executable, "mcp"]
+        if web:
+            self.web_token = os.urandom(24).hex()
+            args.extend(["--web", "127.0.0.1:0", "--web-token", self.web_token])
         self.process = subprocess.Popen(
-            [executable, "mcp"], env=environment,
+            args, env=environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if web:
+            notice = self.process.stderr.readline().decode()
+            self.web_url = re.search(r"http://127\.0\.0\.1:\d+", notice).group()
         self.counter = 0
         info = self.rpc("initialize", protocolVersion="2024-11-05", capabilities={},
                         clientInfo={"name": "aidbg integration test", "version": "1"})
         self.instructions = info["instructions"]
         self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def __init__(self, executable, socket, token, *, resume=False, use_env=False):
-        self.initialize(executable, socket, use_env)
+    def __init__(self, executable, socket, token, *, resume=False, use_env=False, web=False):
+        self.initialize(executable, socket, use_env, web)
         docs = self.rpc("tools/call", name="docs", arguments={"section": "all", "output_format": "structured"})["structuredContent"]
         debugger_types = self.rpc("resources/read", uri=docs["full_api"])["contents"][0]["text"]
         node_types = self.rpc("resources/read", uri="aidbg://node.d.ts")["contents"][0]["text"]
@@ -67,7 +76,7 @@ class Client:
         assert "export const someCustomVar" in workflow and "dbg.attachBtf" in workflow, workflow
         unknown = self.rpc("tools/call", name="docs", arguments={"section": "invalid"})
         assert unknown["isError"] and "Unknown docs section" in unknown["content"][0]["text"], unknown
-        disconnected = self.rpc("tools/call", name="ps", arguments={"output_format": "structured"})
+        disconnected = self.rpc("tools/call", name="shell", arguments={"command": "true", "output_format": "structured"})
         assert disconnected["isError"] and "connect" in disconnected["structuredContent"]["error"], disconnected
         connect_args = {"session": token, "new_session": not resume, "output_format": "structured"}
         if not use_env:
@@ -115,6 +124,22 @@ class Client:
             assert not any(row["value"]["kind"] == "script_error" for row in result["output"]), result
         return result
 
+    def web_snapshot(self, *, error=False, **options):
+        endpoint = "snapshot_symbols" if "snapshot_id" in options else "snapshot"
+        code, body = http_req(self.web_url, "POST", "/api/" + endpoint, options,
+                              {"X-Aidbg-Token": self.web_token})
+        data = json.loads(body)
+        assert data["ok"] != error, (code, data)
+        return data["reply"]
+
+    def elf(self, *, error=False, **options):
+        query = f"dbg.elfInfo({json.dumps(options)})"
+        if error:
+            result = self.script("try {" + query + "} catch(e) {console.log(String(e));}")
+            return logs(result)[0][0]
+        result = self.script("console.log(JSON.stringify(" + query + "));")
+        return json.loads(logs(result)[0][0])
+
     def close(self):
         if self.process.poll() is None:
             self.process.stdin.close()
@@ -153,7 +178,7 @@ def await_state(client, predicate):
     end = time.monotonic() + 8
     output = []
     while time.monotonic() < end:
-        reply = client.tool("ps")
+        reply = client.tool("shell", command=":")
         output.extend(reply["output"])
         if predicate(reply):
             reply["output"] = output
@@ -165,11 +190,35 @@ def await_state(client, predicate):
 def collect_pages(client, page):
     output = list(page["output"])
     while page["session"]["moreOutput"]:
-        page = client.tool("syscall_table", name="read")
+        page = client.tool("shell", command=":")
         assert page["output"], page
         output.extend(page["output"])
         assert len(output) < 2048
     return output
+
+
+def validate_shell(client):
+    with tempfile.TemporaryDirectory() as cwd:
+        ran = client.tool("shell", cwd=cwd, command="pwd; cat; printf problem >&2; exit 7")["result"]
+        assert ran["stdout"] == cwd + "\n" and ran["stderr"] == "problem" and ran["exit_code"] == 7, ran
+        assert not ran["timed_out"] and ran["signal"] is None and ran["elapsed_ms"] >= 0
+        stalled = client.tool("shell", cwd=cwd, timeout_ms=100,
+                              command="printf ready; (sleep .4; touch leaked) &")["result"]
+        assert stalled["timed_out"] and stalled["exit_code"] is None and stalled["stdout"] == "ready", stalled
+        time.sleep(.45)
+        assert not Path(cwd, "leaked").exists()
+    bulk = client.tool("shell", command="yes out | head -c 150000; yes err | head -c 150000 >&2")["result"]
+    for stream in ("stdout", "stderr"):
+        assert bulk[stream + "_truncated"] and len(bulk[stream]) == 65536
+    assert bulk["exit_code"] == 0 and not bulk["timed_out"]
+    for options in ({"command": " "}, {"command": "true", "timeout_ms": 0}, {"command": "true", "cwd": "/dev/null"}):
+        assert client.tool("shell", error=True, **options)["error"]
+    interrupted = client.tool("shell", command="kill -TERM $$")["result"]
+    assert interrupted["signal"] == signal.SIGTERM and interrupted["exit_code"] is None, interrupted
+    # A slow server command must not starve the session's QuickJS timers.
+    pending = client.script('await sleep(50); console.log("timer during shell");', result_wait_ms=0)
+    reply = client.tool("shell", command="sleep .25")
+    assert ["timer during shell"] in logs(reply) and not reply["running_scripts"], (pending, reply)
 
 
 def validate_tool_diagnostics(client, fixture, owned):
@@ -191,13 +240,8 @@ def validate_tool_diagnostics(client, fixture, owned):
     assert explicit["resumed"] is True and explicit["session"] == resumed["session"], explicit
     status = client.tool("status")
     assert status["server_version"] == resumed["server_version"] == resumed["client_version"], status
-    echoed = call("debug_args", pid=123, command="bt", extra={"enabled": True})
-    assert echoed["structuredContent"] == {
-        "argument_keys": ["command", "extra", "pid"],
-        "arguments": {"command": "bt", "extra": {"enabled": True}, "pid": 123},
-    }, echoed
-    echoed_text = client.rpc("tools/call", name="debug_args", arguments={"observed": None})
-    assert json.loads(echoed_text["content"][0]["text"])["arguments"] == {"observed": None}, echoed_text
+
+    validate_shell(client)
 
     for command in ("", " \t", " ;\n ; "):
         result = call("gdb", command=command)
@@ -214,11 +258,8 @@ def validate_tool_diagnostics(client, fixture, owned):
     with subprocess.Popen([name, "ps-long-name"], executable=fixture, stdout=subprocess.PIPE, text=True) as process:
         try:
             assert process.stdout.readline().strip() == "ready"
-            fields = ["pid", "name", "argv0"]
-            matches = client.tool("ps", pattern=name, fields=fields)["result"]["items"]
-            assert {"pid": process.pid, "name": name[:15], "argv0": name} in matches, matches
-            text = client.rpc("tools/call", name="ps", arguments={"pattern": name, "fields": ["pid", "name"]})
-            assert name in text["content"][0]["text"], text
+            text = client.rpc("tools/call", name="shell", arguments={"command": f"ps -p {process.pid} -o pid,args"})
+            assert name in text["content"][0]["text"] and "Exit 0" in text["content"][0]["text"], text
         finally:
             process.terminate()
 
@@ -243,7 +284,7 @@ def validate_live_elf(client, fixture, owned):
     pid = launched["pid"]
     owned.add(pid)
     try:
-        summary = client.tool("elf_info", module="main")["result"]
+        summary = client.elf(module="main")
         assert Path(summary["path"]).name == Path(fixture).name and summary["instance"]["base"], summary
         checked = client.script("""
             const reject = (fn: () => unknown) => {
@@ -289,15 +330,13 @@ def validate_live_elf(client, fixture, owned):
             assert summary["note_segments"] == len(re.findall(r"^\s*NOTE\s+0x", headers, re.MULTILINE)), headers
             if summary["build_id"] is not None:
                 assert f"Build ID: {summary['build_id']}" in headers, headers
-        sections = client.tool("elf_info", module=fixture, view="sections", name=".text")["result"]
+        sections = client.elf(module=fixture, view="sections", name=".text")
         text = sections["items"][0]
         assert text["runtime_address"] is not None, text
-        address = client.tool("elf_info", module=Path(fixture).name, instance=summary["instance"]["base"],
-                              view="address", runtime=True, address=text["runtime_address"])["result"]
+        address = client.elf(module=Path(fixture).name, instance=summary["instance"]["base"],
+                              view="address", runtime=True, address=text["runtime_address"])
         assert address["virtual_address"] == text["virtual_address"], address
         assert any(item["file_offset"] == text["file_offset"] for item in address["items"]), address
-        assert "ELF segments" in client.rpc("tools/call", name="elf_info",
-                                            arguments={"module": "main", "view": "segments"})["content"][0]["text"]
     finally:
         client.script("await dbg.kill();")
         owned.remove(pid)
@@ -336,7 +375,7 @@ def validate_types_and_input(client):
     for name in ("script_run", "script_wait"):
         assert "result_wait_ms" in schema[name] and "wait_ms" not in schema[name]
         assert schema[name]["result_wait_ms"]["maximum"] == 300000 and schema[name]["result_wait_ms"]["default"] == 90000
-    assert "danger_resolve_symbols_while_paused" in schema["snapshot"] and "sync_symbols" not in schema["snapshot"]
+    assert set(schema["shell"]) == {"command", "cwd", "timeout_ms", "output_format"}
     for old, replacement in (
         ("dbg.thread(1).passToTarget(false);", "discardSignalAndStayPaused"),
         ("dbg.softwareBreakpoint('main').tid;", "listMatchingThreadIdsNow"),
@@ -616,7 +655,7 @@ def validate_text_output(client, fixture, owned):
     recorded = started
     while "stdout tail" not in recorded or "stderr tail" not in recorded:
         assert time.monotonic() < deadline, recorded
-        recorded += tool("syscall_table", name="read")
+        recorded += tool("shell", command=":")
     assert " stdout\nstdout tail" in recorded and " stderr\nstderr tail" in recorded, recorded
     assert "exited with code 39" in tool("status")
 
@@ -647,7 +686,7 @@ def validate_text_output(client, fixture, owned):
     """, result_wait_ms=3000)
     assert len(stopped.encode()) <= 32768 and "Output truncated for display" in stopped, stopped[-200:]
     assert "SIGSEGV" in stopped and "Fault address:" in stopped, stopped[-500:]
-    remainder = tool("syscall_table", name="read")
+    remainder = tool("shell", command=":")
     assert "é" in remainder and "dropped" not in remainder, remainder[-200:]
     for text in (stopped, remainder, tool("status")):
         assert "Fatal SIGSEGV" in text and f"dbg.thread({pid}).deliverSignalAndResume" in text, text[-500:]
@@ -659,9 +698,13 @@ def validate_text_output(client, fixture, owned):
     pid = int(running.split("Started process ", 1)[1].split(":", 1)[0])
     owned.add(pid)
     waiting = script("""
-        const sample = dbg.traceHits("fixture_stop", {limit:1, timeoutMs:2000});
-        await fmt.gdb("continue");
-        console.log("hits", (await sample).hits.length);
+        const done = createCompletion();
+        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => done.complete());
+        try {
+            await fmt.gdb("continue");
+            if (!await done.wait(2000)) throw Error("timeout");
+            console.log("hits", 1);
+        } finally { bp.remove(); }
     """, result_wait_ms=3000)
     assert "hits 1" in waiting and "paused" not in waiting.lower(), waiting
     killed = script("await dbg.kill();")
@@ -925,10 +968,10 @@ def validate_presentation(client, fixture, owned):
     owned.add(pid)
     assert result["result"]["state"] == "running" and not result["paused_threads"], result
     assert "State: running" in client.tool("status")["result"]
-    partial = client.tool("snapshot", stop_timeout_ms=0)["result"]
+    partial = client.web_snapshot(stop_timeout_ms=0)["result"]
     assert partial["consistency"] == "partial" and partial["threadCount"] == 1, partial
     assert not partial["threads"] and any(row.get("tid") == pid for row in partial["incomplete"]), partial
-    snapshot = client.tool("snapshot")
+    snapshot = client.web_snapshot()
     assert not snapshot["paused_threads"] and snapshot["result"]["threads"], snapshot
     validate_disabled_gdb(client, pid)
     assert not client.tool("status")["paused_threads"]
@@ -1064,20 +1107,13 @@ def validate_session_extensions(client, fixture, owned):
         output += logs(await_state(client, lambda state: not state["running_scripts"]))
     assert output == [[Path(fixture).name, True, 127, True, True]], reply
 
-    client.tool("set_fork_policy", mode="parent")
+    client.script('dbg.setForkPolicy("parent");')
     pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
     owned.add(pid)
-    table = client.tool("ps")["result"]["items"]
-    assert any(row["pid"] == pid and row["threads"] == 1 and "args" not in row for row in table)
-    thread_table = client.tool("ps", threads=True, fields=["pid", "tid", "args"])["result"]["items"]
-    assert any(row["pid"] == row["tid"] == pid and row["args"][-1] == "child" for row in thread_table)
-    filtered = client.tool("ps", pattern=str(pid), limit=1)["result"]
-    assert len(filtered["items"]) == 1
-    context = client.tool("snapshot", tid=pid, context=True)["result"]["context"]
+    table = client.tool("shell", command=f"ps -L -p {pid} -o pid=,tid=,args=")["result"]["stdout"]
+    assert table.split()[:2] == [str(pid), str(pid)] and table.split()[-1] == "child", table
+    context = client.web_snapshot(tid=pid, context=True)["result"]["context"]
     assert context["TracerPid"] > 0 and context["Threads"] == 1 and "0" in context["fd"]
-    table = client.tool("syscall_table", name="mmap")["result"]
-    assert table["syscalls"][0]["id"] == {"x86_64": 9, "aarch64": 222}[table["architecture"]]
-    assert [p["name"] for p in table["syscalls"][0]["parameters"]] == ["addr", "length", "prot", "flags", "fd", "offset"]
     reply = client.script("""
         const calls: import("aidbg").SyscallCaught[] = [];
         dbg.catchSyscall(dbg.pid, "both", hit => {
@@ -1460,11 +1496,9 @@ def validate_deferred_snapshot(client, fixture, owned):
         await runTo("fixture_stop");
     ''')
     assert stop["result"]["status"] == "completed" and stop["paused_threads"] == [pid], stop
-    # Text rendering must leave the complete capture available for later resolution.
-    text = client.rpc("tools/call", name="snapshot", arguments={"frame_limit": 2, "thread_limit": 1})["content"][0]["text"]
-    snap_id = re.search(r"Deferred snapshot ID: (\d+)", text).group(1)
-    shown = client.tool("snapshot_symbols", snapshot_id=snap_id)["result"]
-    limited = client.tool("snapshot", frame_limit=2, thread_limit=1, danger_resolve_symbols_while_paused=True)["result"]
+    snap_id = client.web_snapshot(frame_limit=2, thread_limit=1)["result"]["snapshotId"]
+    shown = client.web_snapshot(snapshot_id=snap_id)["result"]
+    limited = client.web_snapshot(frame_limit=2, thread_limit=1, danger_resolve_symbols_while_paused=True)["result"]
     assert logs(client.script('console.log(dbg.disassemble("fixture_stop", 1)[0].byteSource);')) == [["live"]]
     def frames(snap):
         return [f["pc"] for f in snap["threads"][0]["frames"]]
@@ -1480,13 +1514,12 @@ def validate_deferred_snapshot(client, fixture, owned):
     gdb = client.rpc("tools/call", name="gdb", arguments={"command": "bt"})["content"][0]["text"]
     assert "fixture_stop" in gdb and "memory_fixture" in gdb, gdb
     for options in ({"frame_limit": 65}, {"frame_limit": 0}, {"thread_limit": 0}):
-        assert client.tool("snapshot", error=True, **options)["error"], options
-    captured = client.tool("snapshot")
+        assert client.web_snapshot(error=True, **options)["error"], options
+    captured = client.web_snapshot()
     raw = captured["result"]
     assert_raw_snapshot(raw)
     snapshot_id = raw["snapshotId"]
-    assert any(f"snapshot_symbols({{snapshot_id: {json.dumps(snapshot_id)}}})" in s for s in captured["prompts"])
-    synced = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
+    synced = client.web_snapshot(danger_resolve_symbols_while_paused=True)["result"]
     assert synced["symbolStatus"] == "synchronized", synced
     rich = synced["threads"][0]["frames"]
     caller = next(f for f in rich if f.get("symbol") == "memory_fixture")
@@ -1503,7 +1536,7 @@ def validate_deferred_snapshot(client, fixture, owned):
         }});
     """)
     assert int(logs(moved)[0][0]) != int(raw["threads"][0]["frames"][0]["pc"], 0), moved
-    resolved = client.tool("snapshot_symbols", snapshot_id=snapshot_id)["result"]
+    resolved = client.web_snapshot(snapshot_id=snapshot_id)["result"]
     assert_resolved_capture(raw, resolved)
     frames = resolved["threads"][0]["frames"]
     assert any(f.get("symbol") == "fixture_stop" for f in frames), resolved
@@ -1536,21 +1569,15 @@ def validate_deferred_snapshot(client, fixture, owned):
                     Boolean(module?.name && module.path));
     ''')
     assert logs(script) == [["resolved", "resolved", True, True, True, True]], script
-    stale = client.tool("snapshot_symbols", snapshot_id=snapshot_id, error=True)
+    stale = client.web_snapshot(snapshot_id=snapshot_id, error=True)
     assert stale["error"] or stale["target_error"], stale
-    # The default text interface must surface a usable handle without requiring structured output.
-    plain = client.rpc("tools/call", name="snapshot", arguments={})["content"][0]["text"]
-    match = re.search(r"Deferred snapshot ID: (\S+)", plain)
-    assert match, plain
-    saved = match.group(1)
-    formatted = client.rpc("tools/call", name="snapshot_symbols", arguments={"snapshot_id": saved})
-    assert not formatted.get("isError") and "fixture_stop" in formatted["content"][0]["text"], formatted
+    saved = client.web_snapshot()["result"]["snapshotId"]
     # An ID captured on this target must also be rejected after switching targets.
     client.script("await dbg.kill();")
     owned.remove(pid)
     next_pid = client.tool("run", pause=True, path=fixture, arg=["memory"])["result"]["pid"]
     owned.add(next_pid)
-    stale = client.tool("snapshot_symbols", snapshot_id=saved, error=True)
+    stale = client.web_snapshot(snapshot_id=saved, error=True)
     assert stale["error"] or stale["target_error"], stale
     client.script("await dbg.kill();")
     owned.remove(next_pid)
@@ -1561,7 +1588,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     pid = reply["result"]["pid"]
     owned.add(pid)
     assert reply["paused_threads"] == [pid], reply
-    snapshot = client.tool("snapshot", tid=pid, danger_resolve_symbols_while_paused=True)["result"]
+    snapshot = client.web_snapshot(tid=pid, danger_resolve_symbols_while_paused=True)["result"]
     assert snapshot["consistency"] == "thread" and snapshot["threads"][0]["tid"] == pid
     assert snapshot["threads"][0]["registers"] and snapshot["mappings"]
     symbols = client.script("""
@@ -1701,12 +1728,12 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     assert re.search(rf'^. {pid} "[^"]+"  0x[0-9a-f]+', thread_text, re.M), thread_text
     assert "NotSupport" in client.tool("gdb", command="c", error=True)["error"]
     assert not reply["paused_threads"] and reply["result"]["dwarf_available"], reply
-    raw_core = client.tool("snapshot")["result"]
+    raw_core = client.web_snapshot()["result"]
     assert_raw_snapshot(raw_core)
     assert raw_core["threads"][0]["tid"] == pid
-    rich_core = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
+    rich_core = client.web_snapshot(danger_resolve_symbols_while_paused=True)["result"]
     assert rich_core["symbolStatus"] == "synchronized"
-    resolved_core = client.tool("snapshot_symbols", snapshot_id=raw_core["snapshotId"])["result"]
+    resolved_core = client.web_snapshot(snapshot_id=raw_core["snapshotId"])["result"]
     assert_resolved_capture(raw_core, resolved_core)
     rich_symbols = {f["symbol"] for f in rich_core["threads"][0]["frames"] if f.get("symbol")}
     derived_symbols = {f["symbol"] for f in resolved_core["threads"][0]["frames"] if f.get("symbol")}
@@ -1833,7 +1860,7 @@ def validate_event_queue(client, fixture, owned):
     deadline = time.monotonic() + 5
     while not any("enter data" in row["process_output"]["stdout"] for row in chunks):
         assert time.monotonic() < deadline, chunks
-        chunks.append(client.tool("ps"))
+        chunks.append(client.tool("shell", command=":"))
         time.sleep(.02)
     assert any("stderr ready" in row["process_output"]["stderr"] for row in chunks), chunks
     assert not any(row["signals"] for row in chunks) and not chunks[-1]["paused_threads"], chunks
@@ -2750,7 +2777,6 @@ def validate_callback_filtering(client, fixture, owned):
         ('dbg.softwareBreakpoint("fixture_stop").waitHits(1);', "createCompletion()"),
         ('dbg.softwareBreakpoint("fixture_stop", hit => console.log(hit.hitCount));', "++hits"),
         ('dbg.softwareBreakpoint("fixture_stop", null, {condition: () => false});', "Filter inside"),
-        ('console.log((await dbg.traceHits("fixture_stop")).hits[0].hitCount);', "trace.hits.length"),
     ):
         diagnostics = client.script(obsolete, invalid=True)["result"]["diagnostics"]
         assert any(hint in row["message"] for row in diagnostics), diagnostics
@@ -2760,8 +2786,11 @@ def validate_callback_filtering(client, fixture, owned):
         const options = {tid: dbg.pid, condition: () => false};
         try { dbg.softwareBreakpoint("fixture_stop", null, options); }
         catch (e) { console.log(String(e).includes("callback")); }
-        const sample = await dbg.traceHits("fixture_stop", {timeoutMs: 10});
-        console.log(sample.limitReached, sample.hits.length);
+        let hits = 0;
+        const done = createCompletion();
+        const bp = dbg.softwareBreakpointOnce("fixture_stop", () => { ++hits; done.complete(); });
+        try { console.log(await done.wait(10), hits); }
+        finally { bp.remove(); }
     """)
     assert logs(reply) == [[True], [False, 0]], reply
     assert "fixture_stop" not in client.tool("status")["result"]
@@ -2801,16 +2830,16 @@ def validate_callback_filtering(client, fixture, owned):
     assert logs(reply) == [[9]] and not reply["paused_threads"], reply
     owned.remove(pid)
 
-    # An exit before the requested limit must end the trace immediately.
+    # A repeated probe must be retired on exit even when fewer hits arrive.
     pid = client.tool("run", pause=True, path=fixture, arg=["child"])["result"]["pid"]
     owned.add(pid)
     reply = client.script("""
-        const sample = dbg.traceHits("fixture_stop", {limit: 2, timeoutMs: 30000});
+        const tids: number[] = [];
+        dbg.softwareBreakpoint("fixture_stop", hit => { tids.push(hit.thread.tid); });
         await fmt.gdb("continue");
-        const trace = await sample;
-        console.log(trace.limitReached, trace.hits.map(hit => hit.tid));
+        console.log((await dbg.waitExit(3000)).kind, tids);
     """, result_wait_ms=4000)
-    assert reply["result"]["status"] == "completed" and logs(reply) == [[False, [pid]]], reply
+    assert reply["result"]["status"] == "completed" and logs(reply) == [["exit", [pid]]], reply
     owned.remove(pid)
 
 
@@ -3114,7 +3143,7 @@ def validate_signal_policy(client, fixture, owned):
     assert heartbeat() == before
     os.kill(pid, signal.SIGCONT)
     check_progress()
-    state = client.tool("ps")
+    state = client.tool("shell", command=":")
     assert not state["paused_threads"] and not state["signals"], state
     os.kill(pid, signal.SIGTERM)
     result = client.script(wait_exit, result_wait_ms=5000)
@@ -3161,14 +3190,14 @@ def validate_fault_and_kill(client, fixture, owned):
     assert logs(hit) == [["callback","SIGSEGV",True]] and hit["paused_threads"] == [pid], hit
     assert [(sig["signalName"], sig["paused"]) for sig in reported] == [("SIGSEGV", True)], hit
     time.sleep(.1)
-    still = client.tool("ps")
+    still = client.tool("shell", command=":")
     assert still["paused_threads"] == [pid] and not still["signals"] and still["pending_events"] == 1, still
     assert still["paused_stops"][0]["reason"] == "fatal_signal", still
     suppressed = client.script("dbg.thread(dbg.pid).discardSignalAndStayPaused();")
     assert suppressed["paused_threads"] == [pid] and not suppressed["signals"], suppressed
     killed = client.script("await dbg.kill();")
     assert not killed["paused_threads"] and not killed["signals"], killed
-    assert client.tool("snapshot", error=True)["error"], killed
+    assert client.web_snapshot(error=True)["error"], killed
     deadline = time.monotonic() + 3
     while Path(f"/proc/{pid}").exists():
         assert time.monotonic() < deadline, pid
@@ -3417,9 +3446,9 @@ if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
                 time.sleep(31)
                 assert client.tool("status")["result"] == previous_status
                 client.close()
-                client = Client(client_exe, socket, token, resume=True)
+                client = Client(client_exe, socket, token, resume=True, web=True)
                 assert client.tool("status")["result"] == previous_status
-                reply = client.tool("snapshot")
+                reply = client.web_snapshot()
                 assert not reply["paused_threads"], reply
                 client.close()
                 start = time.monotonic()
@@ -3515,13 +3544,13 @@ def validate_storage_rules(client, fixture, library, directory, owned):
         pid, _, _, _ = launch(second, second)
         reply = client.tool("script_run", src=multi_probe, result_wait_ms=10000)
         assert logs(reply) == expected, reply
-        ambiguous = client.tool("elf_info", module=str(second), error=True)
-        bases = re.findall(r"0x[0-9a-f]+", ambiguous["error"])
-        assert len(set(bases)) == 2 and "2 load instances" in ambiguous["error"], ambiguous
+        ambiguous = client.elf(module=str(second), error=True)
+        bases = re.findall(r"0x[0-9a-f]+", ambiguous)
+        assert len(set(bases)) == 2 and "2 load instances" in ambiguous, ambiguous
         locations = []
         for base in bases:
-            result = client.tool("elf_info", module=str(second), instance=base,
-                                 view="sections", name=".text")["result"]
+            result = client.elf(module=str(second), instance=base,
+                                 view="sections", name=".text")
             assert result["instance"]["base"] == base, result
             locations.append(result["items"][0]["runtime_address"])
         assert None not in locations and len(set(locations)) == 2, locations
@@ -3548,7 +3577,7 @@ def validate_known_issues(client, fixture, owned, directory):
         assert hint in messages, messages
 
     script = directory / "script.ts"
-    script.write_text('console.log(fmt.log === fmt.print); fmt.log("源码文件", 42);', encoding="utf-8")
+    script.write_text('console.log(typeof fmt.print === "function"); fmt.print("源码文件", 42);', encoding="utf-8")
     for location in ({"client": os.path.relpath(script)}, {"server": str(script)}):
         loaded = client.tool("script_run", result_wait_ms=5000, **location)
         assert loaded["result"]["status"] == "completed" and logs(loaded) == [[True]], loaded
@@ -3833,14 +3862,20 @@ def validate_debug_cases(client, fixtures, owned):
     pid = launch("D02")
     reply = client.tool("script_run", result_wait_ms=5000, src="""
         const tid = dbg.pid;
-        const pending = dbg.traceHits("push", {limit:4, timeoutMs:3000});
-        await fmt.gdb("continue");
-        const trace = await pending;
-        console.log((await dbg.waitExit()).kind, trace.limitReached, trace.hits.length,
-            trace.hits.every(hit => hit.tid === tid && Object.keys(hit).join() === "tid"));
+        const tids: number[] = [];
+        const done = createCompletion();
+        const bp = dbg.softwareBreakpoint("push", hit => {
+            tids.push(hit.thread.tid);
+            if (tids.length === 4) { hit.breakpoint.remove(); done.complete(); }
+        });
+        try {
+            await fmt.gdb("continue");
+            if (!await done.wait(3000)) throw Error("timeout");
+            console.log((await dbg.waitExit(1000)).kind, tids.length, tids.every(id => id === tid));
+        } finally { bp.remove(); }
     """)
     assert reply["result"]["status"] == "completed", reply
-    assert logs(reply) == [["exit", True, 4, True]], reply
+    assert logs(reply) == [["exit", 4, True]], reply
     assert reply["process_output"]["stdout"] == "10 20 30 10\n", reply
     owned.remove(pid)
 
@@ -4167,7 +4202,7 @@ def main():
             try:
                 wait_for_socket(server, socket)
                 token = "integration-session-" + os.urandom(16).hex()
-                client = Client(client_exe, socket, token)
+                client = Client(client_exe, socket, token, web=True)
                 address = server.stderr.readline().decode().strip().removeprefix("Listening on ")
                 tcp = Client.__new__(Client)
                 tcp.initialize(client_exe, socket)
@@ -4191,7 +4226,7 @@ def main():
                 mock_core.write_bytes(elf_header(4, 0))
                 with TransportMock(directory / "transport.sock", socket) as mock:
                     validate_transport_recovery(Client, mock, socket, client_exe, mock_core)
-                sparse_client = Client(client_exe, socket, token + "-sparse")
+                sparse_client = Client(client_exe, socket, token + "-sparse", web=True)
                 try:
                     validate_sparse_elf(sparse_client, directory)
                 finally:

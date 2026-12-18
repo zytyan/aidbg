@@ -6,7 +6,7 @@
 2. Compare several records and infer field offsets, widths, and byte order.
 3. Describe the proposed layout with `m.struct`. Check it with
    `Type.layout()` and `Type.offsetOf()`.
-4. Use `readAsType` and explicit field reads to validate the layout at
+4. Use `Type.at(address)` and explicit field reads to validate the layout at
    multiple candidate addresses. For a list, check that neighboring nodes
    link back to each other where their bytes are captured.
 
@@ -25,7 +25,7 @@ In the next script, reuse the layout and address view from the same session.
 ```ts
 console.log($.someCustomVar.next.$read());
 for (const address of [0x1234n, 0x5678n]) {
-    const node = dbg.memory.readAsType(address, $.DList);
+    const node = $.DList.at(address);
     console.log(address, node.next.$read(), node.prev.$read());
 }
 ```
@@ -67,20 +67,20 @@ milliseconds, the limit, and target bytes read during that turn.
 
 ## Inspect ELF metadata
 
-Use `elf_info({})` after opening a core. `core_open` and `status` also
+Use `console.log(dbg.elfInfo())` in `script_run` after opening a core. `core_open` and `status` also
 include the cached ELF summary. It reports program header counts, section
 table state, note counts, and thread register availability. Linux
 `/proc/kcore` is identified by its source and reported as a live kernel core.
 
 - Inspect any server-side ELF, even with no target, using
-  `elf_info({path: "/absolute/path/to/vmlinux"})`.
+  `dbg.elfInfo({path: "/absolute/path/to/vmlinux"})`.
 - List programs with `view: "segments"` and optionally `type: "PT_LOAD"`.
   List section headers with `view: "sections"`, optionally filtering by
   `type` or exact `name` (for example `.BTF`).
 - List note headers with `view: "notes"`. Filter by exact owner with `name`
   or by type. A partial scan reports its observed count and a diagnostic.
 - Resolve a virtual address with
-  `elf_info({view: "address", address: "0xffff800080000000"})`.
+  `dbg.elfInfo({view: "address", address: "0xffff800080000000"})`.
   Each matching segment reports whether the address has file bytes.
   Uncaptured core ranges and executable zero-fill ranges have separate states.
 - Inspect a live module by passing `module: "main"`, an absolute module path,
@@ -89,7 +89,5 @@ table state, note counts, and thread register availability. Linux
   view to supply a runtime address instead of an ELF virtual address.
 
 For list and address views, `limit` accepts 1–128 (default 32).
-Pass `next_offset` back as `offset` with the same filters. MCP clients can
-request `output_format: "structured"`. Scripts call `dbg.elfInfo(options)`
-and can supply addresses and instance bases as `bigint`. The result preserves
+Pass `next_offset` back as `offset` with the same filters. Scripts accept addresses and instance bases as `bigint`. The result preserves
 64-bit quantities as hexadecimal strings.

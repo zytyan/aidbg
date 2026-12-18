@@ -3,7 +3,6 @@ use capstone::{AccessType, Capstone, Insn, RegId, prelude::*};
 use std::collections::BTreeMap;
 
 pub struct Decoded {
-    pub(crate) flow: disassembly::Flow,
     pub mnemonic: String,
     pub operands: String,
     pub length: usize,
@@ -53,7 +52,6 @@ pub fn decode(trace: &Trace, pc: u64, regs: &regs::Snapshot) -> Result<Decoded> 
         .collect::<Vec<_>>();
     let memory = memory_accesses(&decoder, insn, &detail, &regs.general, &mut registers);
     Ok(Decoded {
-        flow: disassembly::instruction_flow(regs::ARCH, insn.id()),
         mnemonic,
         operands: insn.op_str().unwrap_or_default().to_owned(),
         length: insn.bytes().len(),

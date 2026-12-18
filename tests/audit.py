@@ -61,6 +61,9 @@ def check(bins, fixture):
                 tools = c.rpc("tools/list")
                 help_text = c.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
                 c.rpc("tools/call", name="connect", arguments={"socket":str(socket),"session":token,"new_session":True})
+                command = "printf shell-out; printf shell-err >&2; exit 7"
+                shell = c.tool("shell", command=command)["result"]
+                assert shell["exit_code"] == 7
                 pid = c.tool("run", path=str(fixture), arg=["child"])["result"]["pid"]
                 c.script("dbg.unknown();", invalid=True)
                 file = root / "probe.ts"
@@ -194,6 +197,8 @@ await dbg.waitExit(2000);'''
         assert not [r for r in rows if r["kind"]=="gap"]
         def data(kind):
             return [r["data"] for r in rows if r["kind"]==kind]
+        assert any(command in json.dumps(r) for r in data("mcp_in"))
+        assert any(r.get("result", {}).get("structuredContent", {}).get("result") == shell for r in data("mcp_out"))
         sources = data("source")
         checks = data("check")
         assert sum(r["src"] == file.read_text() for r in sources) == 3

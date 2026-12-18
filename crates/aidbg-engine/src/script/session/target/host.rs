@@ -546,12 +546,6 @@ impl Target {
         live.stop_sequences.remove(&tid);
         live.step(tid, &args)
     }
-    pub fn inspect_record_branch(&mut self, tid: i32, all_reg: bool) -> Result<()> {
-        let live = self.live()?;
-        let identity = live.identity(tid)?;
-        live.branch_record.insert(tid, (identity, all_reg));
-        Ok(())
-    }
     pub fn inspect_prevent_other_stops(&mut self, tid: i32) -> Result<()> {
         let live = self.live()?;
         if live.callbacks.contains(&tid) {

@@ -44,7 +44,7 @@ def memory_kib(pid):
 
 def snapshot(client, round_number, kind, symbols):
     start = time.monotonic_ns()
-    reply = client.tool("snapshot", **({"danger_resolve_symbols_while_paused": True} if symbols == "sync" else {}))
+    reply = client.web_snapshot(**({"danger_resolve_symbols_while_paused": True} if symbols == "sync" else {}))
     received = time.monotonic_ns()
     captured = reply["result"]
     assert not reply["paused_threads"], reply
@@ -53,7 +53,7 @@ def snapshot(client, round_number, kind, symbols):
     if symbols == "deferred":
         snapshot_id = captured["snapshotId"]
         lookup_start = time.monotonic_ns()
-        reply = client.tool("snapshot_symbols", snapshot_id=snapshot_id)
+        reply = client.web_snapshot(snapshot_id=snapshot_id)
         finished = time.monotonic_ns()
         symbols_ns = finished - lookup_start
         result = reply["result"]
@@ -91,7 +91,7 @@ def run_round(args, round_number, mode, symbols, *, emit=True):
         ) as daemon:
             try:
                 wait_for_socket(daemon, socket, timeout=2)
-                client = Client(args.client, str(socket), "snapshot-timing-session-000001")
+                client = Client(args.client, str(socket), "snapshot-timing-session-000001", web=True)
                 try:
                     pid = run_target(client, args.fixture)
                     def sample(kind):

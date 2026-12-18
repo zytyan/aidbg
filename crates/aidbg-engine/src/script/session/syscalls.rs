@@ -209,10 +209,10 @@ fn rows(
 const X86_64: u32 = 0xc000_003e;
 const AARCH64: u32 = 0xc000_00b7;
 
-struct Signature {
+pub(super) struct Signature {
     id: u64,
-    name: &'static str,
-    parameters: [Option<(&'static str, &'static str)>; 6],
+    pub(super) name: &'static str,
+    pub(super) parameters: [Option<(&'static str, &'static str)>; 6],
 }
 
 impl Signature {
@@ -271,43 +271,9 @@ fn native_signature(arch: u32, number: u64) -> Option<&'static Signature> {
         .map(|index| &table[index])
 }
 
-#[derive(serde::Serialize)]
-pub struct Table {
-    architecture: &'static str,
-    abi: u32,
-    linux: &'static str,
-    pub syscalls: Vec<Syscall>,
-}
-#[derive(serde::Serialize)]
-pub struct Syscall {
-    id: u64,
-    pub name: &'static str,
-    pub parameters: [Option<Parameter>; 6],
-}
-pub fn query(id: Option<u64>, name: Option<&str>) -> Table {
-    let arch = if crate::regs::ARCH == "x86_64" {
-        X86_64
-    } else {
-        AARCH64
-    };
-    let rows: Vec<_> = table(arch)
-        .unwrap()
-        .iter()
-        .filter(|entry| {
-            id.is_none_or(|id| entry.id == id) && name.is_none_or(|name| entry.name == name)
-        })
-        .map(|entry| Syscall {
-            id: entry.id,
-            name: entry.name,
-            parameters: entry.parameter_slots(),
-        })
-        .collect();
-    Table {
-        architecture: crate::regs::ARCH,
-        abi: arch,
-        linux: "6.18",
-        syscalls: rows,
-    }
+pub(super) fn lookup(number: u64) -> Option<&'static Signature> {
+    let arch = if crate::regs::ARCH == "x86_64" { X86_64 } else { AARCH64 };
+    native_signature(arch, number)
 }
 
 use aidbg_model::session::{Parameter, StopEvent};
@@ -326,12 +292,9 @@ mod tests {
             assert!(rows.windows(2).all(|rows| rows[0].id < rows[1].id));
             assert_eq!(native_signature(arch, read).unwrap().name, "read");
             assert_eq!(native_signature(arch, openat).unwrap().name, "openat");
-            assert!(
-                native_signature(arch, mmap)
-                    .unwrap()
-                    .parameters
-                    .iter()
-                    .all(Option::is_some)
+            assert_eq!(
+                native_signature(arch, mmap).unwrap().parameters.map(|slot| slot.unwrap().0),
+                ["addr", "length", "prot", "flags", "fd", "offset"]
             );
             assert_eq!(
                 native_signature(arch, clone).unwrap().parameters[tls]

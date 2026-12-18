@@ -288,7 +288,6 @@ pub(super) fn bindings<'js>(
         if deliver { s.contexts.get(key)?.signal_pending = false; }
         Ok(())
     })?;
-    bind2(&api, state, "recordBranch", |s, tid, all_reg| s.target_mut()?.inspect_record_branch(tid, all_reg))?;
     bind(&api, state, "preventOtherStops", |s, tid| s.target_mut()?.inspect_prevent_other_stops(tid))?;
     bind2(&api, state, "linkObjAt", |s, path: String, address| s.target_mut()?.inspect_link_obj_at(&path, address))?;
     bind(&api, state, "coredump", |s, args| {

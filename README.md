@@ -57,22 +57,18 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | --- | --- |
 | `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
 | `docs` | MCP 初始化的 `instructions` 和 `docs({})` 共用一份 [Quick Start 示例](docs/quick-start-summary.md)，不超过 6 KiB。工具参数 `section` 列出可选主题。`docs({section: "guide"})` 返回更多示例和主题索引，`docs({section: "all"})` 返回完整 TypeScript 声明。可在连接前调用。 |
-| `debug_args` | 回显收到的 JSON 参数和键名，可在连接前调用。 |
+| `shell` | 在服务端执行命令，例如 `shell({command:"ps -eo pid,ppid,comm,args"})`。可指定工作目录 `cwd` 和超时 `timeout_ms`，默认 10000 ms。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。默认停在 exec 后首条用户态指令前，布置断点后用 `continue` 放行。传 `pause:false` 立即运行。 |
 | `attach` | 用 `attach({pid})` 检查运行中的服务。只归还附加取得的暂停，保留独立停点。短暂采样用 `withPauseThis`。 |
-| `elf_info` | 查看当前 core、服务端 ELF 或 live 模块的头、段、节和 note，也可按地址查文件偏移。详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
 | `script_run` | 在 `src`（内联 TypeScript）、`client`（MCP 客户端的 `.ts` 路径）、`server`（调试服务端的 `.ts` 路径）中选一个。相对路径基于对应进程的工作目录，文件须为 UTF-8。需要启动新进程时先单独调用 `run({path})`。脚本提交后默认等 90 秒收集结果。`result_wait_ms: 0` 提交后收集当前进度。等待超时后可用返回的 `script_id` 继续等待。 |
 | `script_wait` | 按 `script_id` 等待已提交的脚本，默认等 90 秒。`wait_timeout` 时脚本继续执行。`waiting_input` 时按 `waiting_inputs` 的 handler 回复或拒绝。 |
 | `status` | 查看会话、目标、线程、暂停原因、断点、观察点、信号策略、运行中的脚本、输入请求和待处理事件。查询保留目标状态和待收集的输出。停点历史和信号报告各保留至多 4096 条已完成记录，溢出计数见 `dropped_events` 和 `dropped_signals`。 |
 | `gdb` | 执行支持的 GDB 指令。传入 `command`，例如 `bt`、`info locals` 或 `disassemble main`。 |
-| `snapshot` | 默认快速采集寄存器、原始栈地址和快照 ID，然后恢复线程原先的运行状态。默认采集全部选定线程、每线程最多 64 帧。可用 `tid` 选择线程，`thread_limit` 和 `frame_limit` 限制采集范围，`context: true` 附加进程状态。文本展示截断后仍可按原快照 ID 补符号。暂停预算默认 1 秒，`stop_timeout_ms: 0` 仅采集已暂停的线程。要在同一停点查询模块、符号和变量，传 `danger_resolve_symbols_while_paused: true`。 |
-| `snapshot_symbols` | 传入 `snapshot_id`，用采集时的寄存器和栈、解析时的模块映射补全符号。目标可继续运行，期间装卸模块可能影响归属。每个目标保留最近一次快速采集，新的快速采集会替换它。 |
 | `reply_to_ask` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
 | `reject_ask` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
-| `ps` | 列出进程，默认省略命令行参数并隐藏内核线程。支持 `threads`、`pattern`、`fields`、`limit`、`offset`。结构化 `name` 保留内核的进程名，`fields` 可加 `argv0` 查看完整启动名称。 |
-| `syscall_table` | 列出服务端原生架构的 Linux syscall ID、名称和六个顺序固定的参数槽。可按 `id` 或 `name` 筛选。 |
-| `set_fork_policy` | 传入 `mode: "parent"` 或 `mode: "child"`，设置普通 fork 后跟踪哪一侧。 |
+
+`shell` 每次启动独立的 `/bin/sh -c`，继承 aidbg-server 的权限和环境，无终端，标准输入关闭。无需选择调试目标。服务端以 root 运行时命令也有 root 权限，请仅向可信客户端开放连接。超时会终止命令进程组。结构化结果包含 `exit_code`、`signal`、`timed_out`、`elapsed_ms` 以及 `stdout` 和 `stderr`，每路保留前 64 KiB，超限时对应的 `stdout_truncated` 或 `stderr_truncated` 为真。开启审计时命令和返回内容会写入日志。
 
 MCP 普通调试文本响应上限为 32 KiB，`docs` 直接返回所选文档。响应会标明展示截断、还有缓冲数据或已发生缓冲区丢失。脚本仍在运行、输出待领取或有待回复的请求时，文本和结构化响应的 `prompts` 会给出带实际 ID 的后续调用。显式结构化响应的上限为 2 MiB。完整声明可用 `docs({section: "all"})` 或 MCP resource 获取。
 
@@ -108,7 +104,7 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 
 `run` 和 `attach` 首次取得目标时默认准备 scratchpad。传 `scratchpad:false` 跳过自动分配，重复附加同一目标时省略该选项会保持原设置。回包以 `scratchpad`、`scratchpad_skipped` 和 `scratchpad_error` 表示可用性、主动跳过和失败原因。`await dbg.preloadDwarf()` 只预热调试信息，`await dbg.prepareScratchPad()` 可显式启用并重试。
 
-`run` 和 `attach` 用于调试。一般 shell 命令请使用 shell 工具。普通 fork 默认跟踪父进程。
+`run` 和 `attach` 用于调试。普通 fork 默认跟踪父进程，脚本可调用 `dbg.setForkPolicy("child")` 切换。用 `dbg.elfInfo({module:"main"})` 检查主程序，详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。
 
 `dbg.findThread(tid)` 未找到时返回 `undefined`。`t.existsNow()` 检查原线程身份。`bp.listMatchingThreadIdsNow()` 返回当前符合断点筛选条件的线程 ID 快照，实际命中线程由 `hit.thread.tid` 给出。
 
@@ -121,7 +117,7 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 脚本成功完成后，可通过同一会话的 `$` 使用其具名导出。切换调试目标会重置导出。
 
 - `console.log({address: 0x1234n})` 可直接输出含 BigInt 的对象。需要 JSON 文本时用 `dbg.stringify(value)`，其中 BigInt 保留为十进制字符串。控制台会标出循环引用和数组、对象或字符串的显示裁剪。脚本直接输出的字符串会按原文呈现。大批脚本输出会分次返回，缓冲区丢失另行报告。
-- 在线排查先用 `attach({pid})` 和 `snapshot`。用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。
+- 在线排查先用 `attach({pid})` 和 `await dbg.snapshot()`。用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。
 - `dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
 - `m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。

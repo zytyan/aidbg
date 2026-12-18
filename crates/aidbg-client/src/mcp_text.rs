@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 
-use crate::presentation::{TEXT_BUDGET, clip, readable, rows, scalar, snapshot_text};
+use crate::presentation::{TEXT_BUDGET, clip, readable, rows, scalar};
 const STRUCTURED_BUDGET: usize = 2 * 1024 * 1024;
 
 fn limited_blocks(blocks: Vec<String>, limit: usize) -> (String, bool) {
@@ -161,9 +161,6 @@ pub fn local(mut reply: CallToolResult, tool: &str, structured: bool) -> CallToo
             scalar(&data["session"])
         ));
     }
-    if tool == "debug_args" {
-        blocks.push(data.to_string());
-    }
     let content = vec![ContentBlock::text(limited_text(vec![], blocks))];
     if failed {
         CallToolResult::error(content)
@@ -201,10 +198,6 @@ impl Presentation {
         let mut prompts = Vec::new();
         let session = data.session.as_ref();
         let current = data.result["script_id"].as_u64();
-        if data.result["symbolStatus"] == "deferred"
-            && let Some(id) = data.result["snapshotId"].as_str() {
-            prompts.push(format!("Resolve captured frames with snapshot_symbols({{snapshot_id: {}}}).", serde_json::json!(id)));
-        }
         for input in &data.waiting_inputs {
             let handler = serde_json::json!(input.handler);
             prompts.push(format!(r#"reply_to_ask({{handler: {handler}, data: "your answer"}}) or reject_ask({{handler: {handler}, msg: "cancelled"}})"#));
@@ -294,18 +287,6 @@ impl Presentation {
         version: Option<&str>,
     ) -> CallToolResult {
         self.page(&mut data, tool, structured);
-        if tool == "ps"
-            && let Some(items) = data.result.get_mut("items").and_then(Value::as_array_mut)
-        {
-            for row in items {
-                if let Some(name) = row.as_object_mut().and_then(|o| o.remove("displayName"))
-                    && !structured
-                {
-                    row["name"] = name;
-                }
-            }
-        }
-
         let result = &data.result;
         let id = result["script_id"].as_u64();
         let status = result["status"].as_str().unwrap_or_default();
@@ -405,7 +386,20 @@ impl Presentation {
                 };
                 blocks.push(format!("{verb} {}.", scalar(&result["handler"])));
             }
-            "elf_info" if result["items"].is_array() => ordinary.push(elf_page(result)),
+            "shell" if result.is_object() => {
+                let status = if result["timed_out"] == true { "Timed out".to_owned() }
+                    else if result["signal"].is_number() { format!("Signal {}", result["signal"]) }
+                    else { format!("Exit {}", result["exit_code"]) };
+                blocks.push(format!("{status} ({} ms)", result["elapsed_ms"]));
+                for stream in ["stdout", "stderr"] {
+                    if result[format!("{stream}_truncated")] == true {
+                        blocks.push(format!("{stream} truncated at 64 KiB."));
+                    }
+                    if let Some(text) = result[stream].as_str().filter(|s| !s.is_empty()) {
+                        ordinary.push(format!("{stream}:\n{text}"));
+                    }
+                }
+            }
             "core_open" if result["elf"].is_object() => {
                 let mut result = result.clone();
                 if let Some(elf) = result["elf"].as_object_mut() {
@@ -413,13 +407,6 @@ impl Presentation {
                 }
                 ordinary.push(readable(&result, true));
             }
-            "ps" | "syscall_table" if !result.is_null() => {
-                ordinary.push(table(result, tool));
-            }
-            "snapshot" | "snapshot_symbols" => ordinary.push(match result.as_str() {
-                Some(text) => text.to_owned(),
-                None => snapshot_text(result),
-            }),
             _ if !result.is_null() => ordinary.push(readable(result, true)),
             _ => {}
         }

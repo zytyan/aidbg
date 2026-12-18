@@ -80,11 +80,13 @@ dbg.onSignal("SIGUSR1", hit => {
 expectType<Promise<number>>(dbg.thread(17).withPauseThis(t => t.tid));
 expectType<Promise<void>>(dbg.withPauseSome([17, 19], async ([t]) => { await t.stepi(); }));
 expectType<Promise<readonly ControlledThread[]>>(dbg.withPauseAll(threads => threads));
-expectType<Promise<{ readonly hits: readonly { readonly tid: number }[]; readonly limitReached: boolean }>>(dbg.traceHits("main"));
 expectError(dbg.softwareBreakpoint("main").waitHits(2));
 expectError(dbg.hardwareBreakpoint("main", null, {condition: () => true}));
 expectError(dbg.softwareBreakpoint("main", hit => console.log(hit.hitCount)));
-expectError(dbg.traceHits("main").then(trace => trace.hits[0].hitCount));
+expectError(dbg.traceHits("main"));
+dbg.thread(17).withPauseThis(t => { expectError(t.recordBranch()); });
+expectError(dbg.memory.readAsType(0n, m.fromDwarf("Packet")));
+expectError(fmt.log(1));
 expectError(dbg.pauseThread(17));
 expectError(dbg.pauseAll());
 expectError(dbg.thread(1).withPause(() => 0));

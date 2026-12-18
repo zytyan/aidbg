@@ -51,7 +51,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = prost_build::Config::new();
     cfg.boxed(".aidbg.ScriptFrame.body.reply");
     cfg.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
-    cfg.type_attribute(".aidbg.ElfInfoRequest", "#[derive(serde::Deserialize)]");
     cfg.type_attribute(
         ".aidbg.SessionSnapshotRequest",
         "#[derive(serde::Deserialize)] #[serde(default, rename_all = \"camelCase\")]",

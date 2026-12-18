@@ -88,10 +88,8 @@ def workload(c, socket, fixture, dump):
         assert c.call("status", "status")["paused_threads"] == [pid]
         assert "State: paused" in c.text("status")
         assert c.execute("script.simple", "console.log(6*7);") == [[42]]
-    c.call("ps", "ps", limit=10)
-    table = c.call("syscall_table", "syscall_table", name="mmap")["result"]
-    assert len(table["syscalls"][0]["parameters"]) == 6
-    assert c.call("elf_info", "elf_info", module="main")["result"]["instance"]["base"]
+    assert c.call("shell.ps", "shell", command=f"ps -p {pid} -o pid=")["result"]["stdout"].strip() == str(pid)
+    assert c.execute("script.elf", 'console.log(dbg.elfInfo({module:"main"}).instance?.base);')[0][0]
 
     for label, cmd in (
         ("registers", "info registers"),
@@ -104,7 +102,7 @@ def workload(c, socket, fixture, dump):
         reply = c.call("gdb." + label, "gdb", command=cmd)
         out = reply["output"]
         while reply["session"]["moreOutput"]:
-            reply = c.call("gdb." + label + ".page", "syscall_table", name="read")
+            reply = c.call("gdb." + label + ".page", "shell", command=":")
             assert reply["output"], reply
             out.extend(reply["output"])
         text = "\n".join(row["value"]["text"] for row in out if row["value"]["kind"] == "fmt")
@@ -138,7 +136,7 @@ def workload(c, socket, fixture, dump):
     question = c.call("ask", "script_run", src="console.log(await dbg.ask({},5000));", result_wait_ms=0)
     inputs = question["waiting_inputs"]
     while not inputs and time.monotonic_ns() - start < 3_000_000_000:
-        inputs = c.call("poll", "ps", limit=1)["waiting_inputs"]
+        inputs = c.call("poll", "status")["waiting_inputs"]
     answer = c.call("reply_to_ask", "reply_to_ask", handler=inputs[0]["handler"], data="ok")
     done = c.call("script_wait", "script_wait", script_id=question["result"]["script_id"], result_wait_ms=5000)
     assert logs(answer) + logs(done) == [["ok"]], (answer, done)
@@ -150,8 +148,10 @@ def workload(c, socket, fixture, dump):
     c.execute("kill", "await dbg.kill();")
     core = c.call("core.open", "core_open", path=str(dump), executable=str(fixture))
     assert core["result"]["dwarf_available"]
-    frames = c.call("core.snapshot", "snapshot", danger_resolve_symbols_while_paused=True)["result"]["threads"][0]["frames"]
-    assert any(f.get("symbol") == "fixture_stop" for f in frames), frames
+    assert c.execute("core.snapshot", """
+        const frames = (await dbg.snapshot()).threads[0].frames;
+        console.log(frames.some(f => f.symbol === "fixture_stop"));
+    """) == [[True]]
     c.samples["flow.save_to_inspect"].append((time.monotonic_ns() - start) / 1e6)
 
     c.call("run.steps", "run", path=str(fixture), pause=True, arg=["steps"])

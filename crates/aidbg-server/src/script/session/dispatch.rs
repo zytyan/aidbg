@@ -37,7 +37,7 @@ pub(super) fn tick(
             target, signals, ..
         } = &mut *state;
         if let Some(Target::Live(live)) = target {
-            let events = live.drain_io().and_then(|()| {
+            live.drain_io().and_then(|()| {
                 let events = live.tick(signals, locked)?;
                 if events
                     .iter()
@@ -46,11 +46,7 @@ pub(super) fn tick(
                     live.drain_io()?;
                 }
                 Ok(events)
-            });
-            for branch in live.take_branches() {
-                state.log(0, branch);
-            }
-            events
+            })
         } else {
             Ok(Vec::new())
         }

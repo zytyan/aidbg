@@ -111,19 +111,11 @@ impl Live {
     }
 
     pub(super) fn traced(&self, tid: i32) -> bool {
-        self.branch_record.contains_key(&tid)
-            || self.points.values().any(|p| {
-                p.active
-                    && p.software_watch
-                    && p.thread.is_none_or(|(target, identity)| {
-                        target == tid
-                            && self
-                                .trace
-                                .threads
-                                .get(&tid)
-                                .is_some_and(|t| t.identity == identity)
-                    })
+        self.points.values().any(|p| {
+            p.active && p.software_watch && p.thread.is_none_or(|(target, identity)| {
+                target == tid && self.trace.threads.get(&tid).is_some_and(|t| t.identity == identity)
             })
+        })
     }
 
     pub fn has_runnable_stop(&self) -> bool {
@@ -204,32 +196,6 @@ impl Live {
             if !matches!(stop?, Some(Stop::Step)) {
                 return Ok(Vec::new());
             }
-            if let Some((_, all)) = live.branch_record.get(&tid)
-                && let Some(insn) = &decoded
-                && insn.flow.is_branch()
-                && live.branches.len() < 256
-                && let Ok((next, _)) = regs::pc_sp(tid)
-            {
-                let mut registers = state.general;
-                if !all {
-                    registers.retain(|name, _| {
-                        insn.registers.contains(name)
-                            || matches!(name.as_str(), "rip" | "pc" | "eflags" | "pstate")
-                    });
-                }
-                live.branches.push(
-                    serde_json::to_value(Branch {
-                        kind: "branch",
-                        tid,
-                        pc: hex(pc),
-                        next_pc: hex(next),
-                        taken: next != pc + insn.length as u64,
-                        mnemonic: &insn.mnemonic,
-                        registers,
-                    })
-                    .expect("serializable Branch"),
-                );
-            }
             let mut events = Vec::new();
             for (id, address, length, configured, before) in watched {
                 let after = live.trace.read_word(address, length).ok();
@@ -262,10 +228,6 @@ impl Live {
             }
             Ok(events)
         })
-    }
-
-    pub fn take_branches(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.branches)
     }
 
     pub fn finish_callback(&mut self, tid: i32, decision: Option<SignalDecision>) -> Result<()> {
@@ -391,16 +353,4 @@ impl Live {
             )))
         }
     }
-}
-
-#[derive(serde::Serialize)]
-struct Branch<'a> {
-    kind: &'a str,
-    tid: i32,
-    pc: String,
-    #[serde(rename = "nextPc")]
-    next_pc: String,
-    taken: bool,
-    mnemonic: &'a str,
-    registers: std::collections::BTreeMap<String, String>,
 }

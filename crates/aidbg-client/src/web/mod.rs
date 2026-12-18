@@ -539,9 +539,15 @@ async fn api_snapshot(
     handle_reply(&state.hub, "snapshot", summary, None, resp).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSnapshotSymbolsReq {
+    snapshot_id: String,
+}
+
 async fn api_snapshot_symbols(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(resp) = check_write(&state.hub, &headers) { return *resp; }
-    let req: super::SnapshotSymbolsArgs = match parse_json(&body) {
+    let req: WebSnapshotSymbolsReq = match parse_json(&body) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };

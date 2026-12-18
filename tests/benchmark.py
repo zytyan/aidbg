@@ -183,9 +183,9 @@ def summarize(rounds):
 # Local interactive latency limits in ms. Relative guards additionally catch
 # slowdowns well below these ceilings.
 def budget(name):
-    if name in ("docs", "docs.text", "syscall_table", "status", "status.text", "script_wait", "reply_to_ask"):
+    if name in ("docs", "docs.text", "status", "status.text", "script_wait", "reply_to_ask"):
         return 10
-    if name in ("initialize", "connect", "ps", "elf_info", "script.simple", "inner.arm"):
+    if name in ("initialize", "connect", "shell.ps", "script.elf", "script.simple", "inner.arm"):
         return 50
     if name.startswith("snapshot.deferred.") and name.count(".") == 2:
         return 30

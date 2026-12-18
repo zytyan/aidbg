@@ -578,13 +578,12 @@ pub fn thread(root: &Path, tid: i32) -> Result<ThreadReport> {
                 args: None,
             });
             if let Some(number) = number {
-                let table = super::syscalls::query(Some(number), None);
-                let entry = table.syscalls.first();
+                let entry = super::syscalls::lookup(number);
                 syscall.name = entry.map(|e| e.name.to_owned());
                 let mut decoded = Vec::new();
                 for (slot, raw) in args.iter().enumerate() {
                     let name = entry
-                        .and_then(|e| e.parameters[slot].as_ref()?.name.as_deref())
+                        .and_then(|e| e.parameters[slot].map(|(name, _)| name))
                         .unwrap_or("");
                     let mut arg = SysArg {
                         name: name.into(),

@@ -96,7 +96,7 @@ impl<'a> Site<'a> {
             ("Thread"|"ControlledThread"|"PausedThread","nextBranch") => " Inside a control callback use await t.runToBranch(). The current PC counts if it matches.",
             (_, "condition") if receiver.contains("BreakpointOptions") => " Filter inside the callback, e.g. hit => { if (hit.thread.tid !== dbg.pid) return; console.log(hit.thread.tid); }.",
             (_, "timeoutMs"|"limit") if receiver.contains("BreakpointOptions") => " Use const done = createCompletion(); let hits = 0; before setup. In the callback use if (++hits === 3) done.complete(); Outside it check await done.wait(1000) and remove the probe in finally.",
-            ("BreakpointHit"|"WatchpointHit"|"object","hitCount") => " Declare let hits = 0 before installing the point and use ++hits after filtering in the callback. For a collected array use trace.hits.length.",
+            ("BreakpointHit"|"WatchpointHit"|"object","hitCount") => " Declare let hits = 0 before installing the point and use ++hits after filtering in the callback.",
             ("Debugger"|"Breakpoint"|"PendingBreakpoint"|"Thread","waitHits"|"waitStops"|"waitThreadStop"|"continueForStop"|"nextHit"|"events") =>
                 " Create const done = createCompletion() before setup, call done.complete() after collecting it, check await done.wait(1000) outside the callback and remove the probe in finally.",
             ("MemoryView","read") => " Use const bytes = dbg.memory.readBytes(address, length); console.log(fmt.hexdump(bytes)); For a C string use dbg.memory.readCString(address, maxLen).",
@@ -165,7 +165,6 @@ pub(super) fn call<'a>(c:&'a CallExpression<'_>) -> &'a str {
 
 pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
     match (receiver,method) {
-        ("Debugger","traceHits") => " Use const trace = await dbg.traceHits(name, {limit: 1, timeoutMs: 1000}); console.log(trace.hits); Each hit contains only tid.",
         ("Debugger","softwareBreakpoint"|"hardwareBreakpoint"|"softwareBreakpointOnce"|"hardwareBreakpointOnce"|"pendingBreakpointOnce") => " The callback receives one hit. Read hit.thread.registers or hit.thread.backtrace() and return.",
         ("Debugger","onSignal") => " Use a callback with one hit parameter. Read hit.signalName and hit.thread. A signal left undecided stays pending.",
         ("SignalHit","setDecisionForCallbackEnd") => " Choose one of \"deliverAndResume\", \"discardAndStayPaused\" or \"discardAndResume\". Delivery may terminate the target.",

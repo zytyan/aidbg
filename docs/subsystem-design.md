@@ -38,18 +38,19 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 | 12. 类型、变量与值 | DWARF/BTF 类型导入、帧变量与表达式、合成 C 布局、`Value` 读写和格式化、C++ 预览与 RTTI、类型标注与规则。 | [`symbols/inspect.rs`](../crates/aidbg-engine/src/symbols/inspect.rs)、[`type_graph.rs`](../crates/aidbg-engine/src/symbols/inspect/type_graph.rs)、[`native_value.rs`](../crates/aidbg-server/src/script/session/native_value.rs)、`runtime/index.js`、[`debugger.d.ts`](debugger.d.ts) |
 | 13. ELF 文件检查 | 稀疏文件读取、ELF 头、段、节、note、地址到文件偏移查询和分页。 | [`elf_file.rs`](../crates/aidbg-engine/src/elf_file.rs)、[`elf_inspect.rs`](../crates/aidbg-engine/src/elf_inspect.rs) |
 | 14. Core 采集和离线目标 | Live 转储、覆盖范围报告、压缩和输出、离线打开、线程与寄存器恢复、稀疏内存、映像和符号补全。 | [`coredump.rs`](../crates/aidbg-engine/src/coredump.rs)、[`coredump/`](../crates/aidbg-engine/src/coredump)、`core.rs`、[`core/`](../crates/aidbg-engine/src/script/core) |
-| 15. Linux 观测 | 进程与线程列表、procfs 上下文、fd 和等待资源关系、任务与 cgroup 压力、目标 stdout/stderr。 | [`procfs.rs`](../crates/aidbg-engine/src/procfs.rs)、[`resources.rs`](../crates/aidbg-engine/src/script/session/resources.rs)、[`process_io.rs`](../crates/aidbg-engine/src/process_io.rs) |
+| 15. Linux 观测 | 服务端 shell、procfs 上下文、fd 和等待资源关系、任务与 cgroup 压力、目标 stdout/stderr。 | [`shell.rs`](../crates/aidbg-server/src/shell.rs)、[`procfs.rs`](../crates/aidbg-engine/src/procfs.rs)、[`resources.rs`](../crates/aidbg-engine/src/script/session/resources.rs)、[`process_io.rs`](../crates/aidbg-engine/src/process_io.rs) |
 | 16. 工程与验收 | 发行构建、平台差异、声明与工具帮助、Rust/TS/会话测试、性能基准和模型评估。 | [客户端帮助生成](../crates/aidbg-client/build.rs)、[协议生成](../crates/aidbg-protocol/build.rs)、[`build/`](../build/)、[`tests/run.sh`](../tests/run.sh)、[`tests/types/`](../tests/types/)、[`debugger-benchmarks.md`](debugger-benchmarks.md)、[发布工作流](../.github/workflows/build-version.yml) |
 
 `crates/aidbg-protocol/proto/aidbg.proto` 声明当前 gRPC 服务，`aidbg-model` 提供后端数据结构。Rust 库中的辅助操作按实际入口核对支持范围。正式接口以 MCP 工具、gRPC 服务和 TypeScript 声明为准。 [后端数据结构](../crates/aidbg-model/src/lib.rs) · [工具与脚本入口](../README.md#mcp-工具)
 
-18 个 MCP 工具可按使用路径对照功能模块。
+12 个 MCP 工具按使用路径分组。
 
-- 工具发现与连接包括 `docs`、`debug_args`、`connect`。
-- 目标与执行控制包括 `run`、`attach`、`status`、`gdb`、`set_fork_policy`。
+- 工具发现与连接包括 `docs`、`connect`。
+- 服务端命令用 `shell`，独立进程组执行，调试线程继续处理事件。
+- 目标选择和检查包括 `run`、`attach`、`core_open`、`status`、`gdb`。
 - 脚本与交互包括 `script_run`、`script_wait`、`reply_to_ask`、`reject_ask`。
-- 离线与快照检查包括 `core_open`、`elf_info`、`snapshot`、`snapshot_symbols`。
-- 系统观测与查询包括 `ps`、`syscall_table`。
+
+脚本通过 `dbg.snapshot()`、`dbg.elfInfo()` 和 `dbg.setForkPolicy()` 访问专用能力。Web 保留分阶段快照 RPC，先采集再按 ID 解析符号。
 
 ## 子系统边界草案
 

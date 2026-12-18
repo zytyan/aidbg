@@ -267,8 +267,6 @@ pub struct Live {
     runtime_probes: script_step::RuntimeProbes,
     stack_images: std::cell::RefCell<Option<FrameImages>>,
     watch_values: BTreeMap<u32, u64>,
-    branch_record: BTreeMap<i32, (u64, bool)>,
-    branches: Vec<Value>,
     suppress: BTreeSet<i32>,
     last_software_tid: i32,
     linked: Vec<LinkedSymbols>,

@@ -31,7 +31,6 @@ impl State {
                 feedback.bigint_reported=true;
                 ("jsonBigInt","JSON.stringify formatted bigint values as decimal strings.")
             },
-            "sample"=>("sample","Temporary probe installed. traceHits removes it when sampling ends."),
             "call"=>("call","Target function returned. Its side effects persist after the callback."),
             "syscall"=>("syscall","System call executed in the target. Check the return value."),
             "once"=>("once","One-shot probe installed. Removed before the first callback. Use point.remove() in finally to cancel if no hit arrives."),

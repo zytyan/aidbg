@@ -117,10 +117,13 @@ struct ConnectArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
-// Diagnostic echo intentionally accepts arbitrary field names.
-struct DebugArgs {
-    #[serde(flatten)]
-    arguments: BTreeMap<String, Value>,
+#[serde(deny_unknown_fields)]
+struct ShellArgs {
+    command: String,
+    /// Working directory on the server. Defaults to the server process directory.
+    cwd: Option<String>,
+    /// Positive wall-clock limit in milliseconds (default 10000).
+    timeout_ms: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -196,66 +199,6 @@ struct InterruptArgs {
     handler: String,
     msg: Option<String>,
 }
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SnapshotSymbolsArgs {
-    snapshot_id: String,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SnapshotArgs {
-    /// Maximum frames collected per thread (1 through 64, default 64).
-    frame_limit: Option<u32>,
-    /// Maximum threads collected (positive, default all).
-    thread_limit: Option<u32>,
-    /// Danger: keep threads paused during symbol and local variable lookup. May trigger a watchdog.
-    #[serde(default)]
-    danger_resolve_symbols_while_paused: bool,
-    tid: Option<i32>,
-    /// Pause budget in milliseconds, 0 through 1000. Zero samples existing stops.
-    stop_timeout_ms: Option<u32>,
-    #[serde(default)]
-    context: bool,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PsArgs {
-    #[serde(default)]
-    #[schemars(description = "List individual threads and their TIDs")]
-    threads: bool,
-    #[schemars(
-        description = "Case-insensitive substring in the PID, process name or command line"
-    )]
-    pattern: Option<String>,
-    limit: Option<u32>,
-    #[serde(default)]
-    offset: u32,
-    #[serde(default)]
-    #[schemars(description = "Choose pid, ppid, name, threads, tid, argv0 or args")]
-    fields: Vec<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SyscallArgs {
-    id: Option<u64>,
-    name: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "lowercase")]
-enum ForkPolicy {
-    Parent,
-    Child,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ForkPolicyArgs {
-    mode: ForkPolicy,
-}
-
 #[derive(Clone, Default)]
 struct Mcp {
     audit: Option<audit::Audit>,
@@ -542,7 +485,7 @@ impl rmcp::ServerHandler for Mcp {
             .map(str::to_owned);
         if matches!(
             name.as_ref(),
-            "connect" | "docs" | "debug_args" | "elf_info"
+            "connect" | "docs"
         ) && request.arguments.is_none()
         {
             request.arguments = Some(Default::default());
@@ -673,14 +616,6 @@ impl Mcp {
             },
         }
         mcp_text::document(serde_json::to_value(doc).expect("documentation contains only strings"))
-    }
-
-    #[tool(
-        description = "Echo the JSON arguments received by aidbg for MCP diagnostics. Avoid sending secrets. The standard output_format selector is consumed by MCP."
-    )]
-    async fn debug_args(&self, Parameters(args): Parameters<DebugArgs>) -> CallToolResult {
-        let keys = args.arguments.keys().cloned().collect::<Vec<_>>();
-        mcp_text::document(json!({"argument_keys": keys, "arguments": args.arguments}))
     }
 
     #[tool(
@@ -1053,41 +988,6 @@ async fn serve_web(cfg: web::WebConfig, initial_connect: ConnectArgs) -> Result<
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions_distinguish_matching_mismatched_and_legacy_servers() {
-        assert_eq!(version_warning("0.10.1+a", Some("0.10.1+a")), None);
-        assert!(
-            version_warning("0.10.1+a", Some("0.10.1+b"))
-                .unwrap()
-                .contains("differ")
-        );
-        assert!(
-            version_warning("0.10.1+a", None)
-                .unwrap()
-                .contains("did not report")
-        );
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ElfInfoArgs {
-    path: Option<String>,
-    view: Option<String>,
-    r#type: Option<String>,
-    name: Option<String>,
-    address: Option<String>,
-    limit: Option<u32>,
-    offset: Option<u32>,
-    module: Option<String>,
-    instance: Option<String>,
-    runtime: Option<bool>,
-}
-
 impl Connection {
     fn router() -> &'static rmcp::handler::server::router::tool::ToolRouter<Self> {
         static ROUTER: std::sync::OnceLock<
@@ -1114,3 +1014,23 @@ fn error_document(message: &str) -> serde_json::Value {
 }
 
 fn enabled_by_default() -> bool { true }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_distinguish_matching_mismatched_and_legacy_servers() {
+        assert_eq!(version_warning("0.10.1+a", Some("0.10.1+a")), None);
+        assert!(
+            version_warning("0.10.1+a", Some("0.10.1+b"))
+                .unwrap()
+                .contains("differ")
+        );
+        assert!(
+            version_warning("0.10.1+a", None)
+                .unwrap()
+                .contains("did not report")
+        );
+    }
+}

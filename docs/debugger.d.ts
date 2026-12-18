@@ -591,9 +591,6 @@ export interface ControlledThread extends Thread {
     /** 当前帧运行到指定行或返回，如 t.until(42) 或 t.until("main.c:42")。无参数时越过当前源码地址区间，跨过调用。 */
     until(at?: number | string): Promise<void>;
 
-    /** 记录分支指令的执行结果及当时使用的寄存器内容 */
-    recordBranch(allReg?: boolean): void;
-
     /** 在目标进程中分配一块匿名映射内存（底层依赖 Syscall Injection） */
     allocate(size: number, prot?: MemoryProtection): Promise<bigint>;
     /** 释放通过 allocate 申请的内存 */
@@ -700,8 +697,6 @@ export interface MemoryView {
     writeBytes(address: bigint, data: Uint8Array): void;
     /** 以 Null-Terminated (C-String) 方式读取字符串，默认 maxLen 如 4096 */
     readCString(address: bigint, maxLen?: number): string;
-    /** 按给定 TypeSystem 类型直接读取并包装目标内存 */
-    readAsType<V>(address: bigint, type: Type.Base<V>): V;
 
     // 4. 内存搜索
     /** Search readable bytes in [startRange, endRange). Core scans skip uncaptured ranges. */
@@ -840,11 +835,6 @@ export interface Debugger {
     /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
-    /** 按命中顺序记录线程 ID，次数为 hits.length。达到 limit、超时或目标退出时返回。默认最多 1024 条、5000 ms。 */
-    traceHits(at: AddressOrSymbol, options?: { tid?: number; timeoutMs?: number; limit?: number }): Promise<{
-        readonly hits: readonly { readonly tid: number }[];
-        readonly limitReached: boolean;
-    }>;
     mappings(): readonly MemoryMapping[];
     /** 仅预热 DWARF，不分配 scratchpad。 */
     preloadDwarf(): Promise<void>;
@@ -1138,8 +1128,6 @@ export interface ThreadFormat {
 
 export interface Format {
     print(...values: unknown[]): void;
-    /** Alias for print. */
-    log(...values: unknown[]): void;
     printf(format: string, ...args: unknown[]): void;
     sprintf(format: string, ...args: unknown[]): string;
     hexdump(data: Uint8Array, options?: HexdumpOptions): string;

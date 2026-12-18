@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from server_fixture import wait_for_socket
-from session import Client
+from session import Client, logs
 
 
 def entry_pc(pid):
@@ -50,8 +50,8 @@ def check(bin_dir, fixture):
                 pid = launched["result"]["pid"]
                 assert launched["paused_threads"] == [pid] and not launched["signals"], launched
                 assert launched["result"]["reason"] == "exec" and launched["result"]["scratchpad"], launched
-                frame = client.tool("snapshot")["result"]["threads"][0]["frames"][0]
-                assert int(frame["pc"], 0) == entry_pc(pid), frame
+                frame = client.script("console.log(String(dbg.thread(dbg.pid).backtrace(1)[0].pc));")
+                assert int(logs(frame)[0][0]) == entry_pc(pid), frame
                 reply = client.tool(
                     "script_run",
                     src='await dbg.waitExit(60); await dbg.ask({kind:"test"},3000);',
@@ -59,7 +59,7 @@ def check(bin_dir, fixture):
                 )
                 script_id = reply["result"]["script_id"]
                 for _ in range(200):
-                    inputs = client.tool("ps")["waiting_inputs"]
+                    inputs = client.tool("status")["waiting_inputs"]
                     if inputs:
                         break
                     time.sleep(0.01)

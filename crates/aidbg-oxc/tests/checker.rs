@@ -68,8 +68,9 @@ fn contextual_callbacks_and_result_inference() {
 }
 #[test]
 fn options_and_scalars() {
-    pass("await dbg.traceHits('f',{limit:1,timeoutMs:500})");
-    reject("await dbg.traceHits('f',{exprs:[]})", "2345");
+    for code in ["dbg.traceHits('f')", "await dbg.thread(1).withPauseThis(t => t.recordBranch())", "dbg.memory.readAsType(0n, 1)", "fmt.log(1)"] {
+        reject(code, "2339");
+    }
     reject("await createCompletion().wait()", "2554");
     reject("const a=await fmt.address('main');if(a) console.log(a)", "1345");
     reject("console.log(1n+1)", "2365");
@@ -351,7 +352,6 @@ fn discriminants_and_guards(){
     reject("dbg.pid=1","2540");
     reject("const n=1;n++","2588");
     reject("// @ts-nocheck\nconsole.log(1)","CHECK_SUPPRESSION");
-    reject("await dbg.traceHits('main',null)","2345");
     pass("const fs=await import('node:fs'); console.log(...fs.readdirSync('.'));");
 }
 
@@ -458,13 +458,11 @@ fn control_errors_explain_scope_and_callback_parameters() {
     reject("await dbg.thread(1).withPauseThis(t=>t.until(42n))","2345");
     diagnostic("dbg.thread(1).next()","2339","withPauseThis(t => t.next())");
     diagnostic("dbg.softwareBreakpoint('main',ctx=>console.log(ctx.registers))","2339","ctx.thread.registers");
-    diagnostic("await dbg.traceHits('main',{exprs:[]})","2345","trace.hits");
     diagnostic("await createCompletion().wait()","2554","done.wait(1000)");
     diagnostic("dbg.softwareBreakpoint('main',(tid:number)=>console.log(tid))","2345","one hit");
     diagnostic("dbg.onSignal('SIGUSR1',h=>h.setDecisionForCallbackEnd('pass'))","2345","Delivery may terminate");
     pass("console.log(await dbg.backtraceAll())");
     pass("const tid=dbg.pid; await dbg.thread(tid).withPauseThis(t=>t.finish());");
-    pass("const trace=await dbg.traceHits('main',{limit:1,timeoutMs:1000});console.log(trace.hits)");
 }
 
 #[test]

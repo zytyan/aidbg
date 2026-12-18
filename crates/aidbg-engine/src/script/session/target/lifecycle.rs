@@ -36,8 +36,6 @@ impl Live {
             runtime_probes: Default::default(),
             stack_images: Default::default(),
             watch_values: BTreeMap::new(),
-            branch_record: BTreeMap::new(),
-            branches: Vec::new(),
             suppress: BTreeSet::new(),
             last_software_tid: 0,
             linked: Vec::new(),
@@ -299,7 +297,7 @@ impl Live {
         let path = module.path();
         let file = module
             .open(&self.root, is_main(module))
-            .map_err(|issue| error(format!("elf_info: {}: {issue}", path.display())))?;
+            .map_err(|issue| error(format!("dbg.elfInfo: {}: {issue}", path.display())))?;
         let elf = Target::inspect_elf_file(&file)?;
         let segments = elf
             .programs
@@ -651,7 +649,7 @@ impl Target {
                     Ok(())
                 }
             })
-            .map_err(|issue| error(format!("elf_info: {path}: {issue}")))?;
+            .map_err(|issue| error(format!("dbg.elfInfo: {path}: {issue}")))?;
             let mut result = Self::inspect_elf_file(&file)?.query(args, None)?;
             result.set_path(Some(path.to_string()));
             return Ok(result);
@@ -659,7 +657,7 @@ impl Target {
         if let Some(name) = &args.module {
             return match target {
                 Some(Self::Live(live)) => live.elf_info(name, args),
-                _ => Err(error("elf_info module requires a live target")),
+                _ => Err(error("dbg.elfInfo module requires a live target")),
             };
         }
         match target {
@@ -672,7 +670,7 @@ impl Target {
                 Ok(result)
             }
             _ => Err(error(
-                "elf_info requires a current core, an absolute server path, or a live module",
+                "dbg.elfInfo requires a current core, an absolute server path, or a live module",
             )),
         }
     }

@@ -219,8 +219,14 @@ impl Debugger for Service {
         })
         .await
     }
-    async fn elf_info(&self, request: Request<ElfInfoRequest>) -> Reply {
-        self.command(request, Command::ElfInfo).await
+    async fn shell(&self, request: Request<ShellRequest>) -> Reply {
+        {
+            let mut sessions = self.sessions.lock().map_err(internal)?;
+            Self::command_lease(&request, &mut sessions)?;
+        }
+        // Keep the ptrace worker free to dispatch callbacks while the command runs.
+        let result = aidbg::shell::run(request.get_ref()).await;
+        self.command(request, |_| Command::Shell(result)).await
     }
     async fn core_open(&self, request: Request<OpenCoreRequest>) -> Reply {
         self.command(request, Command::Core).await
@@ -245,17 +251,7 @@ impl Debugger for Service {
         self.command(request, |args| Command::SnapshotSymbols(args.snapshot_id))
             .await
     }
-    async fn ps(&self, request: Request<ProcessListRequest>) -> Reply {
-        self.command(request, Command::Processes).await
-    }
-    async fn set_fork_policy(&self, request: Request<ForkPolicyRequest>) -> Reply {
-        self.command(request, |args| Command::SetForkPolicy(args.mode))
-            .await
-    }
-    async fn syscall_table(&self, request: Request<SyscallTableRequest>) -> Reply {
-        self.command(request, |args| Command::SyscallTable(args.id, args.name))
-            .await
-    }
+
 }
 
 struct Socket(PathBuf, u64, u64);

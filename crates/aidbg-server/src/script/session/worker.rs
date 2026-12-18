@@ -205,13 +205,12 @@ pub(super) fn run(
             let snapshot_output=|snapshot:target::api::Snapshot|->Result<Value>{Ok(serde_json::to_value(snapshot)?)};
             let (operation,script_id) = match &command {
                 Command::Run(_) => ("run",None), Command::Attach(..) => ("attach",None),
-                Command::ElfInfo(_) => ("elf_info",None),
+                Command::Shell(_) => ("shell",None),
                 Command::Core(_) => ("core_open",None), Command::Snapshot(..) => ("snapshot",None), Command::SnapshotSymbols(_) => ("snapshot_symbols",None),
                 Command::Gdb(_) => ("gdb",None),
                 Command::Script(..) => ("script_run",Some(next_script)),
                 Command::ScriptWait(id,_) => ("script_wait",Some(*id)),
-                Command::Input(..) => ("input",None), Command::Processes(_) => ("ps",None),
-                Command::SyscallTable(..) => ("syscall_table",None), Command::SetForkPolicy(_) => ("set_fork_policy",None),
+                Command::Input(..) => ("input",None),
                 Command::Status => ("status",None), Command::Result(_) => ("result",None),
             };
             crate::audit::record(||crate::audit::Event::Command {
@@ -287,14 +286,13 @@ pub(super) fn run(
                         };
                         Ok(serde_json::to_value(AttachStatus {pid, state: current, attached: true, released, scratchpad})?)
                     }
-                    Command::ElfInfo(args) => Target::elf_info(state.borrow().target.as_ref(), &args.into(),&cancel).and_then(|r|Ok(serde_json::to_value(r)?)),
                     Command::Core(_) => unreachable!(),
                     Command::SnapshotSymbols(id) => state.borrow_mut().target.as_mut().ok_or_else(no_target)?.snapshot_symbols(&id).and_then(snapshot_output),
                     Command::Snapshot(request) => {
                         let mut state = state.borrow_mut();
                         if request.danger_resolve_symbols_while_paused && matches!(state.target,Some(Target::Live(_))) {
                             state.log(0,serde_json::json!({"kind":"action","action":"symbols","tid":request.tid,
-                                "text":"Requested symbol resolution while paused. Slow lookups can trigger a watchdog. Use snapshot then snapshot_symbols to release temporary stops first."}));
+                                "text":"Requested symbol resolution while paused. Slow lookups can trigger a watchdog. Use await dbg.snapshot() to release temporary stops first."}));
                         }
                         state.target.as_mut().ok_or_else(no_target)?.snapshot(request.into()).and_then(snapshot_output)
                     }
@@ -390,13 +388,7 @@ pub(super) fn run(
                         };
                         Ok(serde_json::to_value(ScriptStatus{script_id:id,status}).expect("serializable ScriptStatus"))
                     }
-                    Command::Processes(args) => {
-
-                        processes(args)
-                    },
-                    Command::SyscallTable(id, name) => serde_json::to_value(syscalls::query(id, name.as_deref())).map_err(Into::into),
-                    Command::SetForkPolicy(mode) => state.borrow_mut().host_set_fork_policy(&mode).map(|()|Value::Null),
-                    Command::Result(result) => result,
+                    Command::Shell(result) | Command::Result(result) => result,
                 }
             })();
             drop(submitted);

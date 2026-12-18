@@ -56,7 +56,7 @@ impl Impact {
                     self.generations.insert(session, generation);
                 }
             }
-            Some("action") if matches!(row["action"].as_str(), Some("probe"|"pending"|"once"|"sample")) => {
+            Some("action") if matches!(row["action"].as_str(), Some("probe"|"pending"|"once")) => {
                 if let (Some(key), Some(script), Some(line)) = (probe, row["script"].as_u64(), row["line"].as_u64()) {
                     self.probes.entry(key).or_default().source = Some((script, line));
                 }

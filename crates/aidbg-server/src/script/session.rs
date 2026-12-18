@@ -16,7 +16,6 @@ mod runtime;
 mod serde_qjs;
 use crate::process_io;
 mod disassembly_view;
-use aidbg_engine::script::session::syscalls;
 use aidbg_engine::script::session::target;
 mod source_map;
 pub use check::CheckObserver;
@@ -26,7 +25,7 @@ use self::{
     target::{Event, Live, Lookup, Target},
 };
 use crate::script_source::{self, MAX_SOURCE_BYTES};
-use crate::{Result, error, procfs, regs, rpc::*};
+use crate::{Result, error, regs, rpc::*};
 use rquickjs::{
     CatchResultExt, Context, Ctx, Exception, Function, Module, Object, Promise, Runtime,
     Value as JsValue,
@@ -35,8 +34,6 @@ use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
-    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -82,15 +79,12 @@ pub enum Command {
     Attach(i32, Option<bool>),
     Status,
     Core(OpenCoreRequest),
-    ElfInfo(crate::rpc::ElfInfoRequest),
     Script(RunScriptRequest, Option<CheckObserver>),
     ScriptWait(u64, u32),
     Input(String, std::result::Result<String, String>),
     Snapshot(crate::rpc::SessionSnapshotRequest),
     SnapshotSymbols(String),
-    Processes(crate::rpc::ProcessListRequest),
-    SyscallTable(Option<u64>, Option<String>),
-    SetForkPolicy(String),
+    Shell(Result<Value>),
     Result(Result<Value>),
 }
 
@@ -607,8 +601,6 @@ fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> Str
     }
 }
 
-mod proc_list;
-use proc_list::*;
 #[test]
 fn jobs_unwind_before_context() {
     let rt = Runtime::new().unwrap();

@@ -163,7 +163,7 @@ def validate_core_scripts(client, directory, core):
         console.log(bytes[bytes.length - 8], count, buffer[1], buffer[2], buffer[9], buffer[10],
             matches.length === 1 && matches[0] === at, noMatch.length, excludesEnd.length);
         const Node = m.fromBtf("struct node");
-        const node = dbg.memory.readAsType(at, Node);
+        const node = Node.at(at);
         const next = node.next.$deref();
         console.log(Node.$size, node.flags.$read(), typeof next.flags.$read);
         dbg.setScriptHeapLimit(64 * 1024 * 1024);
@@ -174,7 +174,7 @@ def validate_core_scripts(client, directory, core):
         export const someCustomVar = DList.at({marker}n);
     """)
     reuse = client.script(f"""
-        const node = dbg.memory.readAsType({marker}n, $.DList);
+        const node = $.DList.at({marker}n);
         console.log(node.next.$read() === $.someCustomVar.next.$read());
     """)
     assert probe_values(reuse) == [[True]], reuse
@@ -240,7 +240,7 @@ def validate_watchdog(client):
 
 def validate_elf_metadata(client, directory, executable):
     def elf(**options):
-        return client.tool("elf_info", **options)["result"]
+        return client.elf(**options)
 
     path = str(executable)
     summary = elf(path=path)
@@ -302,12 +302,12 @@ def validate(client, directory):
     assert int(info["captured_bytes"]) == STORED + 4096, info
     assert int(info["mapped_bytes"]) == STORED + 8192, info
     assert "NO_THREAD_REGISTERS" in {warning["code"] for warning in info["warnings"]}, info
-    second_load = client.tool("elf_info", view="segments", type="PT_LOAD", limit=1, offset=1)["result"]
+    second_load = client.elf(view="segments", type="PT_LOAD", limit=1, offset=1)
     assert second_load["items"][0]["file_offset"] == hex(LOAD_OFFSET), second_load
-    file_location = client.tool("elf_info", view="address",
-                                address=hex(HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET))["result"]
+    file_location = client.elf(view="address",
+                                address=hex(HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET))
     assert file_location["items"][0]["file_offset"] == hex(HIGH_OFFSET + 16), file_location
-    snapshot = client.tool("snapshot", danger_resolve_symbols_while_paused=True)["result"]
+    snapshot = client.web_snapshot(danger_resolve_symbols_while_paused=True)["result"]
     assert snapshot["threads"] == [] and len(snapshot["mappings"]) == 2, snapshot
 
     read_probe = f"""

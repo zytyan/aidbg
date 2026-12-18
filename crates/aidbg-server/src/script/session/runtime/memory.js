@@ -36,7 +36,6 @@ function create_memory() {
             }
             return fromUtf8(bytes.slice(0, end));
         },
-        readAsType(address, type) { return type.at(address); },
         /** @overload
          * @param {bigint} address
          * @param {PointerXrefOptions} [options]

@@ -5,7 +5,7 @@ import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, en
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
-import { clearTimeout, createCompletion, reportError, setTimeout } from "aidbg:runtime/timers";
+import { clearTimeout, reportError, setTimeout } from "aidbg:runtime/timers";
 
 function mapping(row) { return Object.freeze(row); }
 function variable(row) { return Object.freeze(row); }
@@ -356,7 +356,6 @@ function makeThread(tid, controlled = false, callback) {
             return step({mode:"untilLine", locations});
         },
         async runToAddress(at) { return step({mode:"until", at:checkedWord(at)}); },
-        recordBranch(allReg = false) { checkControl(); check(); host.recordBranch(tid, allReg); },
         async allocate(size, prot = "rw") { return control(host.allocate, {size, prot:protection(prot)}); },
         async free(address, size) { control(host.free, {address:checkedWord(address), size}); },
         async protect(address, size, prot) { control(host.protect, {address:checkedWord(address), size, prot:protection(prot)}); },
@@ -368,17 +367,14 @@ function makeThread(tid, controlled = false, callback) {
 /** @param {Iterable<number>} [ids] */
 function forgetPoints(ids = pointCallbacks.keys()) {
     for (const id of ids) {
-        const installed = pointCallbacks.get(id);
         pointCallbacks.delete(id);
-        installed?.onRemove?.();
     }
 }
 
 /**
  * @param {BreakpointOptions & {module?:string}} [options]
- * @param {() => void} [onRemove]
  */
-function install(type, at, callback, options = {}, onRemove, once = false) {
+function install(type, at, callback, options = {}, once = false) {
     if ((once || callback != null) && typeof callback !== "function") throw new TypeError("expected breakpoint callback");
     if ("condition" in Object(options)) throw new TypeError("Filter hits inside the breakpoint callback with if (...) return.");
     const targetOptions = {...options, temporary:once};
@@ -429,8 +425,8 @@ function install(type, at, callback, options = {}, onRemove, once = false) {
         enable() { change(false,true); },
         remove() { change(true); },
     });
-    pointCallbacks.set(id, {point, onRemove, once});
-    action(once ? "once" : onRemove ? "sample" : pending ? "pending" : "probe",targetOptions.tid,id,type);
+    pointCallbacks.set(id, {point, once});
+    action(once ? "once" : pending ? "pending" : "probe",targetOptions.tid,id,type);
     return point;
 }
 
@@ -593,26 +589,6 @@ function create_dbg() {
         async backtraceAll() {
             const {threads, incomplete} = await dbg.snapshot();
             return Object.freeze({threads, incomplete});
-        },
-        async traceHits(at, options = {}) {
-            const {tid, timeoutMs = 5000, limit = 1024} = options;
-            if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1024) {
-                throw new RangeError("trace hit limit must be in 1..=1024");
-            }
-            host.requireRunning();
-            const hits = [];
-            const done = createCompletion();
-            // Removal also covers target exit or an external deletion before the limit.
-            const point = install("software_breakpoint", at, hit => {
-                hits.push(Object.freeze({tid:hit.thread.tid}));
-                if (hits.length === limit) hit.breakpoint.remove();
-            }, {tid}, done.complete);
-            try {
-                await done.wait(timeoutMs);
-                return Object.freeze({hits:Object.freeze(hits), limitReached:hits.length >= limit});
-            } finally {
-                if (pointCallbacks.has(point.id)) point.remove();
-            }
         },
         async withPauseAll(callback) { return scopedPause(undefined, false, callback); },
         async withPauseSome(tids, callback) {
@@ -788,14 +764,14 @@ function create_dbg() {
         hardwareWatchpoint(at, callback, options) { return install("hardware_watchpoint",at,callback,options); },
         softwareWatchpoint(at, callback, options) { return install("software_watchpoint",at,callback,options); },
         hardwareBreakpointOnce(at, callback, options) {
-            return install("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, undefined, true);
+            return install("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, true);
         },
-        pendingBreakpointOnce(name, callback, options) { return install("pending",name,callback,options,undefined,true); },
+        pendingBreakpointOnce(name, callback, options) { return install("pending",name,callback,options, true); },
         softwareBreakpointOnce(at, callback, options) {
-            return install("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, undefined, true);
+            return install("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options, true);
         },
-        hardwareWatchpointOnce(at, callback, options) { return install("hardware_watchpoint",at,callback,options,undefined,true); },
-        softwareWatchpointOnce(at, callback, options) { return install("software_watchpoint",at,callback,options,undefined,true); },
+        hardwareWatchpointOnce(at, callback, options) { return install("hardware_watchpoint",at,callback,options, true); },
+        softwareWatchpointOnce(at, callback, options) { return install("software_watchpoint",at,callback,options, true); },
         disassemble(at, count) {
             return nativeDisassembly("read", checkedAddress(at), instructionCount(count));
         },

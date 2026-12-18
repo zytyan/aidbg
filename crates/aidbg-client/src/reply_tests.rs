@@ -66,35 +66,6 @@ fn structured_output_has_a_resource_limit() {
 }
 
 #[test]
-fn deferred_snapshot_offers_resolution_by_id() {
-    for structured in [true, false] {
-        let reply = document(json!({"result":{"symbolStatus":"deferred","snapshotId":"abc","threads":[]}}));
-        let r = Presentation::default().render(reply, "snapshot", None, structured, None);
-        let text = if structured {
-            r.structured_content.as_ref().unwrap()["prompts"][0].as_str().unwrap()
-        } else { &r.content[0].as_text().unwrap().text };
-        assert!(text.contains(r#"snapshot_symbols({snapshot_id: "abc"})"#));
-    }
-}
-
-#[test]
-fn snapshot_reports_omitted_threads_and_frame_limits() {
-    let frame = json!({"pc":"0x1000","symbol":"f"});
-    let thread = json!({"tid":1, "frames": vec![frame; 13]});
-    let snapshot = json!({
-        "threadCount":256,"threadsOmitted":224,
-        "frameLimit":13,"threads":vec![thread; 32], "consistency":"all-stopped"
-    });
-    let output = snapshot_text(&snapshot);
-    assert!(
-        output.contains("Threads: 256")
-            && output.contains("Thread capture limit omitted 224 threads")
-    );
-    assert!(output.contains("Frame capture limit reached"));
-    assert!(output.len() < TEXT_BUDGET);
-}
-
-#[test]
 fn full_queue_warning_preserves_all_pending_events_and_status_can_show_them_again() {
     let mut presentation = Presentation::default();
     let reply = || {
@@ -106,11 +77,11 @@ fn full_queue_warning_preserves_all_pending_events_and_status_can_show_them_agai
                 ]}
         }))
     };
-    let ordinary = presentation.render(reply(), "ps", None, false, None);
+    let ordinary = presentation.render(reply(), "shell", None, false, None);
     let text = &ordinary.content[0].as_text().unwrap().text;
     assert!(text.contains("Event queue full"));
     assert!(text.contains("breakpoint #1") && text.contains("watchpoint #2"));
-    let repeat = presentation.render(reply(), "ps", None, false, None);
+    let repeat = presentation.render(reply(), "shell", None, false, None);
     assert!(
         !repeat.content[0]
             .as_text()

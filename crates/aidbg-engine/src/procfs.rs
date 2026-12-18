@@ -69,14 +69,6 @@ pub fn start_ticks(base: &Path) -> Result<u64> {
     stat_number(base, 22)
 }
 
-pub fn is_kernel_thread(base: &Path, status: &Status) -> bool {
-    const PF_KTHREAD: u64 = 0x0020_0000;
-    match status.field("Kthread") {
-        Some(value) => value == "1",
-        None => stat_number(base, 9).is_ok_and(|flags| flags & PF_KTHREAD != 0),
-    }
-}
-
 pub fn epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

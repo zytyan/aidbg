@@ -119,7 +119,6 @@ function makeFormat(id, generation) {
     };
     const fmt = {
         print,
-        log: print,
         printf(format,...args) { write("fmt",sprintf(format,...args)); },
         sprintf, hexdump, bytesFromHex,
         pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },

@@ -13,14 +13,11 @@ service Debugger {
   rpc ScriptRun (RunScriptRequest) returns (stream ScriptFrame);
   rpc ScriptWait (WaitScriptRequest) returns (ToolReply);
   rpc CoreOpen (OpenCoreRequest) returns (ToolReply);
-  rpc ElfInfo (ElfInfoRequest) returns (ToolReply);
+  rpc Shell (ShellRequest) returns (ToolReply);
   rpc ReplyToAsk (ReplyToAskRequest) returns (ToolReply);
   rpc RejectAsk (RejectAskRequest) returns (ToolReply);
   rpc Snapshot (SessionSnapshotRequest) returns (ToolReply);
   rpc SnapshotSymbols (SessionSnapshotSymbolsRequest) returns (ToolReply);
-  rpc Ps (ProcessListRequest) returns (ToolReply);
-  rpc SetForkPolicy (ForkPolicyRequest) returns (ToolReply);
-  rpc SyscallTable (SyscallTableRequest) returns (ToolReply);
 }
 
 message AuditCursor { uint64 after = 1; bool end = 2; }
@@ -52,17 +49,10 @@ message OpenCoreRequest {
   optional string debug_symbols = 3;
   optional string btf = 4;
 }
-message ElfInfoRequest {
-  optional string path = 1;
-  optional string view = 2;
-  optional string type = 3;
-  optional string name = 4;
-  optional string address = 5;
-  optional uint32 limit = 6;
-  optional uint32 offset = 7;
-  optional string module = 8;
-  optional string instance = 9;
-  optional bool runtime = 10;
+message ShellRequest {
+  string command = 1;
+  optional string cwd = 2;
+  optional uint32 timeout_ms = 3;
 }
 message ReplyToAskRequest {
   string handler = 1;
@@ -81,19 +71,6 @@ message SessionSnapshotRequest {
   optional uint32 thread_limit = 6;
 }
 message SessionSnapshotSymbolsRequest { string snapshot_id = 1; }
-message ProcessListRequest {
-  bool threads = 1;
-  optional string pattern = 2;
-  optional uint32 limit = 3;
-  uint32 offset = 4;
-  repeated string fields = 5;
-}
-message ForkPolicyRequest { string mode = 1; }
-message SyscallTableRequest {
-  optional uint64 id = 1;
-  optional string name = 2;
-}
-
 message WaitingInput {
   string handler = 1;
   optional int32 tid = 2;

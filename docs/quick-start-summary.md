@@ -3,7 +3,7 @@
 ## MCP · attach to a running service · leave it running
 
 `connect({})` (AIDBG_SERVER) or `connect({socket: "/absolute/path/to/aidbg.sock"})`
-→ `ps({})` → `attach({pid})` → `status({})`
+→ `shell({command:"ps -eo pid,comm,args"})` → `attach({pid})` → `status({})`
 
 ## MCP · TypeScript at module scope · p packet.length · no pause
 
@@ -129,8 +129,6 @@ const sample = await dbg.snapshot();
 for (const t of sample.threads) console.log(t.tid, t.frames);
 ```
 
-`snapshot({})` → `snapshot_symbols({snapshot_id: snapshotId})`
-
 ## thread TID · bt 8 · temporary pause, 750 ms callback budget
 
 ```ts
@@ -166,9 +164,9 @@ console.log(frames);
 - Ask after releasing pauses · `reply_to_ask({handler, data})` or `reject_ask({handler, msg})`
 - Lost reply · `status({})` → `script_wait({script_id})`
 
-## Shell tool · source and logs
+## MCP shell · server host
 
-`rg -n "fixture_stop" src/` · `tail -n 20 logs/client.log`
+`shell({command:"tail -n 20 logs/client.log", cwd:"/srv/app"})`
 
 ## MCP · examples and signatures
 

@@ -321,7 +321,7 @@ impl Live {
         // Multiple sites, live steps and shared slot layouts keep their
         // original atomic update and rollback under a single freeze.
         if hardware && selected.is_none() && !affected.native_gdb && self.steps.is_empty()
-            && self.temporary.is_none() && self.branch_record.is_empty()
+            && self.temporary.is_none()
             && self.points.keys().all(|&other| other==id)
             && self.trace.threads.len()>=4 && self.trace.threads.values().all(|t|!t.newborn)
             && !self.trace.exec_observed() && !self.trace.awaiting_fork()
@@ -759,7 +759,6 @@ impl Live {
             }
             self.programmed.clear();
             self.watch_values.clear();
-            self.branch_record.clear();
             self.linked.clear();
             self.dwarf.clear();
             self.raw_snapshot = None;
@@ -811,12 +810,6 @@ impl Live {
         self.suppress.retain(|tid| self.callbacks.contains(tid));
         self.handled_stops
             .retain(|tid| self.trace.threads.contains_key(tid));
-        self.branch_record.retain(|tid, (identity, _)| {
-            self.trace
-                .threads
-                .get(tid)
-                .is_some_and(|thread| thread.identity == *identity)
-        });
         let retired = self
             .trace
             .retired

@@ -790,10 +790,10 @@ pub(crate) fn validate(args: &ElfInfoRequest) -> Result<()> {
         .as_ref()
         .is_some_and(|path| !Path::new(path).is_absolute())
     {
-        return Err(error("elf_info requires an absolute server path"));
+        return Err(error("dbg.elfInfo requires an absolute server path"));
     }
     if args.path.is_some() && args.module.is_some() {
-        return Err(error("elf_info accepts either path or module"));
+        return Err(error("dbg.elfInfo accepts either path or module"));
     }
     let view = args.view.as_deref().unwrap_or("summary");
     if !matches!(
@@ -801,7 +801,7 @@ pub(crate) fn validate(args: &ElfInfoRequest) -> Result<()> {
         "summary" | "segments" | "sections" | "notes" | "address"
     ) {
         return Err(error(
-            "elf_info view must be summary, segments, sections, notes or address",
+            "dbg.elfInfo view must be summary, segments, sections, notes or address",
         ));
     }
     if (args.address.is_some() != (view == "address"))
@@ -831,7 +831,7 @@ pub(crate) fn validate(args: &ElfInfoRequest) -> Result<()> {
     if let Some(limit) = args.limit
         && !(1..=MAX_PAGE as u32).contains(&limit)
     {
-        return Err(error(format!("elf_info limit must be in 1..={MAX_PAGE}")));
+        return Err(error(format!("dbg.elfInfo limit must be in 1..={MAX_PAGE}")));
     }
     Ok(())
 }

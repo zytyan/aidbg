@@ -67,19 +67,14 @@ impl Connection {
 #[tool_router(vis = "pub(super)")]
 impl Connection {
     #[tool(
-        description = "List native Linux syscall IDs and six ordered parameter slots. Optionally filter by ID or name."
+        description = "Run /bin/sh -c on the aidbg-server host with server privileges, without a terminal or stdin. Example: {\"command\":\"ps -eo pid,ppid,comm,args\"}. Returns stdout and stderr (64 KiB each), exit_code, signal, elapsed_ms and timed_out. Timeout kills the command process group."
     )]
-    async fn syscall_table(&self, Parameters(args): Parameters<SyscallArgs>) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .syscall_table(self.request(SyscallTableRequest {
-                    id: args.id,
-                    name: args.name,
-                }))
-                .await,
-        )
-        .await
+    async fn shell(&self, Parameters(args): Parameters<ShellArgs>) -> CallToolResult {
+        self.finish_reply(self.client.clone().shell(self.request(ShellRequest {
+            command: args.command,
+            cwd: args.cwd,
+            timeout_ms: args.timeout_ms,
+        })).await).await
     }
 
     #[tool(
@@ -130,7 +125,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Inspect with GDB. This MCP tool rejects interrupt, stepping and breakpoint creation. For step, next, until, si, ni or finish use script_run with await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb(\"ni; x/i $pc\"); }). Use snapshot for stacks. In script_run use dbg.softwareBreakpointOnce for one hit or dbg.hardwareBreakpoint for repeated hits. Wait with createCompletion() and remove the probe in finally. Use apropos REGEXP to find commands, help for forms, info proc cmdline for arguments, info threads for names and locations, info locals or info args with an optional name regexp, list +/- to page and list . for the selected frame, info sources/types [REGEXP] for debug names, info source for compilation details, info scope LOCATION for declarations, find/b START,+LEN,BYTE for memory, clear LOCATION to remove breakpoints, show substitute-path [PATH] for source mappings, unset substitute-path [FROM] to remove them, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. set $p=&packet persists on this target. Try p $p->length, p $, show convenience, show values. Send each block in one request, e.g. set $i=0; while $i<3; p packet.tail[$i]; set $i=$i+1; end. Loops share 4096 steps or 250 ms. c/continue/resume return immediately after resuming. Execution control must come last. Inspection lookup errors print and subsequent commands continue. Inspect status for stops."
+        description = "Inspect with GDB. This MCP tool rejects interrupt, stepping and breakpoint creation. For step, next, until, si, ni or finish use script_run with await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb(\"ni; x/i $pc\"); }). Use thread apply all bt for stacks. In script_run use dbg.softwareBreakpointOnce for one hit or dbg.hardwareBreakpoint for repeated hits. Wait with createCompletion() and remove the probe in finally. Use apropos REGEXP to find commands, help for forms, info proc cmdline for arguments, info threads for names and locations, info locals or info args with an optional name regexp, list +/- to page and list . for the selected frame, info sources/types [REGEXP] for debug names, info source for compilation details, info scope LOCATION for declarations, find/b START,+LEN,BYTE for memory, clear LOCATION to remove breakpoints, show substitute-path [PATH] for source mappings, unset substitute-path [FROM] to remove them, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. set $p=&packet persists on this target. Try p $p->length, p $, show convenience, show values. Send each block in one request, e.g. set $i=0; while $i<3; p packet.tail[$i]; set $i=$i+1; end. Loops share 4096 steps or 250 ms. c/continue/resume return immediately after resuming. Execution control must come last. Inspection lookup errors print and subsequent commands continue. Inspect status for stops."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if !args
@@ -210,30 +205,6 @@ impl Connection {
     }
 
     #[tool(
-        description = "Inspect the current core, an absolute server path, or a live module. Views: summary, segments, sections, notes, address. Use type and name to filter, limit and offset to page. Use an instance base for a module loaded multiple times. The address view accepts a hexadecimal address; add runtime=true to look up a live module runtime address."
-    )]
-    async fn elf_info(&self, Parameters(args): Parameters<ElfInfoArgs>) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .elf_info(self.request(ElfInfoRequest {
-                    path: args.path,
-                    view: args.view,
-                    r#type: args.r#type,
-                    name: args.name,
-                    address: args.address,
-                    limit: args.limit,
-                    offset: args.offset,
-                    module: args.module,
-                    instance: args.instance,
-                    runtime: args.runtime,
-                }))
-                .await,
-        )
-        .await
-    }
-
-    #[tool(
         description = "Open an ELF core (plain or zstd). Optionally load matching DWARF or BTF from server paths."
     )]
     async fn core_open(&self, Parameters(args): Parameters<CoreArgs>) -> CallToolResult {
@@ -279,78 +250,4 @@ impl Connection {
         .await
     }
 
-    #[tool(
-        description = "Capture registers and raw stack frames. Use snapshot_symbols with the returned ID for later symbol lookup, or explicitly opt into danger_resolve_symbols_while_paused to hold threads during lookup (watchdog risk)."
-    )]
-    async fn snapshot(&self, Parameters(args): Parameters<SnapshotArgs>) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .snapshot(self.request(SessionSnapshotRequest {
-                    frame_limit: args.frame_limit,
-                    thread_limit: args.thread_limit,
-                    tid: args.tid,
-                    stop_timeout_ms: args.stop_timeout_ms,
-                    danger_resolve_symbols_while_paused: args.danger_resolve_symbols_while_paused,
-                    context: args.context,
-                }))
-                .await,
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Resolve the latest deferred snapshot using its captured stack and current module mappings."
-    )]
-    async fn snapshot_symbols(
-        &self,
-        Parameters(args): Parameters<SnapshotSymbolsArgs>,
-    ) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .snapshot_symbols(self.request(SessionSnapshotSymbolsRequest {
-                    snapshot_id: args.snapshot_id,
-                }))
-                .await,
-        )
-        .await
-    }
-
-    #[tool(description = "Set the active target's fork policy.")]
-    async fn set_fork_policy(
-        &self,
-        Parameters(args): Parameters<ForkPolicyArgs>,
-    ) -> CallToolResult {
-        let mode = match args.mode {
-            ForkPolicy::Parent => "parent",
-            ForkPolicy::Child => "child",
-        };
-        self.finish_reply(
-            self.client
-                .clone()
-                .set_fork_policy(self.request(ForkPolicyRequest { mode: mode.into() }))
-                .await,
-        )
-        .await
-    }
-
-    #[tool(
-        description = "List processes. Use threads for individual TIDs and fields to include argv0 or command-line arguments."
-    )]
-    async fn ps(&self, Parameters(args): Parameters<PsArgs>) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .ps(self.request(ProcessListRequest {
-                    threads: args.threads,
-                    pattern: args.pattern,
-                    limit: args.limit,
-                    offset: args.offset,
-                    fields: args.fields,
-                }))
-                .await,
-        )
-        .await
-    }
 }

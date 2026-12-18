@@ -5,8 +5,13 @@ aidbg debugs Linux processes and core dumps. Connect to aidbg-server with
 With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
 returned `session` token after a client restart. A stale token returns a
 session error. Use `connect({new_session: true})` to start a fresh session.
-Use `ps` to find a PID, `run` to launch a program, `attach` to inspect an
-existing process, or `core_open` for postmortem debugging.
+Find a PID with `shell({command:"ps -eo pid,ppid,comm,args"})`.
+Use `shell({command:"tail -n 40 error.log", cwd:"/srv/app", timeout_ms:3000})`
+for server files. Commands run as the server user via `/bin/sh -c` with no
+terminal or stdin. Each call starts a fresh shell. Check `timed_out`,
+`exit_code` and `signal`. Timeout (default 10000 ms) kills the command process
+group. Structured responses retain the first 64 KiB each of `stdout` and
+`stderr` and flag truncation. Use `core_open` for postmortem debugging.
 
 - Use `attach({pid})` for an existing service. No `continue` needed.
   Use `dbg.findThread(tid)` to look up a worker. Check `t.existsNow()` before
@@ -22,7 +27,7 @@ existing process, or `core_open` for postmortem debugging.
   Check `out.timedOut` before using `out.stdout` or `out.stderr`. Supply `pid`
   in the same object to read retained output from a released process.
 
-Use `status` to check target state and pending requests, `snapshot` to sample
+Use `status` to check target state and pending requests, `await dbg.snapshot()` to sample
 threads, and `withPauseThis` in scripts for a short inspection. The `gdb`
 tool and `fmt.gdb` disable commands that leave the target stopped while the
 model thinks. A watchdog could restart the service and erase the evidence.
@@ -73,16 +78,14 @@ Only one of `deliverAndResume()`, `discardAndStayPaused()` or
 `discardAndResume()` can succeed for that stop. A saved handle cannot
 resolve a later signal, even on the same thread.
 
-For a quick sample, call `snapshot` and keep its `snapshotId`. Call
-`snapshot_symbols` with that ID in `snapshot_id` for symbols, source locations
-and available variables. In scripts `await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. Use `dbg.snapshotSync()` to block the script until the same result is ready. Both accept the same options. The saved registers and stack
+`await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. Use `dbg.snapshotSync()` to block the script until the same result is ready. Both accept the same options. The saved registers and stack
 belong to the original capture. Live module mappings are read when resolving,
 so a library loaded or unloaded in between can change the result. Capture with
-`danger_resolve_symbols_while_paused: true` (script option `dangerResolveSymbolsWhilePaused: true`) when both must come
+`{dangerResolveSymbolsWhilePaused:true}` when both must come
 from the same stop. This keeps temporary stops through symbol resolution.
 On a live service prefer `await dbg.backtraceAll()` or `fmt.backtraceAll()`.
 Both release temporary stops before resolving symbols. A new quick capture
-replaces the previous ID.
+replaces the previous ID. Use `await dbg.snapshotSymbols(sample.snapshotId)` to resolve it again.
 
 The server checks a TypeScript subset and erases types before execution.
 Use plain functions, interfaces, type aliases and `import type` for aidbg types.
@@ -96,7 +99,7 @@ Use structured `dbg` results when JavaScript needs to filter, compare or
 calculate with the data. Use MCP `output_format: "structured"` when the
 client needs a structured tool response.
 Text responses distinguish display truncation, buffered output, and buffer loss.
-Use `ps` offsets for more processes. To collect more buffered script output,
+To collect more buffered script output,
 call `script_wait({script_id, result_wait_ms:0})` on the same connection.
 `status` shows pending work without consuming the output. Output is shared
 across scripts, so check the script ID on each row.

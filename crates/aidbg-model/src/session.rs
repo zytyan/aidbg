@@ -141,6 +141,7 @@ pub struct ProcessOutput {
 pub struct DiagnosticInfo {
     pub code: String,
     pub message: String,
+    #[serde(serialize_with = "crate::nullable")]
     pub hint: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -73,22 +73,6 @@ fn client(channel: Channel) -> Client {
 pub async fn connect(endpoint: Endpoint) -> Result<Client> {
     Ok(client(endpoint.connect().await?))
 }
-impl From<ElfInfoRequest> for aidbg_model::native::ElfInfoRequest {
-    fn from(r: ElfInfoRequest) -> Self {
-        Self {
-            path: r.path,
-            view: r.view,
-            r#type: r.r#type,
-            name: r.name,
-            address: r.address,
-            limit: r.limit,
-            offset: r.offset,
-            module: r.module,
-            instance: r.instance,
-            runtime: r.runtime,
-        }
-    }
-}
 impl From<SessionSnapshotRequest> for aidbg_model::native::SessionSnapshotRequest {
     fn from(r: SessionSnapshotRequest) -> Self {
         Self {
