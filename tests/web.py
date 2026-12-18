@@ -284,7 +284,6 @@ def test_source_control(client_bin, server_bin):
             post("run",path=str(tmp/"probe.c"))
             assert "contains no code" in gdb("info line probe.c:15")
             assert "15  " in gdb("list probe.c:15")
-            gdb("break 16; clear probe.c:16")
             gdb("break probe.c:15; clear probe.c:16")
             gdb("hbreak probe.c:16; clear probe.c:16")
             gdb("tbreak probe.c:16; continue")
@@ -292,6 +291,9 @@ def test_source_control(client_bin, server_bin):
             while "probe.c:16" not in gdb("bt 1"):
                 assert time.monotonic()<end, "tbreak missed"
                 time.sleep(.01)
+            # Bare line numbers use the selected frame's file. At exec
+            # that can still be the dynamic loader's assembly source.
+            gdb("break 17; clear probe.c:17")
             assert "Breakpoints:" not in gdb("info breakpoints")
             assert "probe.c:17" in gdb("next")
             assert "probe.c:20" in gdb("until 20")
