@@ -1499,8 +1499,10 @@ def validate_variable_query_budget(client, binary, directory, owned):
     abbrev = directory / "lookup-abbrev"
     info = directory / "lookup-info"
     large = directory / "lookup-budget-fixture"
-    abbrev.write_bytes(bytes([1, 0x11, 1, 0, 0, 2, 0x24, 0, 0, 0, 0]))
-    unit = struct.pack("<HIB", 4, 0, struct.calcsize("P")) + b"\x01" + b"\x02" * 2_000_001 + b"\0"
+    abbrev.write_bytes(bytes([1, 0x11, 1, 0, 0, 2, 0x24, 0, 0, 0,
+                              3, 0x34, 0, 3, 8, 0, 0, 0]))  # variable with DW_FORM_string name
+    unit = struct.pack("<HIB", 4, 0, struct.calcsize("P")) + b"\x01" + b"\x02" * 2_000_001
+    unit += b"\x03aidbg_beyond_scan_limit\0\0"
     info.write_bytes(struct.pack("<I", len(unit)) + unit)
     subprocess.run(["objcopy", "--add-section", f".debug_info={info}",
                     "--add-section", f".debug_abbrev={abbrev}", binary, large], check=True)
@@ -1508,13 +1510,16 @@ def validate_variable_query_budget(client, binary, directory, owned):
     owned.add(pid)
     result = client.tool("script_run", result_wait_ms=6000, src=RUN_TO + """
         await runTo("fixture_stop");
+        if (m.typeOfVar("aidbg_proven_absent") !== undefined) throw Error("unexpected variable");
+        if (m.findTypes("LookupFixtureType", {exact:true}).length) throw Error("unexpected type");
         const start = Date.now();
-        console.log(m.typeOfVar("absent") === undefined, Date.now() - start, "continued");
+        console.log(m.typeOfVar("aidbg_beyond_scan_limit") === undefined, Date.now() - start, "continued");
     """)
     assert result["result"]["status"] == "completed", result
     assert logs(result)[0][0] is True and logs(result)[0][2] == "continued", result
-    assert any(row["value"]["kind"] == "diagnostic" and "budget" in row["value"]["text"]
-               for row in result["output"]), result
+    limits = [row["value"]["text"] for row in result["output"]
+              if row["value"]["kind"] == "diagnostic" and "budget" in row["value"]["text"]]
+    assert len(limits) == 1 and "aidbg_beyond_scan_limit" in limits[0], result
     print(f"typeOfVar foreground budget path: {logs(result)[0][1]} ms", flush=True)
     client.script("await dbg.kill();")
     owned.remove(pid)
