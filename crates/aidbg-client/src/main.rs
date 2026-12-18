@@ -256,19 +256,6 @@ struct ForkPolicyArgs {
     mode: ForkPolicy,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PerfArgs {
-    pid: i32,
-    #[serde(default)]
-    hotspot: bool,
-    #[serde(default)]
-    stack: bool,
-    duration_ms: Option<u32>,
-    frequency_hz: Option<u32>,
-    tid: Option<i32>,
-}
-
 #[derive(Clone, Default)]
 struct Mcp {
     audit: Option<audit::Audit>,

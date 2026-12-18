@@ -18,7 +18,7 @@ MCP 和 Web 通过 `ScriptRun` 一次提交 TypeScript 源码或服务端文件�
 
 GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引擎分类步进中断，GDB 排版指令和混合源码。只有 Live 目标提供 `ExecControl`。服务端适配器维护选中线程、栈帧、调度锁、路径映射和断点编号。
 
-非致命警告使用 `DiagnosticInfo`。工具失败通过 `ModelError` 保留错误种类、代码、提示和候选项，包括 `perf` 的参数错误。QuickJS 根据错误种类抛出 `NotSupport`。公开的 TypeSystem 契约保持不变。
+非致命警告使用 `DiagnosticInfo`。工具失败通过 `ModelError` 保留错误种类、代码、提示和候选项。QuickJS 根据错误种类抛出 `NotSupport`。公开的 TypeSystem 契约保持不变。
 
 ## 功能模块盘点
 
@@ -38,18 +38,18 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 | 12. 类型、变量与值 | DWARF/BTF 类型导入、帧变量与表达式、合成 C 布局、`Value` 读写和格式化、C++ 预览与 RTTI、类型标注与规则。 | [`symbols/inspect.rs`](../crates/aidbg-engine/src/symbols/inspect.rs)、[`type_graph.rs`](../crates/aidbg-engine/src/symbols/inspect/type_graph.rs)、[`native_value.rs`](../crates/aidbg-server/src/script/session/native_value.rs)、`runtime/index.js`、[`debugger.d.ts`](debugger.d.ts) |
 | 13. ELF 文件检查 | 稀疏文件读取、ELF 头、段、节、note、地址到文件偏移查询和分页。 | [`elf_file.rs`](../crates/aidbg-engine/src/elf_file.rs)、[`elf_inspect.rs`](../crates/aidbg-engine/src/elf_inspect.rs) |
 | 14. Core 采集和离线目标 | Live 转储、覆盖范围报告、压缩和输出、离线打开、线程与寄存器恢复、稀疏内存、映像和符号补全。 | [`coredump.rs`](../crates/aidbg-engine/src/coredump.rs)、[`coredump/`](../crates/aidbg-engine/src/coredump)、`core.rs`、[`core/`](../crates/aidbg-engine/src/script/core) |
-| 15. Linux 观测 | 进程与线程列表、procfs 上下文、fd 和等待资源关系、任务与 cgroup 压力、perf 采样、目标 stdout/stderr。 | [`procfs.rs`](../crates/aidbg-engine/src/procfs.rs)、[`resources.rs`](../crates/aidbg-engine/src/script/session/resources.rs)、[`perf.rs`](../crates/aidbg-engine/src/perf.rs)、[`process_io.rs`](../crates/aidbg-engine/src/process_io.rs) |
+| 15. Linux 观测 | 进程与线程列表、procfs 上下文、fd 和等待资源关系、任务与 cgroup 压力、目标 stdout/stderr。 | [`procfs.rs`](../crates/aidbg-engine/src/procfs.rs)、[`resources.rs`](../crates/aidbg-engine/src/script/session/resources.rs)、[`process_io.rs`](../crates/aidbg-engine/src/process_io.rs) |
 | 16. 工程与验收 | 发行构建、平台差异、声明与工具帮助、Rust/TS/会话测试、性能基准和模型评估。 | [客户端帮助生成](../crates/aidbg-client/build.rs)、[协议生成](../crates/aidbg-protocol/build.rs)、[`build/`](../build/)、[`tests/run.sh`](../tests/run.sh)、[`tests/types/`](../tests/types/)、[`debugger-benchmarks.md`](debugger-benchmarks.md)、[发布工作流](../.github/workflows/build-version.yml) |
 
 `crates/aidbg-protocol/proto/aidbg.proto` 声明当前 gRPC 服务，`aidbg-model` 提供后端数据结构。Rust 库中的辅助操作按实际入口核对支持范围。正式接口以 MCP 工具、gRPC 服务和 TypeScript 声明为准。 [后端数据结构](../crates/aidbg-model/src/lib.rs) · [工具与脚本入口](../README.md#mcp-工具)
 
-19 个 MCP 工具可按使用路径对照功能模块。
+18 个 MCP 工具可按使用路径对照功能模块。
 
 - 工具发现与连接包括 `docs`、`debug_args`、`connect`。
 - 目标与执行控制包括 `run`、`attach`、`status`、`gdb`、`set_fork_policy`。
 - 脚本与交互包括 `script_run`、`script_wait`、`reply_to_ask`、`reject_ask`。
 - 离线与快照检查包括 `core_open`、`elf_info`、`snapshot`、`snapshot_symbols`。
-- 系统观测与查询包括 `ps`、`perf`、`syscall_table`。
+- 系统观测与查询包括 `ps`、`syscall_table`。
 
 ## 子系统边界草案
 
@@ -62,7 +62,7 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 | 映像、符号与类型 | 11、12 | 映像的校验、模块加载实例与地址换算、符号和类型查询、C/C++ 布局语义。 | 消费目标视图，返回结构化帧、类型、值或部分结果。Rust 类型图传递目标记录的布局事实，脚本层负责合成布局和 `Value` 视图。 |
 | ELF 与 core | 13、14 | ELF 文件解析与分页、core 采集覆盖、解压和落盘、离线内存与 note 数据。 | 采集端通过 Live 控制层取得有界停点，打开端构建可独立验证的只读目标。ELF 检查可对显式文件、已打开 core 或 Live 模块取数。 |
 | 脚本宿主 | 6、12 的脚本视图 | 编译与 VM、导出、计时器、Promise、回调函数和 TypeScript 声明。 | 将 `dbg` 操作交给会话、执行控制或目标检查层。宿主把 Rust 的结构化结果映射为 JS 对象和异常。 |
-| Linux 观测 | 15 | procfs 和 perf 样本、资源关联、进程输出和各自的保留预算。 | 返回时间、目标身份、范围与缺失原因。运行中的资源关联采用尽力观测语义，需要一致停点的调用显式请求。 |
+| Linux 观测 | 15 | procfs 数据、资源关联、进程输出和各自的保留预算。 | 返回时间、目标身份、范围与缺失原因。运行中的资源关联采用尽力观测语义，需要一致停点的调用显式请求。 |
 
 依赖方向从 MCP、GDB 和脚本适配器进入会话，再到执行控制或目标检查，最后调用 Linux 与文件设施。格式化在适配器内完成，停点处理可以独立运行。Live 和 core 共享检查结果与只读能力接口，分别提供内存、寄存器、映像和缺失原因。模块 16 为各子系统提供构建与验收入口。
 

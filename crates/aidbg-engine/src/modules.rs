@@ -1,6 +1,6 @@
 use crate::{Result, error};
 use nix::libc;
-use object::{Object, ObjectKind, ObjectSegment, ObjectSymbol, SegmentFlags, SymbolKind};
+use object::{Object, ObjectKind, ObjectSegment, SegmentFlags};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -547,23 +547,6 @@ pub fn signed_hex(value: i128) -> String {
     } else {
         format!("0x{value:x}")
     }
-}
-
-pub(crate) fn text_symbol<'data>(
-    obj: &object::File<'data, impl object::ReadRef<'data>>,
-    pc: u64,
-) -> Option<(&'data str, u64)> {
-    let s = obj
-        .symbols()
-        .chain(obj.dynamic_symbols())
-        .filter(|s| {
-            s.kind() == SymbolKind::Text
-                && s.is_definition()
-                && pc >= s.address()
-                && pc - s.address() < s.size()
-        })
-        .max_by_key(|s| s.address())?;
-    Some((s.name().ok()?, s.address()))
 }
 
 #[test]

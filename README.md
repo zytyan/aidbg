@@ -70,7 +70,6 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | `snapshot_symbols` | 传入 `snapshot_id`，用采集时的寄存器和栈、解析时的模块映射补全符号。目标可继续运行，期间装卸模块可能影响归属。每个目标保留最近一次快速采集，新的快速采集会替换它。 |
 | `reply_to_ask` | 向正在通过 `ask()` 等待回复的 `handler` 传入字符串 `data`。 |
 | `reject_ask` | 向指定 `handler` 抛出异常，可传入消息 `msg`。 |
-| `perf` | 传入 `pid`，选择 `hotspot` 或 `stack`。可选 `tid`、`duration_ms`、`frequency_hz`。 |
 | `ps` | 列出进程，默认省略命令行参数并隐藏内核线程。支持 `threads`、`pattern`、`fields`、`limit`、`offset`。结构化 `name` 保留内核的进程名，`fields` 可加 `argv0` 查看完整启动名称。 |
 | `syscall_table` | 列出服务端原生架构的 Linux syscall ID、名称和六个顺序固定的参数槽。可按 `id` 或 `name` 筛选。 |
 | `set_fork_policy` | 传入 `mode: "parent"` 或 `mode: "child"`，设置普通 fork 后跟踪哪一侧。 |

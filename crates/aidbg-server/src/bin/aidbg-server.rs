@@ -46,7 +46,6 @@ struct Lease {
 struct Service {
     state_dir: PathBuf,
     sessions: Mutex<BTreeMap<[u8; 32], Lease>>,
-    profiler: Arc<tokio::sync::Semaphore>,
 }
 
 impl Service {
@@ -257,57 +256,6 @@ impl Debugger for Service {
         self.command(request, |args| Command::SyscallTable(args.id, args.name))
             .await
     }
-    async fn perf(&self, request: Request<SessionProfileRequest>) -> Reply {
-        {
-            let mut sessions = self.sessions.lock().map_err(internal)?;
-            Self::command_lease(&request, &mut sessions)?;
-        }
-        let req = request.get_ref().to_owned();
-        let result: Result<serde_json::Value> = if req.pid > 0 && req.stack != req.hotspot {
-            let duration = req.duration_ms.unwrap_or(1000);
-            let frequency = req.frequency_hz.unwrap_or(99);
-            if !(10..=10_000).contains(&duration)
-                || !(1..=1000).contains(&frequency)
-                || req.tid.is_some_and(|tid| tid <= 0)
-            {
-                Err(aidbg_model::ModelError::new(
-                    aidbg_model::ErrorKind::InvalidInput,
-                    "expected duration 10–10000 ms, frequency 1–1000 Hz and a positive TID",
-                )
-                .into())
-            } else if let Ok(permit) = self.profiler.clone().try_acquire_owned() {
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    serde_json::to_value(aidbg::perf::run(
-                        req.pid, req.stack, duration, frequency, req.tid,
-                    )?)
-                    .map_err(Into::into)
-                })
-                .await
-                .map_err(internal)?
-            } else {
-                Err(aidbg_model::ModelError::new(
-                    aidbg_model::ErrorKind::Unavailable,
-                    "a perf collection is already running",
-                )
-                .into())
-            }
-        } else {
-            Err(aidbg_model::ModelError::new(
-                aidbg_model::ErrorKind::InvalidInput,
-                "select exactly one of hotspot or stack and a positive PID",
-            )
-            .into())
-        };
-        if let Err(e) = result {
-            return Ok(Response::new(ToolReply {
-                error: Some(e.to_string()),
-                diagnostic: serde_json::to_vec(&aidbg::into_model_error(e)).map_err(internal)?,
-                ..Default::default()
-            }));
-        }
-        self.command(request, |_| Command::Result(result)).await
-    }
 }
 
 struct Socket(PathBuf, u64, u64);
@@ -383,7 +331,6 @@ async fn serve() -> Result<()> {
     let service = Arc::new(Service {
         state_dir: args.state_dir,
         sessions: Mutex::default(),
-        profiler: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let weak = Arc::downgrade(&service);
     let janitor = tokio::spawn(async move {

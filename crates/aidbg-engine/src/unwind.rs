@@ -1,6 +1,4 @@
 use crate::modules::{self, Layout, Module};
-type ResolvedPc = (usize, u64, Option<(String, u64)>);
-
 use crate::regs::{FP, PC, Registers, SP};
 use crate::trace::Trace;
 use crate::{Result, error, hex};
@@ -484,7 +482,6 @@ pub(crate) enum WalkLimit {
 }
 
 pub struct Images {
-    pub(crate) skip_external: bool,
     data: BTreeMap<usize, std::result::Result<Image, String>>,
     bytes: u64,
 }
@@ -494,7 +491,6 @@ impl Images {
         Self {
             data: BTreeMap::new(),
             bytes: 0,
-            skip_external: false,
         }
     }
 
@@ -531,8 +527,7 @@ impl Images {
                 let bytes = crate::symbols::unwind_bytes(root,m,exe,cap).map_err(|e| e.to_string())?;
                 self.bytes += bytes.len() as u64;
                 let mut image = Image::new(bytes, m).map_err(|e| e.to_string())?;
-                if !self.skip_external
-                    && let Ok(obj) = object::File::parse(image.bytes.as_slice())
+                if let Ok(obj) = object::File::parse(image.bytes.as_slice())
                     && !obj.has_debug_symbols()
                     && let Some((_, symbols)) =
                         crate::snapshot_timing::measure("external_debug", || {
@@ -717,57 +712,7 @@ impl Images {
         }
     }
 
-    pub(crate) fn profile_location(
-        &mut self,
-        pc: u64,
-        maps: &[Module],
-        root: &Path,
-        exe: Option<&Metadata>,
-    ) -> Option<ResolvedPc> {
-        let (id, module, map) = maps
-            .iter()
-            .enumerate()
-            .find_map(|(id, module)| module.executable_at(pc).map(|map| (id, module, map)))?;
-        let image = self.image(id, module, root, exe).ok()?;
-        let (_, link) = image.layout.for_address(map, pc)?;
-        let object = object::File::parse(image.bytes.as_slice()).ok()?;
-        let offset = link.checked_sub(image.layout.elf_base)?;
-        let symbol = modules::text_symbol(&object, link)
-            .filter(|(_, base)| *base >= image.layout.elf_base)
-            .map(|(name, base)| (name.to_owned(), link - base));
-        Some((id, offset, symbol))
-    }
-
-    pub(crate) fn walk(
-        &mut self,
-        memory: &dyn UnwindMemory,
-        regs: Registers,
-        maps: &[Module],
-        root: &Path,
-        exe: Option<&Metadata>,
-        deadline: Instant,
-    ) -> Stack {
-        self.walk_registers(memory, regs, maps, root, exe, deadline, |_, _| {})
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "keep borrowed inspection inputs explicit"
-    )]
-    pub(crate) fn walk_registers(
-        &mut self,
-        memory: &dyn UnwindMemory,
-        regs: Registers,
-        maps: &[Module],
-        root: &Path,
-        exe: Option<&Metadata>,
-        deadline: Instant,
-        observe: impl FnMut(usize, Registers),
-    ) -> Stack {
-        self.walk_prefix(memory, regs, maps, root, exe, deadline, WalkLimit::Frames(MAX_DEPTH), observe)
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "same inputs as walk_registers plus a physical frame limit")]
+    #[expect(clippy::too_many_arguments, reason = "keep borrowed inspection inputs explicit")]
     pub(crate) fn walk_prefix(
         &mut self,
         memory: &dyn UnwindMemory,

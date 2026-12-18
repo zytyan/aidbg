@@ -317,20 +317,6 @@ impl Connection {
         .await
     }
 
-    #[tool(description = "Sample a process. Select exactly one of hotspot or stack.")]
-    async fn perf(&self, Parameters(args): Parameters<PerfArgs>) -> CallToolResult {
-        let request = SessionProfileRequest {
-            pid: args.pid,
-            hotspot: args.hotspot,
-            stack: args.stack,
-            duration_ms: args.duration_ms,
-            frequency_hz: args.frequency_hz,
-            tid: args.tid,
-        };
-        self.finish_reply(self.client.clone().perf(self.request(request)).await)
-            .await
-    }
-
     #[tool(description = "Set the active target's fork policy.")]
     async fn set_fork_policy(
         &self,

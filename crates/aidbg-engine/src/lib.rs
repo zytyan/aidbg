@@ -21,8 +21,6 @@ pub mod launch;
 #[cfg(target_os = "linux")]
 pub mod modules;
 #[cfg(target_os = "linux")]
-pub mod perf;
-#[cfg(target_os = "linux")]
 pub mod process_io;
 #[cfg(target_os = "linux")]
 pub mod procfs;

@@ -21,7 +21,7 @@ from sparse_elf import elf_header, validate as validate_sparse_elf
 from transport_mock import TransportMock, validate_transport_recovery
 
 TOOLS = {"connect", "run", "attach", "script_run", "script_wait", "core_open", "elf_info", "reply_to_ask", "reject_ask",
-         "snapshot", "snapshot_symbols", "status", "gdb", "perf", "ps", "set_fork_policy", "docs", "debug_args", "syscall_table"}
+         "snapshot", "snapshot_symbols", "status", "gdb", "ps", "set_fork_policy", "docs", "debug_args", "syscall_table"}
 
 
 class Client:
@@ -207,6 +207,7 @@ def validate_tool_diagnostics(client, fixture, owned):
 
     missing_pid = 2_147_483_647
     failed = client.tool("attach", pid=missing_pid, error=True)
+    assert failed["diagnostic"]["message"] in failed["error"], failed
     assert f"pid {missing_pid}" in failed["error"] and f"/proc/{missing_pid}/status" in failed["error"], failed
 
     name = "aidbg-fixture-long-process-name"
@@ -1074,7 +1075,6 @@ def validate_session_extensions(client, fixture, owned):
     assert len(filtered["items"]) == 1
     context = client.tool("snapshot", tid=pid, context=True)["result"]["context"]
     assert context["TracerPid"] > 0 and context["Threads"] == 1 and "0" in context["fd"]
-    assert client.tool("perf", pid=0, error=True)["diagnostic"]["kind"] == "InvalidInput"
     table = client.tool("syscall_table", name="mmap")["result"]
     assert table["syscalls"][0]["id"] == {"x86_64": 9, "aarch64": 222}[table["architecture"]]
     assert [p["name"] for p in table["syscalls"][0]["parameters"]] == ["addr", "length", "prot", "flags", "fd", "offset"]
