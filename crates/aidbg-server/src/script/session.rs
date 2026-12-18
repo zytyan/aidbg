@@ -591,12 +591,7 @@ fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> Str
                 .get::<_, String>("name")
                 .unwrap_or_else(|_| "Error".into());
             let mut message = exception.message().unwrap_or_default();
-            if name == "TypeError"
-                && message.to_lowercase().contains("bigint")
-                && message.contains("JSON")
-            {
-                message.push_str(" Use dbg.stringify(value) to serialize debugger addresses, or console.log(value) to inspect them.");
-            } else if name == "TypeError" && message == "not a function" {
+            if name == "TypeError" && message == "not a function" {
                 message.push_str(". Check the receiver in docs. Step inside dbg.thread(tid).withPauseThis(async t => { await t.stepi(); }).");
             }
             if name == "Error" {

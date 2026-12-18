@@ -520,6 +520,9 @@ struct JSContext {
     JSValue throw_type_error;
     JSValue eval_obj;
 
+    JSValue json_bigint_observer;
+    JSAtom json_bigint_last_file;
+    bool notifying_json_bigint;
     JSValue global_obj; /* global object */
     JSValue global_var_obj; /* contains the global let/const definitions */
 
@@ -2540,6 +2543,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
         ctx->class_proto[i] = JS_NULL;
+    ctx->json_bigint_observer = JS_UNDEFINED;
     ctx->array_ctor = JS_NULL;
     ctx->iterator_ctor = JS_NULL;
     ctx->iterator_ctor_getset = JS_NULL;
@@ -2659,6 +2663,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
         js_mark_module_def(rt, m, mark_func);
     }
 
+    JS_MarkValue(rt, ctx->json_bigint_observer, mark_func);
     JS_MarkValue(rt, ctx->global_obj, mark_func);
     JS_MarkValue(rt, ctx->global_var_obj, mark_func);
 
@@ -2741,6 +2746,8 @@ void JS_FreeContext(JSContext *ctx)
 
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
 
+    JS_FreeAtom(ctx, ctx->json_bigint_last_file);
+    JS_FreeValue(ctx, ctx->json_bigint_observer);
     JS_FreeValue(ctx, ctx->global_obj);
     JS_FreeValue(ctx, ctx->global_var_obj);
 
@@ -50268,7 +50275,42 @@ static JSValue js_json_rawJSON(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
+void JS_SetJSONBigIntObserver(JSContext *ctx, JSValueConst observer)
+{
+    JS_FreeAtom(ctx, ctx->json_bigint_last_file);
+    ctx->json_bigint_last_file = JS_ATOM_NULL;
+    set_value(ctx, &ctx->json_bigint_observer, js_dup(observer));
+}
+
+/* Fast path for loops. The host handles interleaved scripts and callbacks. */
+static int js_notify_json_bigint(JSContext *ctx)
+{
+    JSAtom file;
+    JSValue result;
+
+    if (JS_IsUndefined(ctx->json_bigint_observer) || ctx->notifying_json_bigint)
+        return 0;
+    file = JS_GetScriptOrModuleName(ctx, 1);
+    if (file != JS_ATOM_NULL && file == ctx->json_bigint_last_file) {
+        JS_FreeAtom(ctx, file);
+        return 0;
+    }
+    JS_FreeAtom(ctx, ctx->json_bigint_last_file);
+    ctx->json_bigint_last_file = file;
+    ctx->notifying_json_bigint = true;
+    result = JS_Call(ctx, ctx->json_bigint_observer, JS_UNDEFINED, 0, NULL);
+    ctx->notifying_json_bigint = false;
+    if (JS_IsException(result)) {
+        if (JS_IsUncatchableError(ctx->rt->current_exception))
+            return -1;
+        result = JS_GetException(ctx);
+    }
+    JS_FreeValue(ctx, result);
+    return 0;
+}
+
 typedef struct JSONStringifyContext {
+    bool formatted_bigint;
     JSValueConst replacer_func;
     JSValue stack;
     JSValue property_list;
@@ -50501,6 +50543,14 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
     }
  concat_primitive:
     switch (JS_VALUE_GET_NORM_TAG(val)) {
+    case JS_TAG_SHORT_BIG_INT:
+    case JS_TAG_BIG_INT:
+        /* aidbg: preserve the full value after toJSON, replacer and unboxing. */
+        val = JS_ToStringFree(ctx, val);
+        if (JS_IsException(val))
+            goto exception;
+        jsc->formatted_bigint = true;
+        /* fall through */
     case JS_TAG_STRING:
     case JS_TAG_STRING_ROPE:
         val = JS_ToQuotedStringFree(ctx, val);
@@ -50517,10 +50567,6 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
     case JS_TAG_NULL:
     concat_value:
         return string_buffer_concat_value_free(jsc->b, val);
-    case JS_TAG_SHORT_BIG_INT:
-    case JS_TAG_BIG_INT:
-        JS_ThrowTypeError(ctx, "BigInt are forbidden in JSON.stringify");
-        goto exception;
     default:
         JS_FreeValue(ctx, val);
         return 0;
@@ -50545,6 +50591,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     int res;
     int64_t i, j, n;
 
+    jsc->formatted_bigint = false;
     jsc->replacer_func = JS_UNDEFINED;
     jsc->stack = JS_UNDEFINED;
     jsc->property_list = JS_UNDEFINED;
@@ -50655,6 +50702,10 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
         goto exception;
 
     ret = string_buffer_end(jsc->b);
+    if (jsc->formatted_bigint && !JS_IsException(ret) && js_notify_json_bigint(ctx)) {
+        JS_FreeValue(ctx, ret);
+        ret = JS_EXCEPTION;
+    }
     goto done;
 
 exception:

@@ -1218,7 +1218,7 @@ export interface ValueToJSOptions {
      * Address-valued pointers use bigint by default or hexadecimal strings
      * with "string". Applies recursively. Null pointers remain null, and
      * string and known-length pointers retain their existing conversions.
-     * Use dbg.stringify to serialize the converted data, which can contain bigint and cycles.
+     * JSON.stringify writes bigint as decimal strings in aidbg. Use dbg.stringify for cycles.
      */
     pointer?: "bigint" | "string";
 }

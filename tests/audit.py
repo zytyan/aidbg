@@ -69,22 +69,34 @@ def check(bins, fixture):
 }
 dbg.onSignal("SIGUSR1", null);
 dbg.onSignal("SIGUSR1", null);
+JSON.stringify([1n,2n]);
+await Promise.resolve();
+JSON.stringify(3n);
 ''')
                 for i,origin in enumerate(("client","client","server")):
                     result = c.tool("script_run", **{origin:str(file)})
                     feedback = [r["value"] for r in result["output"] if r["value"]["kind"]=="action"]
-                    assert [r["line"] for r in feedback] == ([2,4,5] if i!=1 else []), feedback
-                answer = c.script('await dbg.ask({ok:true},3000);')
+                    assert [r["line"] for r in feedback] == ([2,4,5,6] if i!=1 else [6]), feedback
+                    assert feedback[-1]["action"] == "jsonBigInt", feedback
+                # A second script evicts QuickJS's last-caller cache while the first awaits input.
+                answer = c.script('JSON.stringify(1n); await dbg.ask({ok:true},3000); JSON.stringify(2n);')
                 assert answer["result"]["status"] == "waiting_input", answer
-                assert not any(row["value"]["kind"]=="action" for row in answer["output"])
-                c.tool("reply_to_ask", handler=answer["waiting_inputs"][0]["handler"],data="yes")
+                assert [r["value"]["action"] for r in answer["output"] if r["value"]["kind"]=="action"] == ["jsonBigInt"]
+                other = c.script('JSON.stringify(3n);')
+                assert any(r["value"].get("action")=="jsonBigInt" for r in other["output"]), other
+                resumed = c.tool("reply_to_ask", handler=answer["waiting_inputs"][0]["handler"],data="yes")
+                assert not any(r["value"]["kind"]=="action" for r in resumed["output"]), resumed
                 c.script('await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(1));')
                 dangerous = c.script('await dbg.snapshot({dangerResolveSymbolsWhilePaused:true});')
                 assert any(row["value"].get("action")=="symbols" for row in dangerous["output"]), dangerous
                 sample = c.script('const p = (await dbg.requireSymbol("fixture_stop")).address; console.log(dbg.memory.readUint8(p));')
                 assert not any(row["value"]["kind"]=="action" for row in sample["output"]), sample
                 script = '''const done = createCompletion();
-const bp = dbg.softwareBreakpoint("fixture_stop", hit => { console.log(hit.thread.tid); done.complete(); });
+const bp = dbg.softwareBreakpoint("fixture_stop", hit => {
+    console.log(hit.thread.tid);
+    console.log(JSON.stringify(hit.thread.backtrace(1)[0]));
+    done.complete();
+});
 try {
     await fmt.gdb("continue");
     if (!await done.wait(2000)) throw Error("timeout");
@@ -99,6 +111,8 @@ await dbg.waitExit(2000);'''
                     time.sleep(.05)
                 tail = c.tool("script_wait",script_id=hit["result"]["script_id"],result_wait_ms=3000)
                 assert [pid] in logs(hit)+logs(tail), (hit,tail)
+                frame = json.loads((logs(hit)+logs(tail))[-1][0])
+                assert frame["pc"].isdecimal() and frame["symbol"]=="fixture_stop", frame
                 c.tool("run",path=str(fixture),arg=["remove-race"])
                 race=c.script("""
                     const go=(await dbg.requireSymbol("remove_go")).address;
@@ -209,6 +223,8 @@ await dbg.waitExit(2000);'''
             # Even with software guards, at most one install and one cleanup per peer.
             assert all(interrupts.count(t)<=2 for t in set(interrupts)),step
         assert sum(e.get("action")=="signalOn" for e in events)==9
+        notices = [e["script"] for e in events if e.get("action")=="jsonBigInt"]
+        assert len(notices)==len(set(notices))==6, notices
         assert {"waiting","answered"} <= {e["state"] for e in events if e["event"]=="input"}
         assert {int(e["call"]) for e in events if "call" in e} <= {e["call"] for e in data("dispatch")}
         report=subprocess.check_output([bins/"aidbg","audit","report",path],text=True)

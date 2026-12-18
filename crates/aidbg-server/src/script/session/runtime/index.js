@@ -294,6 +294,7 @@ const dwarfTypeFinalizer = new FinalizationRegistry(([key,ref]) => {
 });
 
 export default {
+    jsonBigInt() { action("jsonBigInt"); },
     nativeValueKeys: valueKeys,
     nativeValueHooks,
     installCompactValue(create, lookup, keys) {

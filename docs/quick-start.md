@@ -1,9 +1,5 @@
 # aidbg Quick Start
 
-**Avoid `JSON.stringify` on aidbg `Value` objects and on their `$toJS()`
-results.** Use `value.$toJson()` for a `Value`, or `dbg.stringify(data)` for
-data already converted with `$toJS()`.
-
 aidbg debugs Linux processes and core dumps. Connect to aidbg-server with
 `connect({socket: "/absolute/path/to/aidbg.sock"})` or supply its HTTP endpoint.
 With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
@@ -255,8 +251,8 @@ Both methods throw on ambiguity.
 Find type candidates with `m.findTypes("Header")` and select one with
 `m.fromDwarf("libapp.so!app::Header")`.
 
-Script results can contain bigint addresses. Print them with `console.log(value)`
-or serialize them with `dbg.stringify(value)`. Mapping bounds are `start` and
+In aidbg, `JSON.stringify({pc: 0x1000n})` returns `'{"pc":"4096"}'`.
+Use `BigInt(row.pc)` after parsing. Mapping bounds are `start` and
 `end`. Check nullable symbol lookups, then use the address inside the guard.
 Step inside `await dbg.thread(tid).withPauseThis(async t => { await t.stepi(); })`.
 Use `import type { BreakpointHit } from "aidbg"` for explicit annotations.
@@ -408,11 +404,11 @@ console.log(counter.$toJS({pointer: "string"})); // 42n
 console.log(counter.$toJson()); // JSON text containing "42"
 ```
 
-Use `value.$toJson()` to serialize the original `Value`. To serialize the
-converted data, including any changes you made in JavaScript, use
-`dbg.stringify(data)`. It writes bigint values as decimal strings and
-marks cycles as `"[Circular]"`. If serialization reaches its node limit,
-select a smaller range or serialize only the fields you need.
+Use `value.$toJson()` for the original `Value` and `JSON.stringify(data)` for
+plain data. After `toJSON` and the replacer, aidbg writes remaining bigint
+values as decimal strings and reports this once per script. For cyclic data,
+`dbg.stringify(data)` marks cycles as `"[Circular]"`. If serialization reaches
+its node limit, select a smaller range or serialize only the fields you need.
 
 `m.cStr().at(address)` reads a pointer slot. If you have the address of
 the first character, use `dbg.memory.readCString(address, maxLen)`.

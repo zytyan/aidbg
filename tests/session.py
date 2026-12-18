@@ -516,7 +516,34 @@ def validate_text_output(client, fixture, owned):
     assert "script.ts:1:7: error TS2322:" in text and "[end 1:" in text and "^" not in text, invalid
     runtime = script('throw new Error("runtime evidence");', error=True)
     assert "runtime evidence" in runtime and ".ts:1:" in runtime, runtime
-    assert "dbg.stringify" in script("console.log(JSON.stringify({a:1n}));", error=True)
+    notice = "JSON.stringify formatted bigint values as decimal strings."
+    encoded = script("""
+        const wide = 18446744073709551615n;
+        const text = JSON.stringify({pc: 0x1000n, values: [0n, -42n, wide, 1, null]});
+        console.log(text);
+        if (BigInt(JSON.parse(text).values[2]) !== wide) throw Error("lost precision");
+        await Promise.resolve();
+        console.log(JSON.stringify(-123456789012345678901234567890n));
+        console.log(JSON.stringify({toJSON: () => 42n}));
+        console.log(JSON.stringify(0, () => 7n));
+        console.log(JSON.stringify((Object as any)(9n)));
+    """)
+    assert encoded.count(notice) == 1, encoded
+    assert '{"pc":"4096","values":["0","-42","18446744073709551615",1,null]}' in encoded, encoded
+    assert encoded.splitlines()[1:5] == ['"-123456789012345678901234567890"', '"42"', '"7"', '"9"'], encoded
+    custom = script("""
+        console.log(JSON.stringify({pc: 255n}, (_key: string, v: any) =>
+            typeof v === "bigint" ? "0x" + v.toString(16) : v));
+        const proto: any = Object.getPrototypeOf(1n);
+        try {
+            (Object as any).defineProperty(proto, "toJSON", {configurable:true, value:() => "custom"});
+            console.log(JSON.stringify(1n, (_key: string, v: any) => typeof v + ":" + v));
+        } finally { (Reflect as any).deleteProperty(proto, "toJSON"); }
+        console.log(dbg.stringify({pc: 255n}));
+    """)
+    assert custom.splitlines() == ['{"pc":"0xff"}', '"string:custom"', '{"pc":"255"}'], custom
+    circular = script("const x: any = {n:1n}; x.self = x; JSON.stringify(x);", error=True)
+    assert "circular reference" in circular and notice not in circular, circular
     assert "withPauseThis" in script("await dbg.thread(1).stepi();", error=True)
     assert "select a target" in script("await dbg.kill();", error=True)
     values = script("""

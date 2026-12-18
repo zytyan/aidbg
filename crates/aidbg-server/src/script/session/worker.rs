@@ -85,6 +85,9 @@ pub(super) fn run(
         let lookup = lookup_worker(&ctx, state.clone())?;
         let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
         initialize.call::<_, ()>((bindings, regs::ARCH, generation, background, search, lookup, address_generation))?;
+        let observer: Function = api.get("jsonBigInt")?;
+        // SAFETY: QuickJS retains its own reference in this function's context.
+        unsafe { rquickjs::qjs::JS_SetJSONBigIntObserver(ctx.as_raw().as_ptr(), observer.as_raw()) };
         inspection::install(&ctx, &api, &state)?;
         disassembly_view::install(&ctx, &api, &state)?;
         memory::install(&ctx, &api, &state, &execution)?;
