@@ -50,6 +50,12 @@ def compare(client, binary, start, commands, expected, ts=None, full=False):
         print(binary.name,start,commands,ts or "GDB",full,got,reference,flush=True)
         if reference:
             assert got == reference, (got, reference, reply)
+        elif binary.name=="opt" or (binary.name=="inline" and commands[-1]=="step"):
+            # Optimizers can assign the first instruction to the signature
+            # or reorder the inlined statements. Check the actual callee.
+            name = subprocess.check_output(["addr2line","-f","-i","-e",binary,hex(got[0])],
+                                           text=True).splitlines()[0]
+            assert name == ("tail_c" if binary.name=="opt" else "bump") and seen==0, reply
         else:
             assert line == expected, reply
     finally:

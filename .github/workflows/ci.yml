@@ -22,6 +22,12 @@ jobs:
       - run: cargo test --workspace --locked
       - run: bash tests/run.sh --lease
       - run: npm --prefix tests/types ci && npm --prefix tests/types test
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang
+      - run: bash tests/run.sh
   windows:
     runs-on: windows-2022
     steps:
