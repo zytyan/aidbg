@@ -588,8 +588,13 @@ static int concurrent_remove(int race) {
     for (intptr_t i=0; i<6; i++)
         if (pthread_create(&workers[i], NULL, remove_peer, (void *)i)) return 91;
     while (remove_waiting != 6) usleep(100);
-    if (race) remove_go = 1;
+    if (race == 1) remove_go = 1;
+    if (race == 2) {
+        // Keep peers idle through both register updates on the main thread.
+        while (!remove_ready) usleep(100);
+    }
     if (remove_site(6) != 43) return 92;
+    if (race == 2) remove_go = 1;
     for (int i=0; i<6; i++) {
         void *result;
         if (pthread_join(workers[i], &result) || result) return 93;
@@ -617,6 +622,7 @@ int main(int argc, char **argv) {
         return parallel_steps(0);
     }
     if (argc > 1 && !strcmp(argv[1], "remove-race")) return concurrent_remove(0);
+    if (argc > 1 && !strcmp(argv[1], "hardware-batches")) return concurrent_remove(2);
     if (argc > 1 && !strcmp(argv[1], "once-race")) return concurrent_remove(1);
     if (argc > 1 && !strcmp(argv[1], "hot-probe")) {
         alarm(10);

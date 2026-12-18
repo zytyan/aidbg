@@ -196,7 +196,8 @@ impl Live {
             && self
                 .points
                 .values()
-                .any(|p| p.kind != Kind::Software && !p.software_watch)
+                .any(|p| p.kind != Kind::Software && !p.software_watch
+                    && p.thread.is_none_or(|scope|scope==(tid,thread.identity)))
         {
             self.program(tid)?;
         }
@@ -270,6 +271,39 @@ impl Live {
         Ok(())
     }
 
+    // Debug registers are private to a thread. Keep only a small batch
+    // interrupted while programming a lone probe. Real stops are dispatched
+    // by the event loop, never resumed as part of this operation. New clones
+    // stay stopped and get their slots from resume() before first execution.
+    fn program_batches(&mut self) -> Result<()> {
+        let deadline = Instant::now() + DEADLINE;
+        let threads: Vec<_> = self.trace.threads.iter()
+            .map(|(&tid,t)| (tid,t.identity,t.stop.is_none())).collect();
+        // At most two batches in flight, covering at most half the group.
+        // Put the next batch on its way to a stop while updating this one.
+        let width = (threads.len()/4).clamp(1,4);
+        let mut batches = threads.chunks(width).peekable();
+        while let Some(batch) = batches.next() {
+            if Instant::now() >= deadline { return Err(error("hardware breakpoint update timed out")); }
+            self.trace.stop_batch(batch[0].0, batch[batch.len()-1].0, deadline)?;
+            if let Some(next) = batches.peek() {
+                self.trace.request_stops_in(next[0].0,next[next.len()-1].0)?;
+            }
+            for &(tid,identity,running) in batch {
+                if self.identity(tid).ok()!=Some(identity) { continue; }
+                if matches!(self.trace.threads[&tid].stop,Some(Stop::Event(libc::PTRACE_EVENT_EXEC))) {
+                    return Err(error("target changed during hardware breakpoint update"));
+                }
+                self.program(tid)?;
+                if running && matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt))
+                    && !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
+                    self.resume(tid)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn update_point(&mut self, id: u32, point: Option<Point>) -> Result<()> {
         if point.is_none_or(|p|!p.active) && let Some(old)=self.points.get(&id).copied()
             && old.kind==Kind::Software && !old.software_watch && old.active
@@ -280,10 +314,45 @@ impl Live {
                 return Ok(())
             }
         }
-        self.with_frozen(|live| {
+        let affected = self.points.get(&id).copied().or(point)
+            .ok_or_else(|| error("breakpoint no longer exists"))?;
+        let hardware = affected.kind != Kind::Software && !affected.software_watch;
+        let selected = affected.thread.filter(|_| hardware);
+        // Multiple sites, live steps and shared slot layouts keep their
+        // original atomic update and rollback under a single freeze.
+        if hardware && selected.is_none() && !affected.native_gdb && self.steps.is_empty()
+            && self.temporary.is_none() && self.branch_record.is_empty()
+            && self.points.keys().all(|&other| other==id)
+            && self.trace.threads.len()>=4 && self.trace.threads.values().all(|t|!t.newborn)
+            && !self.trace.exec_observed() && !self.trace.awaiting_fork()
+            && self.trace.threads.values().any(|t|t.stop.is_none()) {
+            self.verify()?;
+            let held = self.trace.threads.iter().filter_map(|(&id,t)|t.stop.map(|_|id)).collect();
+            let previous = self.points.remove(&id);
+            if let Some(p) = point { self.points.insert(id,p); }
+            if let Err(issue) = self.program_batches() {
+                self.points.remove(&id);
+                if let Some(p) = previous { self.points.insert(id,p); }
+                let rollback = self.with_frozen(|live| {
+                    if live.trace.exec_observed() { return Ok(()); }
+                    live.tids().into_iter().try_for_each(|tid|live.program(tid))
+                });
+                let cleanup = self.restore_temporary_stops(&held);
+                rollback.and(cleanup)?;
+                return Err(issue);
+            }
+            return Ok(());
+        }
+        let apply = |live: &mut Self| {
+            // The selected thread may exit before the interrupt is collected.
+            // Its registers died with it, so only retire the logical probe.
+            if let Some((tid,identity)) = selected && live.identity(tid).ok()!=Some(identity) {
+                if point.is_some_and(|p|p.active) { return Err(error("breakpoint thread no longer exists")); }
+                if let Some(p)=point { live.points.insert(id,p); } else { live.points.remove(&id); }
+                return Ok(());
+            }
             let previous = live.points.remove(&id);
             if let Some(point) = point { live.points.insert(id, point); }
-            let affected = previous.or(point).ok_or_else(|| error("breakpoint no longer exists"))?;
             let update = if affected.software_watch {
                 Ok(())
             } else if affected.kind == Kind::Software {
@@ -301,18 +370,35 @@ impl Live {
                     })
                 }
             } else {
-                live.tids().into_iter().try_for_each(|tid| live.program(tid))
+                live.original_tids(selected.map(|(tid,_)|tid)).into_iter().try_for_each(|tid| live.program(tid))
             };
             if let Err(err) = update {
                 live.points.remove(&id);
                 if let Some(previous) = previous { live.points.insert(id, previous); }
-                if affected.kind != Kind::Software && !affected.software_watch {
-                    for tid in live.tids() { let _ = live.program(tid); }
+                if hardware {
+                    for tid in live.original_tids(selected.map(|(tid,_)|tid)) { let _ = live.program(tid); }
                 }
                 return Err(err);
             }
             Ok(())
-        })
+        };
+        match selected {
+            Some((tid,identity)) => {
+                self.verify()?;
+                if self.identity(tid).ok()!=Some(identity) || !self.thread_running(tid) {
+                    return apply(self);
+                }
+                self.trace.stop_batch(tid,tid,Instant::now()+DEADLINE)?;
+                let result = apply(self);
+                if let Some(t) = self.trace.threads.get(&tid) && t.identity==identity
+                    && matches!(t.stop,Some(Stop::Interrupt)) && !self.traced(tid)
+                    && !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
+                    self.resume(tid)?;
+                }
+                result
+            }
+            None => self.with_frozen(apply),
+        }
     }
 
     pub(super) fn change_group(&mut self,owner:u32,remove:bool,enable:bool)->Result<()> {

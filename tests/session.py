@@ -3044,6 +3044,7 @@ def validate_signal_policy(client, fixture, owned):
     reply = client.script(f"const tid = {worker};" + """
         const t = dbg.findThread(tid)!;
         const point = dbg.softwareBreakpoint("fixture_stop", null, {tid});
+        const scoped = dbg.hardwareBreakpointOnce("fixture_stop", () => { throw Error("unexpected hit"); }, {tid});
         const all = dbg.softwareBreakpoint("fixture_sum");
         const before = all.listMatchingThreadIdsNow();
         try {
@@ -3053,7 +3054,8 @@ def validate_signal_policy(client, fixture, owned):
             while (t.existsNow() && Date.now() < end) await sleep(5);
             console.log(t.existsNow(), dbg.findThread(tid) === undefined, point.listMatchingThreadIdsNow(),
                 all.listMatchingThreadIdsNow().includes(tid), before.includes(tid), Object.isFrozen(before));
-        } finally { point.remove(); all.remove(); }
+            if (scoped.listMatchingThreadIdsNow().length) throw Error("stale hardware breakpoint");
+        } finally { scoped.remove(); point.remove(); all.remove(); }
         console.log(all.listMatchingThreadIdsNow());
         dbg.memory.writeUint32((await dbg.requireSymbol("signal_go")).address, 1);
     """, result_wait_ms=4000)

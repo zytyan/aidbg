@@ -112,11 +112,22 @@ mod hardware {
     }
 
     pub(super) fn program_raw(tid: i32, slots: &HardwareSlots) -> Result<()> {
-        debug_register(tid, 7, 0)?;
+        // POKEUSER(DR7) reconfigures the kernel's perf events. Only disable
+        // occupied slots before editing them, and disable an empty bank once.
+        let pid = Pid::from_raw(tid);
+        if slots.iter().all(Option::is_none) {
+            debug_register(tid, 7, 0)?;
+            return debug_register(tid, 6, 0xffff_0ff0);
+        }
+        if ptrace::read_user(pid, debug_offset(7) as ptrace::AddressType)? & 0xff != 0 {
+            debug_register(tid, 7, 0)?;
+        }
         let mut control = 0;
         for (index, slot) in slots.iter().enumerate() {
             if let Some((address, kind)) = *slot {
-                debug_register(tid, index, address)?;
+                if address == 0 || ptrace::read_user(pid, debug_offset(index) as ptrace::AddressType)? as u64 != address {
+                    debug_register(tid, index, address)?;
+                }
                 control |= 1 << (2 * index); // Local enable.
                 if let Kind::Watch { length, access } = kind {
                     let width = match length {

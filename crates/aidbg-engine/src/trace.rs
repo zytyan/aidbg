@@ -487,8 +487,12 @@ impl Trace {
     }
 
     fn request_stops(&mut self) -> Result<()> {
+        self.request_stops_in(i32::MIN, i32::MAX)
+    }
+
+    pub(crate) fn request_stops_in(&mut self, first: i32, last: i32) -> Result<()> {
         let mut failure = None;
-        for (&tid, thread) in &mut self.threads {
+        for (&tid, thread) in self.threads.range_mut(first..=last) {
             if thread.stop.is_some() || thread.requested || thread.newborn {
                 continue;
             }
@@ -529,7 +533,29 @@ impl Trace {
         }
     }
 
+    // Contiguous slice of the original TID order. A full waitpid scan for
+    // every batch would make programming a large thread group quadratic.
+    pub(crate) fn stop_batch(&mut self, first: i32, last: i32, deadline: Instant) -> Result<()> {
+        self.request_stops_in(first,last)?;
+        let result = (|| loop {
+            self.poll_range(first,last)?;
+            if self.threads.range(first..=last).all(|(_,t)| t.stop.is_some()) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline { return Err(error("thread batch stop timed out")); }
+            self.wait_for_change(deadline)?;
+        })();
+        // poll_range clears the shared wakeup. A stop outside this batch
+        // must still be collected by the next full event-loop poll.
+        self.stops.wake.notify();
+        result
+    }
+
     pub fn poll(&mut self) -> Result<()> {
+        self.poll_range(i32::MIN,i32::MAX)
+    }
+
+    fn poll_range(&mut self, first: i32, last: i32) -> Result<()> {
         self.stops.wake.clear()?;
         let mut children = Vec::new();
         let mut exited = Vec::new();
@@ -538,7 +564,7 @@ impl Trace {
         // refer to the very same restoration. Recheck the instruction per
         // thread, but only validate that mapping once per poll.
         let mut verified: Option<Rc<Patch>>=None;
-        for (&tid, thread) in &mut self.threads {
+        for (&tid, thread) in self.threads.range_mut(first..=last) {
             if thread.stop.is_some() && self.retired.is_none() {
                 continue;
             }

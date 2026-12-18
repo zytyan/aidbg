@@ -132,6 +132,27 @@ await dbg.waitExit(2000);'''
                     console.log(calls, exit.kind==="exit" && exit.reason==="code" && exit.code);
                 """,result_wait_ms=5000)
                 assert logs(race)==[[1,0]],race
+                batches = {}
+                for scoped in (True, False):
+                    pid = c.tool("run",path=str(fixture),arg=["hardware-batches"])["result"]["pid"]
+                    batches[pid] = scoped
+                    reply = c.script("""
+                        const waiting = (await dbg.requireSymbol("remove_waiting")).address;
+                        const start = (await dbg.requireSymbol("remove_ready")).address;
+                        await fmt.gdb("continue");
+                        const limit = Date.now()+2000;
+                        while (dbg.memory.readUint32(waiting) !== 6 && Date.now()<limit) await sleep(2);
+                        if (dbg.memory.readUint32(waiting) !== 6) throw Error("workers missing");
+                        let hits=0;
+                        const bp=dbg.hardwareBreakpointOnce("remove_site", hit => {
+                            ++hits;
+                            console.log(hit.thread.tid);
+                        }%s);
+                        dbg.memory.writeUint32(start, 1);
+                        const exit=await dbg.waitExit(3000);
+                        console.log(hits, exit.kind==="exit" && exit.reason==="code" && exit.code);
+                    """ % (", { tid: %d }" % pid if scoped else ""), result_wait_ms=6000)
+                    assert logs(reply)==[[pid],[1,0]] and not reply["paused_threads"],reply
                 hot_probe(c, fixture)
                 # Four live workers wait for this return. A failure after the
                 # await must be visible even though the outer script succeeds.
@@ -195,6 +216,26 @@ await dbg.waitExit(2000);'''
         if os.uname().machine=="x86_64":
             # Check that at least one queued int3 took the late-hit path.
             assert any(e.get("reason")=="removed_breakpoint" and e["detail"] for e in events)
+        for pid,scoped in batches.items():
+            hit = next(i for i,e in enumerate(events) if e["event"]=="callback" and
+                       e["state"]=="begin" and e["tid"]==pid)
+            start = max(i for i,e in enumerate(events[:hit]) if e.get("name")=="pointId")
+            active=set()
+            requests=[]
+            peak=0
+            for e in events[start:hit]:
+                if e["event"]!="thread" or e["pid"]!=pid: continue
+                if e["state"]=="requested":
+                    active.add(e["tid"])
+                    requests.append(e["tid"])
+                    peak=max(peak,len(active))
+                elif e["state"]=="resumed":
+                    active.discard(e["tid"])
+            assert not active and peak<=3, (pid,peak,requests)
+            if scoped:
+                assert requests==[pid], requests
+            else:
+                assert len(set(requests))==7 and len(requests)==13, requests
         errors=[e for e in events if e["event"]=="callback_error"]
         assert len(errors)==2 and all(e["message"]=="audit failure after finish" and e["probe"] for e in errors),errors
         for e in errors:
