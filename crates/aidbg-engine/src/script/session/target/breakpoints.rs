@@ -102,9 +102,11 @@ impl Live {
         let task = self.steps.get_mut(&tid);
         let mut extra = task.and_then(|task| task.hardware_slots());
         let base=slots.len();
-        if let Some((_, addresses)) = &extra { slots.extend(addresses.iter().map(|&pc|Some((pc,Kind::Hardware)))); }
+        if let Some((_, addresses, guards)) = &extra {
+            slots.extend(addresses.iter().chain(guards.iter()).map(|&pc|Some((pc,Kind::Hardware))));
+        }
         breakpoint::session_program(tid, &slots)?;
-        if let Some((slot, _)) = extra.take() { *slot = base; }
+        if let Some((slot, _, _)) = extra.take() { *slot = base; }
         self.programmed.insert(tid, self.identity(tid)?);
         Ok(())
     }

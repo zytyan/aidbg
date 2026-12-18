@@ -1,8 +1,9 @@
 // @ts-check
 import { abortSignals, host, jsState, timers } from "aidbg:runtime/index";
 
-function reportError(error, kind = "callback_error") {
-    host.reportError({kind, message:error instanceof Error && error.name === "Error" ? error.message : String(error),
+/** @param {{tid:number, token:number, probe?:number}} [callback] */
+function reportError(error, kind = "callback_error", callback = undefined) {
+    host.reportError({callback, kind, message:error instanceof Error && error.name === "Error" ? error.message : String(error),
         stack:typeof error?.stack === "string" ? error.stack : undefined});
 }
 

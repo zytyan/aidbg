@@ -50,6 +50,9 @@ if (pending) {
 expectType<Thread | undefined>(dbg.findThread(17));
 expectType<boolean>(dbg.thread(17).existsNow());
 expectType<readonly number[]>(dbg.softwareBreakpoint("main").listMatchingThreadIdsNow());
+dbg.softwareBreakpoint("main.c:42");
+dbg.hardwareBreakpoint("ns::method");
+expectError(dbg.softwareBreakpoint({file:"main.c",line:42}));
 expectError(dbg.softwareBreakpoint("main").tid);
 expectError(dbg.thread(17).passToTarget(true));
 expectError(dbg.thread(17).fmt.gdb("si"));
@@ -84,7 +87,7 @@ expectError(dbg.thread(1).step());
 expectType<Promise<void>>(dbg.thread(1).withPauseThis(async t => {
     await t.next(2);
     await t.step();
-    await t.until({file:"main.c",line:42});
+    await t.until("main.c:42");
     await t.runToAddress(1n);
     expectError(t.until(1n));
 }));

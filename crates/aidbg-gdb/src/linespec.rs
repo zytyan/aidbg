@@ -17,6 +17,18 @@ impl<'a> ParseArg<'a> for LocationSpec<'a> {
 }
 
 impl<'a> LocationSpec<'a> {
+    /// Only the explicit file:line form is shared with script breakpoints.
+    /// Bare digits are still symbol names in scripts, and :: belongs to C++.
+    pub fn file_line(text:&'a str)->Result<Option<(&'a str,u64)>> {
+        let Some((file,n))=text.rsplit_once(':') else {return Ok(None)};
+        if file.ends_with(':') || n.is_empty() || !n.bytes().all(|b|b.is_ascii_digit()) {
+            return Ok(None)
+        }
+        let line=n.parse().map_err(|_|syntax("line number out of range"))?;
+        if line==0 || file.is_empty() {return Err(syntax("expected file:positive-line"))}
+        Ok(Some((file,line)))
+    }
+
     pub(crate) fn read(text:&'a str)->Result<Self>{
         let text=text.trim();
         if text.is_empty() || text=="." {return Ok(Self::Current)}
@@ -29,11 +41,11 @@ impl<'a> LocationSpec<'a> {
                 "+"=>5,"-"=>-15,_=>text.parse().map_err(|_|syntax("expected a relative line number"))?,
             }))
         }
-        let (file,n)=text.rsplit_once(':').map_or((None,text),|(f,n)|(Some(f),n));
-        if !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit()) {
-            let line=n.parse().map_err(|_|syntax("line number out of range"))?;
-            if line==0 || file==Some("") {return Err(syntax("expected [file:]positive-line or *address"))}
-            return Ok(Self::Line(file,line))
+        if let Some((file,line))=Self::file_line(text)? {return Ok(Self::Line(Some(file),line))}
+        if text.bytes().all(|b|b.is_ascii_digit()) {
+            let line=text.parse().map_err(|_|syntax("line number out of range"))?;
+            if line==0 {return Err(syntax("expected [file:]positive-line or *address"))}
+            return Ok(Self::Line(None,line))
         }
         if text.starts_with(['$','&']) || text.starts_with("0x") {return Ok(Self::Address(text))}
         Ok(Self::Function(text))
@@ -86,5 +98,20 @@ pub(crate) fn selected_source(h: &mut dyn GdbHost) -> Result<Option<SourceLine>>
     match (frame.file, frame.line) {
         (Some(file), Some(line)) => Ok(Some(SourceLine { file, line: line.get() as u64 })),
         _ => h.source(frame.lookup_pc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_file_line_leaves_symbols_alone() {
+        for s in ["42","0x2a","ns::method","ns::42","lib.so!foo","main.c:var"] {
+            assert_eq!(LocationSpec::file_line(s).unwrap(),None);
+        }
+        for s in ["a.c:0",":12","f:18446744073709551616"] {
+            assert!(LocationSpec::file_line(s).is_err());
+        }
+        assert_eq!(LocationSpec::file_line("dir:a/test file.cc:42").unwrap(),Some(("dir:a/test file.cc",42)));
     }
 }

@@ -60,7 +60,14 @@ pub(super) struct SubstitutePathArgs {
     pub to: String,
 }
 #[derive(serde::Deserialize)]
+pub(super) struct CallbackOrigin {
+    tid:i32,
+    token:u64,
+    probe:Option<u64>,
+}
+#[derive(serde::Deserialize)]
 pub(super) struct ReportErrorArgs {
+    pub callback:Option<CallbackOrigin>,
     pub kind: Option<String>,
     pub message: Option<String>,
     pub stack: Option<String>,
@@ -252,7 +259,12 @@ pub(super) fn bindings<'js>(
     bind0(&api, state, "linkedSymbols", |s| s.target_mut()?.inspect_linked_symbols())?;
     bind(&api, state, "exactSymbols", |s, name: String| s.target_mut()?.inspect_exact_symbols(&name))?;
     bind2(&api, state, "sameNameSymbols", |s, name: String, limit| s.target_mut()?.inspect_same_name_symbols(&name, limit))?;
-    bind2(&api,state,"lineLocations",|s,file:String,line|s.target_mut()?.inspect_line_locations(&file,line))?;
+    bind(&api,state,"lineLocations",|s,site:String|{
+        let Some((file,line))=aidbg_gdb::LocationSpec::file_line(&site)? else {return Ok(None)};
+        let locations=s.target_mut()?.inspect_line_locations(file,line)?;
+        if locations.is_empty() {return Err(error(format!("No compiled code for {site}")))}
+        Ok(Some(locations))
+    })?;
     bind2(&api,state,"addGroup",|s,args,sites|s.target_mut()?.inspect_group(args,sites))?;
     bind(&api, state, "addPoint", |s, a| s.target_mut()?.inspect_add_point(a))?;
     bind(&api, state, "point", |s, a| s.target_mut()?.inspect_point(a))?;
@@ -362,11 +374,14 @@ impl State {
         Ok(self.started.elapsed().as_secs_f64() * 1000.0)
     }
     pub(super) fn host_report_error(&mut self, args: ReportErrorArgs) -> Result<()> {
+        let message=args.message.unwrap_or_else(|| "script callback failed".into());
+        if let Some(hit)=args.callback {
+            crate::audit::callback_error(hit.token,hit.tid,hit.probe,&message);
+        }
         self.report_error(
             None,
             args.kind.as_deref().unwrap_or("callback_error"),
-            args.message
-                .unwrap_or_else(|| "script callback failed".into()),
+            message,
             args.stack,
         );
         Ok(())

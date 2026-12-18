@@ -281,6 +281,7 @@ pub(super) fn tick(
             .catch(ctx)
         {
             let mut state = state.borrow_mut();
+            crate::audit::callback_error(token,tid,None,&err.to_string());
             state.log(
                 0,
                 serde_json::to_value(CallbackError {

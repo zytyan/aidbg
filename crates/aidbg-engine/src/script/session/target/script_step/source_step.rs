@@ -4,26 +4,28 @@ use super::*;
 use aidbg_model::{SourceLine,SourceRange,VAddr};
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) struct FrameId { caller:u64, caller_sp:u64 }
+pub(super) struct FrameId { pub(super) caller:u64, pub(super) caller_sp:u64 }
 
 impl Live {
     // The return PC plus the caller's SP identifies an invocation across
     // prologue, alloca and cleanup code. Don't evaluate locals during a step.
-    pub(super) fn step_frames(&self, tid:i32, deadline:Instant) -> Result<Vec<FrameId>> {
+    pub(super) fn step_frames(&self, tid:i32, deadline:Instant, callers:usize) -> Result<(Vec<FrameId>,bool)> {
         let mut registers=regs::read(tid)?.stack;
         registers.set(regs::PC,Some(self.step_position(tid)?.0));
         let mut images=self.symbol_source().frame_images()?;
         let mut pointers=Vec::new();
-        let stack=images.images.walk_registers(&self.trace,registers,&images.modules,&self.root,
-            images.executable.as_ref(),deadline,|_,r|pointers.push(r.get(regs::SP).ok()));
-        stack.frames.iter().zip(pointers).skip(1)
+        let stack=images.images.walk_prefix(&self.trace,registers,&images.modules,&self.root,
+            images.executable.as_ref(),deadline,callers.saturating_add(1),|_,r|pointers.push(r.get(regs::SP).ok()));
+        let cfi=stack.frames.get(1).is_some_and(|f|f.method=="cfi");
+        let frames=stack.frames.iter().zip(pointers).skip(1)
             .take_while(|(f,sp)|sp.is_some() && matches!(f.method,"cfi"|"frame_pointer"))
             .map(|(f,sp)|Ok(FrameId {caller:VAddr::parse_hex_or_dec(&f.pc)?.0,caller_sp:sp.unwrap()}))
-            .collect::<Result<Vec<_>>>()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((frames,cfi))
     }
 
     fn frame_id(&self,tid:i32,deadline:Instant)->Result<FrameId>{
-        self.step_frames(tid,deadline)?.first().copied()
+        self.step_frames(tid,deadline,1)?.0.first().copied()
             .ok_or_else(||error("Cannot identify caller for source stepping. Use stepi or nexti."))
     }
 }
@@ -53,9 +55,7 @@ impl Live {
         if plan.hardware.take().is_some() && !self.trace.exec_observed() && self.identity(tid).ok()==Some(identity) {
             self.program(tid)?;
         }
-        let mut result=Ok(());
-        for pc in plan.software.drain(..) {result=result.and(self.release_site(pc))}
-        result
+        self.release_sites(plan.software.drain(..))
     }
     pub(super) fn release_until(&mut self,task:&mut StepTask)->Result<()> {
         if let Some(plan)=&mut task.until {self.disarm_until(task.tid,task.identity,plan)?}
@@ -91,6 +91,7 @@ impl Live {
             }
             if matches!(stop,Stop::Software{..}) {crate::software_breakpoint::set_pc(tid,pc)?;}
             self.disarm_until(tid,task.identity,plan)?;
+            if let Some(guard)=&mut task.escape {guard.hardware.clear();}
             self.trace.threads.get_mut(&tid).unwrap().stop=Some(Stop::Step);
         }
         let (pc,sp)=self.step_position(tid)?;
@@ -108,13 +109,14 @@ impl Live {
         let overlap=plan.sites.iter().any(|&at|self.user_site(at) || slots.contains(&Some((at,Kind::Hardware))));
         slots.extend(plan.sites.iter().map(|&pc|Some((pc,Kind::Hardware))));
         self.programmed.remove(&tid);
-        if !overlap && breakpoint::session_program(tid,&slots).is_ok() {
+        if self.program_guarded(tid,task.deadline,task.escape.as_mut(),&mut slots,!overlap)? {
             plan.hardware=Some(base);
         } else {
             self.program(tid)?;
             self.with_frozen_until(task.deadline.min(Instant::now()+DEADLINE),|live|{
+                live.install_frozen_guard(task.escape.as_mut())?;
                 for &address in &plan.sites {
-                    if !live.acquire_step_site(address,task.deadline)? {return Err(error("Cannot install until breakpoint"))}
+                    if !live.acquire_frozen_site(address)? {return Err(error("Cannot install until breakpoint"))}
                     plan.software.push(address);
                 }
                 Ok(())

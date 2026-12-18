@@ -385,20 +385,19 @@ export interface ScriptHeap {
     server_available_bytes: number | null;
 }
 
-/** bigint 表示无符号 64 位地址。string 一律按符号名查找，包括 "42" 和 "0x2a"。地址请写 42n 或 0x2an。 */
+/** bigint 表示无符号 64 位地址。字符串表示符号名，包括 "42" 和 "0x2a"。软件和硬件断点另接受 "main.c:42"。地址请写 42n 或 0x2an。 */
 export type AddressOrSymbol = bigint | string;
-export interface SourceLocation { file: string; line: number }
 
 export interface Debugger {
     /** 按原始 ELF 符号持续绑定软件断点。映像或共享库尚未加载时 address 为 null。 */
     pendingBreakpoint(name: string, callback: BreakpointCallback | null, options?: { module?: string }): PendingBreakpoint;
     hardwareBreakpoint(
-        at: AddressOrSymbol | SourceLocation,
+        at: AddressOrSymbol,
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
     softwareBreakpoint(
-        at: AddressOrSymbol | SourceLocation,
+        at: AddressOrSymbol,
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
@@ -567,8 +566,8 @@ export interface ControlledThread extends Thread {
     step(n?: number): Promise<void>;
     /** 源码步进，跨过调用。 */
     next(n?: number): Promise<void>;
-    /** 当前帧运行到指定行或返回。无参数时越过当前源码地址区间，跨过调用。 */
-    until(at?: number | SourceLocation): Promise<void>;
+    /** 当前帧运行到指定行或返回，如 t.until(42) 或 t.until("main.c:42")。无参数时越过当前源码地址区间，跨过调用。 */
+    until(at?: number | string): Promise<void>;
 
     /** 记录分支指令的执行结果及当时使用的寄存器内容 */
     recordBranch(allReg?: boolean): void;

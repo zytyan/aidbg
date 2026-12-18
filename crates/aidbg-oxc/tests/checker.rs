@@ -445,8 +445,10 @@ fn control_errors_explain_scope_and_callback_parameters() {
     diagnostic("dbg.hbreak('main')","2339","dbg.hardwareBreakpoint");
     diagnostic("dbg.waitHits(1)","2339","createCompletion()");
     diagnostic("dbg.thread(1).finish()","2339","withPauseThis(t => t.finish())");
-    pass("await dbg.thread(1).withPauseThis(async t=>{await t.next(); await t.step(2); await t.until(); await t.until(42); await t.until({file:'a.c',line:42}); await t.runToAddress(42n)})");
-    pass("dbg.softwareBreakpoint({file:'a.c',line:42}, hit=>console.log(hit.address,hit.breakpoint.listLocationsNow()))");
+    pass("await dbg.thread(1).withPauseThis(async t=>{await t.next(); await t.step(2); await t.until(); await t.until(42); await t.until('a.c:42'); await t.runToAddress(42n)})");
+    pass("dbg.softwareBreakpoint('a.c:42', hit=>console.log(hit.address,hit.breakpoint.listLocationsNow()))");
+    reject("dbg.softwareBreakpoint({file:'a.c',line:42})","2345");
+    reject("await dbg.thread(1).withPauseThis(t=>t.until({file:'a.c',line:42}))","2345");
     reject("await dbg.thread(1).withPauseThis(t=>t.until(42n))","2345");
     diagnostic("dbg.thread(1).next()","2339","withPauseThis(t => t.next())");
     diagnostic("dbg.softwareBreakpoint('main',ctx=>console.log(ctx.registers))","2339","ctx.thread.registers");

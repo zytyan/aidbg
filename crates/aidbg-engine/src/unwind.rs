@@ -732,11 +732,26 @@ impl Images {
     pub(crate) fn walk_registers(
         &mut self,
         memory: &dyn UnwindMemory,
+        regs: Registers,
+        maps: &[Module],
+        root: &Path,
+        exe: Option<&Metadata>,
+        deadline: Instant,
+        observe: impl FnMut(usize, Registers),
+    ) -> Stack {
+        self.walk_prefix(memory, regs, maps, root, exe, deadline, MAX_DEPTH, observe)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "same inputs as walk_registers plus a physical frame limit")]
+    pub(crate) fn walk_prefix(
+        &mut self,
+        memory: &dyn UnwindMemory,
         mut regs: Registers,
         maps: &[Module],
         root: &Path,
         exe: Option<&Metadata>,
         deadline: Instant,
+        limit: usize,
         mut observe: impl FnMut(usize, Registers),
     ) -> Stack {
         let mut frames = Vec::new();
@@ -781,6 +796,10 @@ impl Images {
                     cfa: None,
                     lookup_address: lookup,
                 };
+                if index + 1 >= limit && limit < MAX_DEPTH {
+                    frames.push(frame);
+                    return Err(error("frame_limit"));
+                }
                 if Instant::now() >= deadline {
                     frames.push(frame);
                     return Err(error("snapshot deadline reached"));

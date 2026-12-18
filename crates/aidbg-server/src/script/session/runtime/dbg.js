@@ -141,13 +141,6 @@ function leave(context) {
     host.closeContext(key);
 }
 
-function lineLocations(site) {
-    if (site == null || typeof site.file !== "string" || !site.file || !Number.isSafeInteger(site.line) || site.line < 1)
-        throw new TypeError("expected {file: string, line: positive integer}");
-    const locations = host.lineLocations(site.file, site.line);
-    if (!locations.length) throw new Error("No compiled code for "+site.file+":"+site.line);
-    return locations;
-}
 const sourceSteps = new WeakMap();
 export function untilLocations(thread, locations) {
     return sourceSteps.get(thread)({mode:"untilLine",locations});
@@ -352,11 +345,14 @@ function makeThread(tid, controlled = false, callback) {
             check();
             if (typeof site === "number") {
                 const file = thread.backtrace(1)[0]?.file;
-                if (!file) throw new Error("No current source file. Use t.until({file, line}).");
-                site = {file,line:site};
+                if (!file) throw new Error("No current source file. Use t.until(\"main.c:42\").");
+                if (!Number.isSafeInteger(site) || site < 1) throw new TypeError("Expected a positive source line.");
+                site = `${file}:${site}`;
             }
             if (typeof site === "bigint") throw new TypeError("Use t.runToAddress(address) for an instruction address.");
-            return step({mode:"untilLine", locations:site === undefined ? [] : lineLocations(site)});
+            const locations = site === undefined ? [] : typeof site === "string" && host.lineLocations(site);
+            if (!locations) throw new TypeError('Use t.until(42) or t.until("main.c:42").');
+            return step({mode:"untilLine", locations});
         },
         async runToAddress(at) { return step({mode:"until", at:checkedWord(at)}); },
         recordBranch(allReg = false) { checkControl(); check(); host.recordBranch(tid, allReg); },
@@ -388,8 +384,8 @@ function install(type, at, callback, options = {}, onRemove) {
     const generation = jsState.targetGeneration();
     const id = host.pointId();
     const pending = type === "pending";
-    const sites = (type === "software_breakpoint" || type === "hardware_breakpoint") && typeof at === "object"
-        ? lineLocations(at) : undefined;
+    const sites = (type === "software_breakpoint" || type === "hardware_breakpoint") && typeof at === "string" && at.includes(":")
+        ? host.lineLocations(at) : undefined;
     if (sites) host.addGroup({...targetOptions,id,kind:type,at:sites[0]},sites);
     const address = sites ? sites[0] : pending
         ? host.addPendingPoint({id, name:at, ...targetOptions})
@@ -815,6 +811,7 @@ async function dispatch(tid, token, events) {
     const context = {tid,token,active:true,decision:undefined};
     const expired = lifetime(context);
     const thread = makeThread(tid, true, context);
+    let probe;
     const check = () => {
         if (!context.active || jsState.targetGeneration() !== generation) throw new Error("the callback no longer controls this stop");
     };
@@ -822,6 +819,7 @@ async function dispatch(tid, token, events) {
         for (const event of events) {
             if (!context.active || jsState.targetGeneration() !== generation) return;
             try {
+                probe = event.breakpointId;
                 const invoke = fn => host.runInContext(enter(context,thread,{sequence:event.sequence}), fn);
                 let result;
                 if (event.kind === "syscall") {
@@ -890,7 +888,7 @@ async function dispatch(tid, token, events) {
             }
         }
     } catch (error) {
-        if (jsState.targetGeneration() === generation) reportError(error);
+        if (jsState.targetGeneration() === generation) reportError(error,"callback_error",{tid,token,probe});
     } finally {
         activeScopes.delete(context);
         discardSteps(context);

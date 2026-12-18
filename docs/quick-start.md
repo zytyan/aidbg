@@ -283,7 +283,7 @@ Await each batch before starting another. Steps are silent. Append `x/i $pc` or
 |---|---|
 | `step`, `next 2` | `await t.step()`, `await t.next(2)` |
 | `until`, `until 42` | `await t.until()`, `await t.until(42)` |
-| `until foo.c:42` | `await t.until({file:"foo.c", line:42})` |
+| `until foo.c:42` | `await t.until("foo.c:42")` |
 | `until *$pc+16` | `await t.fmt.gdb("until *$pc+16")` |
 | Run to an address across frames | `await t.runToAddress(address)` |
 
@@ -296,7 +296,7 @@ const fn = await dbg.requireSymbol("fixture_stop");
 const site = await dbg.addrToLine(fn.address);
 if (site) {
     const done = createCompletion();
-    const bp = dbg.softwareBreakpoint({file:site.file, line:site.line}, hit => {
+    const bp = dbg.softwareBreakpoint(`${site.file}:${site.line}`, hit => {
         console.log(hit.address);
         done.complete();
     });

@@ -31,6 +31,7 @@ pub(super) struct StepTask {
     line:Option<LinePlan>,
     until:Option<UntilPlan>,
     escape: Option<escape::Guard>,
+    finish_frame: Option<source_step::FrameId>,
     instruction: Option<Instruction>,
     awaiting_exit: bool,
     frozen: Option<BTreeSet<i32>>,
@@ -44,12 +45,13 @@ struct Instruction {
 }
 
 impl StepTask {
-    pub(super) fn hardware_slots(&mut self) -> Option<(&mut usize, &[u64])> {
+    pub(super) fn hardware_slots(&mut self) -> Option<(&mut usize, &[u64], &[u64])> {
+        let guards=self.escape.as_ref().map_or(&[][..],|g|g.hardware.as_slice());
         if let Some(plan)=&mut self.until {
-            return Some((plan.hardware.as_mut()?,&plan.sites))
+            return Some((plan.hardware.as_mut()?,&plan.sites,guards))
         }
         match &mut self.trap {
-            Some(ReturnTrap::Hardware(slot)) => Some((slot, std::slice::from_ref(&self.destination.as_ref()?.pc))),
+            Some(ReturnTrap::Hardware(slot)) => Some((slot, std::slice::from_ref(&self.destination.as_ref()?.pc),guards)),
             _ => None,
         }
     }
@@ -112,6 +114,7 @@ impl Live {
         if now >= deadline { return Err(error("PAUSE_TIMEOUT")); }
         let mut line=None;
         let mut until=None;
+        let mut finish_frame=None;
         let destination = match args.mode.as_str() {
             "untilLine" if !args.locations.is_empty() => {
                 until=Some(UntilPlan::new(self,&args,deadline)?);
@@ -124,10 +127,12 @@ impl Live {
             "until" => Some(Destination {
                 pc: args.at.ok_or_else(|| error("expected address"))?.0, sp: None, call: None,
             }),
-            "finish" => self.frames_until(tid, 2, deadline).ok().and_then(|rows| {
-                let frame = rows.get(1)?;
-                if frame.unwind_method.as_deref() != Some("cfi") { return None; }
-                Some(Destination { pc: frame.pc.0, sp: Some(frame.sp.as_ref()?.0), call: None })
+            // Only the return address and caller identity are needed. No
+            // symbolization, locals or second unwind when installing guards.
+            "finish" => self.step_frames(tid, deadline, 2).ok().and_then(|(frames,cfi)| {
+                finish_frame=frames.get(1).copied();
+                let frame=frames.first()?;
+                cfi.then_some(Destination { pc:frame.caller, sp:Some(frame.caller_sp), call:None })
             }),
             "step" | "next" | "branch" | "call" | "deliver" => None,
             _ => return Err(error("unknown step mode")),
@@ -159,7 +164,7 @@ impl Live {
             _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
         },address:destination.as_ref().map(|d| d.pc)});
         self.steps.insert(tid, StepTask {
-            id, tid, identity, line, until, escape: None, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
+            id, tid, identity, line, until, escape: None, finish_frame, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
             deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
         });
         Ok(())
@@ -457,8 +462,11 @@ impl Live {
         let index = slots.len();
         slots.push(Some((dest.pc, Kind::Hardware)));
         self.programmed.remove(&tid);
-        if breakpoint::session_program(tid, &slots).is_ok() {
+        if self.program_guarded(tid, task.deadline, task.escape.as_mut(), &mut slots, true)? {
             task.trap = Some(ReturnTrap::Hardware(index));
+            if task.escape.as_ref().is_some_and(|g|!g.hardware.is_empty()) {
+                crate::audit::record(||crate::audit::Event::Step{tid,step:task.id,state:"guard_armed",mode:"hardware",address:None});
+            }
             crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"hardware",address:Some(dest.pc)});
             return Ok(true);
         }
@@ -468,6 +476,7 @@ impl Live {
             && !task.escape.as_ref().is_some_and(escape::Guard::may_unwind)
         {
             if pc == call { return Ok(false); }
+            if let Some(guard)=&mut task.escape {self.install_guard(guard,task.deadline)?;}
             let point = ReturnPoint {tid, identity:task.identity, target:dest.pc, trap:ReturnTrap::Scratch};
             if self.arm_scratch_return(point, false, sp, task.deadline)? {
                 task.trap = Some(ReturnTrap::Scratch);
@@ -475,7 +484,11 @@ impl Live {
                 return Ok(true);
             }
         }
-        if self.acquire_step_site(dest.pc, task.deadline)? {
+        let armed=self.with_frozen_until(task.deadline.min(Instant::now()+DEADLINE),|live|{
+            live.install_frozen_guard(task.escape.as_mut())?;
+            live.acquire_frozen_site(dest.pc)
+        })?;
+        if armed {
             task.trap = Some(ReturnTrap::Software);
             crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"software",address:Some(dest.pc)});
             return Ok(true);
@@ -493,8 +506,15 @@ impl Live {
             *count += 1;
             return Ok(true);
         }
-        if !self.user_site(address) && !self.with_frozen_until(deadline.min(Instant::now() + DEADLINE),
-            |live| live.trace.patch_return(address))? {
+        self.with_frozen_until(deadline.min(Instant::now()+DEADLINE),|live|live.acquire_frozen_site(address))
+    }
+
+    fn acquire_frozen_site(&mut self,address:u64)->Result<bool> {
+        if let Some(count)=self.step_sites.get_mut(&address) {
+            *count+=1;
+            return Ok(true)
+        }
+        if !self.user_site(address) && !self.trace.patch_return(address)? {
             return Ok(false);
         }
         self.step_sites.insert(address, 1);
@@ -503,6 +523,7 @@ impl Live {
 
     fn release_step_trap(&mut self, task: &mut StepTask) -> Result<()> {
         let Some(trap) = task.trap.take() else { return Ok(()) };
+        if let Some(guard)=&mut task.escape {guard.hardware.clear();}
         let same = self.identity(task.tid).ok() == Some(task.identity) && !self.trace.exec_observed();
         match trap {
             ReturnTrap::Hardware(_) if same => self.program(task.tid)?,
@@ -513,30 +534,47 @@ impl Live {
             }
             ReturnTrap::Software => {
                 let address = task.destination.unwrap().pc;
-                self.release_site(address)?;
+                if task.line.is_none() && task.remaining==0 && let Some(guard)=&mut task.escape {
+                    self.release_sites(std::iter::once(address).chain(guard.drain_sites()))?;
+                } else {
+                    self.release_site(address)?;
+                }
             }
         }
         Ok(())
     }
 
-    fn release_site(&mut self,address:u64)->Result<()> {
-                let count = self.step_sites.get_mut(&address).unwrap();
-                *count -= 1;
-                if *count == 0 {
-                    self.step_sites.remove(&address);
-                    if !self.user_site(address) && !self.trace.exec_observed() && !self.trace.threads.is_empty() {
-                        self.with_frozen(|live| {
-                            live.trace.rewind_software_stops()?;
-                            live.trace.remove_return_trap(address, Instant::now() + DEADLINE)?;
-                            for thread in live.trace.threads.values_mut() {
-                                if matches!(thread.stop, Some(Stop::Software { address: at }) if at == address) {
-                                    thread.stop = Some(Stop::Interrupt);
-                                }
-                            }
-                            Ok(())
-                        })?;
+    fn release_site(&mut self, address:u64)->Result<()> {
+        self.release_sites([address])
+    }
+
+    fn release_sites(&mut self, sites:impl IntoIterator<Item=u64>)->Result<()> {
+        let mut remove=Vec::new();
+        for address in sites {
+            let count=self.step_sites.get_mut(&address).unwrap();
+            *count-=1;
+            if *count==0 {
+                self.step_sites.remove(&address);
+                if !self.user_site(address) { remove.push(address); }
+            }
+        }
+        if remove.is_empty() || self.trace.exec_observed() || self.trace.threads.is_empty() {return Ok(())}
+        self.with_frozen(|live| {
+            live.trace.rewind_software_stops()?;
+            let mut result=Ok(());
+            let deadline=Instant::now()+DEADLINE;
+            for address in remove {
+                if let Err(e)=live.trace.remove_return_trap(address,deadline) {
+                    result=result.and(Err(e));
+                    continue;
+                }
+                for thread in live.trace.threads.values_mut() {
+                    if matches!(thread.stop, Some(Stop::Software { address: at }) if at == address) {
+                        thread.stop=Some(Stop::Interrupt);
                     }
                 }
-        Ok(())
+            }
+            result
+        })
     }
 }

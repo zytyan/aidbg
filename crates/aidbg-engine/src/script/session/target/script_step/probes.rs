@@ -11,6 +11,9 @@ pub(super) enum Probe {
     Longjmp(gimli::Register),
     // Verified branch after glibc has restored the stack and decoded the PC.
     JumpInstruction,
+    // Both longjmp entry points may call the same unwind helper before
+    // restoring registers. Use it to defer patching the actual branches.
+    JumpAfter(u64),
     ThreadExit,
 }
 
@@ -23,7 +26,7 @@ pub(crate) struct RuntimeProbes {
 }
 
 impl RuntimeProbes {
-    pub(super) fn discover(&mut self, root: &Path, deadline: Instant) -> Result<Sites> {
+    pub(super) fn discover(&mut self, root: &Path, pc:u64, deadline: Instant) -> Result<Sites> {
         let exe = std::fs::metadata(root.join("exe")).ok();
         let mut active = BTreeMap::new();
         let mut sites = Sites::new();
@@ -38,7 +41,12 @@ impl RuntimeProbes {
                 Some(p) => p,
                 None => inspect_image(root,&module,main,deadline).unwrap_or_default(),
             };
-            sites.extend(probes.iter().map(|(&at,&p)|(at,p)));
+            // If already inside libc we may be past the common prefix.
+            let inside=module.executable_at(pc).is_some();
+            sites.extend(probes.iter().map(|(&at,&p)| (at,match p {
+                Probe::JumpAfter(_) if inside=>Probe::JumpInstruction,
+                _=>p,
+            })));
             active.insert(key,probes);
         }
         self.images = active;
@@ -95,7 +103,10 @@ fn inspect_image(root: &Path, module: &modules::Module, main: bool, deadline: In
                 if name=="__longjmp" {functions.insert(at);}
                 for start in functions {
                     if let Some(jump) = jump_instruction(&obj,start) {
-                        sites.insert(jump,Probe::JumpInstruction);
+                        let probe = if libc && name!="__longjmp" {
+                            jump_gate(&obj,at,start,jump).map(Probe::JumpAfter)
+                        } else {None};
+                        sites.insert(jump,probe.unwrap_or(Probe::JumpInstruction));
                     }
                 }
             }
@@ -107,7 +118,13 @@ fn inspect_image(root: &Path, module: &modules::Module, main: bool, deadline: In
             if let Some(pc) = layout.runtime(instance,at,module,&[])
                 && module.executable_at(pc).is_some() && aligned(pc)
             {
-                result.insert(pc,probe);
+                let relocated=match probe {
+                    Probe::JumpAfter(helper)=>layout.runtime(instance,helper,module,&[])
+                        .filter(|at|module.executable_at(*at).is_some())
+                        .map(Probe::JumpAfter).unwrap_or(Probe::JumpInstruction),
+                    _=>probe,
+                };
+                result.insert(pc,relocated);
             }
         }
     }
@@ -203,6 +220,37 @@ fn stripped_hook(obj:&ElfObject<'_>,symbols:&BTreeMap<&str,(u64,u64)>)->Option<u
     });
     let at=matches.next()?;
     matches.next().is_none().then_some(at)
+}
+
+// Only combine sites after verifying both calls. The internal cancellation
+// wrapper can follow longjmp in the same image. Its restore sequence is
+// adjacent to (but not part of) _longjmp_unwind on some glibc builds.
+fn jump_gate(obj:&ElfObject<'_>,entry:u64,start:u64,jump:u64)->Option<u64> {
+    let (helper,restore)=jump_calls(obj,entry)?;
+    if start==restore {return Some(helper)}
+    if start!=helper {return None}
+    let (other,private)=jump_calls(obj,entry.checked_add(64)?)?;
+    if other!=helper || private!=helper.checked_add(16)? || jump_instruction(obj,private)?!=jump {
+        return None
+    }
+    Some(helper)
+}
+
+// Known x86 glibc prologues call _longjmp_unwind unconditionally before
+// either restoring registers or restoring the signal mask first.
+fn jump_calls(obj:&ElfObject<'_>,entry:u64)->Option<(u64,u64)> {
+    if !cfg!(target_arch="x86_64") {return None}
+    let bytes=code(obj,entry,64)?;
+    let body=bytes.strip_prefix(&[0xf3,0x0f,0x1e,0xfa]).unwrap_or(bytes);
+    let entry=entry+(bytes.len()-body.len()) as u64;
+    let call=|offset:usize|->Option<u64>{
+        if *body.get(offset)?!=0xe8 {return None}
+        let rel=i32::from_le_bytes(body.get(offset+1..offset+5)?.try_into().ok()?);
+        (entry+offset as u64+5).checked_add_signed(rel as i64)
+    };
+    if !body.starts_with(&[0x55,0x48,0x89,0xfd,0x53,0x89,0xf3,0x48,0x83,0xec,0x08])
+        {return None}
+    Some((call(11)?,call(38)?))
 }
 
 fn jump_instruction(obj:&ElfObject<'_>,entry:u64)->Option<u64> {

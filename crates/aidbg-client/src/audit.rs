@@ -233,6 +233,9 @@ pub fn report(path:PathBuf)->Result<()> {
     let mut check_errors=0;
     let mut failed=0;
     let mut writes=0;
+    let mut callbacks=0;
+    let mut reply_error=None;
+    let mut errors=BTreeMap::new();
     let mut gaps=0;
     let mut stops=BTreeMap::new();
     let mut longest:Option<(u64,i64,u64,u64)>=None;
@@ -251,10 +254,27 @@ pub fn report(path:PathBuf)->Result<()> {
             Some("start") if data["format"]!=1=>return Err("unknown audit format".into()),
             Some("mcp_in") if data["method"]=="tools/call"=>calls+=1,
             Some("source")=>scripts+=1,
+            // Older servers only surfaced callback exceptions through the
+            // bounded output window. Repeated windows are not distinct hits.
+            Some("raw_reply") if reply_error.is_none()=>{
+                if let Some(row)=data["reply"]["output"].as_array()
+                    .and_then(|rows|rows.iter().find(|row|row["value"]["kind"]=="callback_error")) {
+                    let value=&row["value"];
+                    let message=value["message"].as_str().or_else(||value["error"].as_str()).unwrap_or_default();
+                    reply_error=Some((n,value["file"].clone(),value["line"].clone(),
+                        Value::from(&message[..message.floor_char_boundary(512)])));
+                }
+            }
             Some("check") if data["result"]["compiled"]!=true=>check_errors+=1,
             Some("gap")=>{gaps+=1;stops.clear();}
             Some("engine")=>match data["event"].as_str(){
                 Some("script") if data["state"]=="failed"=>failed+=1,
+                Some("callback") if data["state"]=="begin"=>callbacks+=1,
+                Some("callback_error")=>{
+                    let key=(data["session_id"].as_u64(),data["probe"].as_u64(),data["tid"].as_i64());
+                    let entry=errors.entry(key).or_insert_with(||(0usize,n,data["message"].clone()));
+                    entry.0+=1;
+                }
                 Some("memory") if data["write"]==true=>writes+=1,
                 Some("input") if data["state"]=="waiting" && data["tid"].is_number()=>holds+=1,
                 Some("thread")=>{
@@ -281,6 +301,17 @@ pub fn report(path:PathBuf)->Result<()> {
         }
     }
     println!("MCP calls {calls}, scripts {scripts}, check errors {check_errors}, failed scripts {failed}");
+    if errors.is_empty() && let Some((n,file,line,message))=reply_error {
+        println!("Callback events {callbacks}, callback error count unknown");
+        println!("HIGH callback error in raw reply, record {n}, {file}:{line}: {message}");
+    } else {
+        println!("Callback events {callbacks}, recorded callback errors {}",errors.values().map(|e|e.0).sum::<usize>());
+    }
+    for ((session,probe,tid),(count,first,message)) in errors {
+        let probe=probe.map_or_else(||"no probe".to_owned(),|id|format!("probe {id}"));
+        println!("HIGH callback error x{count}, session {}, {probe}, TID {}, first record {first}: {message}",
+            session.unwrap_or_default(),tid.unwrap_or_default());
+    }
     println!("Memory writes {writes}, input waits holding a thread {holds}");
     if let Some((span,tid,from,to))=longest {
         println!("Longest observed debugger stop {:.3} ms on TID {tid}, records {from}..{to}",span as f64/1000.);

@@ -30,7 +30,7 @@ def compare(client, binary, start, commands, expected, ts=None, full=False):
     try:
         action = ts or f'await t.fmt.gdb({json.dumps("; ".join(commands))});'
         reply = client.script("""
-            const bp = dbg.softwareBreakpoint({file:"%s.c",line:%d});
+            const bp = dbg.softwareBreakpoint("%s.c:%d");
             const at = bp.listLocationsNow()[0];
             bp.remove();
             const slots = [];
@@ -69,7 +69,7 @@ def transfer(client,binary,start,cmd,lines,full=False):
         reply=client.script("""
             const done = createCompletion();
             const slots = [];
-            const start = dbg.softwareBreakpoint({file:"%s",line:%d}, async hit=>{
+            const start = dbg.softwareBreakpoint("%s:%d", async hit=>{
                 hit.breakpoint.remove();
                 const t = hit.thread;
                 await t.fmt.gdb(%s);
@@ -125,7 +125,7 @@ def check(client, tmp):
     compare(client,tmp/"probe",16,["step"],3,"await t.step();")
     compare(client,tmp/"probe",16,["next"],17,"await t.next();")
     compare(client,tmp/"probe",8,["until 9"],9,"await t.until(9);",True)
-    compare(client,tmp/"probe",8,["until 11"],20,'await t.until({file:"probe.c",line:11});',True)
+    compare(client,tmp/"probe",8,["until 11"],20,'await t.until("probe.c:11");',True)
     for op in ["step","next","until"]:
         compare(client,tmp/"opt",7,[op],3)
     for op,line in [("step",3),("next",9)]:
@@ -139,7 +139,7 @@ def check(client, tmp):
         const gate = new Promise<void>(resolve=>{ release=resolve; });
         const ready = createCompletion(), done = createCompletion();
         let returned = false;
-        dbg.softwareBreakpoint({file:"probe.c",line:16}, async hit=>{
+        dbg.softwareBreakpoint("probe.c:16", async hit=>{
             hit.breakpoint.remove();
             ready.complete();
             enter();
@@ -161,6 +161,14 @@ def check(client, tmp):
 
     for start,cmd in [(14,"next"),(14,"ni"),(14,"until 15"),(8,"next"),(5,"finish"),(5,"step")]:
         transfer(client,tmp/"jump",start,cmd,[12],cmd=="until 15")
+    # Exercise the second glibc entry that shares an early unwind hook
+    # but restores the stack and performs the actual branch elsewhere.
+    if "CS_GNU_LIBC_VERSION" in os.confstr_names and os.confstr("CS_GNU_LIBC_VERSION"):
+        checked=tmp/"checked"/"jump"
+        checked.parent.mkdir()
+        subprocess.run([os.environ.get("CC","gcc"),"-g","-no-pie","-O0","-Dlongjmp=__longjmp_chk",
+                        str(src/"jump.c"),"-o",str(checked)],check=True)
+        transfer(client,checked,14,"next",[12])
     for start,cmd in [(7,"next"),(7,"until 8"),(7,"until"),(3,"finish")]:
         transfer(client,tmp/"exception",start,cmd,[9],cmd=="next")
     for start,line in [(22,23),(16,17),(7,9)]:
@@ -171,7 +179,7 @@ def check(client, tmp):
     reply=client.script("""
         const done = createCompletion();
         const stopped = new Set<number>();
-        const point = dbg.softwareBreakpoint({file:"shared.cc",line:19},async hit=>{
+        const point = dbg.softwareBreakpoint("shared.cc:19",async hit=>{
             await hit.thread.next();
             const frame = hit.thread.backtrace(1)[0];
             if (!frame.symbol?.includes("worker")) throw Error("stopped in inner catch");
@@ -192,11 +200,11 @@ def check(client, tmp):
     reply=client.script("""
         const done = createCompletion();
         let interrupted = false;
-        const caught = dbg.softwareBreakpoint({file:"exception.cc",line:3}, hit=>{
+        const caught = dbg.softwareBreakpoint("exception.cc:3", hit=>{
             hit.breakpoint.remove();
             done.complete();
         });
-        dbg.softwareBreakpoint({file:"exception.cc",line:7}, async hit=>{
+        dbg.softwareBreakpoint("exception.cc:7", async hit=>{
             hit.breakpoint.remove();
             try { await hit.thread.next(); }
             catch(e) { interrupted = String(e).includes("interrupt"); }
@@ -222,7 +230,7 @@ def check(client, tmp):
             if (!slots.length || slots.length>32) throw Error("hardware bank size");
             slots.pop()!.remove();
             let failed = false;
-            try { dbg.hardwareBreakpoint({file:"multi.cc",line:2}); }
+            try { dbg.hardwareBreakpoint("multi.cc:2"); }
             catch(e) { failed = String(e).includes("slots exhausted"); }
             if (!failed) throw Error("expected hardware bank exhaustion");
             dbg.hardwareBreakpoint(base+512n).remove();
@@ -230,7 +238,7 @@ def check(client, tmp):
 
             const addresses = new Set<bigint>();
             const done = createCompletion();
-            const bp=dbg.softwareBreakpoint({file:"multi.cc",line:2}, async hit=>{
+            const bp=dbg.softwareBreakpoint("multi.cc:2", async hit=>{
                 addresses.add(hit.address);
                 await hit.thread.next();
                 if (hit.thread.backtrace(1)[0].line!==3) throw Error("wrong template stop");

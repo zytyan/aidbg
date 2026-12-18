@@ -67,6 +67,29 @@ await dbg.waitExit(2000);'''
                     time.sleep(.05)
                 tail = c.tool("script_wait",script_id=hit["result"]["script_id"],result_wait_ms=3000)
                 assert [pid] in logs(hit)+logs(tail), (hit,tail)
+                # Four live workers wait for this return. A failure after the
+                # await must be visible even though the outer script succeeds.
+                for full in (False,True):
+                    c.tool("run",path=str(fixture),arg=["step-parallel"])
+                    reply=c.script("""
+                        const slots=[];
+                        if (%s) {
+                            const base=(await dbg.requireSymbol("main")).address;
+                            for (let i=0;i<=32;i++) {
+                                try { slots.push(dbg.hardwareBreakpoint(base+BigInt(1024+i*4))); }
+                                catch (e) { if (!String(e).includes("slots exhausted")) throw e; break; }
+                            }
+                        }
+                        dbg.softwareBreakpoint("parallel_bystander", async hit=>{
+                            hit.breakpoint.remove();
+                            await hit.thread.finish();
+                            for (const p of slots) p.remove();
+                            throw Error("audit failure after finish");
+                        });
+                        await fmt.gdb("continue");
+                        await dbg.waitExit(3000);
+                    """ % str(full).lower(),result_wait_ms=5000)
+                    assert reply["result"]["status"]=="completed",reply
                 result = c.rpc("tools/call",name="script_run",arguments={"src":'console.log("x".repeat(50000));'})
                 assert "truncated" in result["content"][0]["text"]
                 invalid = c.rpc("tools/call",name="script_run",arguments={"src":"", "run":{}})
@@ -103,11 +126,39 @@ await dbg.waitExit(2000);'''
         assert [e["seq"] for e in events]==list(range(1,len(events)+1))
         assert {"stopped","resumed","exited"} <= {e["state"] for e in events if e["event"]=="thread"}
         assert {"begin","end"} <= {e["state"] for e in events if e["event"]=="callback"}
+        errors=[e for e in events if e["event"]=="callback_error"]
+        assert len(errors)==2 and all(e["message"]=="audit failure after finish" and e["probe"] for e in errors),errors
+        for e in errors:
+            assert any(b["event"]=="callback" and b["state"]=="begin" and
+                       all(b[k]==e[k] for k in ("tid","probe","callback")) for b in events),e
+        steps=[i for i,e in enumerate(events) if e["event"]=="step" and e["state"]=="begin"]
+        assert len(steps)==2
+        for full,i in enumerate(steps):
+            j=next(k for k in range(i,len(events)) if events[k]["event"]=="step" and events[k]["state"]=="completed")
+            step=events[i:j]
+            interrupts=[e["tid"] for e in step if e.get("state")=="requested" and
+                        e.get("reason")=="interrupt" and e["tid"]!=step[0]["tid"]]
+            assert sum(e.get("state")=="guard" for e in step)==1,step
+            private=any(e.get("state")=="guard_armed" and e["mode"]=="hardware" for e in step)
+            if full:
+                assert any(e.get("state")=="armed" and e["mode"]=="software" for e in step),step
+                assert not private and interrupts,step
+            if private:
+                assert not interrupts,step
+            # Even with software guards, at most one install and one cleanup per peer.
+            assert all(interrupts.count(t)<=2 for t in set(interrupts)),step
         assert sum(e.get("action")=="signalOn" for e in events)==9
         assert {"waiting","answered"} <= {e["state"] for e in events if e["event"]=="input"}
         assert {int(e["call"]) for e in events if "call" in e} <= {e["call"] for e in data("dispatch")}
         report=subprocess.check_output([bins/"aidbg","audit","report",path],text=True)
         assert "gaps 0, end marker true" in report and "check errors 1" in report and "Longest observed" in report, report
+        assert "recorded callback errors 2" in report and "HIGH callback error" in report and "audit failure after finish" in report,report
+        legacy=root/"old.jsonl"
+        replies=[r for r in rows if r["kind"]=="raw_reply" and "callback_error" in json.dumps(r)]
+        assert replies
+        legacy.write_text("".join(json.dumps(dict(r,n=i))+"\n" for i,r in enumerate([rows[0],replies[0],replies[0],rows[-1]],1)))
+        old=subprocess.check_output([bins/"aidbg","audit","report",legacy],text=True)
+        assert old.count("HIGH callback error")==1 and "count unknown" in old,old
         again=subprocess.run([bins/"aidbg","mcp","--audit-log",path],input=b"",capture_output=True)
         assert again.returncode and path.read_text()==text
         interrupted = root / "interrupted.jsonl"
