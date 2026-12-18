@@ -12,7 +12,7 @@ MCP 和 Web 通过 `ScriptRun` 一次提交 TypeScript 源码或服务端文件�
 
 [交互审计](audit.md)在 MCP 标准输入输出、服务端检查结果、展示前和服务端引擎四处取证。引擎的单生产者队列有界，读取和序列化独立于调试线程。审计查询只允许访问已存在的会话，不延长租约。动作反馈通过脚本输出队列发送。调用位置由源码映射取得。模型回包去重与原始事件记录相互独立。
 
-## v0.17.1 的能力与回包边界
+## 能力与回包边界
 
 远程 MCP 工具在请求范围内解码 `SessionReply`。每条连接独立保存分页余项和已展示的事件序号。默认文本直接读取模型字段，仅异构工具结果、用户输入和日志扩展字段保留动态值。结构化输出在分页后序列化，大小上限为 2 MiB。`status` 报告余项但不消费它们。
 
@@ -20,18 +20,15 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 
 非致命警告使用 `DiagnosticInfo`。工具失败通过 `ModelError` 保留错误种类、代码、提示和候选项，包括 `perf` 的参数错误。QuickJS 根据错误种类抛出 `NotSupport`。公开的 TypeSystem 契约保持不变。
 
-
-设计草案，现状基线为提交 `fe06ca0`。本轮关注已有能力的状态归属、依赖方向和可验证行为。模块按职责统计，同一个源文件可能承担多项职责。功能盘点描述现状，后续规约描述本轮重构拟达到的行为。
-
 ## 功能模块盘点
 
 | 模块 | 已有能力 | 主要实现 |
 |---|---|---|
-| 1. 客户端与展示 | MCP 工具、`docs` 与资源发现、GDB 兼容命令、文本与结构化回包。Windows x64 客户端经 TCP 访问 Linux 服务端。 | [`main.rs`](../crates/aidbg-client/src/main.rs)、[`mcp_text.rs`](../crates/aidbg-client/src/mcp_text.rs)、`runtime/index.js` 中的 `fmt.gdb` |
+| 1. 客户端与展示 | MCP 工具、`docs` 与资源发现、GDB 兼容命令、文本与结构化回包。Windows x64 客户端经 TCP 访问 Linux 服务端。 | [`main.rs`](../crates/aidbg-client/src/main.rs)、[`mcp_text.rs`](../crates/aidbg-client/src/mcp_text.rs)、[`fmt.gdb`](../crates/aidbg-server/src/script/session/runtime/format.js) |
 | 2. 传输与租约 | Unix socket、TCP、会话创建与恢复、心跳、过期回收、构建版本报告和断线诊断。 | [`rpc.rs`](../crates/aidbg-protocol/src/rpc.rs)、[`aidbg.proto`](../crates/aidbg-protocol/proto/aidbg.proto)、[`aidbg-server.rs`](../crates/aidbg-server/src/bin/aidbg-server.rs) |
 | 3. 会话调度 | 每会话一个目标、命令排队、异步脚本提交与等待、`ask` 输入、日志与进程输出交付、后台完成通知。 | [`session.rs`](../crates/aidbg-engine/src/script/session.rs)、[`execution.rs`](../crates/aidbg-server/src/script/session/execution.rs)、[`files.rs`](../crates/aidbg-server/src/script/session/files.rs) |
 | 4. Live 目标与 Linux 执行控制 | 启动、附加、暂停、恢复、单步、线程与退出跟踪、fork 策略、exec、分离与终止。 | [`trace.rs`](../crates/aidbg-engine/src/trace.rs)、[`wait.rs`](../crates/aidbg-engine/src/wait.rs)、[`launch.rs`](../crates/aidbg-engine/src/launch.rs)、[`target.rs`](../crates/aidbg-engine/src/script/session/target.rs) |
-| 5. 停点、断点与观察点 | 软件和硬件断点、符号延迟绑定、软件和硬件观察点、信号与系统调用捕获、条件和回调、停点队列。 | [`breakpoint.rs`](../crates/aidbg-engine/src/breakpoint.rs)、[`software_breakpoint.rs`](../crates/aidbg-engine/src/software_breakpoint.rs)、[`events.rs`](../crates/aidbg-server/src/script/session/events.rs)、[`syscalls.rs`](../crates/aidbg-engine/src/script/session/syscalls.rs)、`target.rs`、`runtime/index.js` |
+| 5. 停点、断点与观察点 | 软件和硬件断点、符号延迟绑定、软件和硬件观察点、信号与系统调用捕获、回调、停点队列。 | [`breakpoint.rs`](../crates/aidbg-engine/src/breakpoint.rs)、[`software_breakpoint.rs`](../crates/aidbg-engine/src/software_breakpoint.rs)、[`events.rs`](../crates/aidbg-server/src/script/session/events.rs)、[`syscalls.rs`](../crates/aidbg-engine/src/script/session/syscalls.rs)、`target.rs`、`runtime/index.js` |
 | 6. TypeScript 脚本宿主 | 编译和静态检查、源码位置映射、QuickJS 执行、`$` 导出、计时器、堆预算、文件和路径模块。 | [`compiler.rs`](../crates/aidbg-oxc/src/compiler.rs)、[`check.rs`](../crates/aidbg-server/src/script/session/check.rs)、[`runtime/index.js`](../crates/aidbg-server/src/script/session/runtime/index.js)、[`source_map.rs`](../crates/aidbg-server/src/script/session/source_map.rs)、[`heap.rs`](../crates/aidbg-server/src/script/session/heap.rs) |
 | 7. 目标内存与寄存器 | 寄存器读取、标量与块读写、批量缓冲区、映射查询、字节搜索、指针和指令引用搜索。 | [`regs.rs`](../crates/aidbg-engine/src/regs.rs)、[`session/memory.rs`](../crates/aidbg-server/src/script/session/memory.rs)、[`core/memory.rs`](../crates/aidbg-engine/src/script/core/memory.rs)、`trace.rs`、`target.rs` |
 | 8. 目标内执行与修改 | 临时执行区、原生函数调用、目标内系统调用、ELF 目标文件重定位和装载。 | [`inferior.rs`](../crates/aidbg-engine/src/script/session/inferior.rs)、[`regs.rs`](../crates/aidbg-engine/src/regs.rs)、[`link.rs`](../crates/aidbg-engine/src/script/session/link.rs)、`target.rs` |
@@ -44,7 +41,7 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 | 15. Linux 观测 | 进程与线程列表、procfs 上下文、fd 和等待资源关系、任务与 cgroup 压力、perf 采样、目标 stdout/stderr。 | [`procfs.rs`](../crates/aidbg-engine/src/procfs.rs)、[`resources.rs`](../crates/aidbg-engine/src/script/session/resources.rs)、[`perf.rs`](../crates/aidbg-engine/src/perf.rs)、[`process_io.rs`](../crates/aidbg-engine/src/process_io.rs) |
 | 16. 工程与验收 | 发行构建、平台差异、声明与工具帮助、Rust/TS/会话测试、性能基准和模型评估。 | [客户端帮助生成](../crates/aidbg-client/build.rs)、[协议生成](../crates/aidbg-protocol/build.rs)、[`build/`](../build/)、[`tests/run.sh`](../tests/run.sh)、[`tests/types/`](../tests/types/)、[`debugger-benchmarks.md`](debugger-benchmarks.md)、[发布工作流](../.github/workflows/build-version.yml) |
 
-`crates/aidbg-protocol/proto/aidbg.proto` 声明当前 gRPC 服务，`aidbg-model` 提供后端数据结构。Rust 库中的辅助操作按实际入口核对支持范围。本轮实现清理见[技术债清单](technical-debt.md)。正式接口以 MCP 工具、gRPC 服务和 TypeScript 声明为准。 [后端数据结构](../crates/aidbg-model/src/lib.rs) · [工具与脚本入口](../README.md#mcp-工具)
+`crates/aidbg-protocol/proto/aidbg.proto` 声明当前 gRPC 服务，`aidbg-model` 提供后端数据结构。Rust 库中的辅助操作按实际入口核对支持范围。正式接口以 MCP 工具、gRPC 服务和 TypeScript 声明为准。 [后端数据结构](../crates/aidbg-model/src/lib.rs) · [工具与脚本入口](../README.md#mcp-工具)
 
 19 个 MCP 工具可按使用路径对照功能模块。
 
@@ -91,18 +88,7 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 - **预算。** 工具响应等待、目标暂停、脚本连续执行、后台作业和输出容量各自计量。等待响应到期后，作业是否仍在运行由结果明示。涉及目标修改的作业在取消后报告已发生的副作用和恢复结果。
 - **兼容。** 以现有入口的有效参数、默认行为、输出含义及异常为基线。迁移内部协议时先保持 MCP 与 TypeScript 的调用契约，行为修正通过回归记录预期差异。
 
-## 验收顺序
-
-| 顺序 | 工作 | 可检验结果 |
-|---|---|---|
-| 1 | 固化目标和停点生命周期 | `exec` 后旧地址视图明确失效，延迟断点可重绑，原脚本可收到 `exec`。加入跟随子进程、TID 复用和临时暂停失败的用例。 |
-| 2 | 明确调度、取消与事件背压 | 大压缩 core 打开时，同会话可查询状态。取消后回收临时文件。队列饱和时可观察退出，消费后可恢复采集。断线复测保留租约与无自动重放语义。 |
-| 3 | 抽出有类型的调试操作 | 从目标状态、线程和栈帧开始核对 MCP、脚本和 GDB 的操作结果。给文本与结构化模式相同的采集参数时，两者覆盖同一现场。 |
-| 4 | 统一 live/core 检查结果 | 同一夹具在停点与对应 core 上比较模块归属、符号、帧和变量。差异可追到缺页、缺符号、采集时间或后端能力。 |
-
-已有验收入口为 `cargo test --locked`、`tests/run.sh --lease` 和 TS 声明测试。断线代理、稀疏 ELF、调试文件和 C++ 夹具可沿用。上表的新增验收项随相应边界调整落地。 [测试入口](../README.md#测试) · [会话集成测试](../tests/session.py) · [断线代理](../tests/transport_mock.py) · [稀疏 ELF](../tests/sparse_elf.py)
-
-## v2 的脚本投影
+## 脚本投影
 
 [公共声明](debugger.d.ts) 规定脚本可见类型。[视图模型](../crates/aidbg-model/src/view.rs) 和 [QuickJS 转换](../crates/aidbg-server/src/script/session/serde_qjs.rs) 决定直接传值时的表示。[脚本入口](../crates/aidbg-server/src/script/session/runtime/dbg.js) 还负责将快照与直接读取的帧归一化。
 
@@ -127,29 +113,3 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 通用 Bytes 转换复制视图内的字节。同步内存读写可在本次原生调用内借用 Uint8Array 的有效范围，返回后不保存指针。需要独立拥有数据或异步保存时使用副本。VAddr 在 JSON 中是十六进制字符串，在脚本中与 u64、i64 一样是 bigint。JsInt 的有效范围是 ±(2⁵³−1)。可选值缺失时编码为 undefined，声明允许且要求保留 null 的字段单独序列化。ELF 报告中声明为字符串的地址保持原格式。
 
 TypeSystem 的调用方式保持不变。编译器只为可稳定解析的静态查询补充类型。脚本出现 attachBtf 或 attachDwarf 的直接引用时，跳过相应来源的静态布局注入。运行时仍可捕获歧义错误。动态拼接属性名和经其他模块间接改变类型源不在检测范围内。
-
-## v2 核查记录
-
-拆分前基线为 5931ee5 加工作区已有修改。原 Rust 测试通过 42 项，忽略两个微基准。Linux 会话集成和 TypeScript 声明测试通过。以下按触发条件记录修复依据。未对旧程序主动触发未定义行为。
-
-| 范围 | 触发条件与修复依据 | 回归证据 |
-| --- | --- | --- |
-| AArch64 regset | 内核可能写回 iov_len。读写均传可变 iovec，按实际容量检查读取长度，写入后校验长度 | breakpoint/arm64.rs 的指针和长度检查。未人为注入内核短写 |
-| Linux 硬件断点 | 槽位过量、未对齐、无效长度与平台不支持的访问模式均在 ptrace 前拒绝 | bad_slots_fail_before_ptrace |
-| QuickJS 异常退出 | 挂起的任务持有 JS 值。JobsGuard 在 context.with 内释放 userdata，InterruptGuard 解除回调 | jobs_unwind_before_context、install_failure_and_private_imports |
-| 后台任务与目录列表 | lookup 按会话持有，任务捕获 panic。目录列表限制为 65536 项和 4 MiB | files.rs 静态核查。未注入线程故障或超限目录 |
-| Linux 控制队列与目标线程 | 接收端析构遇毒锁恢复队列，丢失线程和 DWARF 注册表毒锁返回错误 | poisoned_receiver_closes_queue。线程退出竞态未逐一注入 |
-| 原生调用寄存器 | 向量短于 ABI 所需长度时拒绝访问 | short_vectors_rejected |
-| GDB | 反向内存读取、外层栈帧、单步循环上限、诊断排序与截断 | reverse_bytes、outer_frames_and_bounded_source_step、bounded_diagnostics |
-| 输出 | 预留行不阻塞其他脚本，超软预算单行独占一页，超硬上限先拒绝，状态查询保留余页 | reserved_and_oversized_rows、status_leaves_paginated_output_in_its_session、进程输出小预算用例 |
-| 类型 | 同名查询区分来源，重复查询复用结果。新加载 BTF 会改变同名布局 | type_queries_cache_by_origin_and_skip_dynamic_sources、tests/sparse_elf.py |
-| 表达式 | Unicode 模板名、括号下溢、强转与加法、整数后缀 | template_offsets_are_utf8_boundaries、cast_binds_tighter_than_addition |
-
-部分目标操作和快照仍经动态对象传递。上表及脚本投影表覆盖已迁移的主要对象。其余动态字段尚未逐一验证。TID 复用、共享映射上的 vfork 断点、压缩写入 ENOSPC、畸形 DWARF 和 perf 元数据等仍缺独立故障注入测试，不能据此认定全部 P1 清零。
-
-### 本轮验收结果
-
-- Linux 工作区格式检查、严格 Clippy 和 TypeScript 声明测试通过。Rust 通过 60 项，忽略两个微基准。少量多参数函数和较大的枚举使用带原因的局部 Clippy 例外。
-- x86_64 Linux 的 Debug 自行构建与 musl Release 指定二进制目录两条路径均通过租约集成。AArch64 musl 默认档和 plain-ptrs 档均成功链接。默认档未上机运行。Zig 链接器提示忽略已弃用的优化设置。
-- 树莓派 plain-ptrs 的原用例三轮中两轮在共享库帧查询 global_context 时触发 DWARF_LOOKUP_LIMIT。索引尚未就绪是可能原因。用例现在仅在预期存在的类型返回 undefined 时每 50 ms 重试，重试窗口为 2 s，仍校验布局大小。随后连续三轮通过。首次查询仍可能超预算。
-- Windows GNU 和 MSVC 客户端发布版链接通过。MSVC 的 model、protocol、client 测试通过 8 项。未执行 Windows 到 Linux 的端到端连接测试。

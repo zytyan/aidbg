@@ -129,7 +129,7 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 
 AI 可直接调用 MCP 的 `docs` 工具获取 `script_run` 的完整 TypeScript 声明，包括 `aidbg` 模块、会话全局对象和内置文件及路径模块。调用 `docs` 无需先连接调试服务。编译时，目标的 DWARF 或 BTF 信息和本会话已导出的值可提供额外的类型信息。
 
-MCP 资源 `aidbg://debugger.d.ts` 提供调试器接口，`aidbg://node.d.ts` 提供文件和路径模块接口。脚本以 TypeScript 模块的顶层作用域执行，宿主能力限于声明中的全局对象和模块。文件模块支持同步及 Promise 读操作，二进制读取返回 `Uint8Array`，单次读取上限为 16 MiB。相对路径基于 aidbg 服务端工作目录。源码见 [debugger.d.ts](docs/debugger.d.ts)，设计见 [需求文档](docs/下一代演进调试器需求文档.md)。
+MCP 资源 `aidbg://debugger.d.ts` 提供调试器接口，`aidbg://node.d.ts` 提供文件和路径模块接口。脚本以 TypeScript 模块的顶层作用域执行，宿主能力限于声明中的全局对象和模块。文件模块支持同步及 Promise 读操作，二进制读取返回 `Uint8Array`，单次读取上限为 16 MiB。相对路径基于 aidbg 服务端工作目录。完整声明见 [debugger.d.ts](docs/debugger.d.ts) 和 [node.d.ts](crates/aidbg-protocol/src/node.d.ts)。
 
 对运行中的目标，先在短回调里采集数据，离开回调后再分析。
 
@@ -188,7 +188,7 @@ scratchpad 后备路径单步执行调用，在被调函数第一条指令前核
 
 运行中的目标沿帧指针链可以继续访问前面的帧，但会读到一个 scratchpad 地址。依赖真实返回地址、DWARF 异常展开、非局部跳转或切换栈的代码应保留默认策略。
 
-在调用指令上执行 `nexti` 会跨过整条尾调用链。在尾跳转指令上执行 `nexti` 则停在跳转目标入口。详见[尾调用与返回](docs/spec-04.md#尾调用与返回)。
+在调用指令上执行 `nexti` 会跨过整条尾调用链。在尾跳转指令上执行 `nexti` 则停在跳转目标入口。详见[尾调用与返回](docs/gdb-crate-design.md#尾调用与返回)。
 
 每个会话使用独立线程检查和编译 TypeScript。检查期间，运行中的目标可继续执行，QuickJS 继续处理已有脚本、回调和输入。新脚本与切换目标的请求按提交顺序处理。若检查期间目标、调试类型来源或已导出的类型声明发生变化，脚本会报错，可在状态稳定后重新提交。脚本自身的同步操作仍占用会话线程。
 
@@ -211,4 +211,4 @@ debug 构建单独为 QuickJS 的 `rquickjs-sys` 使用 `opt-level = 2`，aidbg 
 
 当前会话 API 的集成入口是 `tests/run.sh`。官方 dsh 的手动评测在 `tests/dsh/`。
 
-技术债的现状、共用入口和清理记录见[技术债清单](docs/technical-debt.md)。
+设计文档见[子系统规约](docs/subsystem-design.md)、[GDB 命令与步进](docs/gdb-crate-design.md)和[表达式与目标调用](docs/expr-design.md)。

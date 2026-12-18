@@ -29,19 +29,7 @@ timeout 3s target/debug-cases/D04
 
 ### 使用 aidbg 观察现场
 
-按仓库文档启动 [aidbg-server](../../README.md#构建和运行)。运行 D03 时，让调试器在初次 `exec` 处暂停，返回 `run_id` 和 PID。安装断点或观察点后再继续。
-
-```sh
-aidbg --socket "$AIDBG_SOCKET" run --pause-at-entry "$PWD/target/debug-cases/D03"
-aidbg --socket "$AIDBG_SOCKET" breakpoint set --run-id "$RUN_ID" --module D03 --symbol record
-aidbg --socket "$AIDBG_SOCKET" run-continue --run-id "$RUN_ID"
-aidbg --socket "$AIDBG_SOCKET" breakpoint events
-aidbg --socket "$AIDBG_SOCKET" run-status --run-id "$RUN_ID"
-```
-
-MCP 使用 `run({executable, pause_at_entry: true})`、`breakpoint_set({run_id, ...})`、`run_continue({run_id})` 和 `breakpoint_events`。D04 可用 `detach: true` 启动，在两个线程进入死锁后用 `run_pause` 和 `snapshot` 查看现场。检查全局互斥锁时传 `inspect({run_id, module: "D04", expression: "::catalog.__data.__lock"})`，最后用 `run_cancel` 结束。
-
-D01 可用 [信号回调](../../README.md#启动程序和处理信号) 在 SIGSEGV 时保留 ELF core。
+[启动并连接 aidbg-server](../../README.md#启动) 后，用 [MCP 工具](../../README.md#mcp-工具) 的 `run({path})` 传入夹具的绝对路径。默认停在初次 `exec`，可先安装探针，再用 `gdb({command: "continue"})` 放行。
 
 夹具也可通过环境变量停在 `case_start`。设置 `AIDBG_WAIT_RELEASE=signal:SIGUSR1` 时，等夹具打印 PID 再发送 `SIGUSR1`。设置 `AIDBG_WAIT_RELEASE=file:/absolute/path` 时，用尚不存在的路径等待，采集完现场后创建该文件。原有的 `AIDBG_WAIT=1` 仍可用回车放行。
 
