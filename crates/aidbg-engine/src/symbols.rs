@@ -21,6 +21,12 @@ use std::{
 };
 
 mod image;
+
+/// Reuse the same validated file contents as symbol and variable queries.
+/// Layout and register state remain local to the current address space.
+pub(crate) fn unwind_bytes(root:&Path,module:&Module,exe:Option<&fs::Metadata>,limit:u64)->Result<Arc<Vec<u8>>> {
+    Ok(image::Image::open_limited(root,module,exe,limit)?.bytes)
+}
 pub(crate) mod index;
 pub(crate) mod inspect;
 mod overrides;

@@ -3882,7 +3882,9 @@ def validate_debug_cases(client, fixtures, owned):
         dbg.memory.writeBytes(BigInt(slot), middle);
         if (buffer[0] || buffer[5]) throw Error("subarray boundary");
         dbg.memory.writeUint32(BigInt(slot), 70001);
+        if (hit.thread.backtrace(0).length !== 0) throw Error("unexpected frames");
         const updated = hit.thread.backtrace(2)[1].locals?.bytes?.value;
+        if (caller.locals?.bytes?.value !== 70000) throw Error("frame changed after capture");
         dbg.memory.writeUint32(BigInt(slot), 70000);
         console.log(updated);
         const controlled = hit.thread;

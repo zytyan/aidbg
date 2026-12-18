@@ -228,14 +228,15 @@ function makeThread(tid, controlled = false, callback) {
     const generation = jsState.targetGeneration();
     let identity;
     try { identity = host.identity(tid); } catch (_) {}
-    const exists = () => {
+    const sameThread = (lookup) => {
         if (generation !== jsState.targetGeneration() || identity === undefined) return false;
-        try { return host.identity(tid) === identity && jsState.inspect.threadStatus(tid) !== "Unexists"; }
+        try { return lookup(tid) === identity; }
         catch (_) { return false; }
     };
+    const status = () => sameThread(host.identity) ? jsState.inspect.threadStatus(tid) : "Unexists";
     const check = () => {
         if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
-        if (!exists()) throw new Error("thread no longer exists");
+        if (!sameThread(host.checkedIdentity)) throw new Error("thread no longer exists");
     };
     const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
     const registers = full => { check(); return host.registers(tid, full); };
@@ -266,8 +267,8 @@ function makeThread(tid, controlled = false, callback) {
     });
     const thread = {
         get tid() { check(); return tid; },
-        existsNow: exists,
-        get status() { return exists() ? jsState.inspect.threadStatus(tid) : "Unexists"; },
+        existsNow: () => status() !== "Unexists",
+        get status() { return status(); },
         get registers() { check(); return proxy(false); },
         set registers(values) { writeRegisters(Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))); },
         get fullRegisters() { check(); return proxy(true); },

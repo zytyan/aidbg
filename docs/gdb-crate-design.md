@@ -405,6 +405,10 @@ GDB 只负责命令解析、位置解析和输出。将执行节点交给 TS 受
 
 [源码步进任务](../crates/aidbg-engine/src/script/session/target/script_step/source_step.rs)参考 GDB 16.3 的 `infcmd.c`、`infrun.c`、`breakpoint.c` 和 `symtab.c`。同一 PC 可以先停在内联调用行，再进入内联体。直线代码只加速到已解码的安全边界。跨调用时检查返回地址和栈指针，带位置的 `until` 同时监视调用者的返回点。缺少可靠的帧信息时拒绝按帧运行。
 
+在 x86-64 上，回调撤销当前命中的软件断点时，若地址仍指向同一文件的只读私有可执行映射，且没有其他步进任务共用它，就地恢复原指令。参考 GDB 的非停机模式，处理恢复前已触发、恢复后才收到的陷阱。每个当时运行的线程保留记录至下一次内核停点。同一地址、映射和原指令均匹配时回退 PC，审计原因是 `removed_breakpoint`。并发 fork 复制的陷阱在交接或分离子进程前恢复。新装断点和无法确认安全的撤销仍走冻结路径。
+
+`backtrace(n)` 展开到第 n 帧就停止，保留这一帧的符号、源码和变量上下文。步进和回溯复用经过映射和文件身份校验的 ELF 与 CFI。寄存器和变量值每次重新采集，已返回的帧不随目标继续执行而改变。
+
 ### 8.5 异常展开与非局部跳转
 
 [运行库探针](../crates/aidbg-engine/src/script/session/target/script_step/probes.rs)优先读取 `libgcc:unwind` 和 `libc:longjmp` 的 SDT 描述。只解析明确支持的寄存器操作数。缺少探针时，使用 GCC 的 `_Unwind_DebugHook` 或可识别的 libgcc 空钩子。支持的 glibc 实现还可以在恢复栈和解码目标地址后单步执行最终跳转。探针按映射实例缓存，开始受保护的步进时重新核对映射。

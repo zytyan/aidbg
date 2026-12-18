@@ -185,6 +185,7 @@ pub(super) fn bindings<'js>(
     bind(&api,state,"action",State::action)?;
     bind0(&api, state, "pid", |s| Ok(s.target_mut()?.pid()))?;
     bind(&api, state, "identity", |s, tid| s.target_mut()?.inspect_identity(tid))?;
+    bind(&api, state, "checkedIdentity", |s, tid| s.target_mut()?.inspect_checked_identity(tid))?;
     bind(&api, state, "storageLocation", |s, addr: VAddr| s.target_mut()?.storage_location(addr.0))?;
     bind(&api, state, "resolveStorage", |s, a| s.target_mut()?.inspect_resolve_storage(a))?;
     bind(&api, state, "resourcePressure", |s, tid| s.target_mut()?.inspect_resource_pressure(tid))?;

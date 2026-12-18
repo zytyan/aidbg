@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq)]
 pub struct Mapping {
     pub start: u64,
     pub end: u64,
@@ -42,6 +42,7 @@ pub(crate) struct Backing {
     pub(crate) path: Vec<u8>,
 }
 
+#[derive(PartialEq,Eq)]
 pub struct Module {
     pub(crate) backing: Backing,
     pub maps: Vec<Mapping>,
@@ -71,44 +72,58 @@ fn field<'a>(rest: &mut &'a [u8]) -> Result<&'a str> {
     Ok(answer)
 }
 
+fn map_entry(line:&[u8])->Result<(Backing,Mapping)> {
+    let mut rest = line;
+    let (start, end) = field(&mut rest)?
+        .split_once('-')
+        .ok_or_else(|| error("invalid maps range"))?;
+    let perms = field(&mut rest)?.to_owned();
+    let offset = u64::from_str_radix(field(&mut rest)?, 16)?;
+    let (major, minor) = field(&mut rest)?
+        .split_once(':')
+        .ok_or_else(|| error("invalid maps device"))?;
+    let inode = field(&mut rest)?.parse::<u64>()?;
+    Ok((
+        Backing {
+            major: u32::from_str_radix(major, 16)?,
+            minor: u32::from_str_radix(minor, 16)?,
+            inode,
+            path: rest.trim_ascii_start().to_vec(),
+        },
+        Mapping {
+            start: u64::from_str_radix(start, 16)?,
+            end: u64::from_str_radix(end, 16)?,
+            offset,
+            perms,
+        },
+    ))
+}
+
 pub(crate) fn map_entries(base: &Path) -> Result<Vec<(Backing, Mapping)>> {
     let data = fs::read(base.join("maps"))?;
-    data.split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .map(|line| {
-            let mut rest = line;
-            let (start, end) = field(&mut rest)?
-                .split_once('-')
-                .ok_or_else(|| error("invalid maps range"))?;
-            let perms = field(&mut rest)?.to_owned();
-            let offset = u64::from_str_radix(field(&mut rest)?, 16)?;
-            let (major, minor) = field(&mut rest)?
-                .split_once(':')
-                .ok_or_else(|| error("invalid maps device"))?;
-            let inode = field(&mut rest)?.parse::<u64>()?;
-            Ok((
-                Backing {
-                    major: u32::from_str_radix(major, 16)?,
-                    minor: u32::from_str_radix(minor, 16)?,
-                    inode,
-                    path: rest.trim_ascii_start().to_vec(),
-                },
-                Mapping {
-                    start: u64::from_str_radix(start, 16)?,
-                    end: u64::from_str_radix(end, 16)?,
-                    offset,
-                    perms,
-                },
-            ))
-        })
-        .collect()
+    data.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(map_entry).collect()
+}
+
+// Linux emits VMAs in address order. For a single instruction (often in
+// the first executable VMA), stop reading as soon as its range is known.
+fn entry_at(root:&Path,address:u64)->Result<Option<(Backing,Mapping)>> {
+    use std::io::{BufRead,BufReader};
+    let mut reader=BufReader::new(fs::File::open(root.join("maps"))?);
+    let mut line=Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n',&mut line)?==0 {return Ok(None)}
+        let line=line.strip_suffix(b"\n").unwrap_or(&line);
+        let mut rest=line;
+        let (_,end)=field(&mut rest)?.split_once('-').ok_or_else(||error("invalid maps range"))?;
+        if u64::from_str_radix(end,16)?<=address {continue}
+        let entry=map_entry(line)?;
+        return Ok(entry.1.contains(address).then_some(entry))
+    }
 }
 
 pub fn mapping_at(root: &Path, address: u64) -> Result<Option<Mapping>> {
-    Ok(map_entries(root)?
-        .into_iter()
-        .map(|(_, map)| map)
-        .find(|map| map.contains(address)))
+    Ok(entry_at(root,address)?.map(|(_,map)|map))
 }
 
 pub(crate) fn private_code_mapping(
@@ -129,9 +144,8 @@ fn code_mapping(
     executable: bool,
     read_only_file: bool,
 ) -> Result<Option<CodeMapping>> {
-    let Some((backing, map)) = map_entries(root)?.into_iter().find(|(backing, map)| {
-        map.contains(address)
-            && (!executable || map.executable())
+    let Some((backing, map)) = entry_at(root,address)?.filter(|(backing, map)| {
+        (!executable || map.executable())
             && map.perms.as_bytes().get(3) == Some(&b'p')
             && (!read_only_file || (backing.inode != 0 && !map.perms.contains('w')))
     }) else {
@@ -550,4 +564,20 @@ pub(crate) fn text_symbol<'data>(
         })
         .max_by_key(|s| s.address())?;
     Some((s.name().ok()?, s.address()))
+}
+
+#[test]
+fn single_mapping_lookup_handles_gaps_offsets_and_long_names() {
+    let dir=tempfile::tempdir().unwrap();
+    let path="a".repeat(9000);
+    fs::write(dir.path().join("maps"),format!(
+        "1000-2000 r-xp 00000000 08:01 123 /{path}\n3000-4000 rwxp 00001000 08:01 123 /second file\n4000-5000 r-xp 00002000 08:01 123 /third"
+    )).unwrap();
+    let all=map_entries(dir.path()).unwrap();
+    for addr in [0,0x1000,0x1fff,0x2000,0x2fff,0x3000,0x3fff,0x4000,0x4fff,0x5000] {
+        let found=entry_at(dir.path(),addr).unwrap();
+        assert!(found.as_ref()==all.iter().find(|(_,m)|m.contains(addr)));
+    }
+    assert!(return_mapping(dir.path(),0x3000).unwrap().is_none());
+    assert!(matches!(return_mapping(dir.path(),0x4003).unwrap(),Some(CodeMapping::File{offset:0x2003,..})));
 }

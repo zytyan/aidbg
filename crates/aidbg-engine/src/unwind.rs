@@ -476,6 +476,13 @@ pub struct Stack {
     pub stop_reason: String,
 }
 
+pub(crate) enum WalkLimit {
+    // Stepping only needs the PC/SP pair of the last frame.
+    Registers(usize),
+    // A visible frame also needs module, source and variable context.
+    Frames(usize),
+}
+
 pub struct Images {
     pub(crate) skip_external: bool,
     data: BTreeMap<usize, std::result::Result<Image, String>>,
@@ -491,6 +498,24 @@ impl Images {
         }
     }
 
+    // Caller has revalidated the entire module layout. Only keep a small
+    // working set of self-contained ELFs, never failures or companion files.
+    pub(crate) fn refresh(&mut self, root:&Path, maps:&[Module], exe:Option<&Metadata>) {
+        self.bytes=0;
+        self.data.retain(|&id,result| {
+            let Ok(image)=result else {return false};
+            let len=image.bytes.len() as u64;
+            if self.bytes+len>MAX_IMAGES_TOTAL/2 || image.symbols.is_some()
+                || !object::File::parse(image.bytes.as_slice()).is_ok_and(|o|o.has_debug_symbols())
+                || !crate::symbols::unwind_bytes(root,&maps[id],exe,MAX_IMAGE)
+                    .is_ok_and(|bytes|Arc::ptr_eq(&bytes,&image.bytes)) {
+                return false
+            }
+            self.bytes+=len;
+            true
+        });
+    }
+
     fn image(
         &mut self,
         id: usize,
@@ -503,9 +528,9 @@ impl Images {
             .or_insert_with(|| {
                 let _phase = crate::snapshot_timing::phase("elf_image");
                 let cap = (MAX_IMAGES_TOTAL - self.bytes).min(MAX_IMAGE);
-                let bytes = m.read_image(root, exe, cap).map_err(|e| e.to_string())?;
+                let bytes = crate::symbols::unwind_bytes(root,m,exe,cap).map_err(|e| e.to_string())?;
                 self.bytes += bytes.len() as u64;
-                let mut image = Image::new(Arc::new(bytes), m).map_err(|e| e.to_string())?;
+                let mut image = Image::new(bytes, m).map_err(|e| e.to_string())?;
                 if !self.skip_external
                     && let Ok(obj) = object::File::parse(image.bytes.as_slice())
                     && !obj.has_debug_symbols()
@@ -739,7 +764,7 @@ impl Images {
         deadline: Instant,
         observe: impl FnMut(usize, Registers),
     ) -> Stack {
-        self.walk_prefix(memory, regs, maps, root, exe, deadline, MAX_DEPTH, observe)
+        self.walk_prefix(memory, regs, maps, root, exe, deadline, WalkLimit::Frames(MAX_DEPTH), observe)
     }
 
     #[expect(clippy::too_many_arguments, reason = "same inputs as walk_registers plus a physical frame limit")]
@@ -751,7 +776,7 @@ impl Images {
         root: &Path,
         exe: Option<&Metadata>,
         deadline: Instant,
-        limit: usize,
+        limit: WalkLimit,
         mut observe: impl FnMut(usize, Registers),
     ) -> Stack {
         let mut frames = Vec::new();
@@ -796,7 +821,7 @@ impl Images {
                     cfa: None,
                     lookup_address: lookup,
                 };
-                if index + 1 >= limit && limit < MAX_DEPTH {
+                if matches!(limit, WalkLimit::Registers(n) if index+1>=n && n<MAX_DEPTH) {
                     frames.push(frame);
                     return Err(error("frame_limit"));
                 }
@@ -810,6 +835,7 @@ impl Images {
                     cfa: None,
                     bias: 0,
                 };
+                let last=matches!(limit,WalkLimit::Frames(n) if index+1>=n && n<MAX_DEPTH);
                 let step = (|| -> Result<Step> {
                     let (id, module, map) =
                         d.ok_or_else(|| error("PC outside known file-backed modules"))?;
@@ -823,9 +849,16 @@ impl Images {
                     frame.module_instance = Some(hex(instance.base));
                     frame.module_offset = Some(hex(link - image.layout.elf_base));
                     c.bias = lookup.wrapping_sub(link);
+                    if last {
+                        // Match the lookup PC used for the last frame's locals.
+                        c.regs=frame_regs;
+                        frame.cfa=image.cfi.cfa(link,c).ok();
+                        return Ok(Step::End)
+                    }
                     image.cfi.step(link, c, &mut frame.cfa)
                 })();
                 frames.push(frame);
+                if last {return Err(error("frame_limit"))}
                 let step = step.or_else(|cfi| {
                     if index == 0
                         && let Some(step) = syscall_return(c, maps)
@@ -1009,4 +1042,34 @@ pub(crate) fn offline_frames<I: AsRef<OfflineImage>>(
         };
     }
     frames
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct StackReads(Cell<usize>);
+    impl UnwindMemory for StackReads {
+        fn read_word(&self, _:u64, _:usize)->Result<u64> {
+            self.0.set(self.0.get()+1);
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn single_frame_never_reads_the_callers_stack() {
+        let mut regs=Registers::empty();
+        regs.set(PC,Some(0x4000));
+        regs.set(SP,Some(0x1000));
+        regs.set(FP,Some(0x1010));
+        let memory=StackReads(Cell::new(0));
+        let mut images=Images::new();
+        let mut walk=|count| images.walk_prefix(&memory,regs,&[],Path::new("/"),None,
+            Instant::now()+std::time::Duration::from_secs(1),WalkLimit::Frames(count),|_,_|{});
+        assert_eq!(walk(1).frames.len(),1);
+        assert_eq!(memory.0.get(),0);
+        assert_eq!(walk(2).frames.len(),1);
+        assert_eq!(memory.0.get(),2);
+    }
 }

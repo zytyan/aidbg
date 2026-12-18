@@ -495,6 +495,21 @@ impl Live {
         Some(text)
     }
 
+    // The target can load/unload libraries between two stops. Recheck maps
+    // and backing files, but reuse verified ELF layouts and parsed CFI. Never
+    // keep register, stack, or variable values across calls.
+    pub(super) fn live_stack_images(&self)->Result<std::cell::RefMut<'_,FrameImages>> {
+        let mut current=self.symbol_source().frame_images()?;
+        let mut slot=self.stack_images.borrow_mut();
+        if let Some(previous)=slot.take() && previous.modules==current.modules {
+            current.images=previous.images;
+            current.images.refresh(&self.root,&current.modules,current.executable.as_ref());
+        }
+        current.reuse_variable_context=true;
+        *slot=Some(current);
+        Ok(std::cell::RefMut::map(slot,|s|s.as_mut().unwrap()))
+    }
+
     pub(super) fn frames(&self, tid: i32, limit: usize) -> Result<Vec<aidbg_model::Frame>> {
         self.frames_until(tid, limit, Instant::now() + DEADLINE)
     }
@@ -505,8 +520,9 @@ impl Live {
         limit: usize,
         deadline: Instant,
     ) -> Result<Vec<aidbg_model::Frame>> {
+        if limit==0 {return Ok(Vec::new())}
         let regs = regs::read(tid)?.stack;
-        let mut images = self.symbol_source().frame_images()?;
+        let mut images = self.live_stack_images()?;
         self.symbol_source()
             .unwind_frames(&self.trace, regs, limit, deadline, &mut images)?
             .0
@@ -602,15 +618,16 @@ impl Live {
         if index == 0 {
             return Ok(Some(registers));
         }
-        let mut images = self.symbol_source().frame_images()?;
+        let images = &mut *self.live_stack_images()?;
         let mut selected = None;
-        images.images.walk_registers(
+        images.images.walk_prefix(
             &self.trace,
             registers,
             &images.modules,
             &self.root,
             images.executable.as_ref(),
             deadline,
+            crate::unwind::WalkLimit::Registers(index.saturating_add(1)),
             |frame, registers| {
                 if frame == index {
                     selected = Some(registers);

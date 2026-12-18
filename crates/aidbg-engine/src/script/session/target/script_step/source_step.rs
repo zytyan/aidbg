@@ -11,11 +11,13 @@ impl Live {
     // prologue, alloca and cleanup code. Don't evaluate locals during a step.
     pub(super) fn step_frames(&self, tid:i32, deadline:Instant, callers:usize) -> Result<(Vec<FrameId>,bool)> {
         let mut registers=regs::read(tid)?.stack;
-        registers.set(regs::PC,Some(self.step_position(tid)?.0));
-        let mut images=self.symbol_source().frame_images()?;
+        if let Some(Stop::Software{address})=self.trace.threads.get(&tid).and_then(|t|t.stop) {
+            registers.set(regs::PC,Some(address));
+        }
+        let images=&mut *self.live_stack_images()?;
         let mut pointers=Vec::new();
         let stack=images.images.walk_prefix(&self.trace,registers,&images.modules,&self.root,
-            images.executable.as_ref(),deadline,callers.saturating_add(1),|_,r|pointers.push(r.get(regs::SP).ok()));
+            images.executable.as_ref(),deadline,crate::unwind::WalkLimit::Registers(callers.saturating_add(1)),|_,r|pointers.push(r.get(regs::SP).ok()));
         let cfi=stack.frames.get(1).is_some_and(|f|f.method=="cfi");
         let frames=stack.frames.iter().zip(pointers).skip(1)
             .take_while(|(f,sp)|sp.is_some() && matches!(f.method,"cfi"|"frame_pointer"))

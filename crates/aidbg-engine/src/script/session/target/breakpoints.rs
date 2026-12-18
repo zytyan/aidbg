@@ -271,6 +271,15 @@ impl Live {
     }
 
     pub(super) fn update_point(&mut self, id: u32, point: Option<Point>) -> Result<()> {
+        if point.is_none_or(|p|!p.active) && let Some(old)=self.points.get(&id).copied()
+            && old.kind==Kind::Software && !old.software_watch && old.active
+            && !self.step_sites.contains_key(&old.address) {
+            self.verify()?;
+            if self.trace.remove_stopped_site(old.address)? {
+                if let Some(p)=point {self.points.insert(id,p);} else {self.points.remove(&id);}
+                return Ok(())
+            }
+        }
         self.with_frozen(|live| {
             let previous = live.points.remove(&id);
             if let Some(point) = point { live.points.insert(id, point); }
@@ -652,6 +661,7 @@ impl Live {
             self.linked.clear();
             self.dwarf.clear();
             self.raw_snapshot = None;
+            self.stack_images.get_mut().take();
             self.scratch = None;
             self.trace.return_sites = Default::default();
             self.paused

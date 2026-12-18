@@ -67,6 +67,25 @@ await dbg.waitExit(2000);'''
                     time.sleep(.05)
                 tail = c.tool("script_wait",script_id=hit["result"]["script_id"],result_wait_ms=3000)
                 assert [pid] in logs(hit)+logs(tail), (hit,tail)
+                c.tool("run",path=str(fixture),arg=["remove-race"])
+                race=c.script("""
+                    const go=(await dbg.requireSymbol("remove_go")).address;
+                    const ready=(await dbg.requireSymbol("remove_ready")).address;
+                    let calls=0;
+                    dbg.softwareBreakpoint("remove_site",hit=>{
+                        ++calls;
+                        dbg.memory.writeUint32(go,1);
+                        const start=Date.now();
+                        while (dbg.memory.readUint32(ready)<6 && Date.now()-start<100) {}
+                        const deadline=Date.now()+8;
+                        while (Date.now()<deadline) {}
+                        hit.breakpoint.remove();
+                    });
+                    await fmt.gdb("continue");
+                    const exit=await dbg.waitExit(3500);
+                    console.log(calls, exit.kind==="exit" && exit.reason==="code" && exit.code);
+                """,result_wait_ms=5000)
+                assert logs(race)==[[1,0]],race
                 # Four live workers wait for this return. A failure after the
                 # await must be visible even though the outer script succeeds.
                 for full in (False,True):
@@ -126,6 +145,9 @@ await dbg.waitExit(2000);'''
         assert [e["seq"] for e in events]==list(range(1,len(events)+1))
         assert {"stopped","resumed","exited"} <= {e["state"] for e in events if e["event"]=="thread"}
         assert {"begin","end"} <= {e["state"] for e in events if e["event"]=="callback"}
+        if os.uname().machine=="x86_64":
+            # Check that at least one queued int3 took the late-hit path.
+            assert any(e.get("reason")=="removed_breakpoint" and e["detail"] for e in events)
         errors=[e for e in events if e["event"]=="callback_error"]
         assert len(errors)==2 and all(e["message"]=="audit failure after finish" and e["probe"] for e in errors),errors
         for e in errors:
@@ -136,6 +158,12 @@ await dbg.waitExit(2000);'''
         for full,i in enumerate(steps):
             j=next(k for k in range(i,len(events)) if events[k]["event"]=="step" and events[k]["state"]=="completed")
             step=events[i:j]
+            if os.uname().machine=="x86_64":
+                start=next(k for k in range(i-1,-1,-1) if events[k]["event"]=="callback" and
+                           events[k]["state"]=="begin" and events[k]["tid"]==step[0]["tid"])
+                assert any(e.get("action")=="removed" for e in events[start:i])
+                assert not any(e.get("state")=="requested" and e.get("reason")=="interrupt"
+                               for e in events[start:i]),events[start:i]
             interrupts=[e["tid"] for e in step if e.get("state")=="requested" and
                         e.get("reason")=="interrupt" and e["tid"]!=step[0]["tid"]]
             assert sum(e.get("state")=="guard" for e in step)==1,step

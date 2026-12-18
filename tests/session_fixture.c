@@ -554,6 +554,44 @@ __attribute__((noinline)) int step_fork(void) {
     return 23;
 }
 
+// Release peers from the first callback. Their traps and fork notification
+// can already be queued in the kernel when the debugger restores the byte.
+_Atomic unsigned remove_ready, remove_go;
+static _Atomic unsigned remove_waiting;
+static volatile sig_atomic_t genuine_traps;
+static void count_trap(int n) { (void)n; ++genuine_traps; }
+__attribute__((noinline)) int remove_site(int n) { return n + 37; }
+static void *remove_peer(void *arg) {
+    int id = (int)(intptr_t)arg;
+    ++remove_waiting;
+    while (!remove_go) usleep(100);
+    ++remove_ready;
+    if (id == 5) {
+        pid_t child = fork();
+        if (child == 0) _exit(remove_site(9) == 46 && !genuine_traps ? 0 : 95);
+        int status;
+        if (child < 0 || waitpid(child, &status, 0) != child ||
+            !WIFEXITED(status) || WEXITSTATUS(status)) return (void *)1;
+    } else if (id == 4) {
+        raise(SIGTRAP);
+    }
+    return (void *)(intptr_t)(remove_site(id) != id + 37);
+}
+static int concurrent_remove(void) {
+    pthread_t workers[6];
+    alarm(6);
+    if (signal(SIGTRAP, count_trap) == SIG_ERR) return 90;
+    for (intptr_t i=0; i<6; i++)
+        if (pthread_create(&workers[i], NULL, remove_peer, (void *)i)) return 91;
+    while (remove_waiting != 6) usleep(100);
+    if (remove_site(6) != 43) return 92;
+    for (int i=0; i<6; i++) {
+        void *result;
+        if (pthread_join(workers[i], &result) || result) return 93;
+    }
+    return genuine_traps == 1 ? 0 : 94;
+}
+
 __attribute__((noinline)) void numeric_decimal(void) { __asm__ volatile("nop"); }
 __attribute__((noinline)) void numeric_hex(void) { __asm__ volatile("nop; nop"); }
 __asm__(".globl \"42\"\n.set \"42\", numeric_decimal\n"
@@ -573,6 +611,7 @@ int main(int argc, char **argv) {
         parallel_delay = 900000;
         return parallel_steps(0);
     }
+    if (argc > 1 && !strcmp(argv[1], "remove-race")) return concurrent_remove();
     if (argc > 1 && !strcmp(argv[1], "step-parallel")) return parallel_steps(0);
     if (argc > 1 && !strcmp(argv[1], "step-staggered")) return parallel_steps(30000);
     if (argc > 1 && !strcmp(argv[1], "step-tail")) return step_tail_call(0);

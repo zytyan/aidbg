@@ -15,6 +15,15 @@ impl Target {
             }
         }
     }
+    // A ptrace-stopped callback owns this particular thread instance. Ordinary
+    // running handles still check /proc for exits not yet observed by waitpid.
+    pub fn inspect_checked_identity(&mut self,tid:i32)->Result<String> {
+        let id=self.inspect_identity(tid)?;
+        if let Self::Live(live)=self && live.thread_running(tid)
+            && self.thread_status(tid)=="Unexists" {return Err(error("thread no longer exists"))}
+        Ok(id)
+    }
+
     pub fn inspect_resolve_storage(&mut self, args: ResolveStorageArgs) -> Result<VAddr> {
         let id = Some(args.build_id.as_str())
             .filter(|id| id.len() <= 128 && symbols::may_be_build_id(id))

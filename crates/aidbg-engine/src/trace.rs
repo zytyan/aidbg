@@ -126,6 +126,9 @@ pub struct Thread {
     requested: bool,
     pub newborn: bool,
     private_fork: bool,
+    // A running thread can already have hit an instruction we just restored.
+    // Its next wait status retires this list (or transfers it to a fork child).
+    removed: Vec<(u64, Rc<Patch>)>,
     stepping: bool,
     delivering_step: bool,
 }
@@ -322,6 +325,7 @@ impl Trace {
                 requested: false,
                 newborn: false,
                 private_fork: false,
+                removed: Vec::new(),
                 stepping: false,
                 delivering_step: false,
             },
@@ -416,6 +420,7 @@ impl Trace {
                                 requested: false,
                                 newborn: false,
                                 private_fork: false,
+                                removed: Vec::new(),
                                 stepping: false,
                                 delivering_step: false,
                             },
@@ -529,6 +534,10 @@ impl Trace {
         let mut children = Vec::new();
         let mut exited = Vec::new();
         let mut failure = None;
+        // All peers here share one address space. Several pending traps can
+        // refer to the very same restoration. Recheck the instruction per
+        // thread, but only validate that mapping once per poll.
+        let mut verified: Option<Rc<Patch>>=None;
         for (&tid, thread) in &mut self.threads {
             if thread.stop.is_some() && self.retired.is_none() {
                 continue;
@@ -543,6 +552,7 @@ impl Trace {
             if matches!(status, Ok(Wait::Named(WaitStatus::StillAlive))) {
                 continue;
             }
+            let mut delayed_site=None;
             thread.stop = match status {
                 Ok(Wait::Named(WaitStatus::PtraceSyscall(_))) => Some(Stop::Syscall),
                 Ok(Wait::Named(WaitStatus::PtraceEvent(_, sig, libc::PTRACE_EVENT_STOP))) => Some(
@@ -563,7 +573,7 @@ impl Trace {
                             Ok(child) => {
                                 let private_fork =
                                     event == libc::PTRACE_EVENT_FORK && fork_copies_vm(tid);
-                                children.push((child as i32, private_fork));
+                                children.push((child as i32, private_fork, std::mem::take(&mut thread.removed)));
                                 if let Some(link) = self.redirected
                                     && (private_fork
                                         || (link.tid == tid && event != libc::PTRACE_EVENT_CLONE))
@@ -621,15 +631,31 @@ impl Trace {
                                 }
                             }
                         }
-                        Some(libc::SI_KERNEL | libc::TRAP_BRKPT) => software::trap_address(tid)
-                            .filter(|address| {
-                                self.patches.contains_key(address)
-                                    || self
-                                        .redirected
-                                        .is_some_and(|r| r.tid == tid && r.pad == *address)
-                            })
-                            .map(|address| Stop::Software { address })
-                            .or(Some(Stop::Delivery(Signal::SIGTRAP))),
+                        Some(libc::SI_KERNEL | libc::TRAP_BRKPT) => {
+                            let address = software::trap_address(tid);
+                            if let Some(address) = address && (self.patches.contains_key(&address)
+                                || self.redirected.is_some_and(|r| r.tid == tid && r.pad == address)) {
+                                Some(Stop::Software { address })
+                            } else if let Some(address) = address
+                                && let Some((_,patch)) = thread.removed.iter().find(|(pc,_)|*pc==address)
+                                && software::read_instruction(tid,address).ok()==Some(patch.original)
+                                && (verified.as_ref().is_some_and(|p|Rc::ptr_eq(p,patch))
+                                    || modules::return_mapping(&self.root,address).ok().flatten().as_ref()==Some(&patch.mapping))
+                            {
+                                verified=Some(patch.clone());
+                                // Linux x86 reports RIP *after* int3. Retry the original
+                                // instruction without dispatching a deleted breakpoint.
+                                if let Err(e)=software::set_pc(tid,address) {
+                                    failure.get_or_insert(e);
+                                    Some(Stop::Software {address})
+                                } else {
+                                    delayed_site=Some(address);
+                                    Some(Stop::Interrupt)
+                                }
+                            } else {
+                                Some(Stop::Delivery(Signal::SIGTRAP))
+                            }
+                        }
                         _ => Some(Stop::Delivery(Signal::SIGTRAP)),
                     }
                 }
@@ -674,7 +700,15 @@ impl Trace {
                 }
             };
             if let Some(stop)=thread.stop {
-                stop.audit(self.pid,tid,thread.identity,"stopped");
+                if !thread.newborn { thread.removed.clear(); }
+                if let Some(address)=delayed_site {
+                    crate::audit::record(||crate::audit::Event::Thread {
+                        pid:self.pid.as_raw(),tid,identity:thread.identity,state:"stopped",
+                        reason:"removed_breakpoint",detail:Some(address),
+                    });
+                } else {
+                    stop.audit(self.pid,tid,thread.identity,"stopped");
+                }
                 thread.requested = false;
                 thread.stepping = false;
                 thread.delivering_step = false;
@@ -693,7 +727,7 @@ impl Trace {
         if !children.is_empty() {
             self.stops.wake.notify();
         }
-        for (tid, private_fork) in children {
+        for (tid, private_fork, removed) in children {
             self.threads.entry(tid).or_insert_with(|| Thread {
                 identity: next_thread_identity(),
                 before: Status::read(&task_path(&self.root, tid)).ok(),
@@ -701,6 +735,7 @@ impl Trace {
                 requested: false,
                 newborn: true,
                 private_fork,
+                removed,
                 stepping: false,
                 delivering_step: false,
             });
@@ -765,6 +800,7 @@ impl Trace {
             Ok(()) => {
                 thread.stop = None;
                 thread.newborn = false;
+                thread.removed.clear();
                 Ok(())
             }
             Err(Errno::ESRCH) => {
@@ -785,10 +821,10 @@ impl Trace {
                 && thread.stop.is_some()
                 && !task_path(&self.root, tid).is_dir()
             {
-                if !self.patches.is_empty() {
+                if !self.patches.is_empty() || !thread.removed.is_empty() {
                     // A fork can inherit patched bytes. vfork or a foreign
                     // CLONE_VM task can also share the parent's address space.
-                    self.foreign_software |= !thread.private_fork;
+                    self.foreign_software |= !thread.private_fork && !self.patches.is_empty();
                     self.restore_bytes(tid, Path::new(&format!("/proc/{tid}")))?;
                 }
                 match ptrace::detach(Pid::from_raw(tid), None) {
@@ -853,6 +889,7 @@ impl Trace {
 
     pub(crate) fn clear_patches(&mut self) {
         self.patches.clear();
+        for thread in self.threads.values_mut() { thread.removed.clear(); }
         self.foreign_software = false;
     }
 
@@ -884,6 +921,36 @@ impl Trace {
         software::write_instruction(tid, address, software::TRAP)?;
         self.patches.insert(address, Patch { original, mapping });
         Ok(())
+    }
+
+    // Like GDB non-stop removal, keep enough information to recognize late
+    // breakpoint events. Use a wait boundary per thread, not a time heuristic.
+    // Installation still freezes all peers, so a site cannot be reused before
+    // the old traps have been drained. Only modify stable private text here.
+    pub(crate) fn remove_stopped_site(&mut self, address:u64)->Result<bool> {
+        if !cfg!(target_arch="x86_64") || self.foreign_software || self.follow_child.is_some()
+            || self.exec_observed() || self.threads.values().any(|t|t.newborn || t.removed.len()>=64)
+        { return Ok(false) }
+        let Some((&tid,_))=self.threads.iter().find(|(_,t)|matches!(t.stop,
+            Some(Stop::Software{address:pc}) if pc==address)) else {return Ok(false)};
+        let Some(patch)=self.patches.get(&address) else {return Ok(false)};
+        if modules::return_mapping(&self.root,address)?.as_ref()!=Some(&patch.mapping)
+            || software::read_instruction(tid,address)?!=software::TRAP {return Ok(false)}
+        for (&id,t) in &self.threads {
+            if matches!(t.stop,Some(Stop::Software{address:pc}) if pc==address) {
+                software::set_pc(id,address)?;
+            }
+        }
+        software::write_instruction(tid,address,patch.original)?;
+        let patch=Rc::new(self.patches.remove(&address).unwrap());
+        for t in self.threads.values_mut() {
+            if t.stop.is_none() {
+                t.removed.push((address,patch.clone()));
+            } else if matches!(t.stop,Some(Stop::Software{address:pc}) if pc==address) {
+                t.stop=Some(Stop::Interrupt);
+            }
+        }
+        Ok(true)
     }
 
     pub fn unpatch(&mut self, address: u64) -> Result<()> {
@@ -921,6 +988,13 @@ impl Trace {
 
     fn restore_bytes(&self, tid: i32, root: &Path) -> Result<()> {
         let mut failure = None;
+        // A concurrent fork can have copied the trap before the parent's
+        // write. Repair its private copy before detach or follow-fork.
+        if let Some(child)=self.threads.get(&tid).filter(|t|t.newborn) {
+            for (address,patch) in &child.removed {
+                self.restore_byte(tid,*address,patch,root)?;
+            }
+        }
         for (&address, patch) in &self.patches {
             if let Err(e) = self.restore_byte(tid, address, patch, root) {
                 failure.get_or_insert(e);

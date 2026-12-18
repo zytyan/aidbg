@@ -34,6 +34,7 @@ impl Live {
             inline_stops:BTreeMap::new(),
             step_sites: BTreeMap::new(),
             runtime_probes: Default::default(),
+            stack_images: Default::default(),
             watch_values: BTreeMap::new(),
             branch_record: BTreeMap::new(),
             branches: Vec::new(),

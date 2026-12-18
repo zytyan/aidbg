@@ -264,6 +264,7 @@ pub struct Live {
     inline_stops: BTreeMap<i32,(u64,u64,usize,aidbg_model::SourceLine)>,
     step_sites: BTreeMap<u64, usize>,
     runtime_probes: script_step::RuntimeProbes,
+    stack_images: std::cell::RefCell<Option<FrameImages>>,
     watch_values: BTreeMap<u32, u64>,
     branch_record: BTreeMap<i32, (u64, bool)>,
     branches: Vec<Value>,
@@ -505,19 +506,21 @@ impl LiveSymbols<'_> {
     ) -> Result<CapturedStack> {
         let mut frame_registers = Vec::new();
         let unwind = crate::snapshot_timing::phase("unwind");
-        let mut stack = loaded.images.walk_registers(
+        if limit==0 {return Ok((vec![],None))}
+        let mut stack = loaded.images.walk_prefix(
             memory,
             regs,
             &loaded.modules,
             self.root,
             loaded.executable.as_ref(),
             deadline,
+            crate::unwind::WalkLimit::Frames(limit),
             |_, registers| frame_registers.push(registers),
         );
         drop(unwind);
         let issue =
             (!stack.complete && stack.frames.len() < limit).then(|| stack.stop_reason.clone());
-        stack.frames.truncate(limit);
+        debug_assert!(stack.frames.len()<=limit);
         loaded.images.symbolize_until(
             &mut stack,
             deadline,
