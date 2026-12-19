@@ -32,13 +32,12 @@ pub(super) fn tick(
     }
     let events = {
         let mut state = state.borrow_mut();
-        let locked = state.shared.locked;
         let State {
             target, signals, ..
         } = &mut *state;
         if let Some(Target::Live(live)) = target {
             live.drain_io().and_then(|()| {
-                let events = live.tick(signals, locked)?;
+                let events = live.tick(signals)?;
                 if events
                     .iter()
                     .any(|event| matches!(event, Event::Exit { process: true, .. }))

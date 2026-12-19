@@ -10,7 +10,7 @@ BIN=Path(os.environ.get('AIDBG_BIN',ROOT/'target/debug')).resolve()
 
 def evaluate(client,cmd,allow=False):
     if allow:
-        src='console.log(dbg.thread(dbg.pid).evalAllowTargetCalls('+json.dumps(cmd[2:])+').text);'
+        src='console.log((await dbg.thread(dbg.pid).evalAllowTargetCalls('+json.dumps(cmd[2:])+')).text);'
         reply=client.tool('script_run',src=src,result_wait_ms=5000,error=True)
         if logs(reply):return logs(reply)[0][0]
         return 'ERROR '+str(reply.get('error') or reply['output'] or reply['result'])
@@ -80,7 +80,7 @@ def contracts(client):
     assert evaluate(client,"set $m=(unsigned int)0xffffffff; p ~$m")=="0"
     assert evaluate(client,"set $i = 1; p conns[$i]->rbytes")=="9"
     assert evaluate(client,"p visits")==baseline
-    for bad in ['await fmt.gdb("while counted(); end")','await fmt.gdb("if 1; set $i += counted(); end")','t.eval("counted()")','t.evalAllowTargetCalls("counted()+4")','t.evalAllowTargetCalls("counted(visits++)")',
+    for bad in ['await fmt.gdb("while counted(); end")','await fmt.gdb("if 1; set $i += counted(); end")','await t.eval("counted()")','await t.evalAllowTargetCalls("counted()+4")','await t.evalAllowTargetCalls("counted(visits++)")',
                 'await fmt.gdb("p counted()")','await fmt.gdb(\'printf "%n", &visits\')']:
         result=client.script('const t = dbg.thread(dbg.pid); '+bad+';',invalid=True)
         assert 'EXPRESSION' in str(result),result
@@ -100,12 +100,12 @@ await fmt.gdb("set $limit=12");
 const vars = {i:1};
 await fmt.gdb("set $p = conns[$i]; set $bytes = $p->rbytes",vars);
 console.log(vars.bytes,vars.p.$read()!==0n);
-console.log(String(t.eval("$p->rcurr - $p->rbuf", {locals:vars}).value));
+console.log(String((await t.eval("$p->rcurr - $p->rbuf", {locals:vars})).value));
 await fmt.gdb("set $p = $p->next",vars);
 console.log(vars.p.$read()===0n);
 """,[[9,True],["3"],[True]])
     test("""
-const peer=m.fromDwarf("conn").at(t.eval("&first").value as bigint);
+const peer=m.fromDwarf("conn").at((await t.eval("&first")).value as bigint);
 const vars={peer};
 const text=await fmt.gdb("p $peer.rbytes; set $p = &$peer; p $p->rbytes",vars);
 console.log(text,vars.p.$read()===peer.$address());
@@ -115,26 +115,26 @@ const vars={i:0};
 try {await fmt.gdb("set $i=1; set $i=conns[2]->state; set $i=2",vars)} catch {console.log(vars.i)}
 try {await fmt.gdb("set $i=4; set "+"$pc=1",vars)} catch {console.log(vars.i)}
 const bad=m.i32().at(1n);
-console.log(t.eval("0 && $bad",{locals:{bad}}).value);
+console.log((await t.eval("0 && $bad",{locals:{bad}})).value);
 """,[[1],[1],[0]])
     test("""
 const dyn="counted"+"()";
 for(const expr of [dyn,"visits++","1 && counted()"]) {
-    try {t.eval(expr)} catch {console.log("blocked")}
+    try {await t.eval(expr)} catch {console.log("blocked")}
 }
 const text=await fmt.gdb('printf "fd=%d; bytes=%d", fd, c->rbytes');
 console.log(text);
 """,[["blocked"]]*3+[["fd=1; bytes=9"]])
     assert evaluate(client,"p visits")==baseline
     test("""
-const addr=t.eval("&first").value as bigint;
+const addr=(await t.eval("&first")).value as bigint;
 const pair=m.struct({state:m.i32(), bytes:m.i32()}).at(addr);
 const ints=m.array(m.i32(),2).at(addr);
 const vars={pair,ints};
-console.log(t.eval("$pair.bytes + $ints[0]",{locals:vars}).value);
-console.log(String(t.eval("sizeof($ints)",{locals:vars}).value));
+console.log((await t.eval("$pair.bytes + $ints[0]",{locals:vars})).value);
+console.log(String((await t.eval("sizeof($ints)",{locals:vars})).value));
 await fmt.gdb("set $p = &$pair",vars);
-console.log(t.eval("$p->bytes",{locals:vars}).value);
+console.log((await t.eval("$p->bytes",{locals:vars})).value);
 """,[[10],["8"],[9]])
     test("""
 const a={i:0};
@@ -145,7 +145,7 @@ const frozen=(Object as any).freeze({i:1});
 try {await fmt.gdb("set $i=3",frozen)} catch {console.log(frozen.i)}
 console.log(await fmt.gdb("p $i",{i:4}));
 const expr="counted()";
-try {t.evalAllowTargetCalls(expr,{frame:1})} catch {console.log("blocked")}
+try {await t.evalAllowTargetCalls(expr,{frame:1})} catch {console.log("blocked")}
 """,[[0],[1],["4"],["blocked"]])
     print("MCP binding and permission checks passed",flush=True)
 

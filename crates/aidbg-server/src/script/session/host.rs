@@ -199,7 +199,6 @@ pub(super) fn bindings<'js>(
     bind0(&api, state, "mappings", |s| s.target_mut()?.inspect_mappings())?;
     bind(&api, state, "dataAt", |s, address| s.target_mut()?.inspect_data_at(address))?;
     bind(&api, state, "snapshot", |s, a| s.target_mut()?.inspect_snapshot(a))?;
-    bind(&api, state, "snapshotSymbols", |s, id: String| s.target_mut()?.snapshot_symbols(&id))?;
     for (name, prefix) in [("read", false), ("readPrefix", true)] {
         let meter = meter.clone();
         bind(&api, state, name, move |s, args| {

@@ -213,9 +213,11 @@ impl Target {
         }
     }
     pub fn inspect_write_registers(&mut self, tid: i32, values: Registers) -> Result<()> {
-        self.live()?
-            .with_stopped(tid, |_| regs::api_write(tid, &values))?;
-        Ok(())
+        let live = self.live()?;
+        if live.thread_running(tid) || !(live.paused.contains(&tid) || live.callbacks.contains(&tid)) {
+            return Err(error("writeRegisters requires a controlled stop on this thread"));
+        }
+        regs::api_write(tid, &values)
     }
     pub fn inspect_locals(&mut self, tid: i32) -> Result<Vec<aidbg_model::Variable>> {
         match self {

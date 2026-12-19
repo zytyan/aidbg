@@ -520,9 +520,14 @@ function create_m() {
             const symbol = dbg.symbolAt(address);
             if (typed && symbol?.address === address) return dwarfType(typed).at(address);
         },
-        typeOfVar(name) {
+        async typeOfVar(name) {
+            const generation = jsState.targetGeneration();
+            const tid = jsState.callbackTid ?? selection().tid;
+            const frame = jsState.callbackTid === undefined ? selection().index : 0;
+            await Promise.resolve();
+            if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
             if (annotations.size) {
-                const local = host.typeOfVar({name,tid:jsState.callbackTid ?? selection().tid,frame:jsState.callbackTid === undefined ? selection().index : 0,localOnly:true});
+                const local = host.typeOfVar({name,tid,frame,localOnly:true});
                 if (local) return dwarfType({graph:local});
                 const globals = host.exactSymbols(name).filter(row => row.name === name && row.kind === "data");
                 const addresses = new Set(globals.map(row => row.address));
@@ -531,8 +536,7 @@ function create_m() {
                     if (rule) return rule.type;
                 }
             }
-            const graph = host.typeOfVar({name, tid:jsState.callbackTid ?? selection().tid,
-                frame:jsState.callbackTid === undefined ? selection().index : 0});
+            const graph = host.typeOfVar({name, tid, frame});
             return graph == null ? undefined : dwarfType({graph});
         },
         fromBtf(name) { return dwarfType({graph:host.fromBtf(name)}); },

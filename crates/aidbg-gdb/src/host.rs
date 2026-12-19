@@ -14,6 +14,7 @@ impl From<m::ModelError> for Error {
 }
 
 pub trait GdbHost {
+    fn read_batch(&mut self, _enabled: bool) -> Result<()> { Ok(()) }
     /// A script must own a live stop and select a member before stepping.
     fn script_steps(&self) -> bool { false }
     fn script_tid(&self) -> Option<i32> { None }
@@ -58,7 +59,6 @@ pub trait GdbHost {
     fn source_paths(&self) -> Vec<(String, String)>;
     fn next_point_id(&mut self) -> Result<u32>;
     fn removed(&mut self, ids: &[u32]);
-    fn locked(&mut self, locked: bool);
     fn detached(&mut self);
     fn tid(&self) -> Result<i32> {
         self.selected_tid().ok_or_else(|| error("No target"))
@@ -237,15 +237,14 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         }
         Continue => {
             let tid = h.tid()?;
-            let locked = h.locking(None) == SchedulerLocking::On;
-            h.control()?.continue_threads(locked.then_some(tid))?;
-            h.locked(locked);
+            // Only a bounded step owns a scheduler lock. Continue must
+            // never strand siblings until a later debugger request.
+            h.control()?.continue_threads()?;
             h.select(tid, 0);
             String::new()
         }
         Interrupt => {
             h.control()?.pause_all()?;
-            h.locked(false);
             String::new()
         }
         Detach => format!("Detached from PID {}.", {

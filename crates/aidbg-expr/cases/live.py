@@ -29,7 +29,7 @@ def check(client,lab):
 const t = dbg.thread(dbg.pid);
 for (let i = 0; i < 6; i++) {{
     const start = dbg.monotonicMs();
-    const value = t.eval({json.dumps(expr)}).value;
+    const value = (await t.eval({json.dumps(expr)})).value;
     console.log(String(value), dbg.monotonicMs() - start);
 }}
 ''', result_wait_ms=8000)

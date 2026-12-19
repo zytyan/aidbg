@@ -14,10 +14,10 @@ if (!await bp.waitHit(1000)) console.log("timeout");"#);
         }
         "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",
         "step" => "await dbg.thread(dbg.pid).withPauseThis(t => t.step());",
-        "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.stepi(); console.log(t.backtrace(1)); });",
+        "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.stepi(); console.log(await t.backtrace(1)); });",
         "next" => "await dbg.thread(dbg.pid).withPauseThis(t => t.next());",
-        "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.nexti(); console.log(t.backtrace(1)); });",
-        "finish" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.finish(); console.log(t.backtrace(1)); });",
+        "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.nexti(); console.log(await t.backtrace(1)); });",
+        "finish" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.finish(); console.log(await t.backtrace(1)); });",
         "until" => "await dbg.thread(dbg.pid).withPauseThis(t => t.until());",
         _ => return None,
     };
@@ -32,6 +32,13 @@ if (!await bp.waitHit(1000)) console.log("timeout");"#);
 }
 
 impl GdbHost for SessionGdbAdapter<'_> {
+    fn read_batch(&mut self, enabled: bool) -> g::Result<()> {
+        let tid = if enabled { self.selected_tid() } else { None };
+        if let Some(Target::Live(live)) = self.target {
+            live.read_batch(tid).map_err(backend)?;
+        }
+        Ok(())
+    }
     fn script_steps(&self) -> bool { self.scope.is_some() }
     fn script_tid(&self) -> Option<i32> { self.pinned.or(self.scope.as_ref()?.selected) }
     fn can_bind_thread(&self, tid:i32) -> bool {
@@ -104,9 +111,6 @@ impl GdbHost for SessionGdbAdapter<'_> {
     }
     fn removed(&mut self, ids: &[u32]) {
         self.shared.removed_points.extend(ids);
-    }
-    fn locked(&mut self, locked: bool) {
-        self.shared.locked = locked;
     }
     fn detached(&mut self) {
         self.detached = true;

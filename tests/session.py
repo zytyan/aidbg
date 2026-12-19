@@ -153,7 +153,7 @@ RUN_TO = """
 async function runTo(at: string | bigint) {
     const address = typeof at === "string" ? (await dbg.requireSymbol(at)).address : at;
     await dbg.thread(dbg.pid).withPauseThis(t => t.runToAddress(address));
-    if (dbg.thread(dbg.pid).backtrace(1)[0]?.pc !== address) throw Error("wrong destination");
+    if ((await dbg.thread(dbg.pid).backtrace(1))[0]?.pc !== address) throw Error("wrong destination");
 }
 """
 
@@ -291,26 +291,31 @@ def validate_live_elf(client, fixture, owned):
                 try { fn(); } catch { return; }
                 throw Error("accepted an invalid register or ELF input");
             };
-            const thread = dbg.thread(dbg.pid);
-            const key = dbg.arch === "x86_64" ? "rax" : "x0";
-            const saved = Reflect.get(thread.registers, key);
-            try {
-                Reflect.set(thread.registers, key, 42n);
-                const actual = Reflect.get(thread.registers, key);
-                if (actual !== 42n) throw Error("small bigint did not round-trip");
-                for (const bad of ["42", "0x2a", 42, -1n, 1n<<64n])
-                    reject(() => Reflect.set(thread.registers, key, bad));
-                reject(() => Reflect.set(thread, "registers", {[key]:"42"}));
-                console.log(key, typeof actual, String(actual));
-            } finally {
-                Reflect.set(thread.registers, key, saved);
-            }
-            if (Reflect.get(thread.registers, key) !== saved) throw Error("register restore failed");
-            const vec = dbg.arch === "x86_64" ? "xmm0" : "v0";
-            const bytes = Reflect.get(thread.fullRegisters, vec);
-            if (!(bytes instanceof Uint8Array)) throw Error("missing vector");
-            Reflect.set(thread.fullRegisters, vec, bytes);
-            reject(() => Reflect.set(thread.fullRegisters, vec, Array.from(bytes)));
+            await dbg.thread(dbg.pid).withPauseThis(async thread => {
+                const key = dbg.arch === "x86_64" ? "rax" : "x0";
+                const snapshot = await thread.readRegisters();
+                const saved = Reflect.get(snapshot, key);
+                const invalid = async (values:any) => {
+                    try { await thread.writeRegisters(values); } catch { return; }
+                    throw Error("accepted invalid registers");
+                };
+                try {
+                    await thread.writeRegisters({[key]:42n});
+                    const actual = Reflect.get(await thread.readRegisters(), key);
+                    if (actual !== 42n || Reflect.get(snapshot,key) !== saved || !Object.isFrozen(snapshot))
+                        throw Error("register snapshot changed");
+                    for (const bad of ["42", "0x2a", 42, -1n, 1n<<64n]) await invalid({[key]:bad});
+                    console.log(key, typeof actual, String(actual));
+                } finally {
+                    await thread.writeRegisters({[key]:saved});
+                }
+                if (Reflect.get(await thread.readRegisters(), key) !== saved) throw Error("register restore failed");
+                const vec = dbg.arch === "x86_64" ? "xmm0" : "v0";
+                const bytes = Reflect.get(await thread.readFullRegisters(), vec);
+                if (!(bytes instanceof Uint8Array)) throw Error("missing vector");
+                await thread.writeRegisters({[vec]:bytes});
+                await invalid({[vec]:Array.from(bytes)});
+            });
             const base = BigInt(dbg.elfInfo({module:"main"}).instance!.base);
             const page = dbg.elfInfo({module:"main", instance:base, view:"address", address:42n});
             const hex = dbg.elfInfo({module:"main", instance:`0x${base.toString(16)}`, view:"address", address:"0X2A"});
@@ -927,7 +932,7 @@ def validate_native_gdb(client, fixture, owned):
     assert '"on"' in state[0] and "disabled" in state[1].lower(), state
     client.script(f'await fmt.gdb("enable {point}; delete {point}");')
     client.script(RUN_TO + 'await runTo("fixture_stop");')
-    stopped = client.script('console.log(dbg.thread(dbg.pid).eval("local.length", {frame: 1}).value);')
+    stopped = client.script('console.log((await dbg.thread(dbg.pid).eval("local.length", {frame: 1})).value);')
     assert logs(stopped) == [[17]], stopped
     assert not any(row["value"].get("action") == "evalRunning" for row in stopped["output"]), stopped
     # A script can parse exactly the register text printed by this call.
@@ -973,7 +978,7 @@ def validate_native_gdb(client, fixture, owned):
     assert "17" == gdb("p local.length")[0]  # restored the caller even on lookup failure
     locals_rows = gdb("info locals ^loc; info locals ^missing$")
     assert "local:" in locals_rows[0] and "No matches." in locals_rows[1], locals_rows
-    frame = output(client.script('fmt.frame(); await fmt.gdb("p local.length");'))
+    frame = output(client.script('await fmt.frame(); await fmt.gdb("p local.length");'))
     assert "#1" in frame[0] and frame[1] == "17", frame
     client.script("await dbg.kill();")
     owned.remove(pid)
@@ -1111,7 +1116,7 @@ def validate_presentation(client, fixture, owned):
         await fmt.gdb("enable " + point.id);
         await fmt.gdb("delete " + point.id);
         fmt.status();
-        fmt.snapshot();
+        await fmt.snapshot();
         await fmt.gdb("info threads");
     """)
     assert reply["result"]["status"] == "completed", reply
@@ -1196,9 +1201,9 @@ def validate_session_extensions(client, fixture, owned):
             }
         });
         const done = createCompletion();
-        dbg.softwareBreakpoint("fixture_stop", () => {
-            console.log(m.typeOfVar("packet")?.$size === m.fromDwarf("Packet").$size,
-                        m.typeOfVar("no_such_var") === undefined);
+        dbg.softwareBreakpoint("fixture_stop", async () => {
+            console.log((await m.typeOfVar("packet"))?.$size === m.fromDwarf("Packet").$size,
+                        await m.typeOfVar("no_such_var") === undefined);
             done.complete();
         });
         await fmt.gdb("continue");
@@ -1219,7 +1224,7 @@ def validate_inline_frames(client, fixture, owned):
     owned.add(pid)
     reply = client.tool("script_run", result_wait_ms=5000, src=RUN_TO + """
         await runTo("fixture_stop");
-        const frames = dbg.thread(dbg.pid).backtrace();
+        const frames = await dbg.thread(dbg.pid).backtrace();
         const inline = frames.flatMap(frame => frame.inlineFrames ?? [])
             .find(frame => frame.symbol === "inline_scope_probe");
         if (!inline) throw new Error(dbg.stringify(frames));
@@ -1280,7 +1285,7 @@ def validate_spec03(client, fixture, owned):
         if (m.fromDwarf("Header") !== refined || !refined.at(global.address).$format().includes("ANSWER")) throw Error("DWARF identity");
         const base = m.annotate({buildId:locator.buildId,symbol:"global_context"},m.u32());
         if (base !== global.address || m.storageAt(base)?.$format() !== "42" ||
-            m.typeOfVar("global_context")?.$size !== 4 || !dbg.symbolAt(base)?.annotation) throw Error("annotation precedence");
+            (await m.typeOfVar("global_context"))?.$size !== 4 || !dbg.symbolAt(base)?.annotation) throw Error("annotation precedence");
         if (m.annotate(locator,m.i32()) !== base) throw Error("ELF offset rule");
         let stale = false;
         try { m.annotate({...locator,buildId:"00112233"},m.u32()); } catch { stale = true; }
@@ -1290,11 +1295,11 @@ def validate_spec03(client, fixture, owned):
         const flexValue = m.fromDwarf("FlexibleRecord").at((await dbg.requireSymbol("flexible_record")).address) as import("aidbg").Value.Base;
         const flex = flexValue.$format();
         if (!flex.includes("count: 7") || !flex.includes("data: <array length unknown>")) throw Error(flex);
-        const extended = m.typeOfVar("extended_number")!;
+        const extended = (await m.typeOfVar("extended_number"))!;
         if (extended.$size !== 16 || !extended.layout().includes("long double")) throw Error(extended.layout());
-        const wide = m.typeOfVar("wide_character")!.at((await dbg.requireSymbol("wide_character")).address) as import("aidbg").Value.Base;
+        const wide = (await m.typeOfVar("wide_character"))!.at((await dbg.requireSymbol("wide_character")).address) as import("aidbg").Value.Base;
         if (wide.$format({wchar:"character"}) !== '"λ"' || wide.$format() !== "955") throw Error(wide.$format());
-        const atomic = m.typeOfVar("atomic_counter")!.at((await dbg.requireSymbol("atomic_counter")).address) as import("aidbg").Value.Base;
+        const atomic = (await m.typeOfVar("atomic_counter"))!.at((await dbg.requireSymbol("atomic_counter")).address) as import("aidbg").Value.Base;
         if (atomic.$format() !== "19") throw Error(atomic.$format());
         if (value.ack.$read() !== 1 || value.req.$read() !== 13 || value.ipv4.$read() !== 0x12345678) throw new Error("read bits");
         const original = Type.$readBytes(address);
@@ -1304,7 +1309,7 @@ def validate_spec03(client, fixture, owned):
         Type.$writeBytes(address,original);
         const string = m.cStr().at((await dbg.requireSymbol("spec03_string")).address);
         if (string.$deref() !== "old") throw new Error("read C string");
-        const chars = m.typeOfVar("spec03_text")!.at((await dbg.requireSymbol("spec03_text")).address) as
+        const chars = (await m.typeOfVar("spec03_text"))!.at((await dbg.requireSymbol("spec03_text")).address) as
             ReturnType<ReturnType<typeof m.char>["at"]>;
         if (chars.$format() !== '"old"' || chars.$format({maxStringLength: 2}) !== '"ol" … (truncated)') {
             throw new Error("character array formatting");
@@ -1327,7 +1332,7 @@ def validate_spec03(client, fixture, owned):
         if (!discovered.some(row => row.size === Type.$size && row.module)) throw new Error("type discovery");
         if (discovered.some(row => row.name === "Spec03Packet_function")) throw new Error("function in type discovery");
         const variableName: string = ["spec03", "packet"].join("_");
-        if (m.typeOfVar(variableName)?.$size !== Type.$size) throw new Error("dynamic variable type");
+        if ((await m.typeOfVar(variableName))?.$size !== Type.$size) throw new Error("dynamic variable type");
         console.log(actual);
     """)
     output = logs(reply)
@@ -1341,7 +1346,7 @@ def validate_spec03(client, fixture, owned):
         const v = Conn.at((await dbg.requireSymbol("fixture_connection")).address);
         console.log(v.rbytes.$read(), v.queue.$deref().count.$read(),
             m.fromDwarf("struct fixture_conn").offsetOf("rbytes"),
-            m.typeOfVar("fixture_connections")?.$size,
+            (await m.typeOfVar("fixture_connections"))?.$size,
             m.findTypes("fixture_conn", {exact:true}).length,
             m.findTypes("fixture_conflict", {exact:true}).length);
     """)
@@ -1403,7 +1408,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
     owned.add(pid)
     result = client.script(RUN_TO + """
         await runTo("fixture_stop");
-        const frames = dbg.thread(dbg.pid).backtrace(4);
+        const frames = await dbg.thread(dbg.pid).backtrace(4);
         console.log(frames.length >= 2, frames[1].unwindMethod,
                     frames[0].missingDebugSections?.includes(".symtab"),
                     frames[0].missingDebugSections?.includes(".debug_info"));
@@ -1419,7 +1424,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         const moduleStart = dbg.mappings().find(row => row.offset === 0n &&
             row.name.endsWith("/stripped-fixture"))!.start;
         const hit = dbg.symbolAt(moduleStart);
-        console.log(m.typeOfVar("spec03_packet") === undefined,
+        console.log(await m.typeOfVar("spec03_packet") === undefined,
                     hit?.match, hit?.offset, hit?.name, dbg.symbolAt(address)?.match);
     """, result_wait_ms=5000)
     assert logs(no_dwarf) == [[True, "module", "0", None, "exact"]], no_dwarf
@@ -1428,7 +1433,7 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
         dbg.attachDwarf({json.dumps(debug_image)});
         console.log((await dbg.addrToLine(address))?.file.endsWith("session_fixture.c"),
             m.findTypes("Spec03Packet").some(row => row.module.endsWith("manual.debug")),
-            m.typeOfVar("spec03_packet") !== undefined);
+            await m.typeOfVar("spec03_packet") !== undefined);
     """, result_wait_ms=5000)
     assert logs(attached) == [[True, True, True]], attached
     dwarf = client.script("""
@@ -1481,7 +1486,7 @@ def validate_automatic_dwarf(client, binaries, debug_image, directory, owned):
                     !String(error).includes("dbg.findSymbol")) throw error;
             }
             const checks = await Promise.all(Array.from({length:24}, () => dbg.findSymbol("fixture_stop")));
-            console.log(m.typeOfVar("spec03_packet") !== undefined,
+            console.log(await m.typeOfVar("spec03_packet") !== undefined,
                 resolved?.file === repeated?.file && resolved?.line === repeated?.line && missing === null,
                 resolved === null ? false : resolved.file.endsWith("session_fixture.c") && resolved.line > 0,
                 qualified.address === address && located?.name === "fixture_stop" &&
@@ -1510,10 +1515,10 @@ def validate_variable_query_budget(client, binary, directory, owned):
     owned.add(pid)
     result = client.tool("script_run", result_wait_ms=6000, src=RUN_TO + """
         await runTo("fixture_stop");
-        if (m.typeOfVar("aidbg_proven_absent") !== undefined) throw Error("unexpected variable");
+        if (await m.typeOfVar("aidbg_proven_absent") !== undefined) throw Error("unexpected variable");
         if (m.findTypes("LookupFixtureType", {exact:true}).length) throw Error("unexpected type");
         const start = Date.now();
-        console.log(m.typeOfVar("aidbg_beyond_scan_limit") === undefined, Date.now() - start, "continued");
+        console.log(await m.typeOfVar("aidbg_beyond_scan_limit") === undefined, Date.now() - start, "continued");
     """)
     assert result["result"]["status"] == "completed", result
     assert logs(result)[0][0] is True and logs(result)[0][2] == "continued", result
@@ -1581,10 +1586,10 @@ def validate_deferred_snapshot(client, fixture, owned):
 
     assert len(frames(shown)) == 2 and frames(shown) == frames(limited)
     probe = client.script("""
-        const snapshot = dbg.snapshotSync({frameLimit:2,threadLimit:1,dangerResolveSymbolsWhilePaused:true});
+        const snapshot = await dbg.snapshot({frameLimit:2,threadLimit:1,dangerResolveSymbolsWhilePaused:true});
         const thread = dbg.threads().find(t => t.tid === dbg.pid)!;
         console.log(snapshot.threads[0].frames.map(f => f.pc.toString(16)),
-            thread.backtrace(2).map(f => f.pc.toString(16)));
+            (await thread.backtrace(2)).map(f => f.pc.toString(16)));
     """)
     assert logs(probe) == [[[pc[2:] for pc in frames(limited)]] * 2], probe
     gdb = client.rpc("tools/call", name="gdb", arguments={"command": "bt"})["content"][0]["text"]
@@ -1608,7 +1613,7 @@ def validate_deferred_snapshot(client, fixture, owned):
         dbg.memory.writeUint64(slot,old+1n);
         await dbg.thread(dbg.pid).withPauseThis(async thread => {{
             await thread.stepi();
-            console.log(String(thread.backtrace(1)[0].pc),String(old));
+            console.log(String((await thread.backtrace(1))[0].pc),String(old));
         }});
     """)
     assert int(logs(moved)[0][0]) != int(raw["threads"][0]["frames"][0]["pc"], 0), moved
@@ -1639,7 +1644,7 @@ def validate_deferred_snapshot(client, fixture, owned):
         const module = after.threads[0].frames[0].module;
         console.log(capture.symbolStatus, after.symbolStatus, other.timestamp === after.timestamp,
                     capture.threads[0].frames[0].pc === after.threads[0].frames[0].pc,
-                    dbg.snapshotSync({dangerResolveSymbolsWhilePaused:true}).symbolStatus === "synchronized",
+                    (await dbg.snapshot({dangerResolveSymbolsWhilePaused:true})).symbolStatus === "synchronized",
                     typeof module?.base === "bigint" && typeof module?.size === "number" &&
                     Boolean(module?.name && module.path));
     ''')
@@ -1696,7 +1701,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
                     packet.payload.word.$read(), packet.payload.octets[0].$read());
         await dbg.thread(dbg.pid).withPauseThis(async thread => {
         await dbg.prepareScratchPad();
-        console.log(thread.injectSyscall(dbg.arch === "x86_64" ? 39n : 172n)[0]);
+        console.log((await thread.injectSyscall(dbg.arch === "x86_64" ? 39n : 172n))[0]);
         const address = await thread.allocate(4096);
         dbg.memory.writeUint32(address, 0x11223344, "be");
         console.log(dbg.memory.readUint32(address, "le"), dbg.memory.search(
@@ -1730,7 +1735,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         const thread = dbg.thread(dbg.pid);
         const fn = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
         const addr = (await dbg.requireSymbol("fixture_sum")).address;
-        console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), thread.evalAllowTargetCalls("fixture_sum(30, -1)").value);
+        console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), (await thread.evalAllowTargetCalls("fixture_sum(30, -1)")).value);
         const packet = m.fromDwarf("Packet").at((await dbg.requireSymbol("packet")).address);
         console.log(packet.node.$deref().next.$deref().value.$read());
     """, result_wait_ms=5000)
@@ -1751,16 +1756,12 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     reply = client.script("""
         import type { BreakpointOnce, Value } from "aidbg";
         let second: BreakpointOnce;
-        dbg.softwareWatchpoint("watched", hit => {
-            console.log("read", hit.access, hit.length, (hit.before as Value.Scalar<number>).$read());
-            hit.breakpoint.remove();
-        }, {length:4, access:"read"});
-        const first = dbg.softwareWatchpointOnce("watched", hit => {
+        const first = dbg.hardwareWatchpointOnce("watched", hit => {
             if (second.listLocationsNow().length) throw Error("sibling still installed");
             second.remove();
             throw Error("first watch failed");
         }, {length:4, access:"write"});
-        second = dbg.softwareWatchpointOnce("watched", hit => {
+        second = dbg.hardwareWatchpointOnce("watched", hit => {
             if (hit.breakpoint.listLocationsNow().length) throw Error("watch still installed");
             console.log("write", hit.access, (hit.before as Value.Scalar<number>).$read(),
                         (hit.after as Value.Scalar<number>).$read());
@@ -1789,19 +1790,19 @@ def validate_debugging(client, fixture, directory, object_file, owned):
         events += logs(reply)
         output.extend(reply["output"])
     assert "first watch failed" in str(output),output
-    assert events[:2] == [["read", "read", 4, 33], ["write", "write", 33, 44]], reply
+    assert ["write", "write", 33, 44] in events, reply
     assert ["SIGUSR1", pid] in events and ["both watches settled"] in events, reply
     assert not reply["waiting_inputs"], reply
     assert reply["paused_threads"] == [pid], reply
     dump = str(directory / ("target-" + Path(fixture).name + ".zst"))
     frame_probe = """
-        const frames = dbg.thread(dbg.pid).backtrace(2);
+        const frames = await dbg.thread(dbg.pid).backtrace(2);
         for (const f of frames) console.log(f.pc, f.lookupPc, f.sp, f.unwindMethod);
     """
     live_frames = logs(client.script(frame_probe))
     assert len(live_frames) == 2 and live_frames[0][3] == "registers", live_frames
     # Instruction xref needs captured code bytes across all pages of main.
-    saved = client.script(f'dbg.coredump({json.dumps(dump)}, "full");', result_wait_ms=15000)
+    saved = client.script(f'await dbg.coredump({json.dumps(dump)}, "full");', result_wait_ms=15000)
     assert saved["result"]["status"] == "completed" and Path(dump).is_file(), saved
     reply = client.tool("core_open", path=dump, executable=fixture)
     assert "unavailable for a core file" in str(client.tool("gdb", command="info proc cmdline"))
@@ -1824,7 +1825,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     assert rich_symbols & derived_symbols, (rich_core["threads"], resolved_core["threads"])
     capture = client.tool("script_run", result_wait_ms=10000, src="""
         const a = await dbg.snapshot();
-        const b = dbg.snapshotSync();
+        const b = await dbg.snapshot();
         const {address} = await dbg.requireSymbol("fixture_stop");
         const line = await dbg.addrToLine(address);
         console.log(a.symbolStatus, b.symbolStatus, a.threads[0].frames[0].pc === b.threads[0].frames[0].pc,
@@ -2018,20 +2019,20 @@ def validate_bound_gdb(client, fixture, owned):
             await reject("ni; thread apply all bt");
             await reject("si; frame 1; finish");
             await reject("si; frame 1; if 0; frame 0; end; finish");
-            if (frame().pc !== before.pc) throw Error("partial step before preflight");
+            if ((await frame()).pc !== before.pc) throw Error("partial step before preflight");
             await helper();
-            checkReturn();
+            await checkReturn();
         });
         await t.withPauseThis(async () => {
             wake();
             if (!(await stale)) throw Error("stale callback");
-            checkReturn();
+            await checkReturn();
         });
         const nop = dbg.disassemble("step_line").find(i => i.mnemonic === "nop")!;
         await runTo(nop.address);
         await t.withPauseThis(async () => {
             await run("si 3; nexti 2");
-            if (frame().pc !== nop.address + 5n * BigInt(nop.bytes.length)) throw Error("step count");
+            if ((await frame()).pc !== nop.address + 5n * BigInt(nop.bytes.length)) throw Error("step count");
         });
         console.log("completed");
     """, result_wait_ms=5000)
@@ -2057,30 +2058,30 @@ def validate_selected_gdb(client, fixture, owned):
                 await deny(() => fmt.gdb("ni"));
                 await deny(() => fmt.gdb("thread " + main + "; si; thread " + peer));
                 await deny(() => threads[0].fmt.gdb("thread " + peer + "; ni"));
-                if (frame().pc !== before.pc) throw Error("partially executed an invalid batch");
+                if ((await frame()).pc !== before.pc) throw Error("partially executed an invalid batch");
                 stale = threads[0].fmt.gdb;
             });
             await """ + scope + """async threads => {
                 await deny(() => stale("si"));
                 await deny(() => fmt.gdb("ni"));
                 const worker = threads.find(t => t.tid === peer)!;
-                const idle = worker.backtrace(1)[0].pc;
+                const idle = (await worker.backtrace(1))[0].pc;
                 const driver = threads.find(t => t.tid === main)!;
                 await fmt.gdb("thread " + peer);
                 await Promise.resolve();
                 if (dbg.selection().tid !== peer || BigInt(await fmt.gdb("p/x $pc")) !== idle)
                     throw Error("lost explicit selection");
                 await driver.fmt.gdb("si");
-                if (dbg.selection().tid !== peer || frame().pc === before.pc)
+                if (dbg.selection().tid !== peer || (await frame()).pc === before.pc)
                     throw Error("pinned call changed selection");
                 await fmt.gdb("thread " + main + "; finish; thread " + peer);
-                checkReturn();
-                if (worker.backtrace(1)[0].pc !== idle || dbg.selection().tid !== peer)
+                await checkReturn();
+                if ((await worker.backtrace(1))[0].pc !== idle || dbg.selection().tid !== peer)
                     throw Error("stepped a peer");
                 await fmt.gdb("thread " + main);
                 await Promise.resolve();
                 const pc = await fmt.gdb("si; p/x $pc");
-                if (BigInt(pc) === dest || frame().pc !== BigInt(pc)) throw Error("wrong continuation");
+                if (BigInt(pc) === dest || (await frame()).pc !== BigInt(pc)) throw Error("wrong continuation");
                 await fmt.gdb("thread " + peer);
             });
             if (dbg.selection().tid !== original) throw Error("leaked selection");
@@ -2098,7 +2099,7 @@ def validate_selected_gdb(client, fixture, owned):
     reply = client.script(stop_on_call("step_schedule") + """
         await dbg.withPauseAll(async threads => {
             const text = await Promise.all(threads.map(t => t.fmt.gdb("si; p/x $pc")));
-            console.log(threads.length, threads.every((t,i) => BigInt(text[i]) === t.backtrace(1)[0].pc));
+            console.log(threads.length, (await Promise.all(threads.map(async (t,i) => BigInt(text[i]) === (await t.backtrace(1))[0].pc))).every(Boolean));
         });
     """, result_wait_ms=4000)
     assert logs(reply) == [[2, True]], reply
@@ -2107,6 +2108,26 @@ def validate_selected_gdb(client, fixture, owned):
 
 
 def validate_syscall_steps(client, fixture, owned):
+    if os.uname().machine == "x86_64":
+        pid = client.tool("run", path=fixture, arg=["step-raw-syscall"], pause=True)["result"]["pid"]
+        owned.add(pid)
+        reply = client.script(RUN_TO + """
+            await runTo("step_getpid_instruction");
+            await dbg.thread(dbg.pid).withPauseThis(async t => {
+                const before = await t.readRegisters() as any;
+                await t.stepi();
+                const after = await t.readRegisters() as any;
+                if (after.rip !== before.rip + 2n || Number(after.rax) !== dbg.pid)
+                    throw Error("getpid step lost or repeated");
+            });
+            const exit = dbg.waitExit(2000);
+            await fmt.gdb("continue");
+            const result = await exit;
+            console.log(result.kind === "exit" && result.reason === "code" && result.code);
+        """, result_wait_ms=4000)
+        assert logs(reply) == [[0]] and not reply["signals"] and not reply["paused_threads"], reply
+        owned.remove(pid)
+
     for phase, command in (("both", "si"), ("both", "ni"), ("entry", "ni"), ("exit", "si"),
                            ("both", "typescript"), ("both", "finish")):
         pid = client.tool("run", path=fixture, arg=["step-syscall"], pause=True)["result"]["pid"]
@@ -2120,8 +2141,8 @@ def validate_syscall_steps(client, fixture, owned):
                 events.push(hit.phase);
                 if (events.length > 2) throw Error("duplicate syscall stop");
                 await Promise.resolve();
-                const pc = () => hit.thread.backtrace(1)[0].pc;
-                const before = pc();
+                const pc = async () => (await hit.thread.backtrace(1))[0].pc;
+                const before = await pc();
                 if (hit.phase === "exit" && Number(hit.result) !== dbg.pid) throw Error("invalid result");
                 if (command === "typescript") await hit.thread.stepi();
                 else if (command === "finish" && hit.phase === "entry") {
@@ -2129,10 +2150,10 @@ def validate_syscall_steps(client, fixture, owned):
                     catch (e) { if (!String(e).includes("syscall catch")) throw e; }
                 } else await fmt.gdb(command);
                 if (hit.phase === "entry") {
-                    const regs = hit.thread.registers as any;
+                    const regs = await hit.thread.readRegisters() as any;
                     if (Number(dbg.arch === "aarch64" ? regs.x0 : regs.rax) !== dbg.pid)
                         throw Error("entry did not reach syscall exit");
-                } else if (before === pc()) throw Error("exit did not advance");
+                } else if (before === await pc()) throw Error("exit did not advance");
                 console.log(hit.phase);
             });
             const exit = dbg.waitExit(2500);
@@ -2193,14 +2214,14 @@ def validate_next_call(client, fixture, owned):
             await runTo("child_fixture");
             await dbg.thread(dbg.pid).withPauseThis(async thread => {{
             await thread.runToBranch();
-            const pc = thread.backtrace(1)[0].pc;
+            const pc = (await thread.backtrace(1))[0].pc;
             await thread.runToCall();
-            if (thread.backtrace(1)[0].pc !== pc) throw new Error("passed the call");
+            if ((await thread.backtrace(1))[0].pc !== pc) throw new Error("passed the call");
             const [call] = dbg.disassemble(pc, 1);
             const callee = await dbg.requireSymbol("fixture_stop");
             if (!["bl", "call"].includes(call.mnemonic)) throw new Error(call.mnemonic);
             {action}
-            console.log(thread.backtrace(1)[0].pc === {expected});
+            console.log((await thread.backtrace(1))[0].pc === {expected});
             }});
         """)
         assert logs(result) == [[True]], (action, result)
@@ -2213,13 +2234,13 @@ def stop_on_call(name):
         await runTo("{name}");
         const t = dbg.thread(dbg.pid);
         await t.withPauseThis(thread => thread.runToCall());
-        const frame = () => t.backtrace(1)[0];
-        const before = frame();
+        const frame = async () => (await t.backtrace(1))[0];
+        const before = (await frame());
         const call = dbg.disassemble(before.pc, 1)[0];
         if (!["bl", "call"].includes(call.mnemonic)) throw Error(call.mnemonic);
         const dest = before.pc + BigInt(call.bytes.length);
-        function checkReturn() {{
-            const after = frame();
+        async function checkReturn() {{
+            const after = (await frame());
             if (after.pc !== dest || after.sp !== before.sp) throw Error("wrong return frame");
         }}
     """
@@ -2227,18 +2248,18 @@ def stop_on_call(name):
 
 STEP_TIMING = stop_on_call("step_driver") + """
     const next = await dbg.measure(() => t.withPauseThis(thread => thread.nexti()));
-    checkReturn();
+    await checkReturn();
     const nop = dbg.disassemble("step_line").find(i => i.mnemonic === "nop")!;
     await runTo(nop.address);
     const line = await dbg.measure(() => t.withPauseThis(thread => thread.stepi(16)));
-    if (frame().pc !== nop.address + 16n * BigInt(nop.bytes.length)) throw Error("wrong source line");
+    if ((await frame()).pc !== nop.address + 16n * BigInt(nop.bytes.length)) throw Error("wrong source line");
     console.log(next.elapsedMs, line.elapsedMs);
 """
 
 STEP_CATCH_TIMING = stop_on_call("step_driver") + """
     dbg.catchSyscall(dbg.pid, "both");
     const next = await dbg.measure(() => t.withPauseThis(thread => thread.nexti()));
-    checkReturn();
+    await checkReturn();
     dbg.catchSyscall(dbg.pid, null);
     console.log(next.elapsedMs);
 """
@@ -2260,7 +2281,7 @@ FULL_BANK = """
 
 STEP_FULL_TIMING = stop_on_call("step_driver") + FULL_BANK + """
     const next = await dbg.measure(() => t.withPauseThis(thread => thread.nexti()));
-    checkReturn(); checkCode();
+    await checkReturn(); checkCode();
     console.log(next.elapsedMs);
 """
 
@@ -2292,7 +2313,7 @@ def validate_tail_frames(client, directory, owned):
         owned.add(pid)
         reply = client.script(RUN_TO + """
             await runTo("tail_c");
-            console.log(dbg.thread(dbg.pid).backtrace(4).map(f => f.symbol ?? "?"));
+            console.log((await dbg.thread(dbg.pid).backtrace(4)).map(f => f.symbol ?? "?"));
         """, result_wait_ms=8000)
         assert reply["result"]["status"] == "completed", reply
         [[frames]] = logs(reply)
@@ -2345,7 +2366,7 @@ def validate_parallel_steps(client, fixture, owned):
             let active = 0, peak = 0;
             const bp = dbg.softwareBreakpoint(""" + ('"parallel_body"' if mode == "finish" else 'call.address') + """, async hit => {
                 const t = hit.thread;
-                const r = t.registers as any;
+                const r = await t.readRegisters() as any;
                 const arg = Number(dbg.arch === "aarch64" ? r.x0 : r.rdi);
                 if (arg === 4) return;
                 const before = dbg.memory.readUint32(beat);
@@ -2353,8 +2374,9 @@ def validate_parallel_steps(client, fixture, owned):
                 peak = Math.max(peak, ++active);
                 try {
                     """ + action + """
-                    const ret = Number(dbg.arch === "aarch64" ? r.x0 : r.rax);
-                    if (ret !== 100 + arg || t.backtrace(1)[0].pc !== dest)
+                    const returned = await t.readRegisters() as any;
+                    const ret = Number(dbg.arch === "aarch64" ? returned.x0 : returned.rax);
+                    if (ret !== 100 + arg || (await t.backtrace(1))[0].pc !== dest)
                         throw Error("wrong thread or return PC");
                     if (dbg.memory.readUint32(beat) <= before) throw Error("heartbeat blocked");
                     results.push(ret);
@@ -2399,14 +2421,14 @@ def validate_stepping(client, fixture, owned):
         const peer = dbg.threads().find(row => row.tid !== dbg.pid)!.tid;
         const ack = (await dbg.requireSymbol("step_ack")).address;
     """
-    check("step-schedule", start + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
+    check("step-schedule", start + "await t.withPauseThis(thread => thread.nexti()); await checkReturn();")
     chain = """
-        checkReturn();
+        await checkReturn();
         const read = async (name: string) => dbg.memory.readUint64((await dbg.requireSymbol(name)).address);
         if (!dbg.memory.readUint32(ack) || await read("step_link") !== await read("step_outer_fp"))
             throw Error("peer blocked or frame chain corrupted");
         const seen = await read("step_observed_return");
-        const r = t.registers;
+        const r = await t.readRegisters();
         if ((dbg.arch === "aarch64" ? (r as {x30: bigint}).x30 : dbg.memory.readUint64(await read("step_saved_slot"))) !== dest)
             throw Error("return link not restored");
     """
@@ -2424,8 +2446,8 @@ def validate_stepping(client, fixture, owned):
     bare = stop_on_call("step_bare_call") + FULL_BANK
     check("step-bare", bare + """
         await t.withPauseThis(thread => thread.nexti(1, "scratchpad"));
-        checkReturn(); checkCode();
-        const r = t.registers;
+        await checkReturn(); checkCode();
+        const r = await t.readRegisters();
         const seen = dbg.arch === "aarch64" ? (r as {x0: bigint}).x0 : (r as {rax: bigint}).rax;
         if (seen === dest || !seen) throw Error("frameless call missed scratchpad");
     """)
@@ -2434,9 +2456,9 @@ def validate_stepping(client, fixture, owned):
         for method in ("hardware", "software", "scratchpad"):
             check(arg, tail + (FULL_BANK if method != "hardware" else "") + f"""
                 await t.withPauseThis(thread => thread.nexti(1, "{'software' if method == 'software' else 'scratchpad'}"));
-                checkReturn();
+                await checkReturn();
                 {"checkCode();" if method != "hardware" else ""}
-                const r = t.registers;
+                const r = await t.readRegisters();
                 const link = dbg.arch === "aarch64" ? (r as {{x0: bigint}}).x0 : (r as {{rax: bigint}}).rax;
                 if (!link || (link !== dest) !== {str(method == "scratchpad").lower()})
                     throw Error("wrong inherited return address");
@@ -2444,31 +2466,31 @@ def validate_stepping(client, fixture, owned):
     check("step-tail", tail + """
         await t.withPauseThis(thread => thread.stepi());
         for (const name of ["step_tail_head", "step_tail_hop"]) {
-            if (frame().pc !== (await dbg.requireSymbol(name)).address) throw Error("skipped " + name);
+            if ((await frame()).pc !== (await dbg.requireSymbol(name)).address) throw Error("skipped " + name);
             await t.withPauseThis(thread => thread.nexti());
         }
-        if (frame().pc !== (await dbg.requireSymbol("step_bare")).address) throw Error("missed tail target");
-        await t.withPauseThis(thread => thread.finish()); checkReturn();
+        if ((await frame()).pc !== (await dbg.requireSymbol("step_bare")).address) throw Error("missed tail target");
+        await t.withPauseThis(thread => thread.finish()); await checkReturn();
     """)
-    check("step-tail-jump", tail + "await t.withPauseThis(thread => thread.stepi()); await t.withPauseThis(thread => thread.finish()); checkReturn();")
+    check("step-tail-jump", tail + "await t.withPauseThis(thread => thread.stepi()); await t.withPauseThis(thread => thread.finish()); await checkReturn();")
     inner_stop = """
         const inside = dbg.disassemble("step_bare", 4).find(i => i.mnemonic === "nop")!;
         const arrived = createCompletion();
         const bp = dbg.softwareBreakpoint(inside.address, arrived.complete);
         try { await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); throw Error("missed frameless stop"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
-        if (!await arrived.wait(1000) || t.backtrace(3)[1]?.pc !== dest)
+        if (!await arrived.wait(1000) || (await t.backtrace(3))[1]?.pc !== dest)
             throw Error("missing caller at frameless stop");
         bp.remove();
     """
     check("step-tail", tail + FULL_BANK + inner_stop + """
         slots[0].remove();
-        await t.withPauseThis(thread => thread.finish()); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.finish()); await checkReturn(); checkCode();
     """)
     interrupted = bare + inner_stop
     check("step-bare", interrupted + """
         slots[0].remove();
-        await t.withPauseThis(thread => thread.runToAddress(dest)); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.runToAddress(dest)); await checkReturn(); checkCode();
     """)
     with tempfile.TemporaryDirectory() as directory:
         marker = Path(directory) / "returned"
@@ -2499,48 +2521,48 @@ def validate_stepping(client, fixture, owned):
         await t.withPauseThis(thread => thread.nexti(1, "scratchpad"));
         if (observed !== peer || !dbg.memory.readUint32(ack)) throw Error("peer failed to progress");
         bp.remove();
-        checkReturn();
+        await checkReturn();
     """)
     check("step-reenter", start + FULL_BANK + """
         await t.withPauseThis(thread => thread.nexti());
-        checkReturn(); checkCode();
+        await checkReturn(); checkCode();
         if (!dbg.memory.readUint32(ack)) throw Error("bystander could not cross return point");
     """)
     check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
-        await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); await checkReturn(); checkCode();
     """)
     check("step-schedule", start + FULL_BANK + """
         const arrived = createCompletion();
         dbg.softwareBreakpoint("step_walk_chain", arrived.complete);
         try { await t.withPauseThis(thread => thread.nexti(1, "scratchpad")); throw Error("missed inner stop"); }
         catch (e) { if (!String(e).includes("interrupted")) throw e; }
-        if (!await arrived.wait(1000) || !t.backtrace(6).some(f => f.pc === dest))
+        if (!await arrived.wait(1000) || !(await t.backtrace(6)).some(f => f.pc === dest))
             throw Error("missing true caller at inner stop");
-        const raw = dbg.snapshotSync({frameLimit:6});
+        const raw = await dbg.snapshot({frameLimit:6});
         if (!raw.threads.find(row => row.tid === dbg.pid)!.frames.some(f => f.pc === dest))
             throw Error("missing true caller in frame-pointer snapshot");
         slots[0].remove();
         await t.withPauseThis(thread => thread.runToAddress(dest));
-        checkCode(); checkReturn();
+        checkCode(); await checkReturn();
     """)
     check("step-schedule", start + """
         await fmt.gdb("set scheduler-locking step");
         await t.withPauseThis(async thread => { await thread.stepi(); await thread.finish(); });
-        checkReturn();
+        await checkReturn();
         await fmt.gdb("set scheduler-locking replay");
     """)
-    check("step-spawn", stop_on_call("step_spawn") + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
+    check("step-spawn", stop_on_call("step_spawn") + "await t.withPauseThis(thread => thread.nexti()); await checkReturn();")
     check("step-threads", stop_on_call("step_driver") + """
         await dbg.withPauseAll(async ts => {
             if (ts.length !== 2) throw Error("missing peer");
             await ts.find(thread => thread.tid === dbg.pid)!.nexti();
-            checkReturn();
+            await checkReturn();
         });
     """)
     for mode in ("replay", "off"):
         check("step-schedule", start + f'await fmt.gdb("set scheduler-locking {mode}");' + """
             await t.withPauseThis(thread => thread.nexti());
-            checkReturn();
+            await checkReturn();
             if (!dbg.memory.readUint32(ack)) throw Error("peer remained paused");
         """)
     check("step-schedule", start + """
@@ -2552,7 +2574,7 @@ def validate_stepping(client, fixture, owned):
         await t.withPauseThis(thread => thread.nexti());
         if (observed !== peer || !dbg.memory.readUint32(ack)) throw Error("peer failed to progress");
         bp.remove();
-        checkReturn();
+        await checkReturn();
     """)
     for mode in ("on", "step"):
         check("step-schedule", start + f'await fmt.gdb("set scheduler-locking {mode}");' + """
@@ -2561,21 +2583,21 @@ def validate_stepping(client, fixture, owned):
             // Peers resume as soon as the scoped step times out.
             await fmt.gdb("set scheduler-locking step");
             await t.withPauseThis(thread => thread.runToAddress(dest));
-            checkReturn();
+            await checkReturn();
             if (!dbg.memory.readUint32(ack)) throw Error("peer failed to resume after timeout");
             await fmt.gdb("set scheduler-locking replay");
         """)
-    check("step-recursion", stop_on_call("step_recursive") + "await t.withPauseThis(thread => thread.nexti()); checkReturn();")
+    check("step-recursion", stop_on_call("step_recursive") + "await t.withPauseThis(thread => thread.nexti()); await checkReturn();")
     check("steps", STEP_CATCH_TIMING)
     check("step-threads", STEP_FULL_TIMING)
     check("step-identity", stop_on_call("step_identity") + FULL_BANK + """
-        await t.withPauseThis(thread => thread.nexti()); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.nexti()); await checkReturn(); checkCode();
         const seen = dbg.memory.readUint64((await dbg.requireSymbol("step_caller")).address);
         if (seen !== dest) throw Error("changed callee's return address");
     """)
     check("step-recursion", stop_on_call("step_recursive") + FULL_BANK + """
         dbg.catchSyscall(dbg.pid, "both");
-        await t.withPauseThis(thread => thread.nexti()); checkReturn(); checkCode();
+        await t.withPauseThis(thread => thread.nexti()); await checkReturn(); checkCode();
         dbg.catchSyscall(dbg.pid, null);
     """)
     check("step-syscall", stop_on_call("step_syscall") + FULL_BANK + """
@@ -2587,7 +2609,7 @@ def validate_stepping(client, fixture, owned):
         if (hit.kind !== "syscall" || hit.name !== "getpid" || hit.phase !== "exit") throw Error("wrong stop");
         checkCode();
         slots[0].remove();
-        await t.withPauseThis(thread => thread.runToAddress(dest)); checkReturn();
+        await t.withPauseThis(thread => thread.runToAddress(dest)); await checkReturn();
         dbg.catchSyscall(dbg.pid, null);
     """)
     check("steps", stop_on_call("step_driver") + """
@@ -2595,9 +2617,9 @@ def validate_stepping(client, fixture, owned):
         dbg.catchSyscall(dbg.pid, "both");
         try { await t.withPauseThis(thread => thread.nexti()); throw Error("unexpected success"); }
         catch (e) { if (!String(e).includes("cannot preserve syscall capture")) throw e; }
-        if (frame().pc !== before.pc) throw Error("advanced despite conflicting slot");
+        if ((await frame()).pc !== before.pc) throw Error("advanced despite conflicting slot");
         user.remove();
-        await t.withPauseThis(thread => thread.nexti()); checkReturn();
+        await t.withPauseThis(thread => thread.nexti()); await checkReturn();
         dbg.catchSyscall(dbg.pid, null);
     """)
     for scope, phase in (("dbg.pid", "both"), ('"all"', "exit"), ("dbg.pid", "entry")):
@@ -2620,7 +2642,7 @@ def validate_stepping(client, fixture, owned):
                 if (hit.phase === "exit" && Number(hit.result) !== dbg.pid) throw Error("wrong result");
             }}
             await t.withPauseThis(thread => thread.runToAddress(dest));
-            checkReturn();
+            await checkReturn();
             dbg.catchSyscall({scope}, null);
         """)
     check("steps", """
@@ -2631,10 +2653,10 @@ def validate_stepping(client, fixture, owned):
                     hit.preventOtherBreakpointOnThisThread();
                     const t = hit.thread;
                     await t.runToCall();
-                    const pc = t.backtrace(1)[0].pc;
+                    const pc = (await t.backtrace(1))[0].pc;
                     const dest = pc + BigInt(dbg.disassemble(pc, 1)[0].bytes.length);
                     await t.nexti();
-                    if (t.backtrace(1)[0].pc !== dest) throw Error("suppressed breakpoint");
+                    if ((await t.backtrace(1))[0].pc !== dest) throw Error("suppressed breakpoint");
                     if (typeof (hit as any).pause !== "undefined") throw Error("stop escaped");
                     resolve();
                 } catch (e) { reject(e); }
@@ -2650,17 +2672,17 @@ def validate_stepping(client, fixture, owned):
             dbg.hardwareBreakpoint("step_line", arrived.complete);
             for (const name of {json.dumps(extra)} as string[]) dbg.hardwareBreakpoint(name);
             await t.withPauseThis(thread => thread.nexti());
-            checkReturn();
+            await checkReturn();
             await fmt.gdb("continue");
             if (!await arrived.wait(1000)) throw Error("lost hardware slot");
         """)
     for op in ("await t.withPauseThis(thread => thread.finish());", "await t.withPauseThis(thread => thread.runToAddress(dest));"):
-        check("steps", stop_on_call("step_driver") + "await t.withPauseThis(thread => thread.stepi());" + op + "checkReturn();")
+        check("steps", stop_on_call("step_driver") + "await t.withPauseThis(thread => thread.stepi());" + op + "await checkReturn();")
     check("steps", stop_on_call("step_driver") + """
         const arrived = createCompletion();
         dbg.softwareBreakpoint(dest, arrived.complete);
         await t.withPauseThis(thread => thread.nexti());
-        checkReturn();
+        await checkReturn();
         await fmt.gdb("continue");
         if (!await arrived.wait(1000)) throw Error("lost breakpoint");
     """)
@@ -2672,7 +2694,7 @@ def validate_stepping(client, fixture, owned):
             arrived.complete();
         });
         await t.withPauseThis(thread => thread.nexti());
-        checkReturn();
+        await checkReturn();
         await fmt.gdb("continue");
         if (!await arrived.wait(1000)) throw Error("shared user breakpoint lost");
     """)
@@ -2684,7 +2706,7 @@ def validate_stepping(client, fixture, owned):
         if (!cancelled) throw Error("unfinished step outlived scope");
         checkCode();
         await t.withPauseThis(thread => thread.nexti());
-        checkReturn(); checkCode();
+        await checkReturn(); checkCode();
     """)
     for bank in ("", FULL_BANK):
         check("steps", stop_on_call("step_driver") + bank + """
@@ -2694,8 +2716,8 @@ def validate_stepping(client, fixture, owned):
             try { await t.withPauseThis(thread => thread.nexti()); } catch { interrupted = true; }
             if (!interrupted) throw Error("missed inner breakpoint");
             if (!await arrived.wait(1000)) throw Error("wrong breakpoint");
-            if (t.backtrace(2)[1].pc !== dest) throw Error("wrong caller");
-        """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.withPauseThis(thread => thread.runToAddress(dest)); checkReturn();")
+            if ((await t.backtrace(2))[1].pc !== dest) throw Error("wrong caller");
+        """ + ("checkCode(); slots[0].remove();" if bank else "") + "await t.withPauseThis(thread => thread.runToAddress(dest)); await checkReturn();")
     for arg, reason in (("step-timeout", "deadline"), ("step-signal", "interrupted")):
         reply = check(arg, stop_on_call("step_blocked") + FULL_BANK + """
             const vars = {stage:0};
@@ -2716,7 +2738,7 @@ def validate_stepping(client, fixture, owned):
             try { await t.withPauseThis(thread => thread.nexti()); throw Error("unexpected success"); }
             catch (e) { console.log(String(e)); }
         """ + ("checkCode();" if bank else "") + ("""
-            if (!t.backtrace(4).some(f => f.pc === dest)) throw Error("missing caller after timeout");
+            if (!(await t.backtrace(4)).some(f => f.pc === dest)) throw Error("missing caller after timeout");
             const arrived = createCompletion();
             dbg.softwareBreakpoint("step_line", arrived.complete);
             dbg.memory.writeUint32((await dbg.requireSymbol("step_release")).address, 1);
@@ -2740,7 +2762,7 @@ def validate_pause_scopes(client, fixture, owned):
         console.log(await thread.withPauseThis(async t => {
             stale = t;
             await Promise.resolve();
-            return [t.tid, !!(await dbg.findSymbol("main")), t.backtrace(1).length];
+            return [t.tid, !!(await dbg.findSymbol("main")), (await t.backtrace(1)).length];
         }));
         console.log(ids, await dbg.withPauseSome(ids, ts => ts.map(t => t.tid)));
         console.log(await dbg.withPauseAll(ts => ts.length));
@@ -3032,7 +3054,7 @@ def validate_signal_policy(client, fixture, owned):
             } else {
                 await reject(old);
                 await hit.deliverSignalAndStep();
-                if (hit.thread.backtrace(1)[0].symbol !== "on_signal")
+                if ((await hit.thread.backtrace(1))[0].symbol !== "on_signal")
                     throw Error("did not enter signal handler");
             }
             const alias: any = hit;
@@ -3054,7 +3076,7 @@ def validate_signal_policy(client, fixture, owned):
     result = client.script("""
         dbg.onSignal("SIGUSR1", async hit => {
             await hit.deliverSignalAndStep();
-            console.log(hit.thread.backtrace(1)[0].symbol);
+            console.log((await hit.thread.backtrace(1))[0].symbol);
         });
         dbg.onSignal("SIGTRAP", hit => {
             console.log("application trap");
@@ -3084,7 +3106,7 @@ def validate_signal_policy(client, fixture, owned):
             let denied = false;
             try { await fmt.gdb("si"); } catch (e) { denied = String(e).includes("Pending signal"); }
             if (!denied) throw Error("GDB stepped inside a signal handler");
-            console.log(hit.thread.backtrace(1).length);
+            console.log((await hit.thread.backtrace(1)).length);
         });
     """ + resume_and_wait, result_wait_ms=5000)
     assert logs(result) == [[1], [94]] and not result["paused_threads"], result
@@ -3417,10 +3439,10 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             # The service is blocked in read(), but the debugger has not stopped it.
             # The same thread handle inside withPauseThis must see the actual stop.
             reply = client.script("""const t = dbg.thread(dbg.pid);
-for (let i = 0; i < 3; i++) console.log(t.eval("packet.length").value);
-await t.withPauseThis(() => console.log(t.eval("packet.length").value));
-try { t.eval("missing_aidbg_local"); } catch (e) { console.log("unavailable"); }
-if (t.eval("6 * 7").value !== 42 || t.eval("0 && counted()").value !== 0)
+for (let i = 0; i < 3; i++) console.log((await t.eval("packet.length")).value);
+await t.withPauseThis(async () => console.log((await t.eval("packet.length")).value));
+try { await t.eval("missing_aidbg_local"); } catch (e) { console.log("unavailable"); }
+if ((await t.eval("6 * 7")).value !== 42 || (await t.eval("0 && counted()")).value !== 0)
     throw new Error("unexpected constant result");
 """)
             warnings = [row["value"] for row in reply["output"] if row["value"].get("action") == "evalRunning"]
@@ -3622,7 +3644,7 @@ def validate_storage_rules(client, fixture, library, directory, owned):
             locations.append(result["items"][0]["runtime_address"])
         assert None not in locations and len(set(locations)) == 2, locations
         dump = str(directory / "storage-instances.zst")
-        client.tool("script_run", src=f'dbg.coredump({json.dumps(dump)},"full");', result_wait_ms=15000)
+        client.tool("script_run", src=f'await dbg.coredump({json.dumps(dump)},"full");', result_wait_ms=15000)
         finish(pid)
         client.tool("core_open", path=dump, executable=fixture)
         replay = client.tool("script_run", src=multi_probe, result_wait_ms=10000)
@@ -3769,9 +3791,9 @@ def validate_known_issues(client, fixture, owned, directory):
     reply = client.tool("script_run", result_wait_ms=5000, src=RUN_TO + """
         await runTo("fixture_stop");
         const thread = dbg.thread(dbg.pid);
-        console.log(thread.eval("local.length", {frame:1}).value, thread.eval("local.length", {frame:2}).value);
+        console.log((await thread.eval("local.length", {frame:1})).value, (await thread.eval("local.length", {frame:2})).value);
         await fmt.gdb("frame 1; p local.length; up; p/x local.length; down; p local.length");
-        if (m.typeOfVar("local")?.$size !== m.fromDwarf("Packet").$size || m.typeOfVar("argument") !== undefined)
+        if ((await m.typeOfVar("local"))?.$size !== m.fromDwarf("Packet").$size || await m.typeOfVar("argument") !== undefined)
             throw Error("typeOfVar ignored the selected caller frame");
         await fmt.gdb("continue");
         const exit = await dbg.waitExit(3000);
@@ -3888,19 +3910,19 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
                 await fmt.symbols({pattern:"duplicate_global", all:true});
             }
             if (i === 1 && verifyFrameValues) {
-                const globalType = m.typeOfVar("global_context");
-                if (m.typeOfVar("input")?.$size !== 4 || globalType?.$size !== 16) {
+                const globalType = await m.typeOfVar("global_context");
+                if ((await m.typeOfVar("input"))?.$size !== 4 || globalType?.$size !== 16) {
                     throw Error("incorrect lookup in the shared-library frame");
                 }
                 let ambiguous = false;
-                try { m.typeOfVar("duplicate_global"); } catch (e) { ambiguous = String(e).includes("definitions"); }
+                try { await m.typeOfVar("duplicate_global"); } catch (e) { ambiguous = String(e).includes("definitions"); }
                 if (!ambiguous) throw Error("duplicate global definitions must be diagnosed");
-                if (Number(hit.thread.eval("global_context.type").value) !== 42) {
+                if (Number((await hit.thread.eval("global_context.type")).value) !== 42) {
                     throw Error("cross-module value lookup");
                 }
                 // GDB frame selection is scoped to the command batch in a hit.
                 const frames = await fmt.gdb("up; p sizeof(library); down");
-                if (!frames.split("\\n").includes("8") || m.typeOfVar("input")?.$size !== 4)
+                if (!frames.split("\\n").includes("8") || (await m.typeOfVar("input"))?.$size !== 4)
                     throw Error("wrong caller or callback frame: " + frames);
             }
         };
@@ -4049,13 +4071,13 @@ def validate_debug_cases(client, fixtures, owned):
         }
         if (index !== 1) return;
         const thread = hit.thread;
-        const frame = thread.backtrace(1)[0];
+        const frame = (await thread.backtrace(1))[0];
         const match = dbg.symbolAt(frame.lookupPc);
         if (!frame.demangledName?.includes("Reader::read") ||
             frame.symbolMatch?.name !== match?.name || frame.symbolMatch?.match !== match?.match) {
             throw new Error("stack frame and symbolAt disagree");
         }
-        if (thread.locals().length !== 0) throw new Error("unreadable locals at entry");
+        if ((await thread.locals()).length !== 0) throw new Error("unreadable locals at entry");
         await thread.nexti(1);
         });
         await fmt.gdb("continue");
@@ -4068,7 +4090,7 @@ def validate_debug_cases(client, fixtures, owned):
     script("""
         const done = createCompletion();
         dbg.softwareBreakpoint("blocks_for", async hit => {
-        const [callee, caller] = hit.thread.backtrace(2);
+        const [callee, caller] = await hit.thread.backtrace(2);
         const listing = dbg.list(caller, 2);
         const raw = await dbg.addrToLine(caller.lookupPc);
         if (!raw || raw.file !== caller.file || raw.line !== caller.line) {
@@ -4088,8 +4110,8 @@ def validate_debug_cases(client, fixtures, owned):
         dbg.memory.writeBytes(BigInt(slot), middle);
         if (buffer[0] || buffer[5]) throw Error("subarray boundary");
         dbg.memory.writeUint32(BigInt(slot), 70001);
-        if (hit.thread.backtrace(0).length !== 0) throw Error("unexpected frames");
-        const updated = hit.thread.backtrace(2)[1].locals?.bytes?.value;
+        if ((await hit.thread.backtrace(0)).length !== 0) throw Error("unexpected frames");
+        const updated = (await hit.thread.backtrace(2))[1].locals?.bytes?.value;
         if (caller.locals?.bytes?.value !== 70000) throw Error("frame changed after capture");
         dbg.memory.writeUint32(BigInt(slot), 70000);
         console.log(updated);
@@ -4097,7 +4119,7 @@ def validate_debug_cases(client, fixtures, owned):
         let parameter: import("aidbg").Variable["value"] = null;
         for (let i = 0; i < 5; ++i) {
             await controlled.nexti(1);
-            parameter = controlled.backtrace(1)[0].parameters?.bytes?.value ?? null;
+            parameter = (await controlled.backtrace(1))[0].parameters?.bytes?.value ?? null;
             if (parameter === 4464) break;
         }
         console.log(parameter);

@@ -15,6 +15,8 @@ impl Live {
             trace,
             launched,
             raw_snapshot: None,
+            batch_tid: None,
+            batch_pause: None,
             exit_reported: false,
             paused: BTreeSet::new(),
             fatal_stops: BTreeMap::new(),
@@ -37,7 +39,6 @@ impl Live {
             stack_images: Default::default(),
             watch_values: BTreeMap::new(),
             suppress: BTreeSet::new(),
-            last_software_tid: 0,
             linked: Vec::new(),
             dwarf: Vec::new(),
             auto_scratch: true,
@@ -519,12 +520,33 @@ impl Live {
         self.trace.threads.get(&tid).is_some_and(|thread| thread.stop.is_none())
     }
 
+    // A read batch is lazy: constant expressions and raw memory reads never
+    // stop the target. Only adjacent reads of the same thread can share it.
+    pub fn read_batch(&mut self, tid: Option<i32>) -> Result<()> {
+        if self.batch_tid != tid || self.batch_pause.as_ref().is_some_and(|(_,end)| Instant::now() >= *end) {
+            self.batch_tid = None;
+            if let Some((scope,_)) = self.batch_pause.take() { self.release_scope(scope)?; }
+        }
+        self.batch_tid = tid;
+        Ok(())
+    }
+
+    pub(super) fn acquire_batch_read(&mut self, tid:i32, deadline:Instant) -> Result<()> {
+        if self.batch_tid == Some(tid) && self.batch_pause.is_none() && self.thread_running(tid) {
+            let scope = self.pause_scope(Some(vec![tid]), deadline)?;
+            self.batch_pause = Some((scope, Instant::now() + Duration::from_millis(5)));
+        }
+        Ok(())
+    }
+
     pub fn with_stopped<T>(
         &mut self,
         tid: i32,
         action: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.with_stopped_until(tid, Instant::now() + DEADLINE, action)
+        let deadline = Instant::now() + DEADLINE;
+        self.acquire_batch_read(tid, deadline)?;
+        self.with_stopped_until(tid, deadline, action)
     }
 
     pub(super) fn with_stopped_until<T>(
@@ -569,13 +591,12 @@ impl Live {
         result.and_then(|value| cleanup.map(|()| value))
     }
 
-    pub(super) fn restore_temporary_stops(&mut self, previous: &BTreeSet<i32>) -> Result<()> {
+    pub(crate) fn restore_temporary_stops(&mut self, previous: &BTreeSet<i32>) -> Result<()> {
         let mut cleanup = Ok(());
         for tid in self.tids() {
             if !previous.contains(&tid)
                 && !self.paused.contains(&tid)
                 && !self.callbacks.contains(&tid)
-                && !self.traced(tid)
                 && matches!(
                     self.trace.threads.get(&tid).and_then(|t| t.stop),
                     Some(Stop::Interrupt)

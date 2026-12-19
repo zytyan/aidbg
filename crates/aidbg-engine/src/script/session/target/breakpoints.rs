@@ -53,7 +53,7 @@ impl Live {
             if self.identity(tid).ok() != Some(identity) { continue; }
             // New signals and breakpoints belong to the normal dispatch loop.
             if matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt | Stop::Step))
-                && !self.callbacks.contains(&tid) && !self.traced(tid)
+                && !self.callbacks.contains(&tid)
                 && let Err(err) = self.resume(tid)
             {
                 result = Err(err);
@@ -83,7 +83,6 @@ impl Live {
             .iter()
             .filter(|(_, point)| {
                 point.active
-                    && !point.software_watch
                     && point.kind != Kind::Software
                     && point.thread.is_none_or(|thread| thread == (tid, identity))
             })
@@ -196,7 +195,7 @@ impl Live {
             && self
                 .points
                 .values()
-                .any(|p| p.kind != Kind::Software && !p.software_watch
+                .any(|p| p.kind != Kind::Software
                     && p.thread.is_none_or(|scope|scope==(tid,thread.identity)))
         {
             self.program(tid)?;
@@ -260,11 +259,7 @@ impl Live {
             {
                 continue;
             }
-            if self.traced(tid) {
-                self.trace.stop_thread(tid, Instant::now() + DEADLINE)?;
-            } else {
-                self.resume(tid)?;
-            }
+            self.resume(tid)?;
             self.paused.remove(&tid);
             self.initial_attach.remove(&tid);
         }
@@ -306,7 +301,7 @@ impl Live {
 
     pub(super) fn update_point(&mut self, id: u32, point: Option<Point>) -> Result<()> {
         if point.is_none_or(|p|!p.active) && let Some(old)=self.points.get(&id).copied()
-            && old.kind==Kind::Software && !old.software_watch && old.active
+            && old.kind==Kind::Software && old.active
             && !self.step_sites.contains_key(&old.address) {
             self.verify()?;
             if self.trace.remove_stopped_site(old.address)? {
@@ -316,7 +311,7 @@ impl Live {
         }
         let affected = self.points.get(&id).copied().or(point)
             .ok_or_else(|| error("breakpoint no longer exists"))?;
-        let hardware = affected.kind != Kind::Software && !affected.software_watch;
+        let hardware = affected.kind != Kind::Software;
         let selected = affected.thread.filter(|_| hardware);
         // Multiple sites, live steps and shared slot layouts keep their
         // original atomic update and rollback under a single freeze.
@@ -353,9 +348,7 @@ impl Live {
             }
             let previous = live.points.remove(&id);
             if let Some(point) = point { live.points.insert(id, point); }
-            let update = if affected.software_watch {
-                Ok(())
-            } else if affected.kind == Kind::Software {
+            let update = if affected.kind == Kind::Software {
                 let old = previous.is_some_and(|p| p.active);
                 let new = point.is_some_and(|p| p.active);
                 if old == new || live.step_sites.contains_key(&affected.address) { Ok(()) } else if new {
@@ -391,7 +384,7 @@ impl Live {
                 self.trace.stop_batch(tid,tid,Instant::now()+DEADLINE)?;
                 let result = apply(self);
                 if let Some(t) = self.trace.threads.get(&tid) && t.identity==identity
-                    && matches!(t.stop,Some(Stop::Interrupt)) && !self.traced(tid)
+                    && matches!(t.stop,Some(Stop::Interrupt))
                     && !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
                     self.resume(tid)?;
                 }
@@ -628,11 +621,10 @@ impl Live {
         address: u64,
         args: &api::AddPointArgs,
     ) -> Result<()> {
-        let software_watch = kind == "software_watchpoint";
         let kind = match kind {
             "software_breakpoint" => Kind::Software,
             "hardware_breakpoint" => Kind::Hardware,
-            "hardware_watchpoint" | "software_watchpoint" => {
+            "hardware_watchpoint" => {
                 let length = args.length.ok_or_else(|| error("missing length"))? as usize;
                 if !matches!(length, 1 | 2 | 4 | 8) || !address.is_multiple_of(length as u64) {
                     return Err(error(
@@ -641,7 +633,7 @@ impl Live {
                 }
                 let access = match args.access.as_deref() {
                     Some("write") => WatchAccess::Write,
-                    Some("read") if software_watch || cfg!(target_arch = "aarch64") => {
+                    Some("read") if cfg!(target_arch = "aarch64") => {
                         WatchAccess::Read
                     }
                     Some("read") => {
@@ -676,7 +668,6 @@ impl Live {
             address,
             thread,
             active: true,
-            software_watch,
             hits: 0,
         };
         self.update_point(id, Some(point))?;
@@ -695,7 +686,7 @@ impl Live {
         Ok(())
     }
 
-    pub fn tick(&mut self, signals: &BTreeSet<i32>, locked: bool) -> Result<Vec<Event>> {
+    pub fn tick(&mut self, signals: &BTreeSet<i32>) -> Result<Vec<Event>> {
         self.trace.poll()?;
         if self.has_steps() && (self.trace.exec_observed() || self.trace.awaiting_fork()
             || self.steps.keys().any(|tid| !self.trace.threads.contains_key(tid)))
@@ -787,14 +778,6 @@ impl Live {
             return Err(error(
                 "software breakpoints invalidated by a shared-address-space fork; detach and reattach",
             ));
-        }
-        if locked {
-            self.paused.extend(
-                self.trace
-                    .threads
-                    .iter()
-                    .filter_map(|(&tid, t)| t.newborn.then_some(tid)),
-            );
         }
         self.syscall_entries
             .retain(|tid, _| self.trace.threads.contains_key(tid));
@@ -931,15 +914,8 @@ impl Live {
                     continue;
                 }
             }
-            if !self.paused.contains(&tid) && !self.traced(tid) {
+            if !self.paused.contains(&tid) {
                 self.resume(tid)?;
-            }
-        }
-        if let Some(tid) = self.next_software_thread() {
-            let new_events = self.observe_instruction(tid)?;
-            if !new_events.is_empty() {
-                self.callbacks.insert(tid);
-                events.extend(new_events);
             }
         }
         Ok(events)

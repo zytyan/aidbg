@@ -110,123 +110,11 @@ impl Live {
         WatchHit::new(length, configured, before, current)
     }
 
-    pub(super) fn traced(&self, tid: i32) -> bool {
-        self.points.values().any(|p| {
-            p.active && p.software_watch && p.thread.is_none_or(|(target, identity)| {
-                target == tid && self.trace.threads.get(&tid).is_some_and(|t| t.identity == identity)
-            })
-        })
-    }
-
     pub fn has_runnable_stop(&self) -> bool {
         !self.fatal_pending() && self.trace.threads.iter().any(|(&tid, thread)| {
             thread.stop.is_some()
                 && !self.paused.contains(&tid)
                 && !self.callbacks.contains(&tid)
-        })
-    }
-
-    pub(super) fn next_software_thread(&mut self) -> Option<i32> {
-        let eligible = |&&tid: &&i32| {
-            !self.paused.contains(&tid)
-                && !self.callbacks.contains(&tid)
-                && !self.trace.stepping(tid)
-                && self.traced(tid)
-        };
-        let threads = self.trace.threads.keys();
-        let tid = threads
-            .clone()
-            .filter(eligible)
-            .copied()
-            .find(|&tid| tid > self.last_software_tid)
-            .or_else(|| threads.filter(eligible).copied().next())?;
-        self.last_software_tid = tid;
-        Some(tid)
-    }
-
-    pub(super) fn observe_instruction(&mut self, tid: i32) -> Result<Vec<Event>> {
-        self.with_frozen(|live| {
-            let stop = live
-                .trace
-                .threads
-                .get(&tid)
-                .ok_or_else(|| crate::error("thread exited"))?
-                .stop;
-            let deadline = Instant::now() + DEADLINE;
-            // Give pending delivery and hardware stops their normal event handling.
-            if !matches!(
-                stop,
-                Some(Stop::Interrupt | Stop::Step | Stop::ExecBoundary)
-            ) {
-                if live.handled_stops.contains(&tid) {
-                    live.resume(tid)?;
-                }
-                return Ok(Vec::new());
-            }
-            let state = regs::read(tid)?;
-            let pc = state.stack.get(regs::PC)?;
-            let decoded = crate::script::session::instruction::decode(&live.trace, pc, &state).ok();
-            let identity = live.identity(tid)?;
-            let watched: Vec<_> = live
-                .points
-                .iter()
-                .filter(|(_, p)| {
-                    p.active
-                        && p.software_watch
-                        && p.thread.is_none_or(|target| target == (tid, identity))
-                })
-                .filter_map(|(&id, p)| {
-                    let Kind::Watch { length, access } = p.kind else {
-                        return None;
-                    };
-                    Some((
-                        id,
-                        p.address,
-                        length,
-                        access,
-                        live.trace.read_word(p.address, length).ok()?,
-                    ))
-                })
-                .collect();
-            let stop = live.trace.step_one(tid, deadline);
-            live.handled_stops.remove(&tid);
-            if live.trace.stepping(tid) && Instant::now() >= deadline {
-                return Ok(Vec::new());
-            }
-            if !matches!(stop?, Some(Stop::Step)) {
-                return Ok(Vec::new());
-            }
-            let mut events = Vec::new();
-            for (id, address, length, configured, before) in watched {
-                let after = live.trace.read_word(address, length).ok();
-                let memory = decoded
-                    .iter()
-                    .flat_map(|insn| &insn.memory)
-                    .filter(|access| access.overlaps(address, length));
-                let read = memory.clone().any(|access| access.reads());
-                let write = after.is_some_and(|after| after != before)
-                    || memory.clone().any(|access| access.writes());
-                let access = match configured {
-                    WatchAccess::Read if read => Some("read"),
-                    WatchAccess::Write | WatchAccess::ReadWrite if write => Some("write"),
-                    WatchAccess::ReadWrite if read => Some("read"),
-                    _ => None,
-                };
-                if access.is_some() {
-                    events.push(Event::Breakpoint {
-                        tid,
-                        id,
-                        address,
-                        watch: Some(WatchHit {
-                            length,
-                            before: Some(before),
-                            after,
-                            access,
-                        }),
-                    });
-                }
-            }
-            Ok(events)
         })
     }
 
@@ -255,7 +143,7 @@ impl Live {
         }
         // Release a handled hit before waking script waiters or replying to MCP.
         // A new event encountered while stepping still needs normal dispatch.
-        if !self.paused.contains(&tid) && !self.traced(tid)
+        if !self.paused.contains(&tid)
             && let Some(stop) = self.trace.threads.get(&tid).and_then(|t| t.stop)
             && (self.handled_stops.contains(&tid) || matches!(stop, Stop::Interrupt | Stop::Step))
         {

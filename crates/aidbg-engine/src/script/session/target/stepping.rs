@@ -176,7 +176,7 @@ impl Live {
         locked: bool,
         deadline: Instant,
     ) -> Result<()> {
-        let mut fast = !self.traced(tid) && !self.suppress.contains(&tid);
+        let mut fast = !self.suppress.contains(&tid);
         loop {
             let (pc, current_sp) = self.step_position(tid)?;
             if pc == target && sp.is_none_or(|sp| current_sp == sp) {
@@ -383,7 +383,7 @@ impl Live {
             if self.new_step_event(peer)? {
                 return Ok(Some(peer));
             }
-            if !running || self.traced(peer) {
+            if !running {
                 continue;
             }
             match stop {
@@ -525,25 +525,18 @@ impl Live {
         let options =
             coredump::CaptureOptions::new(mode, coredump::DEFAULT_TIMEOUT_MS, None, None)?
                 .for_process(self.start);
-        self.with_frozen(|live| {
-            live.trace.rewind_software_stops()?;
-            let dump = coredump::prepare_with_trace(
-                live.pid,
-                mode,
-                options,
-                state_dir,
-                &|| cancelled.load(std::sync::atomic::Ordering::Relaxed),
-                || {},
-                Some((&mut live.trace, None)),
-            )?;
-            let mut temp = tempfile::NamedTempFile::new_in(
-                path.parent()
-                    .ok_or_else(|| error("missing output directory"))?,
-            )?;
-            temp.write_all(&dump.header)?;
-            io::copy(&mut File::open(dump.payload.path())?, &mut temp)?;
-            temp.persist_noclobber(path)?;
-            Ok(())
-        })
+        self.verify()?;
+        let dump = coredump::prepare_with_trace(
+            self.pid, mode, options, state_dir,
+            &|| cancelled.load(std::sync::atomic::Ordering::Relaxed),
+            || {}, Some(self),
+        )?;
+        let mut temp = tempfile::NamedTempFile::new_in(
+            path.parent().ok_or_else(|| error("missing output directory"))?,
+        )?;
+        temp.write_all(&dump.header)?;
+        io::copy(&mut File::open(dump.payload.path())?, &mut temp)?;
+        temp.persist_noclobber(path)?;
+        Ok(())
     }
 }

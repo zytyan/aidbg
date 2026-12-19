@@ -42,6 +42,117 @@ def hot_probe(c, fixture):
     assert logs(reply)==[[0]], reply
 
 
+def check_live_queries(c, fixture, root):
+    counts = {}
+    with subprocess.Popen([fixture, "attach-heartbeat"], stdout=subprocess.PIPE) as app:
+        try:
+            assert app.stdout.readline() == b"ready\n"
+            c.tool("attach", pid=app.pid)
+            addr = int(logs(c.script('console.log((await dbg.requireSymbol("signal_beat")).address);'))[0][0])
+
+            def assert_progress():
+                reply = c.script(f"""
+                    const a = {addr}n;
+                    const before = dbg.memory.readUint32(a);
+                    for (let i=0; i<20 && dbg.memory.readUint32(a)===before; ++i) await sleep(10);
+                    console.log(dbg.memory.readUint32(a) !== before);
+                """)
+                assert logs(reply) == [[True]] and not reply["paused_threads"] and not reply["signals"], reply
+
+            assert_progress()
+            for script in (False, True):
+                for cmd in ("set scheduler-locking on", "continue", "set scheduler-locking off"):
+                    result = c.script(f'await fmt.gdb("{cmd}");') if script else c.tool("gdb", command=cmd)
+                    assert not result["paused_threads"], result
+                    assert_progress()
+
+            c.script("""
+                const t = dbg.thread(dbg.pid);
+                let calls = 0;
+                const obj = {get k() { ++calls; return 5; }, toJSON() { ++calls; return "bad"; }};
+                const v = m.u32().at(1n);
+                const proxy = new Proxy({}, {ownKeys() { ++calls; return []; }});
+                console.log(t, dbg.threads(), obj, v, proxy);
+                fmt.print(proxy);
+                fmt.print(obj, t, v);
+                fmt.diff(obj, {k:1});
+                console.log(dbg.stringify({t,obj,v}), JSON.stringify(t));
+                if (calls) throw Error("display invoked user code");
+            """)
+            counts[c.counter] = ("display", 0)
+            c.script("""
+                const t = await dbg.thread(dbg.pid).withPauseThis(t => t);
+                console.log(t, JSON.stringify(t), dbg.stringify(t));
+                fmt.print(t);
+            """)
+            counts[c.counter] = ("expired thread", 1)
+            for method in ("readRegisters", "readFullRegisters"):
+                c.script(f"""
+                    const r = await dbg.thread(dbg.pid).{method}();
+                    if (!Object.keys(r).length) throw Error("empty register set");
+                    console.log(r, Object.values(r).length, dbg.stringify(r).length);
+                """)
+                counts[c.counter] = (method, 1)
+            for cmd, expected in (("p 42; p 6*7", 0), ("p $pc; p $pc", 1),
+                                  ("p $pc; x/1xb $pc", 1),
+                                  ("info registers; info registers", 1)):
+                reply = c.tool("gdb", command=cmd)
+                assert not reply["paused_threads"], reply
+                counts[c.counter] = (cmd, expected)
+            failed = c.tool("gdb", command="p $pc; p *(int *)1", error=True)
+            assert not failed["paused_threads"] and (failed["error"] or "Error:" in str(failed["output"])), failed
+            counts[c.counter] = ("failed read batch", 1)
+            assert_progress()
+            for danger in ("true", "false"):
+                result = c.script("""
+                    const s = await dbg.snapshot({threadLimit:1,frameLimit:1,dangerResolveSymbolsWhilePaused:%s});
+                    console.log(s.consistency, s.threadCount, s.threads.length, s.threadsOmitted);
+                """ % danger, result_wait_ms=5000)
+                assert logs(result) == [["best-effort",2,1,1]], result
+                counts[c.counter] = ("limited snapshot", 1)
+            c.script("""
+                const points: import("aidbg").Breakpoint[] = [];
+                try {
+                    for (let i=0; i<32; i++) {
+                        try { points.push(dbg.hardwareWatchpoint("watched",null,{length:4,access:"write"})); }
+                        catch (e) { if (!String(e).includes("slots exhausted")) throw e; break; }
+                    }
+                    if (!points.length || points.length === 32) throw Error("no hardware slot limit");
+                } finally { for (const p of points) p.remove(); }
+                const once = dbg.hardwareWatchpointOnce("watched",()=>{}, {length:4,access:"write"});
+                if (await once.waitHit(10)) throw Error("unexpected watchpoint");
+            """)
+            assert_progress()
+            dump = root / "live.core"
+            for repeated in (False, True):
+                result = c.script("""
+                    let failed = false;
+                    try { await dbg.coredump(%s, "minimal"); } catch { failed = true; }
+                    console.log(failed);
+                """ % json.dumps(str(dump)), result_wait_ms=5000)
+                assert logs(result) == [[repeated]] and dump.stat().st_size, result
+                assert_progress()
+            c.script("await dbg.detach();")
+        finally:
+            app.kill()
+    return counts
+
+
+def verify_live_queries(data, counts):
+    calls = {d["rpc_id"]: d["call"] for d in data("dispatch")}
+    for rpc, (label, expected) in counts.items():
+        events = [e for e in data("engine") if e.get("call") == calls[rpc]]
+        threads = [e for e in events if e["event"] == "thread"]
+        for state in ("requested", "resumed"):
+            actual = [e for e in threads if e["state"] == state]
+            assert len(actual) == expected, (label, state, threads)
+        if label == "display":
+            assert not any(e["event"] == "memory" for e in events), events
+        if label.startswith("read"):
+            assert sum(e.get("name") == "registers" for e in events) == 1, events
+    print("Verified live query pauses, hardware slot exhaustion, dump cleanup and scheduler heartbeat")
+
+
 def check(bins, fixture):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -95,9 +206,9 @@ JSON.stringify(3n);
                 sample = c.script('const p = (await dbg.requireSymbol("fixture_stop")).address; console.log(dbg.memory.readUint8(p));')
                 assert not any(row["value"]["kind"]=="action" for row in sample["output"]), sample
                 script = '''const done = createCompletion();
-const bp = dbg.softwareBreakpoint("fixture_stop", hit => {
+const bp = dbg.softwareBreakpoint("fixture_stop", async hit => {
     console.log(hit.thread.tid);
-    console.log(JSON.stringify(hit.thread.backtrace(1)[0]));
+    console.log(JSON.stringify((await hit.thread.backtrace(1))[0]));
     done.complete();
 });
 try {
@@ -180,6 +291,7 @@ await dbg.waitExit(2000);'''
                         await dbg.waitExit(3000);
                     """ % str(full).lower(),result_wait_ms=5000)
                     assert reply["result"]["status"]=="completed",reply
+                counts = check_live_queries(c, fixture, root)
                 result = c.rpc("tools/call",name="script_run",arguments={"src":'console.log("x".repeat(50000));'})
                 assert "truncated" in result["content"][0]["text"]
                 invalid = c.rpc("tools/call",name="script_run",arguments={"src":"", "run":{}})
@@ -213,6 +325,7 @@ await dbg.waitExit(2000);'''
         assert any(r.get("result")==invalid for r in data("mcp_out"))
         assert any(r.get("result")==result for r in data("mcp_out"))
         assert any("x"*50000 in json.dumps(r) for r in data("raw_reply"))
+        verify_live_queries(data, counts)
         events=data("engine")
         assert any(e["event"]=="memory" and e["sampled"] for e in events)
         assert [e["seq"] for e in events]==list(range(1,len(events)+1))

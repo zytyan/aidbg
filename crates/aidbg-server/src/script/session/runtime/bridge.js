@@ -1,5 +1,5 @@
 // @ts-check
-import { hostErrors, integer, jsState, maxInstructions, stringify, valueStore, word } from "aidbg:runtime/index";
+import { host, hostErrors, integer, jsState, maxInstructions, stringify, valueKeys, valueStore, word } from "aidbg:runtime/index";
 import { summarize, valueJsonBudget } from "aidbg:runtime/value";
 
 function create_instructionCount() {
@@ -97,23 +97,58 @@ function hexdump(data, options = {}) {
     return lines.join("\n");
 }
 
+// Only register inert snapshots here. No status lookup, live getters or
+// callback ownership checks when a handle outlives the stop that created it.
+const handles = new WeakMap();
+export function describeHandle(handle, data) {
+    const description = Object.freeze(data);
+    handles.set(handle, description);
+    Object.defineProperty(handle, "toJSON", {value:() => description});
+    return handle;
+}
+
+export function preview(value) {
+    const handle = handles.get(value);
+    if (handle) return handle;
+    const store = valueStore(value);
+    const address = store?.[valueKeys.address];
+    if (address !== undefined) return "Value at " + word(address);
+    if (!store && value !== null && typeof value === "object" && host.isProxy(value)) return "<proxy>";
+}
+
+/** @param {unknown} [missing] */
+export function dataProperty(object, key, missing = undefined) {
+    const d = Object.getOwnPropertyDescriptor(object, key);
+    return !d ? missing : "value" in d ? d.value : "<accessor>";
+}
+
 function jsonText(value) {
-    const ancestors = [];
+    // JSON.stringify invokes toJSON and getters before a replacer gets control.
+    // Build a data-only tree first, including for the structured console output.
+    const active = new WeakSet();
     let chargeValue;
     let remaining = 1_048_576;
-    return stringify(value, function (_, value) {
-        if (remaining-- === 0) throw new RangeError("JSON serialization node limit reached");
+    const copy = value => {
+        if (--remaining < 0) throw new RangeError("JSON serialization node limit reached");
         if (typeof value === "bigint") return value.toString();
-        if (typeof value === "function") return String(value);
+        if (typeof value === "function") return "<function>";
+        if (value === null || typeof value !== "object") return value;
+        const summary = preview(value);
+        if (summary !== undefined) return summary;
         if (value instanceof Uint8Array) return Array.from(value);
-        if (value && typeof value === "object") {
-            if (valueStore(value)) return summarize(value, chargeValue ??= valueJsonBudget());
-            while (ancestors.length && ancestors[ancestors.length - 1] !== this) ancestors.pop();
-            if (ancestors.includes(value)) return "[Circular]";
-            ancestors.push(value);
+        if (valueStore(value)) return summarize(value, chargeValue ??= valueJsonBudget());
+        if (active.has(value)) return "[Circular]";
+        active.add(value);
+        const out = Array.isArray(value) ? [] : Object.create(null);
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) out.push(copy(dataProperty(value, i)));
+        } else {
+            for (const key of Object.keys(value)) out[key] = copy(dataProperty(value, key));
         }
-        return value;
-    }) ?? "null";
+        active.delete(value);
+        return out;
+    };
+    return stringify(copy(value)) ?? "null";
 }
 
 export { bytesFromHex, create_instructionCount, create_symbolLabel, fromUtf8, hexdump, jsonText, nativeDisassembly, utf8 };

@@ -50,7 +50,7 @@ def check(bin_dir, fixture):
                 pid = launched["result"]["pid"]
                 assert launched["paused_threads"] == [pid] and not launched["signals"], launched
                 assert launched["result"]["reason"] == "exec" and launched["result"]["scratchpad"], launched
-                frame = client.script("console.log(String(dbg.thread(dbg.pid).backtrace(1)[0].pc));")
+                frame = client.script("console.log(String((await dbg.thread(dbg.pid).backtrace(1))[0].pc));")
                 assert int(logs(frame)[0][0]) == entry_pc(pid), frame
                 reply = client.tool(
                     "script_run",

@@ -13,7 +13,7 @@ const s = await dbg.requireSymbol("packet"); // findSymbol returns null on a mis
 const p = m.fromDwarf("Packet").at(s.address);
 console.log(p.length.$read(), p.tail[1].$read());
 if (p.node.$read() !== 0n) console.log(p.node.$deref().value.$read());
-fmt.print(p);
+fmt.print(p.$format());
 console.log(dbg.stringify(p.$toJS()));
 console.log(dbg.memory.readUint64(s.address)); // bigint
 console.log(fmt.hexdump(dbg.memory.readBytes(s.address, 16)));
@@ -44,9 +44,9 @@ if (b.length.$read() && b.data.$read()) console.log(b.data[0].$read());
 ## tbreak · registers · caller's locals
 
 ```ts
-const hit = await dbg.hardwareBreakpointOnce("fixture_stop", ({thread: t}) => {
-    const arg = t.eval(dbg.arch === "x86_64" ? "$rdi" : "$x0");
-    const local = t.eval("local.length", {frame: 1});
+const hit = await dbg.hardwareBreakpointOnce("fixture_stop", async ({thread: t}) => {
+    const arg = await t.eval(dbg.arch === "x86_64" ? "$rdi" : "$x0");
+    const local = await t.eval("local.length", {frame: 1});
     console.log(arg.value, local.type, local.value, local.text);
 }).waitHit(1000);
 if (!hit) console.log("timeout");
@@ -54,7 +54,7 @@ if (!hit) console.log("timeout");
 
 `waitHit(ms)` waits for callback completion, removes an unhit probe on timeout and rethrows callback errors.
 
-- No slots · `dbg.softwareBreakpointOnce` · source location · `"main.c:42"`
+- No execution breakpoint slots · `dbg.softwareBreakpointOnce` · source location · `"main.c:42"`
 - Shared library · `dbg.pendingBreakpointOnce`
 - Watch · `dbg.hardwareWatchpointOnce("counter", callback, {length:4, access:"write"})` · repeated · `dbg.hardwareWatchpoint`
 
@@ -79,7 +79,10 @@ try {
 const sample = await dbg.snapshot();
 console.log(sample.threads.map(t => t.tid));
 const t = dbg.thread(dbg.pid);
-console.log(await t.withPauseThis(t => t.backtrace(8)));
+const state = await t.withPauseThis(async t => ({
+    regs: await t.readRegisters(), stack: await t.backtrace(8)
+}));
+console.log(state);
 ```
 
 - `dbg.withPauseSome([tid1, tid2], callback)` · `dbg.withPauseAll(callback)`

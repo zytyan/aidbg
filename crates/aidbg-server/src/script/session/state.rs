@@ -232,9 +232,6 @@ impl State {
             self.target_error = Some(err.to_string());
         }
         let held = live.paused.contains(&tid);
-        if held {
-            self.shared.locked = false;
-        }
         let mut summaries = Vec::new();
         for sequence in self.dispatches.remove(&tid).unwrap() {
             live.track_stop(tid, sequence);

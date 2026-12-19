@@ -200,7 +200,7 @@ pub trait ThreadView {
 pub trait InspectView: MemoryView + ModuleView + ThreadView {}
 pub trait ExecControl {
     fn breakpoint_sites(&mut self) -> Result<Vec<(u32, VAddr)>>;
-    fn continue_threads(&mut self, locked: Option<i32>) -> Result<()>;
+    fn continue_threads(&mut self) -> Result<()>;
     fn detach(&mut self) -> Result<i32>;
     fn breakpoint_status(&mut self) -> Result<String>;
     fn add_breakpoint(&mut self, r: BreakpointAdd) -> Result<u32>;

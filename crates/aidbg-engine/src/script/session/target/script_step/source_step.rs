@@ -103,7 +103,7 @@ impl Live {
         }
         plan.started=true;
         if plan.sites.contains(&pc) || matches!(stop,Stop::Breakpoint{..}|Stop::Software{..})
-            || self.traced(tid) || self.suppress.contains(&tid) {
+            || self.suppress.contains(&tid) {
             return self.single_instruction(task)
         }
         let mut slots=self.slots(tid).into_iter().map(|(_,p)|Some((p.address,p.kind))).collect::<Vec<_>>();
@@ -240,7 +240,7 @@ impl Live {
                 else {task.destination=Some(ret);return Ok(None)}
             }
             Flow::Return=>plan.returned=true,
-            Flow::Other if plan.entered.is_none() && !self.traced(tid) && !self.suppress.contains(&tid)=>{
+            Flow::Other if plan.entered.is_none() && !self.suppress.contains(&tid)=>{
                 // Only skip a fully decoded straight-line prefix. Stop before
                 // calls, branches, syscall barriers and the next line.
                 let mut end=pc;

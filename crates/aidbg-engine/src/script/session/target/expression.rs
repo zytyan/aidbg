@@ -140,6 +140,9 @@ impl Target {
         run: impl FnOnce(&mut Reader<'_>) -> Result<R>,
     ) -> Result<(R, bool)> {
         let mut pause = None;
+        if need && let Target::Live(l) = self {
+            l.acquire_batch_read(tid, Instant::now() + DEADLINE)?;
+        }
         if need
             && let Target::Live(l) = self
             && l.thread_running(tid)

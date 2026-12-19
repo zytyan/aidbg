@@ -102,14 +102,14 @@ function locals(reads,vars,writes) {
     for(const name of writes) if(!Object.hasOwn(vars,name)&&!Object.isExtensible(vars)) throw new TypeError("cannot add binding "+name);
     return out;
 }
-export function evaluate(tid,expr,{frame=0,locals:vars}={},allow) {
+export function evaluate(tid,expr,{frame=0,locals:vars}={},allow,stack) {
     const args={expr,tid,frame:integer(frame,"invalid frame index")};
     const reads=vars===undefined?[]:host.bindingKeys("whatis "+expr)[0];
     const values=locals(reads,vars,new Set());
     const [row,failure]=allow?host.evalAllowTargetCalls(args,values):host.eval(args,values);
-    if(failure||row.paused) action("evalRunning",tid);
+    if(failure||row.paused) action("evalRunning",tid,undefined,undefined,stack);
     if(failure) throw new Error(failure);
-    if(row.called) action("call",tid);
+    if(row.called) action("call",tid,undefined,undefined,stack);
     return row.result;
 }
 export async function batch(args,vars) {

@@ -148,6 +148,16 @@ __attribute__((noinline)) int step_driver(void) {
     return 23;
 }
 
+#if defined(__x86_64__)
+static __attribute__((noinline)) int raw_syscall(void) {
+    long result;
+    __asm__ volatile (".globl step_getpid_instruction\n"
+                      "step_getpid_instruction: syscall\n"
+                      : "=a"(result) : "a"((long)SYS_getpid) : "rcx", "r11", "memory");
+    return result == getpid() ? 0 : 93;
+}
+#endif
+
 __attribute__((noinline)) int step_syscall(void) {
     return (int)syscall(SYS_getpid);
 }
@@ -671,6 +681,9 @@ int main(int argc, char **argv) {
         return step_driver();
     }
     if (argc > 1 && strcmp(argv[1], "steps") == 0) return step_driver();
+#if defined(__x86_64__)
+    if (argc > 1 && !strcmp(argv[1], "step-raw-syscall")) return raw_syscall();
+#endif
     if (argc > 1 && strcmp(argv[1], "step-syscall") == 0) return step_syscall();
     if (argc > 1 && strcmp(argv[1], "step-identity") == 0) return step_identity();
     if (argc > 1 && strcmp(argv[1], "step-recursion") == 0) return step_recursive(4);
@@ -738,6 +751,11 @@ int main(int argc, char **argv) {
             puts("ready");
             fflush(stdout);
             signal_heartbeat(NULL);
+        }
+        if (!strcmp(argv[1], "attach-heartbeat")) {
+            pthread_t worker;
+            if (pthread_create(&worker, NULL, signal_heartbeat, NULL)) return 91;
+            while (!signal_beat) usleep(1000);
         }
         if (strcmp(argv[1], "attach-threads") == 0) {
             pthread_t worker;

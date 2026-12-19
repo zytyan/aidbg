@@ -32,8 +32,7 @@ export type MemoryProtection =
 export type BreakpointType =
     | "hardware_breakpoint"
     | "software_breakpoint"
-    | "hardware_watchpoint"
-    | "software_watchpoint";
+    | "hardware_watchpoint";
 
 export type CoredumpKind =
     /** 最小可用 Core：仅记录全量线程、内存映射、全量寄存器 */
@@ -329,7 +328,7 @@ export interface SourceListing {
 export interface SnapshotOptions {
     /** Frames captured per thread, 1 through 64. Default 64. */
     frameLimit?: number;
-    /** Maximum threads captured. Default all threads. */
+    /** Stop and capture at most this many threads. A subset is best-effort. Default all threads. */
     threadLimit?: number;
     tid?: number;
     context?: boolean;
@@ -401,12 +400,8 @@ export interface Debugger {
         cb?: BreakpointCallback | null,
         options?: number | BreakpointOptions
     ): Breakpoint;
+    /** Hardware only. No free slot means installation fails. */
     hardwareWatchpoint(
-        at: AddressOrSymbol,
-        cb: WatchpointCallback | null,
-        opt: WatchpointOptions
-    ): Breakpoint;
-    softwareWatchpoint(
         at: AddressOrSymbol,
         cb: WatchpointCallback | null,
         opt: WatchpointOptions
@@ -428,11 +423,7 @@ export interface Debugger {
         cb: WatchpointCallback,
         opt: WatchpointOptions
     ): BreakpointOnce;
-    softwareWatchpointOnce(
-        at: AddressOrSymbol,
-        cb: WatchpointCallback,
-        opt: WatchpointOptions
-    ): BreakpointOnce;
+
 }
 
 export interface BreakpointOptions {
@@ -538,24 +529,24 @@ export interface Thread {
     /** 在回调外丢弃信号并恢复。同步故障可能在原指令重现。 */
     discardSignalAndResume(): void;
 
-    /** Read only. t.eval("conns[$i]->rbytes", { locals: { i: 1 } }).value
+    /** Read only. (await t.eval("conns[$i]->rbytes", { locals: { i: 1 } })).value
      * Uses frame 0 by default. Frame reads can temporarily stop this thread. */
-    eval(expr: string, options?: { frame?: number; locals?: object }): EvalResult;
-    /** t.evalAllowTargetCalls("counted()") runs a target function once on a live thread at frame 0.
+    eval(expr: string, options?: { frame?: number; locals?: object }): Promise<EvalResult>;
+    /** await t.evalAllowTargetCalls("counted()") runs a target function once on a live thread at frame 0.
      * Calls can write, block or terminate the process. Never retry an unknown result. */
-    evalAllowTargetCalls(expr: string, options?: { frame?: number; locals?: object }): EvalResult;
+    evalAllowTargetCalls(expr: string, options?: { frame?: number; locals?: object }): Promise<EvalResult>;
 
-    /** 通用寄存器 + SP + PC 的代理对象，写入须用无符号 64 位 bigint，拒绝字符串。跨 await 点可能发生变化 */
-    registers: X86Registers | ARM64Registers;
-    /** 通用寄存器 + 浮点/向量寄存器的代理对象。通用寄存器用 bigint，FPCR/FPSR 用无符号 32 位 number，向量用 Uint8Array。拒绝字符串和普通数组。 */
-    fullRegisters: FullX86Registers | FullARM64Registers;
+    /** 一次读取通用寄存器。返回前归还本次临时暂停。 */
+    readRegisters(): Promise<RegisterSnapshot>;
+    /** 含浮点和向量寄存器。向量为本地副本，修改字节不会写回目标。 */
+    readFullRegisters(): Promise<Readonly<FullX86Registers> | Readonly<FullARM64Registers>>;
 
     /** 注入系统调用；根据 scratchpad 状态决定是否需暂停其他线程 */
-    injectSyscall(id: bigint, ...args: bigint[]): bigint[];
+    injectSyscall(id: bigint, ...args: bigint[]): Promise<bigint[]>;
     /** 获取调用栈 */
-    backtrace(limit?: number): readonly StackFrame[];
+    backtrace(limit?: number): Promise<readonly StackFrame[]>;
     /** 获取当前位置作用域内可读的局部变量（若有 DWARF 信息）。 */
-    locals(): Variable[];
+    locals(): Promise<Variable[]>;
 
     /** 只在回调期间持有本线程。内部操作可短暂停其他线程，结束后立即归还。 */
     withPauseThis<T>(callback: (thread: PausedThread) => T | Promise<T>): Promise<T>;
@@ -569,11 +560,13 @@ export interface PausedThread extends ControlledThread {
 }
 
 /** 在回调内 await 每次步进。同一线程一次执行一个请求，默认允许其它线程并发命中和步进。
- * 例如 await hit.thread.finish() 后读取 hit.thread.registers，得到本次返回时的寄存器。
+ * 例如 await hit.thread.finish() 后用 await hit.thread.readRegisters()，得到本次返回时的寄存器。
  * 临时软件断点只在装卸和跨过指令时短暂冻结其它线程。scheduler-locking step 锁定指令步进，
- * on 还锁定 until、runToAddress 和 finish。回调结束后取消未完成请求并释放控制权。
+ * on 还锁定 until、runToAddress 和 finish。continue 不受调度锁影响。回调结束后取消未完成请求并释放控制权。
  */
 export interface ControlledThread extends Thread {
+    /** 只写指定字段。通用寄存器用 bigint，FPCR/FPSR 用 number，向量用 Uint8Array。 */
+    writeRegisters(values: Partial<FullX86Registers> | Partial<FullARM64Registers>): Promise<void>;
     /** await t.fmt.gdb("ni; x/i $pc") 仅使用此线程，不改变回调内的 thread 选择。 */
     readonly fmt: ThreadFormat;
     /** 指令步进，跨过调用并匹配返回地址和栈指针。步进后仍在回调内，回调退出时释放本次暂停。
@@ -721,6 +714,7 @@ export interface MemoryView {
 }
 interface WatchpointOptions {
     length: number;
+    /** x86_64 supports write and read_write. AArch64 also supports read. */
     access: "read" | "write" | "read_write";
     tid?: number;
 }
@@ -838,8 +832,6 @@ export interface Debugger {
      * Live 栈从 SP 起每线程最多 64 KiB，总预算 8 MiB；stopTimeoutMs 为 0 时仅采样已暂停线程。
      */
     snapshot(options?: number | SnapshotOptions): Promise<DebugSnapshot>;
-    /** 同步返回，采集和符号解析期间均占用 JS 会话线程。默认先恢复临时停点再解析，dangerResolveSymbolsWhilePaused 为 true 时在停点内解析。 */
-    snapshotSync(options?: number | SnapshotOptions): DebugSnapshot;
     /** 用最近一次快速快照的寄存器、栈和解析时的模块映射补全。展开提前停止时检查 incomplete。 */
     snapshotSymbols(snapshotId: string): Promise<DebugSnapshot>;
     backtraceAll(): Promise<Pick<DebugSnapshot, "threads" | "incomplete">>;
@@ -871,7 +863,7 @@ export interface Debugger {
      * 生成 coredump（默认 zstd level 1 压缩；可用双核时采用采集+压缩双线程）。
      * coredump 调试模式下调用将抛出 NotSupport 异常。
      */
-    coredump(toFile: string, kind: CoredumpKind): void;
+    coredump(toFile: string, kind: CoredumpKind): Promise<void>;
 
     /** 按传入顺序暂停指定线程。TID 必须非空、互异。退出时只恢复本次取得的暂停。 */
     withPauseSome<T>(tids: readonly number[], callback: (threads: readonly ControlledThread[]) => T | Promise<T>): Promise<T>;
@@ -899,8 +891,8 @@ export interface Debugger {
     /** 从调试服务端读取地址或帧对应的源码。默认前后各 5 行，找不到源码时返回 null。 */
     list(at: bigint | StackFrame, radius?: number,
         sourcePaths?: readonly { readonly from: string; readonly to: string }[]): SourceListing | null;
-    /** 序列化调试值，BigInt 表示为十进制字符串。 */
-    stringify(value: unknown): string | undefined;
+    /** 仅遍历数据字段，跳过访问器。实时 C 视图只显示地址，读取内容用 value.$toJson()。 */
+    stringify(value: unknown): string;
 }
 
 // mcp help: events
@@ -1142,13 +1134,13 @@ export interface Format {
     bytesFromHex(text: string): Uint8Array;
     pType(...typesOrValues: (Type.Base<unknown> | Value.Base | {layout(): string})[]): void;
     status(): void;
-    snapshot(options?: number | SnapshotOptions): void;
-    backtrace(tid?: number): void;
-    backtraceAll(): void;
-    locals(): void;
-    args(): void;
-    frame(): void;
-    registers(): void;
+    snapshot(options?: number | SnapshotOptions): Promise<void>;
+    backtrace(tid?: number): Promise<void>;
+    backtraceAll(): Promise<void>;
+    locals(): Promise<void>;
+    args(): Promise<void>;
+    frame(): Promise<void>;
+    registers(): Promise<void>;
     address(at: AddressOrSymbol): Promise<void>;
     memory(at: AddressOrSymbol, length: number): void;
     /**
@@ -1530,7 +1522,7 @@ export interface TypeSystem {
      * Missing DWARF, no match, and exhausted lookups return undefined. An
      * exhausted lookup also emits a diagnostic to the debugger output.
      */
-    typeOfVar(name: string): Type.Base<unknown> | undefined;
+    typeOfVar(name: string): Promise<Type.Base<unknown> | undefined>;
 }
 
 // mcp help: events

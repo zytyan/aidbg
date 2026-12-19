@@ -266,17 +266,12 @@ impl m::DebugTarget for Target {
 impl m::ExecControl for Target {
     fn breakpoint_sites(&mut self) -> m::Result<Vec<(u32, VAddr)>> {
         let live = self.live().map_err(backend)?;
-        Ok(live.points.iter().filter(|(_, p)| !p.software_watch &&
+        Ok(live.points.iter().filter(|(_, p)|
             matches!(p.kind, crate::breakpoint::Kind::Hardware | crate::breakpoint::Kind::Software))
             .map(|(_, p)| (p.owner, VAddr(p.address))).collect())
     }
-    fn continue_threads(&mut self, locked: Option<i32>) -> m::Result<()> {
-        let live = self.live().map_err(backend)?;
-        if locked.is_some() {
-            live.pause(None).map_err(backend)?;
-        }
-        live.continue_threads(locked).map_err(backend)?;
-        Ok(())
+    fn continue_threads(&mut self) -> m::Result<()> {
+        self.live().map_err(backend)?.continue_threads(None).map_err(backend)
     }
     fn detach(&mut self) -> m::Result<i32> {
         let pid = self.pid();

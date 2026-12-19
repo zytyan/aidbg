@@ -133,6 +133,16 @@ enum Step<'a> {
     Jump(usize),
 }
 
+impl Step<'_> {
+    fn batch_read(&self) -> bool {
+        matches!(self, Step::Command(cmd) if matches!(cmd.op,
+            Op::Print(..) | Op::Printf(..) | Op::InfoRegisters(..) | Op::Backtrace(..)
+            | Op::InfoFrame() | Op::InfoArgs(..) | Op::InfoLocals(..) | Op::InfoLine(..)
+            | Op::Frame(..) | Op::Up(..) | Op::Down(..) | Op::Whatis(..) | Op::Ptype(..)
+            | Op::X(_, Some(crate::inspect::ExamineAddress::Value(_)))))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Program<'a> {
     steps: Vec<Step<'a>>,
@@ -252,11 +262,26 @@ impl<'a> Program<'a> {
 
     fn advance(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
                pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
+        let result = self.run_steps(frontend, backend, pos, script);
+        // Also release on a failed command, budget exhaustion or async yield.
+        backend.read_batch(false)?;
+        result
+    }
+
+    fn run_steps(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
+                 pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
         let mut ctx = GdbContext { page: &mut frontend.page, examine: &mut frontend.examine, backend };
+        let mut sharing = false;
         while let Some(step) = self.steps.get(pos.pc) {
             if self.looping && (pos.executed >= 4096 || pos.started.elapsed() >= std::time::Duration::from_millis(250)) {
                 return Err(syntax("GDB loop budget exceeded (4096 steps or 250 ms). Narrow the range or use script_run."));
             }
+            // Standalone queries release before formatting. "info line" can
+            // need both the current frame and its PC within one command.
+            sharing = step.batch_read() && (sharing
+                || self.steps.get(pos.pc + 1).is_some_and(Step::batch_read)
+                || matches!(step, Step::Command(cmd) if matches!(cmd.op, Op::InfoLine(..))));
+            ctx.backend.read_batch(sharing)?;
             pos.executed += 1;
             pos.pc += 1;
             match step {

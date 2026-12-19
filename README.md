@@ -72,7 +72,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 
 MCP 普通调试文本响应上限为 32 KiB，`docs` 直接返回所选文档。响应会标明展示截断、还有缓冲数据或已发生缓冲区丢失。脚本仍在运行、输出待领取或有待回复的请求时，文本和结构化响应的 `prompts` 会给出带实际 ID 的后续调用。显式结构化响应的上限为 2 MiB。完整声明可用 `docs({section: "all"})` 或 MCP resource 获取。
 
-脚本可用 `fmt.status()`、`fmt.snapshot()`、`fmt.frame()`、`fmt.registers()`、`await fmt.address(addr)` 和 `fmt.disassemble(addr)` 直接输出调试信息。需要继续处理数据时，使用 `dbg.snapshot()`、`dbg.symbolAt(addr)`、`dbg.disassemble(addr, count)` 和 `value.$toJS()`。`fmt.printf`、`fmt.sprintf`、`fmt.hexdump`、`fmt.bytesFromHex` 接管原调试输出辅助方法。
+脚本可用 `fmt.status()`、`await fmt.snapshot()`、`await fmt.frame()`、`await fmt.registers()`、`await fmt.address(addr)` 和 `fmt.disassemble(addr)` 直接输出调试信息。需要继续处理数据时，使用 `await dbg.snapshot()`、`dbg.symbolAt(addr)`、`dbg.disassemble(addr, count)` 和 `value.$toJS()`。`fmt.printf`、`fmt.sprintf`、`fmt.hexdump`、`fmt.bytesFromHex` 接管原调试输出辅助方法。
 
 `value.$format()` 和模板插值使用有界输出，默认沿普通指针解引用两层，并标记循环和局部读失败。`Type.withFormatter()` 返回带自定义格式化函数的新类型。`$asType(type)` 创建同地址视图。`$toJS()` 保留已知视图的循环关系，把空指针转换为 `null`，将无效 UTF-8 字节替换为 U+FFFD。传入 `{pointer: "string"}` 可将地址值转换为十六进制字符串，64 位整数仍是 `bigint`。读取失败、缺少终止符或超出转换预算会抛出错误。`fmt.diff(before, after)` 可比较包含循环引用的普通数据。
 
@@ -110,17 +110,18 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 
 `dbg.onSignal` 优先于默认策略。aidbg 在信号到达时读取目标当前的 `SigCgt` 和 `SigIgn`，自动放行有处理函数或被显式忽略的信号。默认忽略的信号、作业控制信号与正常关闭请求（`SIGTERM`、`SIGINT`、`SIGHUP`）也交给系统处理。`SIGKILL` 无法拦截。
 
-其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).deliverSignalAndResume()` 或分离会投递信号，可能终止进程。`t.discardSignalAndStayPaused()` 丢弃信号并保持暂停，`t.discardSignalAndResume()` 丢弃并恢复。信号回调里每次只能选择一种处置。需要步进时，用 `hit.discardSignal()` 立即丢弃，或用 `await hit.deliverSignalAndStep()` 投递并单步，后者可能终止进程。也可以用 `hit.setDecisionForCallbackEnd(action)` 登记 `"deliverAndResume"`、`"discardAndStayPaused"` 或 `"discardAndResume"`，回调结束时才生效。最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
+其它默认会终止进程的信号触发全停。状态无法确认时只保留接收线程。用 `status` 找到信号线程，再用 `await dbg.thread(tid).backtrace(8)` 检查现场。`continue` 不会代替信号决策。`dbg.thread(tid).deliverSignalAndResume()` 或分离会投递信号，可能终止进程。`t.discardSignalAndStayPaused()` 丢弃信号并保持暂停，`t.discardSignalAndResume()` 丢弃并恢复。信号回调里每次只能选择一种处置。需要步进时，用 `hit.discardSignal()` 立即丢弃，或用 `await hit.deliverSignalAndStep()` 投递并单步，后者可能终止进程。也可以用 `hit.setDecisionForCallbackEnd(action)` 登记 `"deliverAndResume"`、`"discardAndStayPaused"` 或 `"discardAndResume"`，回调结束时才生效。最后一个决定完成后恢复此前运行的其它线程。未修复故障就继续可能再次触发同一信号。
 
 ## TypeScript
 
 脚本成功完成后，可通过同一会话的 `$` 使用其具名导出。切换调试目标会重置导出。
 
 - `console.log({address: 0x1234n})` 可直接输出含 BigInt 的对象。需要 JSON 文本时用 `dbg.stringify(value)`，其中 BigInt 保留为十进制字符串。控制台会标出循环引用和数组、对象或字符串的显示裁剪。脚本直接输出的字符串会按原文呈现。大批脚本输出会分次返回，缓冲区丢失另行报告。
-- 在线排查先用 `attach({pid})` 和 `await dbg.snapshot()`。单次采样用 `const bp = dbg.hardwareBreakpointOnce("target_fn", hit => console.log(hit.thread.tid))` 和 `if (!await bp.waitHit(1000)) console.log("timeout")`。五种 Once 探针均在回调前撤点，等待到回调完成后返回，回调异常向外抛出，超时自动撤销未命中的探针。重复采样用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。
-- `dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
+- 在线排查先用 `attach({pid})` 和 `await dbg.snapshot()`。单次采样用 `const bp = dbg.hardwareBreakpointOnce("target_fn", hit => console.log(hit.thread.tid))` 和 `if (!await bp.waitHit(1000)) console.log("timeout")`。四种 Once 探针均在回调前撤点，等待到回调完成后返回，回调异常向外抛出，超时自动撤销未命中的探针。重复采样用 `const done = createCompletion()` 创建一次性通知，在回调里读取 `hit.thread` 并调用 `done.complete()`，回调外用 `if (!await done.wait(1000)) console.log("timeout")` 处理超时。
+- `const regs = await t.readRegisters()` 读取一份快照，`await t.readFullRegisters()` 还包含向量寄存器。只有受控线程可以用 `await t.writeRegisters({...})` 写指定字段。步进后重新读取。
+- `await dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
-- `m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
+- `await m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
 
 AI 可直接调用 MCP 的 `docs` 工具获取 `script_run` 的完整 TypeScript 声明，包括 `aidbg` 模块、会话全局对象和内置文件及路径模块。调用 `docs` 无需先连接调试服务。编译时，目标的 DWARF 或 BTF 信息和本会话已导出的值可提供额外的类型信息。
 
@@ -139,7 +140,7 @@ console.log(frames);
 
 顶层脚本至少要有一项执行操作，例如调用函数或读取可能触发 getter 的属性。仅声明或导出的脚本可在开头使用 `"I know this is a no-op script"`。顶层 Promise 调用应使用 `await` 或 `.then()` 处理，可用 `"I intentionally allow unawaited Promises"` 显式豁免。
 
-`m.typeOfVar("variable")` 从当前顶层栈帧查询 DWARF 类型描述符。Live 目标中，`dbg.catchSyscall(tid, "entry" | "exit" | "both", callback?)` 捕获系统调用，使用 `"all"` 选择整个进程，使用 `null` 作为阶段取消该范围的捕获。命中处理结束后自动放行，省略回调也会放行。系统调用捕获要求 Linux 支持 `PTRACE_GET_SYSCALL_INFO`（Linux 5.3 起）。成功 exec 后会产生 `exec` 停点。
+`await m.typeOfVar("variable")` 从当前顶层栈帧查询 DWARF 类型描述符。Live 目标中，`dbg.catchSyscall(tid, "entry" | "exit" | "both", callback?)` 捕获系统调用，使用 `"all"` 选择整个进程，使用 `null` 作为阶段取消该范围的捕获。命中处理结束后自动放行，省略回调也会放行。系统调用捕获要求 Linux 支持 `PTRACE_GET_SYSCALL_INFO`（Linux 5.3 起）。成功 exec 后会产生 `exec` 停点。
 
 合成类型按目标 GCC 的布局规则计算，支持位域、枚举、匿名成员、字节序、对齐及 packing。`Type.offsetOf()` 查询静态偏移，`Type.layout()` 展示布局，`Type.$readBytes(addr)` 和 `Type.$writeBytes(addr, bytes)` 同步访问静态存储。终止指针用 `$deref()` 读取序列，用 `$writeContents()` 写入序列和终止元素。写入超过原序列范围时，结果包含 `warning`。
 
@@ -147,25 +148,25 @@ console.log(frames);
 
 `await dbg.addrToLine(addr)` 在后台查询源码行，找不到行号时返回 `null`。`await dbg.requireSymbol(name)` 在后台查找符号，找不到时抛错。可选符号用 `await dbg.findSymbol(name)`，找不到时返回 `null`。两者遇到同名歧义都会抛错。
 
-`dbg.coredump` 将压缩 core 写到服务端路径。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
+`await dbg.coredump(path, "minimal")` 将压缩 core 写到服务端路径。采集结束即归还临时暂停，随后完成压缩和输出。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
 
-软件观察点通过单步检测常见指令的内存访问，并通过前后对照检测其它写入引起的值变化。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
+观察点只使用硬件槽位，槽位不足时安装失败。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 
 Web 人工调试的 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 在 `withPauseThis`、断点、观察点、系统调用回调以及立即处置信号后支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
+`set scheduler-locking` 只影响步进，`continue` 始终恢复所有可恢复的线程。MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 在 `withPauseThis`、断点、观察点、系统调用回调以及立即处置信号后支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
 
 在 `withPauseAll` 和 `withPauseSome` 里，先用 `await fmt.gdb("thread " + tid + "; ni")` 选择本次暂停的线程，后续批次沿用该选择。也可以用 `await t.fmt.gdb("si")` 仅绑定本次调用。系统调用入口的单步运行到出口，已订阅的出口回调在入口回调结束后分发，出口处再单步执行用户态指令。
 
-两个入口都禁用 `interrupt`、`step`、`next`、`until`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
+MCP 和脚本都禁用 `interrupt`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。`step`、`next` 和 `until` 与指令步进一样，需要在脚本受控回调中使用。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
 
 Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
 
-| MODE | `step`、`next`、`si`、`ni` | `continue`、`until`、`finish` |
-|---|---|---|
-| `replay`（默认）、`off` | 其它线程可运行 | 其它线程可运行 |
-| `step` | 仅当前线程 | 其它线程可运行 |
-| `on` | 仅当前线程 | 仅当前线程 |
+| MODE | `step`、`next`、`si`、`ni` | `until`、`finish` | `continue` |
+|---|---|---|---|
+| `replay`（默认）、`off` | 其它线程可运行 | 其它线程可运行 | 所有可恢复线程 |
+| `step` | 仅当前线程 | 其它线程可运行 | 所有可恢复线程 |
+| `on` | 仅当前线程 | 仅当前线程 | 所有可恢复线程 |
 
 表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。脚本使用 `await dbg.thread(tid).withPauseThis(t => t.nexti())` 跨过一条指令。
 

@@ -2,8 +2,8 @@
 import { batch } from "aidbg:runtime/expressions";
 import { checkedWord, checkedAddress, dbg, instructionCount, integer, jsState, maxFormatBytes, memberOffset, memberType, host, selection, symbolLabel, typeInfo, unsignedBits, valueStore, word } from "aidbg:runtime/index";
 import { boundedText } from "aidbg:runtime/console";
-import { annotationAt, captureSnapshot, frame } from "aidbg:runtime/dbg";
-import { bytesFromHex, hexdump, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
+import { annotationAt, frame } from "aidbg:runtime/dbg";
+import { dataProperty, preview, bytesFromHex, hexdump, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { readBytes } from "aidbg:runtime/memory";
 import { dwarfType } from "aidbg:runtime/dwarf_types";
 import { resolve } from "aidbg:runtime/types";
@@ -71,6 +71,9 @@ function makeFormat(id, generation) {
         write("fmt",parts.join(" "));
     };
     const resolveAddress = at => typeof at === "string" ? host.address(at) : checkedWord(at);
+    const checkTarget = () => {
+        if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
+    };
     const currentTid = () => jsState.callbackTid ?? selection().tid ?? dbg.pid;
     const trace = tid => jsState.inspect.frames(tid, 25).map(frame);
     const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
@@ -93,9 +96,9 @@ function makeFormat(id, generation) {
         if (!row) throw new RangeError("frame is unavailable");
         return row;
     };
-    const snapshotText = options => {
+    const snapshotText = async options => {
         const request = typeof options === "object" ? {...options} : {tid:options};
-        const row = captureSnapshot(request);
+        const row = await dbg.snapshot(request);
         const lines = [row.incomplete?.length ? "Snapshot: partial" : "Snapshot",
             "Captured threads: " + row.threads.length + "/" + (row.threadCount ?? row.threads.length)];
         let size = 0, shown = 0;
@@ -124,16 +127,20 @@ function makeFormat(id, generation) {
         pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
         status() { print(jsState.inspect.status()); },
         snapshot:snapshotText,
-        backtrace(tid = currentTid()) { print(["Thread " + tid,...frames(trace(tid))].join("\n")); },
+        async backtrace(tid = currentTid()) { await Promise.resolve(); checkTarget(); print(["Thread " + tid,...frames(trace(tid))].join("\n")); },
         backtraceAll:() => snapshotText({}),
-        locals() { print(variables("Locals:",localsOf(currentFrame())).join("\n")); },
-        args() { print(variables("Arguments:",parametersOf(currentFrame())).join("\n")); },
-        frame() {
+        async locals() { await Promise.resolve(); checkTarget(); print(variables("Locals:",localsOf(currentFrame())).join("\n")); },
+        async args() { await Promise.resolve(); checkTarget(); print(variables("Arguments:",parametersOf(currentFrame())).join("\n")); },
+        async frame() {
+            await Promise.resolve();
+            checkTarget();
             const row = currentFrame();
             print(["Frame " + frames([row]).at(-1).replace(/^#0 /,"#" + (jsState.callbackTid === undefined ? selection().index : 0) + " "),
                 ...variables("Arguments:",parametersOf(row)), ...variables("Locals:",localsOf(row))].join("\n"));
         },
-        registers() {
+        async registers() {
+            await Promise.resolve();
+            checkTarget();
             const raw = host.registers(currentTid(),false);
             const maps = dbg.mappings();
             print(Object.entries(raw).map(([name, value]) => {
@@ -242,6 +249,9 @@ function describeDataAddress(symbol, typed) {
 function display(value) {
     const active = new WeakSet();
     const format = (item,depth) => {
+        const summary = preview(item);
+        if (summary !== undefined) return format(summary, depth);
+        if (typeof item === "function") return "<function>";
         if (valueStore(item)) return item.$format();
         if (typeof item === "string") {
             return depth === 0 ? item : JSON.stringify(item.slice(0,256)) + (item.length > 256 ? " …" : "");
@@ -257,7 +267,7 @@ function display(value) {
         const length = keys?.length ?? item.length;
         const rows = [];
         for (let i = 0; i < Math.min(32,length); i++) {
-            rows.push(keys === undefined ? format(item[i],depth+1) : keys[i] + ": " + format(item[keys[i]],depth+1));
+            rows.push(keys === undefined ? format(dataProperty(item,i),depth+1) : keys[i] + ": " + format(dataProperty(item,keys[i]),depth+1));
         }
         if (length > 32) rows.push("… " + (length - 32) + " more " + (indexed ? "items" : "fields"));
         active.delete(item);
@@ -272,6 +282,8 @@ function diffData(before, after) {
     const walk = (left, right, path, depth) => {
         --budget;
         if (Object.is(left,right)) return;
+        left = preview(left) ?? left;
+        right = preview(right) ?? right;
         if (depth < 32 && left && right && typeof left === "object" && typeof right === "object" &&
             Array.isArray(left) === Array.isArray(right)) {
             let matches = visited.get(left);
@@ -282,8 +294,8 @@ function diffData(before, after) {
                 if (budget <= 0 || lines.length >= 128) break;
                 const child = /^\d+$/.test(key) && Array.isArray(left) ? path + "[" + key + "]" :
                     (path ? path + "." : "") + key;
-                walk(Object.hasOwn(left,key) ? left[key] : missing,
-                    Object.hasOwn(right,key) ? right[key] : missing,child,depth+1);
+                walk(dataProperty(left,key,missing),
+                    dataProperty(right,key,missing),child,depth+1);
             }
             if (Array.isArray(left) && left.length !== right.length) {
                 walk(left.length,right.length,path + ".length",depth+1);

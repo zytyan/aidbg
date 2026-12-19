@@ -88,7 +88,6 @@ struct Point {
     address: u64,
     thread: Option<(i32, u64)>,
     active: bool,
-    software_watch: bool,
     hits: u64,
 }
 
@@ -242,6 +241,8 @@ pub struct Live {
     pub pid: i32,
     start: u64,
     raw_snapshot: Option<Arc<RawSnapshot>>,
+    batch_tid: Option<i32>,
+    batch_pause: Option<(ScopedPause, Instant)>,
     pub root: PathBuf,
     pub trace: Trace,
     launched: bool,
@@ -268,7 +269,6 @@ pub struct Live {
     stack_images: std::cell::RefCell<Option<FrameImages>>,
     watch_values: BTreeMap<u32, u64>,
     suppress: BTreeSet<i32>,
-    last_software_tid: i32,
     linked: Vec<LinkedSymbols>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub auto_scratch: bool,

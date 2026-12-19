@@ -64,7 +64,7 @@ def check(client, lab):
             ++calls;
             if (hit.breakpoint.listLocationsNow().length) throw Error("probe still armed");
             await hit.thread.finish();
-            console.log(hit.thread.backtrace(1)[0].symbol);
+            console.log((await hit.thread.backtrace(1))[0].symbol);
             done.complete();
         });
         try { if (!await done.wait(3000)) throw Error("missing return"); }

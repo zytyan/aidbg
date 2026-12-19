@@ -19,16 +19,16 @@ PROBE = """
 const loop = await dbg.requireSymbol("service_loop");
 const callback = await dbg.requireSymbol("consume");
 const timer = await dbg.requireSymbol("ready");
-const loopType = !!m.typeOfVar("service_loop");
-console.log(dbg.stringify(await dbg.thread(dbg.pid).withPauseThis(thread => {
-    const frames = thread.backtrace(10);
-    const lookup = (expr:string) => thread.eval(expr).value;
+const loopType = !!(await m.typeOfVar("service_loop"));
+console.log(dbg.stringify(await dbg.thread(dbg.pid).withPauseThis(async thread => {
+    const frames = await thread.backtrace(10);
+    const lookup = async (expr:string) => (await thread.eval(expr)).value;
     return {
         frames:frames.map(f => f.symbol), loop:loop.address, loopType,
-        active:String(lookup("service_loop.active_handles")),
-        asyncLoop:String(lookup("notifications.loop")),
-        asyncCallback:String(lookup("notifications.async_cb")),
-        timerCallback:String(lookup("startup.timer_cb")),
+        active:String(await lookup("service_loop.active_handles")),
+        asyncLoop:String(await lookup("notifications.loop")),
+        asyncCallback:String(await lookup("notifications.async_cb")),
+        timerCallback:String(await lookup("startup.timer_cb")),
         callback:callback.address,timer:timer.address
     };
 })));
@@ -70,7 +70,7 @@ def verify(bin_dir, service):
                     src="""
                     for (let i=0; i<8; ++i) {
                         await sleep(200);
-                        if (m.typeOfVar("service_loop")) { console.log(true); break; }
+                        if (await m.typeOfVar("service_loop")) { console.log(true); break; }
                     }
                 """,
                     result_wait_ms=12000,

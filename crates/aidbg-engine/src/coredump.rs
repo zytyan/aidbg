@@ -9,6 +9,7 @@ pub use config::*;
 use crate::procfs::start_ticks;
 use crate::rpc::CoreMode;
 use crate::trace::Trace;
+use crate::script::session::target::Live;
 use crate::{Result, error};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -226,7 +227,7 @@ pub(crate) fn prepare_with_trace(
     state_dir: &Path,
     cancelled: &(dyn Fn() -> bool + Sync),
     after_capture: impl FnOnce(),
-    trace: Option<(&mut Trace, Option<i32>)>,
+    trace: Option<&mut Live>,
 ) -> Result<Dump> {
     let limit = CaptureLimit {
         deadline: Instant::now() + Duration::from_millis(options.timeout_ms.into()),
@@ -471,7 +472,7 @@ fn capture(
     pid: i32,
     mode: CoreMode,
     limit: &CaptureLimit<'_>,
-    trace: Option<(&mut Trace, Option<i32>)>,
+    trace: Option<&mut Live>,
     buffer: Vec<u8>,
     sink: Option<&mut dyn FnMut(Vec<u8>) -> Result<Vec<u8>>>,
 ) -> Result<Capture> {
@@ -493,19 +494,27 @@ fn capture(
         preflight: micros(started),
         ..Default::default()
     };
-    let own_trace = trace.is_none();
+    // Preflight, buffer allocation, compressor startup and finalization all
+    // run outside the capture stop. Preserve stops owned by other operations.
+    let mut session = trace;
+    let own_trace = session.is_none();
     let mut owned;
-    let (trace, signal_tid) = match trace {
-        Some((trace, tid)) => (trace, tid),
+    let mut previous = Default::default();
+    let trace = match session.as_deref_mut() {
+        Some(live) => {
+            previous = live.trace.threads.iter().filter_map(|(&id,t)| t.stop.map(|_| id)).collect();
+            &mut live.trace
+        }
         None => {
             owned = Trace::new(pid, &root, identity)?;
-            (&mut owned, None)
+            &mut owned
         }
     };
     let freeze_started = Instant::now();
     let collected = (|| {
         limit.check()?;
         trace.freeze_checked(limit.deadline, &|| limit.check())?;
+        if !own_trace { trace.rewind_software_stops()?; }
         timings.freeze = if own_trace {
             trace.started.map_or(0, micros)
         } else {
@@ -532,7 +541,7 @@ fn capture(
         let mut coverage = Coverage::default();
         let started = Instant::now();
         let (notes, stacks) =
-            elf::thread_notes(&root, pid, trace, signal_tid, &mut coverage, limit)?;
+            elf::thread_notes(&root, pid, trace, None, &mut coverage, limit)?;
         timings.registers = micros(started);
         let (modules, image_cache_hits) = if mode.needs_elf_memory() {
             let started = Instant::now();
@@ -592,6 +601,9 @@ fn capture(
         }
         trace.started.map_or(0, micros)
     } else {
+        let started = Instant::now();
+        session.unwrap().restore_temporary_stops(&previous)?;
+        timings.detach = micros(started);
         micros(freeze_started)
     };
     let (

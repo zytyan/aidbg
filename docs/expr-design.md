@@ -123,7 +123,7 @@ C 表达式解引用结构体或联合体指针时才展开指向的成员。以
 ```ts
 const vars = { i: 1 };
 const text = await fmt.gdb("p conns[$i]->rbytes", vars); // 打印并返回 9 对应的文本
-const r = t.eval("conns[$i]->rcurr - conns[$i]->rbuf", { locals: vars });
+const r = await t.eval("conns[$i]->rcurr - conns[$i]->rbuf", { locals: vars });
 console.log(r.type, r.value, r.text);
 ```
 
@@ -150,7 +150,7 @@ await fmt.gdb("set $p = $p->next", vars); // 只替换 vars.p，peer 和目标�
 if (vars.p.$read() !== 0n) await fmt.gdb("p $p->state", vars);
 ```
 
-- `fmt.gdb(command, vars?)` 继续单次执行、打印并返回 `Promise<string>`。`t.eval(expr, { frame?, locals? })` 和 `t.evalAllowTargetCalls(expr, { frame?, locals? })` 接收同样的绑定，返回 `EvalResult`。两个 eval 只读绑定，写回只来自 GDB 的独立 `set $name = expr` 命令。
+- `fmt.gdb(command, vars?)` 继续单次执行、打印并返回 `Promise<string>`。`t.eval(expr, { frame?, locals? })` 和 `t.evalAllowTargetCalls(expr, { frame?, locals? })` 接收同样的绑定，返回 `Promise<EvalResult>`。两个 eval 只读绑定，写回只来自 GDB 的独立 `set $name = expr` 命令。
 - 未传对象时，MCP `gdb`、CLI 和 `fmt.gdb` 共享当前会话、当前目标的便利变量（最多 256 个）和最近 64 次打印结果。更换目标、分离和切换被跟踪进程时清空。传入对象时绑定和历史独立，只有成功的显式赋值写回 JS。
 - `$i` 查绑定，普通 `i` 按目标语言查找。寄存器及别名优先且只读。`$`、`$$`、`$1` 表示值历史，结构体及数组仅保留展示文本。固定宽度的 `x` 更新 `$_` 和 `$__`，`find` 更新 `$numfound` 和最后匹配地址。禁止隐式捕获 JS 作用域或执行绑定值中的代码。
 - `if` 和 `while` 在单次请求内成块提交，条件使用只读表达式。所有分支预检后按跳转表执行。含循环的批次在步骤之间检查 4096 步和 250 ms 共享上限。块内拒绝目标执行控制和断点变更。
@@ -242,15 +242,15 @@ if (vars.p.$read() !== 0n) await fmt.gdb("p $p->state", vars);
 ### 暂停与实际调用
 
 ```ts
-const r = t.eval("sizeof(counted())");   // 4，visits 不变
+const r = await t.eval("sizeof(counted())");   // 4，visits 不变
 console.log(r.value);
-t.evalAllowTargetCalls("counted()");    // 仅这次表达式允许调用，visits 增加 1
+await t.evalAllowTargetCalls("counted()");    // 仅这次表达式允许调用，visits 增加 1
 ```
 
 - 暂停需求单独计算。先完成无需现场的工作，常量、完整静态布局、已能确定拒绝的请求均零暂停。需要当前 PC、栈帧或寄存器时才获取最小范围的临时暂停。读取内存本身不自动要求全停。仅在实际临时暂停时按原脚本行反馈，不能只凭线程正在运行就提示已暂停。
 - 同一表达式或一条多参数命令共用一次线程现场，含参数、分支选择和格式化所需的读取。同一线程停住期间其他线程仍可能改变共享内存。恢复后废弃帧、寄存器和临时值缓存。异常、取消和超时均释放本次拥有的暂停，保留原有停点。
 - `evalAllowTargetCalls` 先剔除已证明不求值的路径。若没有可达调用则按普通求值处理，例如 C 的 `0 && counted()` 返回 0。若仍有可达调用，仅允许一个顶层显式调用，实参只读，签名和 ABI 已验证，参数限标量和指针，返回值另允许 `void`。有条件调用的表达式（如 `flag && counted()`）沿用只读路径，选中调用分支时拒绝。另拒绝嵌套调用、`counted() + c->rbytes` 等混合表达式、隐式分配字符串或数组、非平凡对象的传值、构造和析构。C++ 隐式调用先识别和拒绝，后续按实测 ABI 单独开放。只读入口永不升级权限。
-- 成功的调用按脚本行反馈，每次派发和结果分别审计。已进入目标但未确认结果时标记结果未知，不自动重试。权限不存入会话、变量、回调或缓存。错误只在已知可调用时建议 `t.evalAllowTargetCalls("counted()")`，只想查返回类型时建议 `whatis counted()`。
+- 成功的调用按脚本行反馈，每次派发和结果分别审计。已进入目标但未确认结果时标记结果未知，不自动重试。权限不存入会话、变量、回调或缓存。错误只在已知可调用时建议 `await t.evalAllowTargetCalls("counted()")`，只想查返回类型时建议 `whatis counted()`。
 
 ## 6. 原生 GDB 对照与回归
 

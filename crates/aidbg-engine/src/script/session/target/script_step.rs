@@ -339,7 +339,7 @@ impl Live {
                     Some(Stop::Syscall) => self.handled_stops.contains(&tid),
                     _ => false,
                 };
-                let fast = !self.traced(tid) && !self.suppress.contains(&tid);
+                let fast = !self.suppress.contains(&tid);
                 if fast && can_resume && pc != dest.pc && self.arm_step_trap(task, pc)? {
                     self.trace.resume(tid)?;
                     self.advanced(tid);

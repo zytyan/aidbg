@@ -33,12 +33,23 @@ expectType<Type.EndianInteger<number>>(m.u32().be().le());
 expectType<bigint>(m.i64().value(-1n).$read());
 expectError(m.u64().value(1));
 expectType<Promise<DebugSnapshot>>(dbg.snapshot({ dangerResolveSymbolsWhilePaused: true }));
-{
-    const sample = dbg.snapshotSync();
+dbg.snapshot().then(sample => {
     expectType<"deferred" | "synchronized" | "resolved">(sample.symbolStatus);
     expectType<number | undefined>(sample.symbolsTimestamp);
     expectType<Promise<DebugSnapshot>>(dbg.snapshotSymbols(sample.snapshotId));
-}
+});
+expectError(dbg.snapshotSync());
+expectError(dbg.thread(17).registers);
+expectError(dbg.thread(17).fullRegisters);
+expectError(dbg.thread(17).writeRegisters({rax: 0n}));
+expectError(dbg.softwareWatchpoint);
+expectError(dbg.softwareWatchpointOnce);
+dbg.thread(17).withPauseThis(async t => {
+    const r = await t.readRegisters();
+    if ("rax" in r) expectError(r.rax = 0n);
+    await t.writeRegisters({rax: 0n});
+    expectError(t.writeRegisters({rax: 0}));
+});
 expectType<Thread>(dbg.thread(17));
 const pending = dbg.thread(17).pendingSignal();
 expectType<PendingSignal | undefined>(pending);
@@ -55,12 +66,12 @@ dbg.softwareBreakpointOnce("main.c:42", hit => expectType<bigint>(hit.address), 
 dbg.hardwareBreakpointOnce("main", async hit => { await hit.thread.finish(); }, 1);
 dbg.pendingBreakpointOnce("entry", hit => expectType<number>(hit.thread.tid), {module:"plugin.so"});
 dbg.hardwareWatchpointOnce("x", hit => expectType<number | undefined>(hit.length), {length:4,access:"write"});
-dbg.softwareWatchpointOnce("x", hit => expectType<number | undefined>(hit.length), {length:4,access:"read"});
+dbg.hardwareWatchpointOnce("x", hit => expectType<number | undefined>(hit.length), {length:4,access:"read"});
 expectType<Promise<boolean>>(dbg.softwareBreakpointOnce("main", () => {}).waitHit(1000));
 expectType<Promise<boolean>>(dbg.pendingBreakpointOnce("main", () => {}).waitHit(0));
 expectType<Promise<boolean>>(dbg.hardwareWatchpointOnce("x", () => {}, {length:4,access:"write"}).waitHit(100));
 expectError(dbg.hardwareBreakpointOnce("main", () => {}).waitHit());
-expectError(dbg.softwareWatchpointOnce("x", () => {}, {length:4,access:"write"}).waitHit("100"));
+expectError(dbg.hardwareWatchpointOnce("x", () => {}, {length:4,access:"write"}).waitHit("100"));
 expectError(dbg.hardwareBreakpoint("main").waitHit(1000));
 expectError(dbg.softwareBreakpointOnce("main"));
 expectError(dbg.hardwareBreakpointOnce("main", null));

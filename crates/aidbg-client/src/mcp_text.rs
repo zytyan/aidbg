@@ -179,7 +179,7 @@ fn fatal_signal_prompt(data: &SessionReply) -> Option<String> {
     } else {
         format!("All threads paused ({}).", data.paused_threads.len())
     };
-    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with dbg.thread({tid}).backtrace(8). dbg.thread({tid}).deliverSignalAndResume() or detach may terminate the process. Use discardSignalAndStayPaused() to discard and inspect, or discardSignalAndResume() to discard and resume. An unchanged fault may recur."))
+    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with await dbg.thread({tid}).backtrace(8). dbg.thread({tid}).deliverSignalAndResume() or detach may terminate the process. Use discardSignalAndStayPaused() to discard and inspect, or discardSignalAndResume() to discard and resume. An unchanged fault may recur."))
 }
 
 fn check_failure_prompt(data: &SessionReply) -> &'static str {
@@ -245,7 +245,7 @@ fn structured_reply(
         prompts.push("Paused at exec. Set probes, then use gdb({command: \"continue\"}).");
     } else if !rejected && !result.paused_threads.is_empty() {
         prompts.push(
-            "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or inspect dbg.thread(tid).backtrace(8) before choosing deliverSignalAndResume(), discardSignalAndStayPaused() or discardSignalAndResume().",
+            "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or inspect await dbg.thread(tid).backtrace(8) before choosing deliverSignalAndResume(), discardSignalAndStayPaused() or discardSignalAndResume().",
         );
     }
     prompts.extend(followups.iter().map(String::as_str));

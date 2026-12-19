@@ -185,6 +185,13 @@ impl<'s> Checker<'s> {
                     && p.iter()
                         .all(|(k, v)| o.contains_key(k) || v.items().contains(&Undefined))
             }
+            (Object(o), Named(n, _)) if n=="Partial" => {
+                self.shape(want,0).is_some_and(|shape| o.iter().all(|(key,v)| {
+                    // A computed field is resolved by the host at runtime.
+                    if key == "[]" { shape.values().any(|w|fits(v,w)) }
+                    else { shape.get(key).is_some_and(|w|fits(v,w)) }
+                }))
+            }
             (Object(o), Named(n, args)) if n=="Record" => o.values().all(|v|args.get(1).is_none_or(|w|fits(v,w))),
             (Object(o), Named(n, _)) => {
                 n == "object" || (self.api.interfaces.get(n).or_else(||self.local.interfaces.get(n)).is_some_and(|(fields,_)|
@@ -347,7 +354,7 @@ impl<'s> Checker<'s> {
                 let target = format!("{full}{registers}");
                 if self.api.member(&Ty::name(&target),key,0).is_some() {
                     let regs = site.path.unwrap_or("regs");
-                    hint = format!(" Registers vary by architecture. Use fmt.registers() for display. To read this field use import type {{ {target} }} from 'aidbg'; if (dbg.arch === {arch:?}) {{ console.log(({regs} as {target}).{key}); }}");
+                    hint = format!(" Registers vary by architecture. Use await fmt.registers() for display. To read this field use import type {{ {target} }} from 'aidbg'; if (dbg.arch === {arch:?}) {{ console.log(({regs} as {target}).{key}); }}");
                     break;
                 }
             }
@@ -430,7 +437,7 @@ impl<'s> Checker<'s> {
                         e.check(access)
                     });
                     if let Err(msg)=result{
-                        self.err(arg.span(),"EXPRESSION",format!("{msg}. Use whatis for a return type. Only an intentional target call uses thread.evalAllowTargetCalls()."));
+                        self.err(arg.span(),"EXPRESSION",format!("{msg}. Use whatis for a return type. Only an intentional target call uses await thread.evalAllowTargetCalls()."));
                     }
                 }
                 if owner=="Format" && key=="gdb"{
@@ -807,12 +814,15 @@ impl<'s> Checker<'s> {
                     self.arrow(f,Some(&Signature{args:vec![resolve,reject],required:2,rest:None,result:Ty::Void}));
                     return Ty::of("Promise",t)
                 }
-                for a in &n.arguments {
+                let mut target = None;
+                for (index, a) in n.arguments.iter().enumerate() {
                     if let Some(x) = a.as_expression() {
-                        self.expr(x);
+                        let ty = self.expr(x);
+                        if index == 0 { target = Some(ty); }
                     }
                 }
                 match n.callee.span().source_text(self.src) {
+                    "Proxy" if n.arguments.len() == 2 => target.unwrap_or(Ty::Unknown),
                     "Error" | "RangeError" | "TypeError" => Ty::name("Error"),
                     "Array"=>Ty::of("Array",n.type_arguments.as_ref().and_then(|a|a.params.first()).map_or(Ty::Any,|t|read_type(self.src,t))),
                     "Uint8Array"=>Ty::name("Uint8Array"),

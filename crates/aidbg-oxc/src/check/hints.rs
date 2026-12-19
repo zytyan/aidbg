@@ -49,11 +49,11 @@ impl<'a> Site<'a> {
                 return format!(" Use console.log(await dbg.addrToLine({insn}.address)); Missing source information returns null.");
             }
             ("BreakpointHit"|"WatchpointHit"|"SignalHit","registers"|"regs") =>
-                return format!(" Use {hit}.thread.registers inside the callback. Copy the needed values before await."),
+                return format!(" Use await {hit}.thread.readRegisters() in an async callback."),
             ("BreakpointHit"|"WatchpointHit"|"SignalHit","frames"|"backtrace") =>
-                return format!(" Call {hit}.thread.backtrace() inside the callback."),
+                return format!(" Call await {hit}.thread.backtrace() inside the callback."),
             ("BreakpointHit"|"WatchpointHit"|"SignalHit","inspect"|"locals") =>
-                return format!(" Use console.log({hit}.thread.locals()) inside the callback."),
+                return format!(" Use console.log(await {hit}.thread.locals()) inside the callback."),
             ("BreakpointHit"|"WatchpointHit","disable"|"remove") =>
                 return format!(" Use {hit}.breakpoint.{key}() inside the callback."),
             ("Thread"|"ControlledThread"|"PausedThread","name") =>
@@ -66,8 +66,14 @@ impl<'a> Site<'a> {
             ("Debugger"|"BreakpointHit"|"WatchpointHit"|"SignalHit","emit"|"print") |
             ("Console","error") => " Use console.log(value) for script output, including bigint. Use dbg.stringify(value) for JSON text.",
             ("Console"|"Debugger","hexdump") => " Use console.log(fmt.hexdump(bytes)) with a Uint8Array.",
-            ("Thread"|"ControlledThread"|"PausedThread","regs"|"getRegisters") =>
-                return format!(" Read {}.registers as a property. Use fmt.registers() for display.", self.path.unwrap_or("t")),
+            ("Thread"|"ControlledThread"|"PausedThread","registers"|"regs"|"getRegisters") =>
+                return format!(" Use await {}.readRegisters() for a snapshot or await fmt.registers() for display.", self.path.unwrap_or("t")),
+            ("Thread"|"ControlledThread"|"PausedThread","fullRegisters") =>
+                return format!(" Use await {}.readFullRegisters() for a snapshot.", self.path.unwrap_or("t")),
+            ("Thread","writeRegisters") =>
+                " Use await t.withPauseThis(async paused => { await paused.writeRegisters(patch); }) to modify registers.",
+            ("Debugger","softwareWatchpoint"|"softwareWatchpointOnce") =>
+                " Only hardware watchpoints are supported. Use dbg.hardwareWatchpoint or dbg.hardwareWatchpointOnce.",
             ("Debugger","sleep") => " Outside pause and hit callbacks use await sleep(100). For a completion use await done.wait(1000).",
             ("TypeSystem"|"Debugger","readPointer"|"readPtr") | ("MemoryView","readPtr") =>
                 " Use const addr = dbg.memory.readPointer(slot); if (addr !== 0n) console.log(addr);",
@@ -85,7 +91,7 @@ impl<'a> Site<'a> {
             ("SignalHit","passToTarget") =>
                 " Inspect hit.signalName first. Choose at most one hit.setDecisionForCallbackEnd(action) per hit. Delivery can terminate the target. Omit the call to leave the signal pending.",
             ("Thread"|"ControlledThread"|"PausedThread","passToTarget") =>
-                " Inspect t.pendingSignal() and t.backtrace(8) first. Outside callbacks choose t.deliverSignalAndResume(), t.discardSignalAndStayPaused() or t.discardSignalAndResume(). Delivery can terminate the target.",
+                " Inspect t.pendingSignal() and await t.backtrace(8) first. Outside callbacks choose t.deliverSignalAndResume(), t.discardSignalAndStayPaused() or t.discardSignalAndResume(). Delivery can terminate the target.",
             ("Breakpoint"|"PendingBreakpoint"|"BreakpointOnce"|"PendingBreakpointOnce"|"Watchpoint","tid"|"threads") =>
                 " Use bp.listMatchingThreadIdsNow() for the current scope, or hit.thread.tid for a hit.",
             ("Debugger","waitOutput") => " Use const out = await dbg.process.waitOutput({timeoutMs:1000}); if (!out.timedOut) console.log(out.stdout);",
@@ -167,7 +173,7 @@ pub(super) fn call<'a>(c:&'a CallExpression<'_>) -> &'a str {
 
 pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
     match (receiver,method) {
-        ("Debugger","softwareBreakpoint"|"hardwareBreakpoint"|"softwareBreakpointOnce"|"hardwareBreakpointOnce"|"pendingBreakpointOnce") => " The callback receives one hit. Read hit.thread.registers or hit.thread.backtrace() and return.",
+        ("Debugger","softwareBreakpoint"|"hardwareBreakpoint"|"softwareBreakpointOnce"|"hardwareBreakpointOnce"|"pendingBreakpointOnce") => " The callback receives one hit. Use await hit.thread.readRegisters() or await hit.thread.backtrace() and return.",
         ("Debugger","onSignal") => " Use a callback with one hit parameter. Read hit.signalName and hit.thread. A signal left undecided stays pending.",
         ("SignalHit","setDecisionForCallbackEnd") => " Choose one of \"deliverAndResume\", \"discardAndStayPaused\" or \"discardAndResume\". Delivery may terminate the target.",
         ("Completion","wait") => " Supply a timeout in milliseconds. Outside the callback use if (await done.wait(1000)) { console.log(result) } else { console.log('timeout') }.",
@@ -176,7 +182,7 @@ pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
         ("MemoryView","readBytes") => " Use dbg.memory.readBytes(address, length) with a bigint address and a number of bytes.",
         (n,"at") if n.starts_with("Type.") => " For a C descriptor use type.at(address) with a bigint address from a checked symbol or pointer.",
         ("TypeSystem","fromDwarf") => " Use m.fromDwarf(\"TypeName\").at(address). Check names with m.findTypes(\"TypeName\").",
-        ("Thread"|"ControlledThread"|"PausedThread","backtrace") => " Pass a frame count, e.g. hit.thread.backtrace(8). For all threads use await dbg.backtraceAll().",
+        ("Thread"|"ControlledThread"|"PausedThread","backtrace") => " Pass a frame count, e.g. await hit.thread.backtrace(8). For all threads use await dbg.backtraceAll().",
         ("Thread"|"ControlledThread"|"PausedThread","withPauseThis") => " Use const frames = await dbg.thread(tid).withPauseThis(t => t.backtrace(8)); console.log(frames);",
         _ => ""
     }

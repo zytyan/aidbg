@@ -57,7 +57,7 @@ Remove the override with `dbg.onSignal("SIGUSR1", null)`.
 
 Other signals whose default action would terminate the process freeze all
 threads until a decision. If the disposition cannot be read, only the
-receiving thread is held. Check `status` and inspect `dbg.thread(tid).backtrace(8)`
+receiving thread is held. Check `status` and inspect `await dbg.thread(tid).backtrace(8)`
 using the reported TID. A watchdog can still kill a frozen service.
 `continue` leaves the signal pending. `dbg.thread(tid).deliverSignalAndResume()`
 or detach delivers it and may terminate the process.
@@ -78,12 +78,14 @@ Only one of `deliverAndResume()`, `discardAndStayPaused()` or
 `discardAndResume()` can succeed for that stop. A saved handle cannot
 resolve a later signal, even on the same thread.
 
-`await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. Use `dbg.snapshotSync()` to block the script until the same result is ready. Both accept the same options. The saved registers and stack
+`await dbg.snapshot()` resolves symbols in a worker after restoring temporary stops. Other JS tasks can run while it resolves. The saved registers and stack
 belong to the original capture. Live module mappings are read when resolving,
 so a library loaded or unloaded in between can change the result. Capture with
 `{dangerResolveSymbolsWhilePaused:true}` when both must come
 from the same stop. This keeps temporary stops through symbol resolution.
-On a live service prefer `await dbg.backtraceAll()` or `fmt.backtraceAll()`.
+`await dbg.snapshot({threadLimit:1})` stops at most one thread. A subset is
+`best-effort`. Optional process context is sampled after temporary stops are released.
+On a live service prefer `await dbg.backtraceAll()` or `await fmt.backtraceAll()`.
 Both release temporary stops before resolving symbols. A new quick capture
 replaces the previous ID. Use `await dbg.snapshotSymbols(sample.snapshotId)` to resolve it again.
 
@@ -138,7 +140,7 @@ require usable DWARF and an appropriate stopped frame.
 
 ```ts
 fmt.status();
-fmt.backtraceAll();
+await fmt.backtraceAll();
 await fmt.address("main");
 fmt.disassemble("main", 16);
 ```
@@ -151,17 +153,20 @@ the following results.
 
 | GDB | TypeScript | Result |
 |---|---|---|
-| `p/x $rdi` on x86-64 | `(t.registers as X86Registers).rdi` | `bigint` |
-| `p/x $x0` on AArch64 | `(t.registers as ARM64Registers).x0` | `bigint` |
-| `frame 1; p local.length` | `const r = t.eval("local.length", {frame: 1})` | `EvalResult` |
+| `p/x $rdi` on x86-64 | `(await t.readRegisters() as X86Registers).rdi` | `bigint` |
+| `p/x $x0` on AArch64 | `(await t.readRegisters() as ARM64Registers).x0` | `bigint` |
+| `frame 1; p local.length` | `const r = await t.eval("local.length", {frame: 1})` | `EvalResult` |
 | C type, when available | `r.type` | `"uint32_t"` |
 | Scalar value | `r.value` | `17` (`number`) |
 | Formatted value | `r.text` | `"17"` (`string`) |
-| Address in the caller | `t.eval("&local", {frame: 1}).value` | `bigint` |
+| Address in the caller | `(await t.eval("&local", {frame: 1})).value` | `bigint` |
 
 Import register types with `import type { X86Registers, ARM64Registers } from "aidbg"`.
-`t.eval("local.length")` uses frame 0. Use `t.eval("$rdi").value` on x86-64 or
-`t.eval("$x0").value` on AArch64 for a single register.
+`await t.eval("local.length")` uses frame 0. Use `(await t.eval("$rdi")).value` on x86-64 or
+`(await t.eval("$x0")).value` on AArch64 for a single register.
+`const regs = await t.readRegisters()` captures one immutable register set.
+`await t.readFullRegisters()` includes local copies of vector bytes. Read again after stepping.
+Only a controlled thread can write specified fields with `await t.writeRegisters(patch)`.
 On a running thread, each `eval` read can pause that thread. The warning appears
 once per source line. Group related reads in one short `withPauseThis` callback.
 
@@ -183,7 +188,7 @@ after 1 MiB.
 const vars = {};
 await fmt.gdb("set $p = &packet; p $p->length", vars);
 const t = dbg.thread(dbg.pid);
-const r = t.eval("$p->length", {locals: vars});
+const r = await t.eval("$p->length", {locals: vars});
 console.log(r.type, r.value, r.text);
 await fmt.gdb('printf "length=%u", $p->length', vars);
 ```
@@ -216,10 +221,11 @@ await fmt.gdb("show convenience");
 
 Pass JS values explicitly, e.g. `await fmt.gdb("p conns[$i]->rbytes", {i: 1})`.
 A failed assignment stops the batch and keeps earlier successful assignments.
-Registers are read-only.
+GDB registers are read-only. Scheduler locking applies to stepping only.
+`continue` resumes all eligible threads, including after `set scheduler-locking on`.
 
 `t.eval` and GDB expressions cannot run target code. Use `whatis counted()`
-to inspect its return type. Only `t.evalAllowTargetCalls("counted()")` can
+to inspect its return type. Only `await t.evalAllowTargetCalls("counted()")` can
 execute the function (live frame 0, one supported C call). It can change
 the process or block. Never retry a call whose outcome is unknown.
 
@@ -244,7 +250,7 @@ objects expose the destination through `resolvedAddress`, `resolvedModule`, and
 `resolvedOffset`.
 
 Use `tools/list` to discover tools. In breakpoint callbacks call
-`hit.thread.backtrace()`. The callback releases its own stop. Use
+`await hit.thread.backtrace()`. The callback releases its own stop. Use
 `console.log(value)` to print. Use `dbg.pid` or `await dbg.waitExit()`
 for the target process.
 
@@ -369,13 +375,15 @@ fmt.pType(Header);
 const symbol = await dbg.findSymbol("global_context");
 if (symbol) {
     const header = Header.at(symbol.address);
-    fmt.print(header);
+    fmt.print(header.$format());
     console.log(header.$toJS({pointer: "string"}));
 }
-const type = m.typeOfVar("global_context");
+const type = await m.typeOfVar("global_context");
 if (type !== undefined) fmt.pType(type);
 ```
 
+`console.log`, `fmt.print` and `dbg.stringify` show a live C view by address.
+Use `header.$format()` for its contents. Debugger output skips JS getters and proxy traps.
 `$format()` provides bounded display and marks unreadable memory inline.
 String concatenation uses the same formatter. For example,
 `fmt.print("length = " + header.length)` displays the field. Read a scalar
@@ -503,7 +511,7 @@ promises propagate to the caller.
 ```ts
 const point = dbg.softwareBreakpointOnce("fixture_stop", async hit => {
     await hit.thread.finish();
-    console.log(hit.thread.tid, hit.thread.registers);
+    console.log(hit.thread.tid, await hit.thread.readRegisters());
 });
 if (!await point.waitHit(1000)) console.log("timeout");
 ```
@@ -527,8 +535,7 @@ if (!await point.waitHit(1000)) console.log("timeout");
 ```
 
 For repeated writes use `dbg.hardwareWatchpoint` with the same arguments and
-remove it in `finally`. Both `softwareWatchpointOnce` and `softwareWatchpoint`
-single-step the target and can severely slow a running service.
+remove it in `finally`. Watchpoints require a free hardware slot.
 
 ### Repeated hits
 
@@ -542,9 +549,9 @@ counter outside it. This example captures the second call on the main thread.
 ```ts
 const done = createCompletion();
 let calls = 0;
-const point = dbg.hardwareBreakpoint("fixture_stop", hit => {
+const point = dbg.hardwareBreakpoint("fixture_stop", async hit => {
     if (++calls !== 2) return;
-    console.log(hit.thread.backtrace(4));
+    console.log(await hit.thread.backtrace(4));
     done.complete();
 }, {tid: dbg.pid});
 try {
@@ -562,7 +569,7 @@ to terminate a disposable process you intend to destroy.
 ### Capture a return value
 
 For an AArch64 function returning a scalar in x0, save the argument before
-`finish()`. Each hit has its own callback and registers are live views.
+`finish()`. Each read returns a new register snapshot.
 This example waits for the first three successful returns.
 
 ```ts
@@ -572,10 +579,10 @@ let returns = 0;
 const point = dbg.hardwareBreakpoint("fixture_sum", async hit => {
     if (returns >= 3) return;
     const t = hit.thread;
-    const arg = (t.registers as ARM64Registers).x0;
+    const arg = (await t.readRegisters() as ARM64Registers).x0;
     await t.finish();
     if (returns >= 3) return;
-    console.log(t.tid, arg, (t.registers as ARM64Registers).x0);
+    console.log(t.tid, arg, (await t.readRegisters() as ARM64Registers).x0);
     if (++returns === 3) done.complete();
 });
 try {
@@ -612,5 +619,5 @@ Then run this script in the same session, before switching targets.
 
 ```ts
 const symbol = await dbg.findSymbol("global_context");
-if (symbol) fmt.print($.Header.at(symbol.address));
+if (symbol) fmt.print($.Header.at(symbol.address).$format());
 ```

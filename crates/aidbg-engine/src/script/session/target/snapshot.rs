@@ -55,21 +55,27 @@ impl Live {
         };
         let started = Instant::now();
         let stop_deadline = started + Duration::from_millis(stop_timeout_ms.into());
+        let subset = thread_limit.filter(|&n| n < threads_requested.len());
         let stopping = crate::snapshot_timing::phase("pause");
         let stop = if stop_timeout_ms == 0 {
-            if threads_requested.is_subset(&previous) {
+            if threads_requested.iter().take(subset.unwrap_or(usize::MAX)).all(|t| previous.contains(t)) {
                 Ok(())
             } else {
                 Err(error("snapshot stop budget is zero"))
             }
         } else {
-            match tid {
-                Some(tid) => self.trace.stop_thread(tid, stop_deadline),
-                None => self.trace.freeze(stop_deadline),
+            match (tid, subset) {
+                (Some(tid), _) => self.trace.stop_thread(tid, stop_deadline),
+                (None, Some(count)) => threads_requested.iter().take(count)
+                    .try_for_each(|&id| {
+                        if Instant::now() >= stop_deadline { return Err(error("snapshot stop deadline reached")); }
+                        self.trace.stop_thread(id, stop_deadline)
+                    }),
+                (None, None) => self.trace.freeze(stop_deadline),
             }
         };
         drop(stopping);
-        if tid.is_none() {
+        if tid.is_none() && subset.is_none() {
             threads_requested.extend(self.tids());
         }
         // Keep the complete operation inside the script slice while allowing
@@ -167,7 +173,7 @@ impl Live {
                         live.symbol_source().frame_images()
                     }) {
                         Ok(mut images) => {
-                            images.reuse_variable_context = stop.is_ok() && tid.is_none();
+                            images.reuse_variable_context = stop.is_ok() && tid.is_none() && subset.is_none();
                             let count = captured.len();
                             for (index, (tid, registers, frames)) in captured.iter_mut().enumerate()
                             {
@@ -256,6 +262,8 @@ impl Live {
                 thread_count: threads_requested.len() as u32,
                 consistency: if stop.is_err() {
                     "partial"
+                } else if subset.is_some() {
+                    "best-effort"
                 } else if tid.is_some() {
                     "thread"
                 } else {
@@ -273,17 +281,6 @@ impl Live {
                 context: None,
                 incomplete: None,
             };
-            if context {
-                if Instant::now() < deadline {
-                    snapshot.context = Some(live.process_context());
-                } else {
-                    incomplete.push(api::Issue {
-                        tid: None,
-                        stage: "context".into(),
-                        error: "snapshot deadline reached".into(),
-                    });
-                }
-            }
             if !incomplete.is_empty() {
                 snapshot.incomplete = Some(incomplete);
             }
@@ -334,7 +331,18 @@ impl Live {
             })
             .unwrap_or_default()
         });
-        let snapshot = result.and_then(|snapshot| cleanup.map(|()| snapshot))?;
+        cleanup?;
+        let mut snapshot = result?;
+        // /proc inspection does not need a stop. Sample it after releasing our threads.
+        if context {
+            if Instant::now() < deadline {
+                snapshot.context = Some(self.process_context());
+            } else {
+                snapshot.incomplete.get_or_insert_with(Vec::new).push(api::Issue {
+                    tid: None, stage: "context".into(), error: "snapshot deadline reached".into(),
+                });
+            }
+        }
         if let (Some(id), Some(threads)) = (raw_id, captured_raw) {
             self.raw_snapshot = Some(Arc::new(RawSnapshot {
                 id: id.to_owned(),
@@ -480,7 +488,7 @@ impl Live {
             && Instant::now() < deadline
             && let Ok(regs) = regs::read(tid)
             && let Ok(pc) = regs.stack.get(regs::PC)
-            && let Ok(insn) = crate::script::session::instruction::decode(&self.trace, pc, &regs)
+            && let Ok(insn) = crate::script::session::instruction::decode(&self.trace, pc)
         {
             write!(text, "\n=> {} {}", insn.mnemonic, insn.operands).unwrap();
             let registers = insn.registers.into_iter().collect::<BTreeSet<_>>();

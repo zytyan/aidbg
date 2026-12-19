@@ -50,6 +50,19 @@ impl Stop {
     }
 }
 
+// TRAP_BRKPT can also be a real trap (e.g. ICEBP) or an exec boundary.
+// Check the instruction ending at RIP only on this uncommon stop path.
+#[cfg(target_arch = "x86_64")]
+fn stepped_syscall(tid: i32) -> bool {
+    let Ok(pc) = software::pc(tid) else { return false };
+    let pid = Pid::from_raw(tid);
+    [2u64, 8].into_iter().any(|distance| {
+        pc.checked_sub(distance)
+            .and_then(|at| ptrace::read(pid, at as ptrace::AddressType).ok())
+            .is_some_and(|word| matches!((word >> ((distance - 2) * 8)) as u16, 0x050f | 0x80cd))
+    })
+}
+
 /// A redirected call can survive a fork in both address spaces.
 #[derive(Clone, Copy)]
 pub(crate) struct SavedReturn {
@@ -657,6 +670,14 @@ impl Trace {
                                 }
                             }
                         }
+                        // Linux x86 reports TRAP_BRKPT for a single-stepped
+                        // syscall. INT3 reports SI_KERNEL. Never consume a
+                        // user-generated SIGTRAP or a trap outside this step.
+                        #[cfg(target_arch = "x86_64")]
+                        Some(libc::TRAP_BRKPT) if thread.stepping && !thread.delivering_step
+                            && stepped_syscall(tid) => {
+                            Some(Stop::Step)
+                        }
                         Some(libc::SI_KERNEL | libc::TRAP_BRKPT) => {
                             let address = software::trap_address(tid);
                             if let Some(address) = address && (self.patches.contains_key(&address)
@@ -1115,10 +1136,6 @@ impl Trace {
             software::write_instruction(tid, address, software::TRAP)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn stepping(&self, tid: i32) -> bool {
-        self.threads.get(&tid).is_some_and(|thread| thread.stepping)
     }
 
     #[cfg(test)]

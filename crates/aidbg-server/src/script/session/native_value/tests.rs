@@ -18,6 +18,7 @@ fn initialize<'js>(ctx: &Ctx<'js>, api: &Object<'js>, operation: Function<'js>) 
         }
     "#).unwrap();
     let wrapped: Object = adapter.call((operation.clone(),)).unwrap();
+    wrapped.set("isProxy", Function::new(ctx.clone(), |v:Value<'js>| v.is_proxy()).unwrap()).unwrap();
     api.get::<_, Function>("initialize")
         .unwrap()
         .call::<_, ()>((wrapped, crate::regs::ARCH, generation))

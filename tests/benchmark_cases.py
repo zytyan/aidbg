@@ -17,7 +17,7 @@ from snapshot_timing import memory_kib, run_round
 HIT = """
 const address = (await dbg.requireSymbol("fixture_stop")).address;
 const hit = await dbg.measure(() => dbg.thread(dbg.pid).withPauseThis(thread => thread.runToAddress(address)));
-console.log(dbg.thread(dbg.pid).backtrace(1)[0].pc === address, hit.elapsedMs);
+console.log((await dbg.thread(dbg.pid).backtrace(1))[0].pc === address, hit.elapsedMs);
 """
 INSPECT = """
 const Packet = m.fromDwarf("Packet");
@@ -125,9 +125,9 @@ def workload(c, socket, fixture, dump):
         "step",
         """
         await dbg.thread(dbg.pid).withPauseThis(async t => {
-            const pc = t.backtrace(1)[0].pc;
+            const pc = (await t.backtrace(1))[0].pc;
             await t.stepi();
-            console.log(t.backtrace(1)[0].pc !== pc);
+            console.log((await t.backtrace(1))[0].pc !== pc);
         });
     """,
     ) == [[True]]
@@ -144,7 +144,7 @@ def workload(c, socket, fixture, dump):
     c.samples.pop("poll", None)
 
     start = time.monotonic_ns()
-    c.execute("core.save", f'dbg.coredump({json.dumps(str(dump))}, "full");')
+    c.execute("core.save", f'await dbg.coredump({json.dumps(str(dump))}, "full");')
     c.execute("kill", "await dbg.kill();")
     core = c.call("core.open", "core_open", path=str(dump), executable=str(fixture))
     assert core["result"]["dwarf_available"]

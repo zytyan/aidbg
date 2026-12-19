@@ -587,7 +587,7 @@ mod tests {
         }
 
         #[allow(unused_variables)]
-        fn continue_threads(&mut self, locked: Option<i32>) -> m::Result<()> {
+        fn continue_threads(&mut self) -> m::Result<()> {
             Ok(())
         }
 
@@ -754,7 +754,6 @@ mod tests {
             Ok(1)
         }
         fn removed(&mut self, _: &[u32]) {}
-        fn locked(&mut self, _: bool) {}
         fn detached(&mut self) {}
         #[allow(unused_variables)]
         fn type_layout(&mut self, expr: &str, layout: bool) -> Result<String> {

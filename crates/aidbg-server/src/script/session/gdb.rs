@@ -14,7 +14,6 @@ pub(super) struct SharedDebugState {
     pub(super) launch_args: Option<String>,
     locking: SchedulerLocking,
     fallback: NextFallback,
-    pub(super) locked: bool,
     pub(super) paths: Vec<SourcePath>,
     next_point: u32,
     pub(super) removed_points: Vec<u32>,
@@ -30,7 +29,6 @@ impl SharedDebugState {
         if self.tid == Some(tid) {
             self.tid = None;
             self.frame = 0;
-            self.locked = false;
         }
     }
 

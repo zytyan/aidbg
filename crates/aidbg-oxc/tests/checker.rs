@@ -39,6 +39,19 @@ fn reject(src: &str, code: &str) {
 }
 
 #[test]
+fn explicit_register_operations_and_hardware_watches() {
+    pass("await dbg.thread(1).withPauseThis(async t => { await t.writeRegisters({rax:42n}); await t.writeRegisters({x0:42n}); });");
+    pass("await dbg.thread(1).withPauseThis(async t => { const key = 'rax'; await t.writeRegisters({[key]:42n}); });");
+    reject("await dbg.thread(1).withPauseThis(t => t.writeRegisters({fake:1n}));", "2345");
+    reject("await dbg.thread(1).withPauseThis(t => t.writeRegisters({rax:'bad'}));", "2345");
+    diagnostic("dbg.thread(1).registers", "2339", "readRegisters()");
+    diagnostic("dbg.thread(1).fullRegisters", "2339", "readFullRegisters()");
+    diagnostic("await dbg.thread(1).writeRegisters({rax:1n})", "2339", "withPauseThis");
+    diagnostic("dbg.softwareWatchpoint('counter',null)", "2339", "hardwareWatchpoint");
+    diagnostic("dbg.softwareWatchpointOnce('counter',null)", "2339", "hardwareWatchpointOnce");
+}
+
+#[test]
 fn branch_scope_and_guards() {
     pass(
         "const s=await dbg.findSymbol('x'); if (!s) throw Error('missing'); const p:bigint=s.address; console.log(p)",
@@ -48,7 +61,8 @@ fn branch_scope_and_guards() {
         "const s=await dbg.findSymbol('x'); if(s) console.log(s.address); console.log(s.address)",
         "18047",
     );
-    reject("dbg.stringify(1).slice(0,8)", "18048");
+    pass("dbg.stringify(1).slice(0,8)");
+    reject("dbg.thread(1).pendingSignal().signalName", "18048");
     reject("const p=dbg.lineToAddr('a.c',42); dbg.softwareBreakpoint(p)", "2345");
 }
 #[test]
@@ -424,7 +438,7 @@ fn model_mistakes_lead_to_checked_read_only_examples() {
     diagnostic("console.log(dbg.threads().map(t=>t.name))","2339","info threads");
     pass(r#"await fmt.gdb("info threads")"#);
     pass(r#"const text: string = await fmt.gdb("p/x $rsi"); const address = BigInt(text.trim().split(/\s+/)[0]);"#);
-    let start="const regs=dbg.thread(dbg.pid).registers;";
+    let start="const regs=await dbg.thread(dbg.pid).readRegisters();";
     diagnostic(&format!("{start}console.log(regs.rbp)"),"2339","(regs as X86Registers).rbp");
     pass(&format!(r#"import type {{ X86Registers }} from 'aidbg'; {start} if(dbg.arch==="x86_64") console.log((regs as X86Registers).rbp);"#));
 }
@@ -452,8 +466,8 @@ fn control_errors_explain_scope_and_callback_parameters() {
     diagnostic("dbg.break('main')","2339","dbg.softwareBreakpoint");
     diagnostic("dbg.hbreak('main')","2339","dbg.hardwareBreakpointOnce");
     diagnostic("dbg.break('main')","2339","repeated hits use dbg.hardwareBreakpoint");
-    diagnostic("for (const f of dbg.thread(1).backtrace(2)) console.log(f.function)", "2339", "f.symbol");
-    diagnostic("for (const f of dbg.thread(1).backtrace(2)) console.log(f.address)", "2339", "f.pc");
+    diagnostic("for (const f of await dbg.thread(1).backtrace(2)) console.log(f.function)", "2339", "f.symbol");
+    diagnostic("for (const f of await dbg.thread(1).backtrace(2)) console.log(f.address)", "2339", "f.pc");
     diagnostic("dbg.waitHits(1)","2339","createCompletion()");
     diagnostic("dbg.thread(1).finish()","2339","withPauseThis(t => t.finish())");
     pass("await dbg.thread(1).withPauseThis(async t=>{await t.next(); await t.step(2); await t.until(); await t.until(42); await t.until('a.c:42'); await t.runToAddress(42n)})");
@@ -462,7 +476,7 @@ fn control_errors_explain_scope_and_callback_parameters() {
     reject("await dbg.thread(1).withPauseThis(t=>t.until({file:'a.c',line:42}))","2345");
     reject("await dbg.thread(1).withPauseThis(t=>t.until(42n))","2345");
     diagnostic("dbg.thread(1).next()","2339","withPauseThis(t => t.next())");
-    diagnostic("dbg.softwareBreakpoint('main',ctx=>console.log(ctx.registers))","2339","ctx.thread.registers");
+    diagnostic("dbg.softwareBreakpoint('main',ctx=>console.log(ctx.registers))","2339","ctx.thread.readRegisters()");
     diagnostic("await createCompletion().wait()","2554","done.wait(1000)");
     diagnostic("dbg.softwareBreakpoint('main',(tid:number)=>console.log(tid))","2345","one hit");
     diagnostic("dbg.onSignal('SIGUSR1',h=>h.setDecisionForCallbackEnd('pass'))","2345","Delivery may terminate");
@@ -519,7 +533,7 @@ fn similar_names_are_scoped_to_the_receiver() {
     diagnostic("dbg.memory.readTargetPointer(0n)","2339","Similar members: readPointer");
     diagnostic("dbg.memory.readU64(0n)","2339","readUint64");
     diagnostic("m.resolveSymbol('settings')","2339","dbg.requireSymbol('settings')");
-    diagnostic("dbg.thread(1).getRegisters()","2339","registers as a property");
+    diagnostic("dbg.thread(1).getRegisters()","2339","readRegisters()");
     diagnostic("dbg.setBreakpoint('f')","2339","dbg.softwareBreakpoint");
     diagnostic("dbg.sleep(1)","2339","await sleep");
     let r=check("const obj={first: 0, second: 1}; obj.findSymbol('name')");
@@ -551,12 +565,12 @@ fn method_hints_use_argument_types_and_keep_the_original_error() {
 #[test]
 fn debugger_expression_permissions_and_writeback() {
     for src in [
-        r#"dbg.thread(1).eval("f()");"#,
-        r#"const expr="f()"; dbg.thread(1).eval(expr);"#,
+        r#"await dbg.thread(1).eval("f()");"#,
+        r#"const expr="f()"; await dbg.thread(1).eval(expr);"#,
         r#"await fmt.gdb("set $pc=0");"#,
-        r#"dbg.thread(1).eval("flag ? f() : g()");"#,
-        r#"dbg.thread(1).evalAllowTargetCalls("f(i++)");"#,
-        r#"dbg.thread(1).evalAllowTargetCalls("f() + x");"#,
+        r#"await dbg.thread(1).eval("flag ? f() : g()");"#,
+        r#"await dbg.thread(1).evalAllowTargetCalls("f(i++)");"#,
+        r#"await dbg.thread(1).evalAllowTargetCalls("f() + x");"#,
         r#"await fmt.gdb("set $x = 2; p f()");"#,
         r#"await fmt.gdb('printf "%n", &x');"#,
         r#"await fmt.gdb("x/4wx f()");"#,
@@ -566,14 +580,14 @@ fn debugger_expression_permissions_and_writeback() {
         await fmt.gdb("set $p = conns[$i]; set $i = $p->next",vars);
         console.log(vars.p.$read(),vars.i.$read());
         const t=dbg.thread(1);
-        t.eval("0 && f()");
-        t.eval("sizeof(f())");
-        t.eval("flag && f()");
-        t.eval("conns[$i]",{locals:vars});
-        t.evalAllowTargetCalls("f(1)");
+        await t.eval("0 && f()");
+        await t.eval("sizeof(f())");
+        await t.eval("flag && f()");
+        await t.eval("conns[$i]",{locals:vars});
+        await t.evalAllowTargetCalls("f(1)");
         await fmt.gdb("ptype f(); whatis f()");
     "#);
-    reject(r#"const a={i:1};dbg.thread(1).eval("$i",{locals:a});console.log(a.unknown);"#,"2339");
+    reject(r#"const a={i:1};await dbg.thread(1).eval("$i",{locals:a});console.log(a.unknown);"#,"2339");
 }
 
 #[test]

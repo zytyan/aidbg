@@ -1,9 +1,9 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
 import { batch, evaluate } from "aidbg:runtime/expressions";
-import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, symbol, syscallCatches, timers } from "aidbg:runtime/index";
+import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
-import { fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
+import { describeHandle, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
 import { clearTimeout, createCompletion, reportError, setTimeout } from "aidbg:runtime/timers";
 
@@ -56,15 +56,6 @@ async function queueLookup(lookup) {
 
 async function queryInBackground(operation, input) {
     return (await queueLookup(() => jsState.backgroundLookup({method:operation,input}))) ?? null;
-}
-
-function captureSnapshot(options) {
-    const request = typeof options === "object" ? options : {tid:options};
-    if (request?.dangerResolveSymbolsWhilePaused) action("symbols",request.tid);
-    const raw = host.snapshot(request);
-    // Rust restores only temporary stops before this first RPC returns.
-    return snapshot(raw.symbolStatus === "deferred"
-        ? host.snapshotSymbols(raw.snapshotId) : raw);
 }
 
 function snapshot(raw) {
@@ -239,8 +230,6 @@ function makeThread(tid, controlled = false, callback) {
         if (!sameThread(host.checkedIdentity)) throw new Error("thread no longer exists");
     };
     const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
-    const registers = full => { check(); return host.registers(tid, full); };
-    const writeRegisters = values => { check(); host.writeRegisters(tid, values); action("registers",tid); };
     const checkControl = () => {
         if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
     };
@@ -256,31 +245,31 @@ function makeThread(tid, controlled = false, callback) {
         if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
         return startStep(callback, tid, fields);
     };
-    const proxy = full => new Proxy(Object.create(null), {
-        get(_, name) { return registers(full)[name]; },
-        set(_, name, value) { writeRegisters({[name]:encodeRegister(value)}); return true; },
-        ownKeys() { return Object.keys(registers(full)); },
-        getOwnPropertyDescriptor(_, name) {
-            const value = registers(full)[name];
-            return value === undefined ? undefined : {enumerable:true, configurable:true, writable:true, value};
-        },
-    });
     const thread = {
         get tid() { check(); return tid; },
         existsNow: () => status() !== "Unexists",
         get status() { return status(); },
-        get registers() { check(); return proxy(false); },
-        set registers(values) { writeRegisters(Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]))); },
-        get fullRegisters() { check(); return proxy(true); },
-        set fullRegisters(values) { this.registers = values; },
-        eval(expr, options) { check(); return evaluate(tid,expr,options,false); },
-        evalAllowTargetCalls(expr, options) { check(); return evaluate(tid,expr,options,true); },
-        backtrace(limit) {
+        async readRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, false)); },
+        async readFullRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, true)); },
+        async eval(expr, options) {
+            const stack = new Error().stack;
+            await Promise.resolve();
+            check();
+            return evaluate(tid, expr, options, false, stack);
+        },
+        async evalAllowTargetCalls(expr, options) {
+            const stack = new Error().stack;
+            await Promise.resolve();
+            check();
+            return evaluate(tid, expr, options, true, stack);
+        },
+        async backtrace(limit) {
+            await Promise.resolve();
             check();
             const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;
             return Object.freeze(jsState.inspect.frames(tid, count).map(frame));
         },
-        locals() { check(); return host.locals(tid).map(variable); },
+        async locals() { await Promise.resolve(); check(); return host.locals(tid).map(variable); },
         async waitThreadExit(timeoutMs) {
             checkControl();
             return waitEvent({kind:"thread_exit",tid,timeoutMs});
@@ -305,7 +294,7 @@ function makeThread(tid, controlled = false, callback) {
         deliverSignalAndResume() { access(host.decideSignal, {generation, decision:"deliverAndResume"}); action("deliverAndResume",tid); },
         discardSignalAndStayPaused() { access(host.decideSignal, {generation, decision:"discardAndStayPaused"}); action("discardAndStayPaused",tid); },
         discardSignalAndResume() { access(host.decideSignal, {generation, decision:"discardAndResume"}); action("discardAndResume",tid); },
-        injectSyscall(id, ...args) {
+        async injectSyscall(id, ...args) {
             const result = access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))});
             action("syscall",tid,undefined,String(id));
             return result;
@@ -315,6 +304,7 @@ function makeThread(tid, controlled = false, callback) {
             return scopedPause([tid], true, fn);
         },
     };
+    describeHandle(thread, {tid});
     if (!controlled) return Object.freeze(thread);
     /** @type {ControlledThread} */
     const active = Object.assign(thread, {
@@ -332,6 +322,13 @@ function makeThread(tid, controlled = false, callback) {
             action("holdAsk",tid);
             return pending;
         }} : {}),
+        async writeRegisters(values) {
+            const encoded = Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]));
+            check();
+            if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
+            host.writeRegisters(tid, encoded);
+            action("registers", tid);
+        },
         async stepi(count) { return step({mode:"step", count}); },
         async nexti(count, fallback = selection().fallback) {
             return step({mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
@@ -345,7 +342,7 @@ function makeThread(tid, controlled = false, callback) {
         async until(site) {
             check();
             if (typeof site === "number") {
-                const file = thread.backtrace(1)[0]?.file;
+                const file = (await thread.backtrace(1))[0]?.file;
                 if (!file) throw new Error("No current source file. Use t.until(\"main.c:42\").");
                 if (!Number.isSafeInteger(site) || site < 1) throw new TypeError("Expected a positive source line.");
                 site = `${file}:${site}`;
@@ -421,7 +418,7 @@ function install(type, at, callback, options = {}, once = false) {
     };
     const selected = targetOptions.tid === undefined ? undefined : makeThread(targetOptions.tid);
     const waiter = once ? oneShot(() => change(true), generation) : undefined;
-    const point = Object.freeze({
+    const point = Object.freeze(describeHandle({
         ...(waiter ? {waitHit:waiter.waitHit} : {}),
         id, type:pending ? "software_breakpoint" : type,
         get address() {
@@ -451,7 +448,7 @@ function install(type, at, callback, options = {}, once = false) {
         disable() { change(false); },
         enable() { change(false,true); },
         remove() { change(true); },
-    });
+    }, {id, type, once, ...(pending || sites ? {} : {address:word(address)})}));
     pointCallbacks.set(id, {point, once:waiter});
     action(once ? "once" : pending ? "pending" : "probe",targetOptions.tid,id,type);
     return point;
@@ -605,7 +602,6 @@ function create_dbg() {
         },
         threads:() => Object.freeze(jsState.inspect.threads().map(tid => makeThread(tid))),
         mappings:() => Object.freeze(host.mappings().map(mapping)),
-        snapshotSync:captureSnapshot,
         async snapshot(options) {
             const request = typeof options === "object" ? options : {tid:options};
             const generation = jsState.targetGeneration();
@@ -794,7 +790,6 @@ function create_dbg() {
             return install("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options);
         },
         hardwareWatchpoint(at, callback, options) { return install("hardware_watchpoint",at,callback,options); },
-        softwareWatchpoint(at, callback, options) { return install("software_watchpoint",at,callback,options); },
         hardwareBreakpointOnce(at, callback, options) {
             return installOnce("hardware_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options);
         },
@@ -803,12 +798,16 @@ function create_dbg() {
             return installOnce("software_breakpoint", at, callback, typeof options === "number" ? {tid: options} : options);
         },
         hardwareWatchpointOnce(at, callback, options) { return installOnce("hardware_watchpoint",at,callback,options); },
-        softwareWatchpointOnce(at, callback, options) { return installOnce("software_watchpoint",at,callback,options); },
         disassemble(at, count) {
             return nativeDisassembly("read", checkedAddress(at), instructionCount(count));
         },
         async linkObjAt(path, address) { host.linkObjAt(path, checkedWord(address)); },
-        coredump(path, kind) { host.coredump({path, kind}); },
+        async coredump(path, kind) {
+            const generation = jsState.targetGeneration();
+            await Promise.resolve();
+            if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
+            host.coredump({path, kind});
+        },
         async *iterDwarfTypes(pattern) {
             if (!(pattern instanceof RegExp)) throw new TypeError("expected a regular expression");
             for (const row of dwarfRows("*")) {
@@ -928,4 +927,4 @@ async function dispatch(tid, token, events) {
     }
 }
 
-export { currentThread, annotationAt, captureSnapshot, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, frame, stopEvent, storageAddress };
+export { currentThread, annotationAt, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, frame, stopEvent, storageAddress };

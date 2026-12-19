@@ -40,7 +40,7 @@ def compare(client, binary, start, commands, expected, ts=None, full=False):
             await dbg.thread(dbg.pid).withPauseThis(async t=>{
                 await t.runToAddress(at);
                 %s
-                const f = t.backtrace(1)[0];
+                const f = (await t.backtrace(1))[0];
                 console.log(f.pc.toString(16), Number(await t.fmt.gdb("p/d seen")),f.line);
             });
             for (const p of slots) p.remove();
@@ -73,7 +73,7 @@ def transfer(client,binary,start,cmd,lines,full=False):
                 hit.breakpoint.remove();
                 const t = hit.thread;
                 await t.fmt.gdb(%s);
-                const f = t.backtrace(1)[0];
+                const f = (await t.backtrace(1))[0];
                 console.log(f.line, f.pc.toString(16),Number(await t.fmt.gdb("p/d seen")),f.symbol);
                 for (const slot of slots) slot.remove();
                 done.complete();
@@ -181,7 +181,7 @@ def check(client, tmp):
         const stopped = new Set<number>();
         const point = dbg.softwareBreakpoint("shared.cc:19",async hit=>{
             await hit.thread.next();
-            const frame = hit.thread.backtrace(1)[0];
+            const frame = (await hit.thread.backtrace(1))[0];
             if (!frame.symbol?.includes("worker")) throw Error("stopped in inner catch");
             stopped.add(hit.thread.tid);
             if (stopped.size===4) {
@@ -225,7 +225,7 @@ def check(client, tmp):
                 if (hit.breakpoint.listLocationsNow().length) throw Error("group still installed");
                 hit.breakpoint.remove();
                 await hit.thread.next();
-                console.log(hit.thread.backtrace(1)[0].line);
+                console.log((await hit.thread.backtrace(1))[0].line);
             });
             if (point.listLocationsNow().length !== 2) throw Error("expected two sites");
             point.disable(); point.enable();
@@ -261,7 +261,7 @@ def check(client, tmp):
             const bp=dbg.softwareBreakpoint("multi.cc:2", async hit=>{
                 addresses.add(hit.address);
                 await hit.thread.next();
-                if (hit.thread.backtrace(1)[0].line!==3) throw Error("wrong template stop");
+                if ((await hit.thread.backtrace(1))[0].line!==3) throw Error("wrong template stop");
                 if (addresses.size===2) {
                     hit.breakpoint.remove();
                     done.complete();

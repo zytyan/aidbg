@@ -1,6 +1,6 @@
 // @ts-check
 import { jsState, maxFormatBytes, parse, host, stringify, valueStore } from "aidbg:runtime/index";
-import { jsonText } from "aidbg:runtime/bridge";
+import { jsonText, preview } from "aidbg:runtime/bridge";
 
 function boundedText(text) {
     const limit = maxFormatBytes;
@@ -37,6 +37,9 @@ function consoleText(values) {
         }
     };
     const format = (value, depth) => {
+        const summary = preview(value);
+        if (summary !== undefined) { format(summary, depth); return; }
+        if (typeof value === "function") { write("<function>"); return; }
         if (valueStore(value)) { write(value.$format()); return; }
         if (typeof value === "string") {
             const excerpt = value.slice(0, 1024).replace(/[\uD800-\uDBFF]$/, "");
