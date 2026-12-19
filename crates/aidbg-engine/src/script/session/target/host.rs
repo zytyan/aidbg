@@ -159,9 +159,23 @@ impl Target {
         } else {
             self.read(address, length)
         };
+        self.inspected_bytes(result,args.format)
+    }
+
+    pub fn inspect_plan(&self, base:u64, fields:Vec<(u32,u32)>, format:bool) -> Result<Read> {
+        if fields.len() > 256 { return Err(error("too many record fields")); }
+        let mut plan = ReadPlan::default();
+        for (offset,len) in fields {
+            let at = base.checked_add(offset.into()).ok_or("record address overflow")?;
+            plan.push(at,len as usize)?;
+        }
+        self.inspected_bytes(plan.read(self),format)
+    }
+
+    fn inspected_bytes(&self, result:Result<Vec<u8>>, format:bool) -> Result<Read> {
         match result {
             Ok(bytes) => Ok(Read::Bytes(Bytes(bytes))),
-            Err(err) if args.format => {
+            Err(err) if format => {
                 if let Self::Live(live) = self {
                     live.verify()?;
                 }

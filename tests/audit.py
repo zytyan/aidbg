@@ -167,6 +167,52 @@ def check_live_queries(c, fixture, root):
                 if (await once.waitHit(10)) throw Error("unexpected watchpoint");
             """)
             assert_progress()
+            def planned(command, memory, vectors=(), pauses=1):
+                result = c.tool("gdb", command=command)
+                assert not result["paused_threads"], result
+                counts[c.counter] = (command, pauses, memory, list(vectors))
+                return [r["value"]["text"] for r in result["output"] if r["value"]["kind"] == "fmt"]
+
+            fields = planned("p global_context.type; p global_context.length; p global_context.data", [16])
+            assert len(fields) == 3 and fields[:2] == ["42", "2"], fields
+            assert planned("p $$2; p $$2", [], pauses=0) == ["42", "2"]
+            assert planned("p global_context.type; p global_context.data", [4,8], [2]) == [fields[0],fields[2]]
+            assert planned('printf "%u %p",global_context.type,global_context.data', [4,8], [2])[0].startswith("42 ")
+            assert planned('printf "%u %u",watched,watched', [4,4], [2]) == ["33 33"]
+            assert planned("p packet.node->value + packet.node->next->value", [8,8,4,8,4], [2,2]) == ["41"]
+            assert planned("p 0 && *(int *)1", [], pauses=0) == ["0"]
+            assert planned("p packet.tail[0]@3", [6]) == ["{4, 9, 15}"]
+            held = c.script("""
+                await dbg.thread(dbg.pid).withPauseThis(async t => {
+                    await t.fmt.gdb("p global_context.type; p global_context.length");
+                    const regs = await t.readRegisters();
+                    console.log(Object.keys(regs).length > 0);
+                });
+            """)
+            assert logs(held) == [[True]] and not held["paused_threads"], held
+            counts[c.counter] = ("caller-owned stop", 1, [8], [])
+            failed = c.tool("gdb", command="p global_context.type; p global_context.missing", error=True)
+            assert not failed["paused_threads"] and "missing" in str(failed), failed
+            counts[c.counter] = ("failed field lookup", 1, [4], [])
+            assert planned("p $", [], pauses=0) == ["42"]
+            for expr, memory in (("h.$format()", [16]), ("h.$format({maxFields:2})", [8]),
+                                 ("h.$toJS()", [16]), ("h.$toJS().type", [16]), ("h.$toJson()", [16]),
+                                 ('m.fromDwarf("Header").at(base).$toJS().type', [16]),
+                                 ("m.array(H,1).at(base).$format()", [16]),
+                                 ("m.array(m.struct({a:m.u32(),b:m.u32()}),2).at(base).$format()", [16]),
+                                 ("m.array(m.struct({a:m.u32(),b:m.u32()}),2).at(base).$toJson()", [16]),
+                                 ("h.type.$read(), h.length.$read(), h.data.$read()", [4,4,8])):
+                result = c.script("""
+                    const H=m.struct({type:m.u32(),length:m.u32(),data:m.pointer(m.void())});
+                    const base=(await dbg.requireSymbol("global_context")).address;
+                    const h=H.at(base);
+                    console.log(%s);
+                """ % expr)
+                assert "42" in str(logs(result)) and not result["paused_threads"], result
+                if expr.endswith("$toJS().type"):
+                    assert logs(result) == [[42]], result
+                counts[c.counter] = (expr, 0, memory, [])
+            assert_progress()
             dump = root / "live.core"
             for repeated in (False, True):
                 result = c.script("""
@@ -184,12 +230,16 @@ def check_live_queries(c, fixture, root):
 
 def verify_live_queries(data, counts):
     calls = {d["rpc_id"]: d["call"] for d in data("dispatch")}
-    for rpc, (label, expected) in counts.items():
+    for rpc, (label, expected, *plan) in counts.items():
         events = [e for e in data("engine") if e.get("call") == calls[rpc]]
         threads = [e for e in events if e["event"] == "thread"]
         for state in ("requested", "resumed"):
             actual = [e for e in threads if e["state"] == state]
             assert len(actual) == expected, (label, state, threads)
+        if plan:
+            reads = [e["length"] for e in events if e["event"] == "memory"]
+            vectors = [e["ranges"] for e in events if e["event"] == "read_vector"]
+            assert [reads, vectors] == plan, (label, reads, vectors, plan)
         if label == "display":
             assert not any(e["event"] == "memory" for e in events), events
         if label.startswith("read"):

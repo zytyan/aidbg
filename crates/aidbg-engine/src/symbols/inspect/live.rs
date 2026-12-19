@@ -575,7 +575,7 @@ struct Children {
 
 // A synchronous expression can inspect many names. Verify the backing files
 // once for this operation, never across script calls, waits or target calls.
-pub(crate) struct ExpressionImages(Vec<ExpressionModule>);
+pub(crate) struct ExpressionImages(Vec<ExpressionModule>, Vec<u8>);
 struct ExpressionModule {
     module: Module,
     image: std::sync::Arc<cache::LiveImage>,
@@ -588,7 +588,8 @@ impl ExpressionImages {
         let _phase = crate::snapshot_timing::phase("expression_images");
         let exe = fs::metadata(root.join("exe")).ok();
         let mut images = Vec::new();
-        for module in modules::read(root)? {
+        let maps = fs::read(root.join("maps"))?;
+        for module in modules::group_mappings(modules::parse_map_entries(&maps)?).modules {
             if Instant::now() >= deadline {
                 return Err(failure("limit_reached", "DWARF module search exceeded its capture budget"));
             }
@@ -599,7 +600,11 @@ impl ExpressionImages {
             let dwarf = offline::DwarfImage { data: data.clone(), bias: 0, path: module.path() };
             images.push(ExpressionModule { module, image, dwarf, layout });
         }
-        Ok(Self(images))
+        Ok(Self(images, maps))
+    }
+
+    pub(crate) fn still_mapped(&self, root: &Path) -> Result<bool> {
+        Ok(fs::read(root.join("maps"))? == self.1)
     }
 
     pub(crate) fn named(&self, name: &str, deadline: Instant) -> Result<Vec<(String, type_graph::Graph)>> {

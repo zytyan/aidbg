@@ -104,20 +104,33 @@ impl Bindings {
             })
             .collect()
     }
+    pub fn print_fields(&mut self, t:&mut Target, args:&EvalArgs, fields:&[&Prepared<'_>]) -> Result<Option<Vec<String>>> {
+        let Some(trees) = fields.iter().map(|f| f.unambiguous().cloned()).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let Some(first) = trees.first() else { return Ok(None) };
+        let mut types = Types::default();
+        types.prepare(t,args.tid,&first.root);
+        let (samples, _) = t.read_scope(args.tid,args.frame,self,types,true,|r| Ok(r.capture_fields(&trees)))?;
+        let Some(samples) = samples else { return Ok(None) };
+        // Only release a temporary command batch. A caller-owned stop stays held.
+        if let Target::Live(live) = t { live.read_batch(None)?; }
+        let mut rows = Vec::with_capacity(samples.len());
+        for sample in samples { rows.push(self.remember(t,sample)?.text); }
+        Ok(Some(rows))
+    }
+
     pub fn print_value(&mut self, t: &mut Target, a: &EvalArgs, expr: &Prepared<'_>) -> Result<Evaluation> {
         let mut types = Types::default();
         let tree = bind_read(t, expr, &mut types)?;
-        let ((result, snapshot), _) = t.read_scope(a.tid, a.frame, self, types, tree.needs_frame, |r| {
-            let mut v = r.read(&tree.root)?;
-            if v.aggregate() || matches!(node(&v.g), Node::Array { .. }) || v.text.is_some() {
-                // Keep the display, never a stale lvalue into a previous stack frame.
-                let result = v.display(r.target)?;
-                let snapshot = Val { text: Some(result.text.clone()), ..Val::typed(v.g) };
-                return Ok((result, snapshot));
-            }
-            v = Val::immediate(v.g.clone(), v.read(r.target)?);
-            Ok((v.display(r.target)?, v))
+        types.prepare(t, a.tid, &tree.root);
+        let (sample, _) = t.read_scope(a.tid, a.frame, self, types, tree.needs_frame, |r| {
+            r.capture(&tree.root,true)
         })?;
+        self.remember(t, sample)
+    }
+
+    fn remember(&mut self, target: &Target, sample: capture::Sample) -> Result<Evaluation> {
+        let result = sample.render(target,true)?;
+        let snapshot = sample.history(&result)?;
         if self.history.len() == 64 { self.history.pop_front(); }
         self.history.push_back(snapshot);
         self.last += 1;
@@ -155,6 +168,7 @@ impl Bindings {
         }
         let mut types = Types { export: true, ..Default::default() };
         let e = bind_read(t, expr, &mut types)?;
+        types.prepare(t, a.tid, &e.root);
         let (v, _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
             let v = r.read(&e.root)?;
             if v.aggregate() || v.text.is_some() {

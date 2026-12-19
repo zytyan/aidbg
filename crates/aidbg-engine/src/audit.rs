@@ -22,6 +22,7 @@ pub enum Event {
     Step { tid:i32, step:u64, state:&'static str, mode:&'static str, address:Option<u64> },
     ExprCall {tid:i32, address:u64, state:&'static str},
     Api { name:&'static str, ok:bool },
+    ReadVector { ranges:usize, bytes:usize },
     Memory { write:bool, address:u64, length:usize, sample:[u8;16], sampled:usize },
     Action { script:u64, line:u64, action:&'static str, tid:Option<i32>, probe:Option<u64>,detail:Option<String> },
     Thread { pid:i32, tid:i32, identity:u64, state:&'static str, reason:&'static str, detail:Option<u64> },

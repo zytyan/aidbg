@@ -7,6 +7,7 @@ impl Reader<'_> {
             Target::Core(core) if core.attached_dwarf.read().unwrap_or_else(|e| e.into_inner()).is_empty() =>
                 core.expression_variable(self.tid, self.frame as usize, name, self.deadline, lazy)?,
             Target::Live(live) if live.dwarf.is_empty() => {
+                self.types.validate(live)?;
                 let registers = match self.registers {
                     Some(regs) => regs,
                     None => {

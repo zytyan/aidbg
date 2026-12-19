@@ -210,7 +210,7 @@ impl Val {
         value.n = Some(value.decode(raw, 0, size(&value.g)?.saturating_mul(8))?);
         Ok(value)
     }
-    fn decode(&self, raw: &[u8], shift: u64, bits: u64) -> Result<N> {
+    pub(super) fn decode(&self, raw: &[u8], shift: u64, bits: u64) -> Result<N> {
         if !(1..=64).contains(&bits) || shift > 7 {
             return Err(error("invalid field width"));
         }
@@ -244,7 +244,11 @@ impl Val {
             return Err(error("value exceeds 64 KiB, select a field or use @N"));
         }
         let raw = t.read(base, len as usize)?;
-        let text = self.preview(t, &raw, 0, &mut 1025)?;
+        self.render_storage(t, &raw)
+    }
+    pub(super) fn render_storage(&self, t: &Target, raw: &[u8]) -> Result<Evaluation> {
+        let base = self.addr.ok_or("expected target lvalue")?;
+        let text = self.preview(t, raw, 0, &mut 1025)?;
         let value = if self.aggregate() {
             V::Unavailable
         } else {

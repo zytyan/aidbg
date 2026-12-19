@@ -100,7 +100,10 @@ fn map_entry(line:&[u8])->Result<(Backing,Mapping)> {
 }
 
 pub(crate) fn map_entries(base: &Path) -> Result<Vec<(Backing, Mapping)>> {
-    let data = fs::read(base.join("maps"))?;
+    parse_map_entries(&fs::read(base.join("maps"))?)
+}
+
+pub(crate) fn parse_map_entries(data:&[u8]) -> Result<Vec<(Backing,Mapping)>> {
     data.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(map_entry).collect()
 }
 

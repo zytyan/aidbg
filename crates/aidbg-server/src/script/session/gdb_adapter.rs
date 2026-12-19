@@ -127,6 +127,11 @@ impl GdbHost for SessionGdbAdapter<'_> {
         self.target.as_mut().ok_or_else(no_target).map_err(backend)?
             .eval_condition(args.tid, args.frame, self.vars, expr).map_err(backend)
     }
+    fn print_fields(&mut self, fields:&[&Prepared<'_>]) -> g::Result<Option<Vec<String>>> {
+        let args = self.args("")?;
+        let target = self.target.as_mut().ok_or_else(no_target).map_err(backend)?;
+        self.vars.print_fields(target,&args,fields).map_err(backend)
+    }
     fn print_value(&mut self, expr: &Prepared<'_>)->g::Result<aidbg_model::EvalValue>{
         let args = self.args("")?;
         let target = self.target.as_mut().ok_or_else(no_target).map_err(backend)?;

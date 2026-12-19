@@ -39,12 +39,17 @@ impl Reader<'_> {
     // Resolve potential implicit calls against DWARF before any operand is read.
     // An operator on a class is never silently treated as integer arithmetic.
     pub(super) fn read(&mut self, e: &Expr) -> Result<Val> {
+        self.checked(e, false)
+    }
+    pub(super) fn checked(&mut self, e: &Expr, capture_repeat: bool) -> Result<Val> {
         self.inferred.clear();
         let calls = e.bound_calls(&mut |x| self.eval(x, true).is_ok_and(|v| v.aggregate()));
         if calls == aidbg_expr::Reach::Always {
             return Err(error(format!("{DENIED}: C++ operator or conversion")));
         }
-        self.eval(e, false)
+        if !capture_repeat { return self.eval(e, false); }
+        if Instant::now() >= self.deadline { return Err(error("expression read budget exceeded")); }
+        self.eval_inner(e, false, true)
     }
     pub(super) fn truth(&self, v: &Val) -> Result<bool> {
         if v.aggregate() {
@@ -144,13 +149,13 @@ impl Reader<'_> {
             if let Some(value) = self.inferred.get(&key) {
                 return Ok(value.clone());
             }
-            let value = self.eval_inner(e, true)?;
+            let value = self.eval_inner(e, true, false)?;
             self.inferred.insert(key, value.clone());
             return Ok(value);
         }
-        self.eval_inner(e, types)
+        self.eval_inner(e, types, false)
     }
-    fn eval_inner(&mut self, e: &Expr, types: bool) -> Result<Val> {
+    fn eval_inner(&mut self, e: &Expr, types: bool, capture_repeat: bool) -> Result<Val> {
         use Kind::*;
         match &e.kind {
             Literal(s) => {
@@ -221,22 +226,7 @@ impl Reader<'_> {
                     }
                     v = self.deref(v, 0, types)?;
                 }
-                let (delta, id, bit) = field(&v.g, v.g.root, key, 0)?
-                    .ok_or_else(|| error(format!("no member named {key} in {}", typename(&v.g))))?;
-                let addr = v
-                    .addr
-                    .map(|a| a.checked_add(delta).ok_or("member address overflow"))
-                    .transpose()?;
-                let alias = if v.g.info.fields.is_empty() { None } else {
-                    v.g.info.fields.get(&(v.g.root, key.clone())).cloned()
-                };
-                let mut g = at(v.g, id);
-                g.display_alias = alias.map(|name| (id, name));
-                Ok(Val {
-                    addr,
-                    bit,
-                    ..Val::typed(g)
-                })
+                member(v,key)
             }
             Index(x, i) => {
                 let v = self.eval(x, types)?;
@@ -305,7 +295,13 @@ impl Reader<'_> {
                 })
             }
             Binary(op, a, b) => {
-                let left = self.eval(a, types)?;
+                let pair = if types || matches!(op.as_str(), "&&" | "||" | "@" | "->*" | ".*") {
+                    None
+                } else { self.load_pair(a,b)? };
+                let (left, right) = match pair {
+                    Some((x,y)) => (x,Some(y)),
+                    None => (self.eval(a, types)?,None),
+                };
                 if matches!(op.as_str(), "->*" | ".*") {
                     let obj = if op == "->*" {
                         self.deref(left, 0, types)?
@@ -353,7 +349,7 @@ impl Reader<'_> {
                     let rhs = self.eval(b, false)?;
                     return Ok(self.boolean(self.truth(&rhs)?));
                 }
-                let right = self.eval(b, types)?;
+                let right = match right { Some(v) => v, None => self.eval(b, types)? };
                 if right.aggregate() {
                     return Err(error(format!("{DENIED}: overloaded operator{op}")));
                 }
@@ -389,7 +385,9 @@ impl Reader<'_> {
                         element: g.root,
                         dimensions: vec![count as u64],
                     });
-                    let text = Val::address(at(g, id), base).display(self.target)?.text;
+                    let array = Val::address(at(g, id), base);
+                    if capture_repeat { return Ok(array); }
+                    let text = array.display(self.target)?.text;
                     return Ok(Val {
                         text: Some(text),
                         ..Val::typed(Graph::simple(Node::Void))
@@ -431,4 +429,23 @@ impl Reader<'_> {
             }
         }
     }
+}
+
+pub(super) fn member(v:Val, key:&String) -> Result<Val> {
+    let (delta, id, bit) = field(&v.g, v.g.root, key, 0)?
+        .ok_or_else(|| error(format!("no member named {key} in {}", typename(&v.g))))?;
+    let addr = v
+        .addr
+        .map(|a| a.checked_add(delta).ok_or("member address overflow"))
+        .transpose()?;
+    let alias = if v.g.info.fields.is_empty() { None } else {
+        v.g.info.fields.get(&(v.g.root, key.clone())).cloned()
+    };
+    let mut g = at(v.g, id);
+    g.display_alias = alias.map(|name| (id, name));
+    Ok(Val {
+        addr,
+        bit,
+        ..Val::typed(g)
+    })
 }

@@ -32,6 +32,9 @@ pub trait GdbHost {
         Ok(self.eval_list(std::slice::from_ref(expr))?.remove(0))
     }
     fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool>;
+    // Only unformatted p commands on direct fields of the same object.
+    // Declining keeps the normal per-command diagnostics and history.
+    fn print_fields(&mut self, _fields:&[&Prepared<'_>]) -> Result<Option<Vec<String>>> { Ok(None) }
     fn print_value(&mut self, expr: &Prepared<'_>) -> Result<m::EvalValue> { self.eval_prepared(expr) }
     fn history(&mut self, _center:Option<usize>) -> Result<String> { Ok(String::new()) }
     fn automatic(&mut self, _name:&str, _value:u64, _width:usize) {}

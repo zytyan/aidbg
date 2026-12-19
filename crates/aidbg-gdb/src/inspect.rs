@@ -102,7 +102,7 @@ pub(crate) fn cmd_down(ctx: &mut GdbContext<'_>, count: Option<usize>) -> Result
             .ok_or_else(|| syntax("frame unavailable"))?,
     ))
 }
-pub(super) struct PrintOperand<'a>(Prepared<'a>);
+pub(super) struct PrintOperand<'a>(pub(super) Prepared<'a>);
 impl<'a> ParseArg<'a> for PrintOperand<'a> {
     fn parse(c: &mut Cursor<'a>) -> Result<Self> {
         let source = if c.is_empty() { "$" } else { c.take_rest() };

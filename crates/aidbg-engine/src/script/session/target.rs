@@ -1,3 +1,5 @@
+mod memory_plan;
+use memory_plan::ReadPlan;
 mod scratch_return;
 mod script_step;
 mod source;

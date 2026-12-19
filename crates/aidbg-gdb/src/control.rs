@@ -134,6 +134,15 @@ enum Step<'a> {
 }
 
 impl Step<'_> {
+    fn print_field(&self) -> Option<(&str, &Prepared<'_>)> {
+        let Step::Command(cmd) = self else { return None };
+        let Op::Print(fmt, expr) = &cmd.op else { return None };
+        if fmt.0.is_some() { return None; }
+        let aidbg_expr::Kind::Member(obj,false,_) = &expr.0.unambiguous()?.root.kind else { return None };
+        let aidbg_expr::Kind::Name(root) = &obj.kind else { return None };
+        (!root.starts_with('$')).then_some((root,&expr.0))
+    }
+
     fn batch_read(&self) -> bool {
         matches!(self, Step::Command(cmd) if matches!(cmd.op,
             Op::Print(..) | Op::Printf(..) | Op::InfoRegisters(..) | Op::Backtrace(..)
@@ -275,6 +284,23 @@ impl<'a> Program<'a> {
         while let Some(step) = self.steps.get(pos.pc) {
             if self.looping && (pos.executed >= 4096 || pos.started.elapsed() >= std::time::Duration::from_millis(250)) {
                 return Err(syntax("GDB loop budget exceeded (4096 steps or 250 ms). Narrow the range or use script_run."));
+            }
+            if !self.looping && !sharing && let Some((root,first)) = step.print_field()
+                && self.steps.get(pos.pc+1).and_then(Step::print_field).is_some_and(|(r,_)| r == root)
+            {
+                let mut fields = vec![first];
+                for next in self.steps[pos.pc+1..].iter().take(63) {
+                    let Some((r,e)) = next.print_field() else { break };
+                    if r != root { break; }
+                    fields.push(e);
+                }
+                ctx.backend.read_batch(true)?;
+                if let Some(rows) = ctx.backend.print_fields(&fields)? {
+                    for row in rows { ctx.backend.emit(&row); }
+                    pos.pc += fields.len();
+                    pos.executed += fields.len();
+                    continue;
+                }
             }
             // Standalone queries release before formatting. "info line" can
             // need both the current frame and its PC within one command.

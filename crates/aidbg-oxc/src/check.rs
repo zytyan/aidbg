@@ -417,6 +417,8 @@ impl<'s> Checker<'s> {
         let mut usage = "";
         let mut promise_method = None;
         let mut debugger_method = false;
+        let mut plain_descriptor = None;
+        let mut pointer_format = Ty::BigInt;
         if self.controlled_depth == Some(self.depth)
             && let Expression::Identifier(id) = c.callee.get_inner_expression()
             && matches!(id.name.as_str(), "sleep" | "setTimeout") && self.symbol(id).is_none()
@@ -469,6 +471,7 @@ impl<'s> Checker<'s> {
                 }
             }
             if let Some(result)=self.native_call(&base,key,c,binding) {return result}
+            if key == "$toJS" { plain_descriptor = self.descriptor(&base); }
             if let Ty::Named(name,_) = &base {usage = hints::usage(name,key);}
             let argument = match c.arguments.first() {
                 Some(Argument::StringLiteral(l)) if l.span.size() <= 96 => Some(l.span.source_text(self.src)),
@@ -579,6 +582,9 @@ impl<'s> Checker<'s> {
                 self.expr(e)
             };
             self.controlled_depth = outer;
+            if i == 0 && plain_descriptor.is_some() {
+                pointer_format = Self::plain_pointer_format(&actual);
+            }
             if i==0 && let Expression::Identifier(id)=&c.callee && self.symbol(id).is_none() && matches!(id.name.as_str(),"Number"|"BigInt")
                 && let Some(desc)=self.descriptor(&actual) && let Some(scalar)=Self::scalar(&desc) {
                 let field = hints::Site::new(self.src,e,None).field();
@@ -641,6 +647,11 @@ impl<'s> Checker<'s> {
         }
         if let Some(method) = promise_method {
             self.promise_inputs(c, method, &mut vars);
+        }
+        // Keep normal arity, option and expression checking before specializing
+        // the native conversion. A user-defined $toJS has its own signature.
+        if let Some(desc) = plain_descriptor && sig.result == Ty::name("PlainValue") {
+            return self.plain_value(&desc, &pointer_format, 0, &mut 4096);
         }
         let mut result = sig.result.substitute(&vars);
         if let Expression::StaticMemberExpression(m)=&c.callee && m.property.name=="flatMap" && let Some(Ty::Named(n,e))=vars.get("U") && n=="Array" {

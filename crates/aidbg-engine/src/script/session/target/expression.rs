@@ -6,6 +6,7 @@ use std::sync::Arc;
 use aidbg_expr::{Prepared, Access, DENIED, Expr, Kind, Syntax, needs_frame};
 use aidbg_model::{VAddr, VarValue as V};
 use symbols::inspect::expression::{Number as N, arithmetic, literal};
+mod capture;
 mod value;
 use value::*;
 mod bindings;
@@ -31,11 +32,31 @@ impl std::error::Error for PausedError {}
 struct Types {
     named: BTreeMap<String, Graph>,
     images: Option<symbols::inspect::ExpressionImages>,
+    prepared: bool,
     // Bindings exported to JS need a self-contained graph.
     export: bool,
 }
 
 impl Types {
+    // Collect image metadata while the thread is still running. Never bind
+    // a lexical name before the selected PC is known (including shadowing).
+    fn prepare(&mut self, target: &Target, tid: i32, expr: &Expr) {
+        if self.prepared || !expr.plan.type_frame { return; }
+        if let Target::Live(live) = target && live.dwarf.is_empty() && live.thread_running(tid) {
+            // Being unable to speculate must not break a short-circuited branch.
+            self.prepared = self.images(live, Instant::now() + DEADLINE).is_ok();
+        }
+    }
+
+    fn validate(&mut self, live:&Live) -> Result<()> {
+        if std::mem::take(&mut self.prepared) && let Some(images) = &self.images
+            && !images.still_mapped(&live.root)? {
+            self.images = None;
+            self.named.clear();
+        }
+        Ok(())
+    }
+
     fn images(&mut self, live: &Live, deadline: Instant) -> Result<&symbols::inspect::ExpressionImages> {
         if self.images.is_none() {
             live.verify()?;
@@ -124,6 +145,7 @@ impl Target {
     pub fn eval_condition(&mut self, tid: i32, frame: u32, vars: &Bindings, expr: &Prepared<'_>) -> Result<bool> {
         let mut types = Types::default();
         let tree = bind_read(self, expr, &mut types)?;
+        types.prepare(self, tid, &tree.root);
         self.read_scope(tid, frame, vars, types, tree.needs_frame, |r| {
             let value = r.read(&tree.root)?;
             r.truth(&value)
@@ -155,7 +177,7 @@ impl Target {
             Target::Live(l) if !l.thread_running(tid) => Some(Instant::now()),
             _ => None,
         });
-        let result = run(&mut Reader {
+        let mut reader = Reader {
             target: self,
             tid,
             frame,
@@ -166,7 +188,8 @@ impl Target {
             types,
             deadline: Instant::now() + DEADLINE,
             cpp: false,
-        });
+        };
+        let result = run(&mut reader);
         if let Some(start) = held {
             let counter = if pause.is_some() { "expression_owned_ns" } else { "expression_already_stopped_ns" };
             crate::snapshot_timing::count_by(counter, start.elapsed().as_nanos() as usize);
@@ -175,7 +198,7 @@ impl Target {
         let paused = pause.is_some();
         if let Some(scope) = pause {
             let _phase = crate::snapshot_timing::phase("expression_resume");
-            self.live()?.release_read(scope)?;
+            reader.target.live()?.release_read(scope)?;
             return result
                 .map(|v| (v, true))
                 .map_err(|err| Box::new(PausedError(err.to_string())) as _);
@@ -190,6 +213,7 @@ impl Target {
         } else {
             Access::Read
         })?;
+        types.prepare(self, a.tid, &e.root);
         if allow && let Kind::Call(f, args) = &e.root.kind {
             if a.frame != 0 || matches!(self, Self::Core(_)) {
                 return Err(error("target calls require a live thread at frame 0"));
@@ -249,9 +273,10 @@ impl Target {
                 called: true,
             });
         }
-        let (result, paused) = self.read_scope(a.tid, a.frame, vars, types, e.needs_frame, |r| {
-            r.read(&e.root)?.finish(r.target)
+        let (capture, paused) = self.read_scope(a.tid, a.frame, vars, types, e.needs_frame, |r| {
+            r.capture(&e.root,false)
         })?;
+        let result = capture.render(self, false)?;
         Ok(Outcome {
             result,
             paused,
@@ -269,6 +294,7 @@ impl Target {
             Err(_) => {}
         }
         let e = parse(self, s, &mut types)?;
+        types.prepare(self, a.tid, &e.root);
         let (v, _) =
             self.read_scope(a.tid, a.frame, vars, types, e.root.plan.type_frame, |r| r.eval(&e.root, true))?;
         Ok(layout(&v.g, full))
@@ -285,10 +311,10 @@ impl Target {
             .iter()
             .map(|expr| bind_read(self, expr, &mut types))
             .collect::<Result<Vec<_>>>()?;
-        self.read_scope(tid, frame, vars, types, trees.iter().any(|e| e.needs_frame), |r| {
-            trees.iter().map(|e| r.read(&e.root)?.display(r.target)).collect()
-        })
-        .map(|r| r.0)
+        for e in &trees { types.prepare(self, tid, &e.root); }
+        let (samples, _) = self.read_scope(tid, frame, vars, types, trees.iter().any(|e| e.needs_frame),
+            |r| r.capture_list(&trees))?;
+        samples.into_iter().map(|sample| sample.render(self,true)).collect()
     }
 }
 fn return_type(g: Graph) -> Result<Graph> {

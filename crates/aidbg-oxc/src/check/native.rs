@@ -34,6 +34,65 @@ impl Checker<'_>{
             _=>None
         }
     }
+    pub(super) fn plain_pointer_format(options: &Ty) -> Ty {
+        match options {
+            Undefined => BigInt,
+            Object(fields) => match fields.get("pointer") {
+                None | Some(Undefined) => BigInt,
+                Some(Literal(s)) if s == r#""string""# => String,
+                Some(Literal(s)) if s == r#""bigint""# => BigInt,
+                _ => Ty::union([BigInt, String]),
+            },
+            _ => Ty::union([BigInt, String]),
+        }
+    }
+
+    // Mirror presentValue in value_format.js. Ordinary pointers are leaves,
+    // even for recursive records. Bound expansion of length-bearing cycles
+    // and shared subgraphs independently of the number of array elements.
+    pub(super) fn plain_value(&self, descriptor:&Ty, pointer:&Ty, depth:usize, budget:&mut usize) -> Ty {
+        if depth >= 24 || *budget == 0 { return Any; }
+        *budget -= 1;
+        let desc = self.resolve(descriptor);
+        let Named(kind, args) = &desc else { return Any };
+        let Some(item) = args.first() else { return Self::scalar(&desc).unwrap_or(Any) };
+        let child = |d:&Ty, budget:&mut usize| self.plain_value(d,pointer,depth+1,budget);
+        match kind.as_str() {
+            "Type.Aggregate" => {
+                let Object(fields) = item else { return Any };
+                if fields.len() > *budget { return Any; }
+                Object(fields.iter().map(|(name, field)| (name.clone(),child(field,budget))).collect())
+            }
+            "Type.Array" => Ty::of("Array", child(item,budget)),
+            "Type.Pointer" | "Type.TerminatedPointer" => {
+                let value = if kind == "Type.Pointer" && args.get(1) == Some(&Number) {
+                    Ty::of("Array",child(item,budget))
+                } else if matches!(self.resolve(item),Named(n,_) if n=="Type.Char") {
+                    String
+                } else if kind == "Type.TerminatedPointer" {
+                    // The terminator is excluded. Plain pointer elements are
+                    // addresses here, not a second implicit string dereference.
+                    let element = self.resolve(item);
+                    let content = match &element {
+                        Named(n,_) if n=="Type.Pointer" => pointer.clone(),
+                        Named(n,_) if n=="Type.TerminatedPointer" => child(item,budget).present(),
+                        _ => Self::scalar(&element).unwrap_or(Any),
+                    };
+                    Ty::of("Array",content)
+                } else {
+                    pointer.clone()
+                };
+                Ty::union([value, Null])
+            }
+            "Type.Base" => match item {
+                Named(n,_) if n == "Value.Fn" => BigInt,
+                _ => self.descriptor(item).map_or(Any,|d| child(&d,budget)),
+            },
+            "Type.Scalar" if args.get(1) == Some(&Bool) => Bool,
+            _ => Self::scalar(&desc).unwrap_or(Any),
+        }
+    }
+
     fn write_type(desc:&Ty)->Option<Ty>{
         let t=Self::scalar(desc)?;
         if let Named(kind,args)=desc && kind.ends_with("Enum") && let Some(keys)=args.get(1){return Some(Ty::union([t,keys.clone()]))}
@@ -250,6 +309,7 @@ impl Checker<'_>{
                 "pointer"|"array" if (1..=2).contains(&args.len())=>{
                     let element=self.expr(arg(0)?);
                     self.check_descriptor(&element,args[0].span());
+                    let mut bounded = false;
                     if let Some(e)=arg(1){
                         let ctx=self.layouts.iter().map(|layout|self.value_of(layout)).reduce(|parent,current|{
                             Ty::Intersection(vec![current,Object(Fields::from([("$parent".into(),parent)]))])
@@ -261,10 +321,13 @@ impl Checker<'_>{
                             _=>self.expr(e)
                         };
                         let ty=if let Ty::Fn(f)=len {f.result}else{len};
+                        bounded = ty != Undefined;
                         if !matches!(ty,Number|BigInt|Any|Error|Gap|Undefined) && self.descriptor(&ty).and_then(|d|Self::scalar(&d)).is_none() {
                             self.err(e.span(),"2345","Length must be an integer or a callback returning an integer value");
                         }
                     }
+                    // Internal second argument records a length, including zero.
+                    if key=="pointer" && bounded { return Some(Named("Type.Pointer".into(),vec![element,Number])); }
                     return Some(Ty::of(if key=="pointer"{"Type.Pointer"}else{"Type.Array"},element))
                 }
                 "function" if args.len()==1 && let Expression::ObjectExpression(sig)=arg(0)?=>{

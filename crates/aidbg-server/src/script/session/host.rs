@@ -204,6 +204,12 @@ pub(super) fn bindings<'js>(
         crate::audit::record(||crate::audit::Event::Api{name:"snapshot",ok:result.is_ok()});
         result
     })?)?;
+    let record_meter = meter.clone();
+    bind(&api,state,"readPlan",move |s,(VAddr(base),fields,format)| {
+        let result = s.target_mut()?.inspect_plan(base,fields,format)?;
+        if let Read::Bytes(bytes) = &result { record_meter.read(bytes.0.len() as u64); }
+        Ok(result)
+    })?;
     for (name, prefix) in [("read", false), ("readPrefix", true)] {
         let meter = meter.clone();
         bind(&api, state, name, move |s, args| {

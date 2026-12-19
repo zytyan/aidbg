@@ -3,7 +3,7 @@ import { bound, dynamicLength, encodeValue, resolve, scalarBytes, terminatedByte
 import { UnreadableValue, activePrinters, addr, arrayIndex, derefPointer, integer, isIndexed, jsState, maxAddress, memberOffset, memberType, missingValueProperty, host, scalarSpec, summarizeValue, typeInfo, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, word } from "aidbg:runtime/index";
 import { readBytes, writeBytes } from "aidbg:runtime/memory";
 import { fromUtf8, utf8 } from "aidbg:runtime/bridge";
-import { formatValue, presentValue } from "aidbg:runtime/value_format";
+import { formatRecords, formatValue, presentValue } from "aidbg:runtime/value_format";
 
 function valueSize(info, store) {
     if (info.kind === "array") {
@@ -313,9 +313,10 @@ function valueJsonBudget() {
     };
 }
 
-function summarize(value, charge, depth = 0) {
+function summarize(value, charge, depth = 0, sample) {
     charge();
-    const type = valueStore(value)[valueKeys.type];
+    const store = valueStore(value);
+    const type = store[valueKeys.type];
     const info = typeInfo(type);
     const printer = jsState.prettyPrinters.get(type);
     if (printer && !activePrinters.has(type)) {
@@ -331,15 +332,26 @@ function summarize(value, charge, depth = 0) {
         }
     }
     if (value.$read) {
-        const result = value.$read();
+        const result = sample === undefined ? value.$read() :
+            sample.data["get" + scalarSpec[info.scalar][0]](sample.offset,info.littleEndian ?? true);
         return typeof result === "bigint" ? (info.kind === "ptr" ? word(result) : result.toString()) : result;
     }
     if (depth >= 16) return "[Depth limit]";
-    if (info.fields) return Object.fromEntries(Object.keys(info.fields).map(name => [name,summarize(value[name],charge,depth+1)]));
+    if (info.fields) {
+        bound(store);
+        const names = Object.keys(info.fields);
+        const row = sample ?? formatRecords(type,store[valueKeys.address],names,1)?.(0);
+        return Object.fromEntries(names.map(name => [name,summarize(value[name],charge,depth+1,row?.get(name))]));
+    }
     if (info.kind === "array") {
         const length = value.$length;
         if (length !== undefined) {
-            return Array.from({length:Math.min(length,1024)}, (_,i) => summarize(value[i],charge,depth+1));
+            bound(store);
+            const count = Math.min(length,1024);
+            const fields = typeInfo(info.element).fields;
+            const rows = fields && depth < 15 ? formatRecords(info.element,store[valueKeys.address],
+                Object.keys(fields),count) : undefined;
+            return Array.from({length:count}, (_,i) => summarize(value[i],charge,depth+1,rows?.(i)));
         }
     }
     if (info.kind === "fn") return word(value.$address());

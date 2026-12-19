@@ -45,7 +45,7 @@ function formatValue(store, requestedOptions) {
     };
     const onPath = (type,self,base,length) => path.some(view =>
         view.type === type && view.self === self && view.base === base && view.length === length);
-    const walk = (item, options, depth, hops, inUnion, child = false, sourcePointer = false) => {
+    const walk = (item, options, depth, hops, inUnion, child = false, sourcePointer = false, sample) => {
         bound(item);
         if (noBudget()) return "<max nodes>";
         remaining--;
@@ -73,11 +73,15 @@ function formatValue(store, requestedOptions) {
                 jsState.activeFormat.nested = nested;
             }
         }
+        // Only plain fields of this exact display operation use the sample.
+        // In particular, never route reads made by custom printers through it.
+        const load = () => sample === undefined ? readScalar(item) :
+            sample.data["get" + scalarSpec[info.scalar][0]](sample.offset,info.littleEndian ?? true);
         if (kind === "scalar" || kind === "bitfield" || kind === "fn") {
-            const scalar = kind === "scalar" ? readScalar(item) : kind === "bitfield" ? readBitfield(item) : valueAddress(item);
+            const scalar = kind === "scalar" ? load() : kind === "bitfield" ? readBitfield(item) : valueAddress(item);
             return formatScalar(info.boolean ? Boolean(scalar) : scalar,info,options);
         }
-        const base = kind === "ptr" ? readScalar(item) : address;
+        const base = kind === "ptr" ? load() : address;
         const element = info.element === undefined ? undefined : resolve(info.element,item[valueKeys.self]);
         const scalar = element === undefined ? undefined : typeInfo(element);
         let annotate;
@@ -137,8 +141,8 @@ function formatValue(store, requestedOptions) {
             return "<cycle>";
         }
         path.push({type,self,base,length});
-        const descend = get => {
-            try { return walk(valueStore(get()), options, depth+1, hops, inUnion || kind === "union", true); }
+        const descend = (get, row) => {
+            try { return walk(valueStore(get()), options, depth+1, hops, inUnion || kind === "union", true, false, row); }
             catch (error) { return unreadable(error); }
         };
         try {
@@ -157,13 +161,15 @@ function formatValue(store, requestedOptions) {
                 const names = Object.keys(info.fields);
                 const lines = [];
                 let firstError, successes = 0;
+                const visible = names.slice(0,Math.min(options.maxFields,remaining));
+                const row = sample ?? formatRecords(type,base,visible,1,options,hops)?.(0);
                 for (const name of names.slice(0,options.maxFields)) {
                     if (noBudget()) break;
                     const overlapping = info.overlaps?.has(name);
                     const label = name + ": " + (overlapping ? "<union member> " : "");
                     try {
                         lines.push(label + walk(valueStore(value[name]), options, depth+1, hops,
-                            inUnion || kind === "union" || overlapping, true));
+                            inUnion || kind === "union" || overlapping, true, false, row?.get(name)));
                         successes++;
                     } catch (error) {
                         lines.push(label + unreadable(error));
@@ -190,6 +196,13 @@ function formatValue(store, requestedOptions) {
                     if (!(error instanceof UnreadableValue)) throw error;
                 }
             }
+            let records;
+            if (count > 1 && length !== undefined && scalar?.fields && depth+1 < options.maxDepth) {
+                const names = Object.keys(scalar.fields).slice(0,options.maxFields);
+                if (count * (1+names.length) <= remaining) {
+                    records = formatRecords(element,base,names,count,options,hops);
+                }
+            }
             let terminated = false;
             for (let i = output.length; i < count && !noBudget(); i++) {
                 if (kind === "opaque" || length === undefined) {
@@ -212,7 +225,7 @@ function formatValue(store, requestedOptions) {
                         continue;
                     }
                 }
-                output.push(descend(() => elementAt(item,element,base,i)));
+                output.push(descend(() => elementAt(item,element,base,i),records?.(i)));
             }
             if (length !== undefined && output.length < length) output.push(crop(length-output.length,"elements"));
             if (length === undefined && !terminated) output.push("… <truncated sequence>");
@@ -254,8 +267,52 @@ function plainPointer(info, self) {
         && !typeInfo(resolve(info.element,self)).char;
 }
 
+// Compile only the visible flat leaves. A formatter can execute arbitrary JS,
+// so dynamic fields and printers must retain the original walk order.
+function formatRecords(type, base, names, count, options, hops) {
+    const info = typeInfo(type);
+    if (!info.size || !names.length || names.length * count < 2 || names.length * count > 256 ||
+        info.size * count > 16384 || info.formatter || jsState.prettyPrinters.has(type) ||
+        standardPreviews.has(type) || info.tail || info.kind === "union") return;
+    const offsets = new Map(), ranges = [];
+    let width = 0;
+    for (const name of names) {
+        const i = info.fields[name], field = info.members[i + memberType];
+        const desc = typeInfo(field), offset = info.members[i + memberOffset];
+        if (desc.formatter || jsState.prettyPrinters.has(field) || info.overlaps?.has(name)) return;
+        if (desc.kind !== "scalar") {
+            if (desc.kind !== "ptr" || typeInfo(desc.element).kind === "lazy") return;
+            if (options && (!plainPointer(desc,type) ||
+                hops < options.deref && typeInfo(resolve(desc.element,type)).size)) return;
+        }
+        if (!desc.size || offset + desc.size > info.size) return;
+        offsets.set(name,width);
+        width += desc.size;
+        ranges.push([offset,desc.size]);
+    }
+    for (let i=1; i<count; i++) {
+        for (let j=0; j<names.length; j++) {
+            const [offset,size] = ranges[j];
+            ranges.push([i * info.size + offset,size]);
+        }
+    }
+    if (base === undefined || base + BigInt(info.size * count) > maxAddress) return;
+    const bytes = plannedBytes(base,ranges,options !== undefined);
+    // Preserve field-level unreadable markers on a partially mapped record.
+    if (bytes === undefined) return;
+    const data = view(bytes);
+    return i => ({ get(name) { return {data,offset:i*width + offsets.get(name)}; } });
+}
+
+function plannedBytes(base,ranges,format) {
+    const data = host.readPlan([checkedWord(base),ranges,format]);
+    if (data?.unreadable === undefined) return data;
+}
+
+const recordPlans = new WeakMap();
 function recordPlan(type, depth = 0) {
     if (depth > 16) return undefined;
+    if (recordPlans.has(type)) return recordPlans.get(type);
     const info = typeInfo(type);
     if (!info.fields || info.tail || !info.size) return undefined;
     const fields = [];
@@ -271,7 +328,9 @@ function recordPlan(type, depth = 0) {
             fields.push({name,offset,nested});
         }
     }
-    return {type,size:info.size,fields};
+    const plan = {type,size:info.size,fields};
+    recordPlans.set(type,plan);
+    return plan;
 }
 
 function presentValue(store, options) {
@@ -344,7 +403,7 @@ function presentValue(store, options) {
         const plan = scalar?.fields ? recordPlan(element) : undefined;
         const ownPlan = info.fields ? recordPlan(type) : undefined;
         if (ownPlan && ownPlan.size <= 16384) {
-            return record(ownPlan,view(readBytes(base,ownPlan.size)),0,base);
+            return record(ownPlan,view(plannedBytes(base,[[0,ownPlan.size]],false)),0,base);
         }
         const output = info.fields ? {} : [];
         views.set(key,output);
@@ -376,7 +435,7 @@ function presentValue(store, options) {
                 for (let i = 0; i < length; i += stride) {
                     const count = Math.min(length-i,stride);
                     const baseAddress = addr(base,i * plan.size);
-                    const data = view(readBytes(baseAddress,count * plan.size));
+                    const data = view(plannedBytes(baseAddress,[[0,count * plan.size]],false));
                     for (let j = 0; j < count; j++) output.push(record(plan,data,j * plan.size,baseAddress));
                 }
                 budget -= length;
@@ -389,4 +448,4 @@ function presentValue(store, options) {
     return walk(store,0);
 }
 
-export { formatValue, presentValue, presentationRead };
+export { formatRecords, formatValue, presentValue, presentationRead };

@@ -1392,6 +1392,9 @@ impl Graph {
         for (id, node) in self.nodes.iter().enumerate() {
             let ty = match node {
                 Node::Void => format!("{api}.Type.Base<void>"),
+                // The checker needs the JS conversion as well as the raw $read type.
+                Node::Scalar { character: true, .. } => format!("{api}.Type.Char"),
+                Node::Scalar { boolean: true, scalar: kind, .. } => format!("{api}.Type.Scalar<{}, boolean>", scalar(kind)),
                 Node::Scalar { scalar: kind, .. } => format!("{api}.Type.Scalar<{}>", scalar(kind)),
                 Node::Pointer { element } => format!("{api}.Type.Pointer<{}>", key(*element)),
                 Node::Array {

@@ -14,7 +14,19 @@ fn initialize<'js>(ctx: &Ctx<'js>, api: &Object<'js>, operation: Function<'js>) 
                 const row = JSON.parse(host(name, JSON.stringify(input)));
                 return Array.isArray(row) ? Uint8Array.from(row) : row;
             };
-            return {read:read("read"), readPrefix:read("readPrefix")};
+            const readPlan = ([address,ranges,format]) => {
+                const result = [];
+                for (let i=0; i<ranges.length; ++i) {
+                    const [offset,size] = ranges[i];
+                    let length = size;
+                    while (ranges[i+1]?.[0] === offset+length) length += ranges[++i][1];
+                    const part = read("read")({address:address+BigInt(offset),length,format});
+                    if (part.unreadable !== undefined) return part;
+                    result.push(...part);
+                }
+                return Uint8Array.from(result);
+            };
+            return {read:read("read"), readPrefix:read("readPrefix"), readPlan};
         }
     "#).unwrap();
     let wrapped: Object = adapter.call((operation.clone(),)).unwrap();
@@ -409,6 +421,12 @@ fn bounded_formatting_keeps_siblings_and_strict_conversion() {
             const array = m.array(m.u32(),5).at(0x1000n).$format({maxFields:0,maxElements:1});
             check(array.includes("4 more elements"),array);
             const Bad = m.struct({pointer:m.pointer(Node), str:m.cStr(64), gap:m.u32(), tail:m.u32()});
+            const edge = m.struct({first:m.u32(),second:m.u32()}).at(0x107cn);
+            const cropped = edge.$format();
+            check(cropped.includes("first: ") && cropped.includes("second: <unreadable: EFAULT @ 0x1080>"),cropped);
+            let rejected = false;
+            try { edge.$toJson(); } catch (error) { rejected = error.message === "EFAULT"; }
+            check(rejected,"strict summary across a hole");
             const bad = Bad.at(0x1060n);
             const partial = bad.$format();
             check(partial.includes("0xdeadbeef <unreadable: EFAULT>") &&

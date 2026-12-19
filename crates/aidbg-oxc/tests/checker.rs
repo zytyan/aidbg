@@ -99,9 +99,58 @@ fn options_and_scalars() {
     );
 }
 #[test]
+fn to_js_projects_the_layout_without_proxy_methods() {
+    let header = "const H=m.struct({type:m.u32(),length:m.u32(),data:m.pointer(m.void())});const h=H.at(8n);";
+    pass(&format!("{header} const n:number=h.$toJS().type; const p:bigint|null=h.$toJS().data; console.log(n,p)"));
+    pass(&format!("{header} const rows=m.array(H,2).at(0n).$toJS({{pointer:'string'}}); const p:string|null=rows[0].data; const {{length}}=rows[0]; console.log(length,p)"));
+    pass("
+        const v=m.struct({
+            name:m.cStr(), buf:m.pointer(m.u64(),3), tag:m.u32().bitfield(2), next:m.pointer(m.self())
+        }).at(0n).$toJS();
+        const name:string|null=v.name;
+        const buf:bigint[]|null=v.buf;
+        const tag:number=v.tag;
+        const p:bigint|null=v.next;
+        console.log(name,buf,tag,p);
+    ");
+    pass("
+        const t=m.struct({child:m.struct({n:m.u64()}),s:m.pointer(m.char()),items:m.array(m.i32(),2)});
+        const v=t.at(0n).$toJS();
+        const n:bigint=v.child.n;
+        const s:string|null=v.s;
+        const i:number=v.items[0];
+        console.log(n,s,i);
+    ");
+    pass("const pp=m.pointer(m.pointer(m.void())).nullTerminate(4).at(0n); const data:string[]|null=pp.$toJS({pointer:'string'}); console.log(data)");
+    pass("const custom={$toJS:()=>({tag:'abc'})}; const x:string=custom.$toJS().tag;console.log(x)");
+    reject(&format!("{header} h.$toJS().typo"),"2339");
+    reject(&format!("{header} h.$toJS().type.$read()"),"2339");
+    reject(&format!("{header} const n:bigint=h.$toJS().length"),"2322");
+    reject(&format!("{header} const p:string|null=h.$toJS().data"),"2322");
+    reject(&format!("{header} const p:bigint|null=h.$toJS({{pointer:'string'}}).data"),"2322");
+    reject(&format!("{header} h.$toJS({{pointer:'number'}})"),"2345");
+    reject(&format!("{header} h.$toJS({{}},{{}})"),"2554");
+    reject("m.u32().at(8n).$toJS().x","2339");
+    reject("const p:bigint|null=m.pointer(m.u64(),2).at(0n).$toJS()","2322");
+    reject("const p:bigint=m.pointer(m.u64()).at(0n).$toJS()","2322");
+    reject("const n:bigint=m.array(m.i32(),2).at(0n).$toJS()[1]","2322");
+}
+
+#[test]
 fn target_query_is_batched_and_local_names_are_respected() {
     let c = compiler();
-    let src = "const a=m.fromDwarf('entry').at(0n);const b=m.fromDwarf('entry');const t=m.fromBtf('entry');const v:number=a.count.$read();console.log(v,b,t)";
+    let src = "
+        const a=m.fromDwarf('entry').at(0n);
+        const b=m.fromDwarf('entry');
+        const t=m.fromBtf('entry');
+        const v:number=a.count.$read();
+        const plain:number=a.$toJS().count;
+        const next:bigint|null=a.$toJS().next;
+        const raw:number=a.active.$read();
+        const flag:boolean=a.$toJS().active;
+        const text:string|null=a.$toJS().text;
+        console.log(v,b,t,plain,next,raw,flag,text);
+    ";
     let r=c.check(src,|q|{
         assert_eq!(q.len(),2);
         assert_eq!(q[0].0,TypeOrigin::Dwarf);
@@ -109,7 +158,7 @@ fn target_query_is_batched_and_local_names_are_respected() {
         assert_ne!(q[0].2,q[1].2);
         Ok(q.iter().map(|(_,_,prefix)| Some(TypeTsDef{
             ty:format!("{prefix}_0"),
-            definitions:format!("type {prefix}_0 = import(\"aidbg\").Type.Aggregate<{{count:import(\"aidbg\").Type.Scalar<number>, next:import(\"aidbg\").Type.Pointer<{prefix}_0>}}>;"),
+            definitions:format!("type {prefix}_0 = import(\"aidbg\").Type.Aggregate<{{count:import(\"aidbg\").Type.Scalar<number>, next:import(\"aidbg\").Type.Pointer<{prefix}_0>, active:Type.Scalar<number,boolean>, text:Type.Pointer<Type.Char>}}>;"),
         })).collect())
     }).unwrap();
     assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
