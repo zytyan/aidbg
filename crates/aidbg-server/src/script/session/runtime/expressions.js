@@ -126,7 +126,7 @@ export async function batch(args,vars) {
             try {
                 const thread=currentThread(args.tid);
                 if (!thread) throw new Error("No active single-thread callback");
-                // Use the very same methods, scheduler policy and cancellation as TS.
+                // Use the very same methods and cancellation as TS.
                 if (method==="finish") await thread.finish();
                 else if (method==="step") await thread.step(count);
                 else if (method==="next") await thread.next(count);

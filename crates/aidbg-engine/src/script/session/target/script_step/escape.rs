@@ -137,7 +137,7 @@ impl Live {
         if guard.exiting {return Ok(None)}
         let at=match stop {
             Stop::Software{address} if !self.new_step_event(tid)? => address,
-            Stop::Step if task.trap.is_none() && task.until.as_ref().is_none_or(|u|!u.armed()) =>
+            Stop::Step if task.phase.trap().is_none() && task.until.as_ref().is_none_or(|u|!u.armed()) =>
                 self.step_position(tid)?.0,
             _=>return Ok(None),
         };
@@ -190,7 +190,7 @@ impl Live {
                 self.cross_step_site(tid,at,task.deadline)?;
             }
         }
-        if task.trap.is_some() || task.until.as_ref().is_some_and(UntilPlan::armed) {
+        if task.phase.trap().is_some() || task.until.as_ref().is_some_and(UntilPlan::armed) {
             self.trace.resume(tid)?;
             self.advanced(tid);
         }

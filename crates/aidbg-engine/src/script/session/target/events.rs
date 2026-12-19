@@ -112,19 +112,20 @@ impl Live {
 
     pub fn has_runnable_stop(&self) -> bool {
         !self.fatal_pending() && self.trace.threads.iter().any(|(&tid, thread)| {
-            thread.stop.is_some()
-                && !self.paused.contains(&tid)
-                && !self.callbacks.contains(&tid)
+            thread.stop.is_some() && !thread.control.held() && !self.recovering_thread(tid)
         })
     }
 
     pub fn finish_callback(&mut self, tid: i32, decision: Option<SignalDecision>) -> Result<()> {
-        self.cancel_step(tid)?;
-        self.callbacks.remove(&tid);
-        self.suppress.remove(&tid);
+        let cleanup = self.cancel_step(tid);
+        // The JS grant has ended even when teardown must be retried. In
+        // that case the recovery queue, never a dead callback, owns the stop.
+        if let Some(t) = self.trace.threads.get_mut(&tid) { t.control.end_callback(); }
+        cleanup?;
+        if self.recovering_thread(tid) { return Ok(()); }
         // A new signal interrupting a step still needs normal dispatch. Only
         // apply a callback decision to a delivery we have already reported.
-        if self.handled_stops.contains(&tid)
+        if self.handled(tid)
             && let Some(number) = self.trace.threads.get(&tid).and_then(|t| t.stop).and_then(delivery_number)
         {
             match decision {
@@ -132,20 +133,20 @@ impl Live {
                 Some(action) => {
                     self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
                     if action == SignalDecision::DiscardAndStayPaused {
-                        self.paused.insert(tid);
+                        self.hold(tid, Hold::Debugger);
                     }
                 }
                 None if self.default_delivery(tid, number) == Delivery::HoldProcess => {
                     self.hold_fault(tid)?;
                 }
-                None => { self.paused.insert(tid); }
+                None => { self.hold(tid, Hold::Debugger); }
             }
         }
         // Release a handled hit before waking script waiters or replying to MCP.
         // A new event encountered while stepping still needs normal dispatch.
-        if !self.paused.contains(&tid)
+        if !self.paused(tid)
             && let Some(stop) = self.trace.threads.get(&tid).and_then(|t| t.stop)
-            && (self.handled_stops.contains(&tid) || matches!(stop, Stop::Interrupt | Stop::Step))
+            && (self.handled(tid) || matches!(stop, Stop::Interrupt | Stop::Step))
         {
             self.resume(tid)?;
         }
@@ -193,14 +194,9 @@ impl Live {
         for tid in self.steps.keys().copied().collect::<Vec<_>>() {
             self.cancel_step(tid)?;
         }
-        if let Some(point) = self.temporary
-            && matches!(point.trap, ReturnTrap::Scratch)
-        {
-            if self.trace.threads.contains_key(&point.tid) {
-                self.trace
-                    .stop_thread(point.tid, Instant::now() + DEADLINE)?;
-            }
-            self.clear_return_point(point)?;
+        self.retry_cleanup()?;
+        if self.cleanup_deadline().is_some() {
+            return Err(error("Debugger cleanup is still pending. Retry detach after the thread stops."));
         }
         self.release_scratch();
         let cleanup = self.trace.close_with_signal_delivery(deliver_signals);

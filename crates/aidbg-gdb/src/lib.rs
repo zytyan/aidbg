@@ -732,10 +732,6 @@ mod tests {
         #[allow(unused_variables)]
         fn select(&mut self, tid: i32, frame: usize) { self.selected = Some((tid, frame)); }
         #[allow(unused_variables)]
-        fn locking(&mut self, value: Option<SchedulerLocking>) -> SchedulerLocking {
-            value.unwrap_or_default()
-        }
-        #[allow(unused_variables)]
         fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback {
             value.unwrap_or_default()
         }

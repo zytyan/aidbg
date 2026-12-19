@@ -30,6 +30,8 @@ include!("inlines/common.rs");
 #[cfg(not(feature = "bindgen"))]
 extern "C" {
     pub fn JS_SetJSONBigIntObserver(ctx: *mut JSContext, observer: JSValue);
+    pub fn JS_SwapJobOrigin(rt: *mut JSRuntime, origin: u64) -> u64;
+    pub fn JS_PendingJobOrigin(rt: *mut JSRuntime) -> u64;
     pub fn JS_GetAsyncContextID(rt: *mut JSRuntime) -> u64;
     pub fn JS_CallWithAsyncContextID(ctx: *mut JSContext, id: u64,
         func: JSValue, this_val: JSValue, argc: core::ffi::c_int, argv: *mut JSValue) -> JSValue;

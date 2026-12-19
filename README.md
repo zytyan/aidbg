@@ -154,23 +154,17 @@ console.log(frames);
 
 Web 人工调试的 GDB 源码单步从寄存器取指令地址，逐条检查行号，到新行后才展开栈帧。`next` 跨函数调用、`until` 和能确定调用者的 `finish` 优先借用当前线程的空闲硬件执行断点。跨函数时还会核对栈指针，避免提前停在递归调用中。开启系统调用捕获后仍使用临时断点，以 `PTRACE_SYSCALL` 恢复执行。仅命中所选阶段才会中断步进。硬件槽位不足时，默认对已知返回地址尝试临时软件断点，仅限私有、不可写的文件代码页，保留原始返回地址。软件断点会暂时改写该处指令，目标若读取自己的代码可能观察到变化。任意地址的 `until` 不自动写代码。无法设置临时断点或需要逐条跟踪时回退到单步。同时开启系统调用捕获时会报错以免漏报。单次底层步进请求限时 750 毫秒。信号和用户断点仍可中断步进。
 
-`set scheduler-locking` 只影响步进，`continue` 始终恢复所有可恢复的线程。MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 在 `withPauseThis`、断点、观察点、系统调用回调以及立即处置信号后支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
+`continue` 始终恢复所有可恢复的线程。MCP 的 `gdb` 禁止步进。脚本的 `fmt.gdb` 在 `withPauseThis`、断点、观察点、系统调用回调以及立即处置信号后支持 `si [N]`、`ni [N]` 和第 0 帧的 `finish`。例如 `await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); })`。辅助函数和 `await` 保持当前回调的线程绑定，回调结束即失效。
 
 在 `withPauseAll` 和 `withPauseSome` 里，先用 `await fmt.gdb("thread " + tid + "; ni")` 选择本次暂停的线程，后续批次沿用该选择。也可以用 `await t.fmt.gdb("si")` 仅绑定本次调用。系统调用入口的单步运行到出口，已订阅的出口回调在入口回调结束后分发，出口处再单步执行用户态指令。
 
 MCP 和脚本都禁用 `interrupt`、`break`、`tbreak` 和 `hbreak`，包括别名和无歧义缩写。`step`、`next` 和 `until` 与指令步进一样，需要在脚本受控回调中使用。模型思考期间持续暂停可能触发 watchdog 重启。命令串中只要包含禁用命令，整串都会在执行前被拒绝，错误信息会给出 `script_run` 示例。已有停点可通过 `status` 查看，`continue` 和 `detach` 仍可在回调外使用。
 
-Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。用 `show scheduler-locking` 查看会话设置，用 `set scheduler-locking MODE` 修改。
+Web 人工调试的 GDB 命令默认采用 [all-stop](https://sourceware.org/gdb/current/onlinedocs/gdb.html/All_002dStop-Mode.html) 的调度规则。执行步进时放行同一进程内的其它线程，步进结束或出现用户停点时暂停全进程。其它线程先命中断点时会切换到该线程。活动回调持有的线程和待处理信号不会被强行恢复。
 
-| MODE | `step`、`next`、`si`、`ni` | `until`、`finish` | `continue` |
-|---|---|---|---|
-| `replay`（默认）、`off` | 其它线程可运行 | 其它线程可运行 | 所有可恢复线程 |
-| `step` | 仅当前线程 | 其它线程可运行 | 所有可恢复线程 |
-| `on` | 仅当前线程 | 仅当前线程 | 所有可恢复线程 |
+脚本用 `await dbg.thread(tid).withPauseThis(t => t.nexti())` 跨过一条指令。需要暂停指定的其它线程时，使用 `withPauseSome` 或 `withPauseAll`。所有入口的 `show scheduler-locking` 均报告 `off`，兼容接受 `set scheduler-locking off` 和 `replay`。`on` 和 `step` 会在命令执行前被拒绝。
 
-表格适用于在线执行。aidbg 不提供 GDB 录制回放。活动回调持有的线程和待处理信号不会被强行恢复。脚本 `ControlledThread` 的步进也遵循会话的锁定设置，但保留其它线程原来的运行或暂停状态。脚本使用 `await dbg.thread(tid).withPauseThis(t => t.nexti())` 跨过一条指令。
-
-脚本里的 `stepi`、`nexti`、`runToCall`、`runToAndEnterCall`、`runToBranch`、`finish` 和 `until` 按线程异步执行。同一线程一次只能有一个请求。默认调度下，其它线程命中断点时照常执行回调。当前线程遇到其它断点或信号仍可中断步进。所有受控线程都在运行并等待临时断点时，等待时间不计入 750 ms 暂停预算。每次脚本步进另有 3 秒执行上限。
+脚本里的 `stepi`、`nexti`、`runToCall`、`runToAndEnterCall`、`runToBranch`、`finish` 和 `until` 按线程异步执行。同一线程一次只能有一个请求。其它线程命中断点时照常执行回调。当前线程遇到其它断点或信号仍可中断步进。所有受控线程都在运行并等待临时断点时，等待时间不计入 750 ms 暂停预算。每次脚本步进另有 3 秒执行上限。
 
 脚本的 `finish`、跨调用的 `nexti` 和 `until` 优先用线程硬件断点。槽位耗尽时默认尝试在私有、不可写的文件代码页上设置临时软件断点，`until` 请传入准确的指令地址。相同地址共享一处补丁，装卸和跨过原指令时短暂冻结其它线程。Web 原生 GDB 跨调用使用临时软件断点时仍暂停其它线程。
 

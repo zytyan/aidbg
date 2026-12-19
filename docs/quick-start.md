@@ -94,6 +94,7 @@ Use plain functions, interfaces, type aliases and `import type` for aidbg types.
 Use `dbg`, `m` and `fmt` directly. Runtime imports support `node:fs`,
 `node:fs/promises` and `node:path`. Await concurrent operations together, e.g.
 `const [sym, sample] = await Promise.all([dbg.requireSymbol("packet"), dbg.snapshot()]);`
+`const samples = []; for (const t of dbg.threads()) samples.push(t.backtrace(3)); await Promise.all(samples);`
 `Promise.race` leaves the other operations running. For a one-shot probe use
 `await point.waitHit(1000)` outside its callback. Addresses and 64-bit integers use `bigint`.
 Named exports from successful scripts become available on `$` until the target
@@ -221,8 +222,10 @@ await fmt.gdb("show convenience");
 
 Pass JS values explicitly, e.g. `await fmt.gdb("p conns[$i]->rbytes", {i: 1})`.
 A failed assignment stops the batch and keeps earlier successful assignments.
-GDB registers are read-only. Scheduler locking applies to stepping only.
-`continue` resumes all eligible threads, including after `set scheduler-locking on`.
+GDB registers are read-only. Stepping preserves the script's pause scope.
+To hold peers for one step, use `await dbg.withPauseAll(async ts => { await ts.find(t => t.tid === dbg.pid)!.stepi(); });`
+`show scheduler-locking` reports `off`. Only `off` and `replay` are accepted.
+Finish each step before asking for input. Prefer `await dbg.ask(payload)` after leaving the callback.
 
 `t.eval` and GDB expressions cannot run target code. Use `whatis counted()`
 to inspect its return type. Only `await t.evalAllowTargetCalls("counted()")` can

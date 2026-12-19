@@ -40,12 +40,7 @@ impl Live {
         if let Some(tid) = tid {
             self.identity(tid)?;
         }
-        let previous: BTreeSet<_> = self
-            .trace
-            .threads
-            .iter()
-            .filter_map(|(&tid, thread)| thread.stop.map(|_| tid))
-            .collect();
+        let previous = self.stopped_before();
         let mut threads_requested: BTreeSet<_> = match tid {
             Some(tid) => BTreeSet::from([tid]),
             None => procfs::task_ids(&self.root)
@@ -58,7 +53,7 @@ impl Live {
         let subset = thread_limit.filter(|&n| n < threads_requested.len());
         let stopping = crate::snapshot_timing::phase("pause");
         let stop = if stop_timeout_ms == 0 {
-            if threads_requested.iter().take(subset.unwrap_or(usize::MAX)).all(|t| previous.contains(t)) {
+            if threads_requested.iter().take(subset.unwrap_or(usize::MAX)).all(|t| previous.contains_key(t)) {
                 Ok(())
             } else {
                 Err(error("snapshot stop budget is zero"))
@@ -296,7 +291,7 @@ impl Live {
                 requested: usize,
                 restore_ok: bool,
                 state: String,
-                stopped_before: &'a BTreeSet<i32>,
+                stopped_before: Vec<i32>,
                 stopped_after: Vec<i32>,
                 captured_threads: usize,
                 frames: usize,
@@ -314,7 +309,7 @@ impl Live {
                 requested: threads_requested.len(),
                 restore_ok: cleanup.is_ok(),
                 state: self.execution_state().to_string(),
-                stopped_before: &previous,
+                stopped_before: previous.keys().copied().collect(),
                 stopped_after: self
                     .trace
                     .threads
@@ -582,33 +577,7 @@ impl Live {
         registers: regs::Registers,
         deadline: Instant,
     ) -> Result<crate::script::frame::FrameValues> {
-        if Instant::now() >= deadline {
-            return Err(error("frame inspection deadline"));
-        }
-        let original = symbols::inspect::stopped_dwarf(&self.root, &self.trace, registers);
-        let pc = registers.get(regs::PC)?;
-        for attached in self.dwarf.iter().rev() {
-            if let Some(link) = attached.link_address(pc)
-                && attached.uniform_bias().is_some()
-            {
-                let frame = crate::unwind::OfflineFrame {
-                    method: "registers",
-                    regs: registers,
-                    pc,
-                    link: Some(link),
-                    lookup_pc: pc,
-                    cfa: original.as_ref().ok().and_then(|(_, frame)| frame.cfa),
-                };
-                let values = attached
-                    .image
-                    .frame_values(&self.trace, &frame, 64, deadline);
-                if values.is_ok() {
-                    return values;
-                }
-            }
-        }
-        let (dwarf, frame) = original?;
-        dwarf.frame_values(&self.trace, &frame, 64, deadline)
+        self.symbol_source().frame_values(&self.trace, registers, deadline)
     }
 
     pub(super) fn frame_registers(
@@ -668,6 +637,56 @@ impl Live {
         report.evaluation()
     }
 }
+impl LiveSymbols<'_> {
+    fn frame_values(
+        &self,
+        memory: &dyn crate::unwind::UnwindMemory,
+        registers: regs::Registers,
+        deadline: Instant,
+    ) -> Result<crate::script::frame::FrameValues> {
+        if Instant::now() >= deadline {
+            return Err(error("frame inspection deadline"));
+        }
+        let original = symbols::inspect::stopped_dwarf(self.root, memory, registers);
+        let pc = registers.get(regs::PC)?;
+        for attached in self.dwarf.iter().rev() {
+            if let Some(link) = attached.link_address(pc)
+                && attached.uniform_bias().is_some()
+            {
+                let frame = crate::unwind::OfflineFrame {
+                    method: "registers",
+                    regs: registers,
+                    pc,
+                    link: Some(link),
+                    lookup_pc: pc,
+                    cfa: original.as_ref().ok().and_then(|(_, frame)| frame.cfa),
+                };
+                let values = attached
+                    .image
+                    .frame_values(memory, &frame, 64, deadline);
+                if values.is_ok() {
+                    return values;
+                }
+            }
+        }
+        let (dwarf, frame) = original?;
+        dwarf.frame_values(memory, &frame, 64, deadline)
+    }
+
+}
+
+impl Live {
+    pub(super) fn symbol_query<T>(&self, resolve: impl FnOnce(LiveSymbols<'_>) -> Result<T> + Send + 'static) -> Query<T> {
+        let (root, dwarf, start) = (self.root.clone(), self.dwarf.clone(), self.start);
+        Box::new(move || {
+            if procfs::start_ticks(&root).ok() != Some(start) {
+                return Err(error("debugger target changed"));
+            }
+            resolve(LiveSymbols { root: &root, dwarf: &dwarf, start })
+        })
+    }
+}
+
 impl Target {
     pub(super) fn core_capture(core: &Core, id: &str) -> Result<core::SnapshotSelection> {
         core.last_snapshot
@@ -694,6 +713,39 @@ impl Target {
         snapshot.timestamp = capture.timestamp;
         snapshot.symbol_status = Some("resolved".into());
         Ok(snapshot)
+    }
+
+    // A running thread only lends us a stop for copying. Workers never receive
+    // a Trace, a live memory reader, or ownership of the user's snapshot slot.
+    fn running_stack_query<T: 'static>(
+        &mut self, tid: i32, limit: usize,
+        resolve: impl FnOnce(LiveSymbols<'_>, CapturedThread) -> Result<T> + Send + 'static,
+    ) -> Result<Option<Query<T>>> {
+        let Self::Live(live) = self else { return Ok(None) };
+        if limit == 0 || !live.thread_running(tid) { return Ok(None); }
+        let deadline = Instant::now() + DEADLINE;
+        let budget = limit.saturating_mul(4096).clamp(64 * 1024, 1024 * 1024);
+        let captured = live.with_stopped(tid, |live| {
+            let registers = live.frame_registers(tid, 0, deadline)?
+                .ok_or_else(|| error("missing top frame"))?;
+            Ok(CapturedThread::capture(live, registers, budget, deadline))
+        })?;
+        Ok(Some(live.symbol_query(move |symbols| resolve(symbols, captured))))
+    }
+
+    pub fn running_locals(&mut self, tid: i32) -> Result<Option<Query<Vec<aidbg_model::Variable>>>> {
+        self.running_stack_query(tid, 1, |symbols, captured| {
+            Ok(symbols.frame_values(&captured, captured.regs, Instant::now() + DEADLINE)?.visible())
+        })
+    }
+
+    pub fn running_backtrace(&mut self, tid: i32, limit: usize) -> Result<Option<Query<Vec<aidbg_model::Frame>>>> {
+        self.running_stack_query(tid, limit, move |symbols, captured| {
+            let until = Instant::now() + DEADLINE;
+            let mut images = symbols.frame_images()?;
+            let (resolved, _) = symbols.unwind_frames(&captured, captured.regs, limit, until, &mut images)?;
+            Ok(symbols.captured_frames(&captured, resolved, &mut images, until))
+        })
     }
 
     pub fn resolve_in_background(

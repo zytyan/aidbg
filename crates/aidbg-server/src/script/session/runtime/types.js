@@ -1,7 +1,7 @@
 import { checkedWord, addr, alignment, annotations, anonymousFields, dbg, dwarfIdentities, hostErrors, integer, jsState, lookupOnlyMember, m, maxAddress, memberOffset, memberStride, memberType, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, typeInfo, typeMethods, typeProperties, types, valueKeys, valueStore, view, voidType, word } from "aidbg:runtime/index";
 import { makeValue } from "aidbg:runtime/value";
 import { readBytes, writeBytes } from "aidbg:runtime/memory";
-import { annotationAt, storageAddress } from "aidbg:runtime/dbg";
+import { annotationAt, storageAddress, queueLookup } from "aidbg:runtime/dbg";
 import { dwarfRows, dwarfType } from "aidbg:runtime/dwarf_types";
 
 function create_valueKeys() {
@@ -521,13 +521,19 @@ function create_m() {
             if (typed && symbol?.address === address) return dwarfType(typed).at(address);
         },
         async typeOfVar(name) {
-            const generation = jsState.targetGeneration();
-            const tid = jsState.callbackTid ?? selection().tid;
-            const frame = jsState.callbackTid === undefined ? selection().index : 0;
+            const generation = jsState.addressGeneration();
+            const {tid,index:frame} = selection();
+            const lookup = async localOnly => {
+                const submit = () => host.typeOfVar({name, tid, frame, localOnly});
+                const result = host.contextId() ? await submit() : await queueLookup(submit);
+                if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
+                if (result.diagnostic) host.variableWarning(result.diagnostic);
+                return result.graph;
+            };
             await Promise.resolve();
-            if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
+            if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
             if (annotations.size) {
-                const local = host.typeOfVar({name,tid,frame,localOnly:true});
+                const local = await lookup(true);
                 if (local) return dwarfType({graph:local});
                 const globals = host.exactSymbols(name).filter(row => row.name === name && row.kind === "data");
                 const addresses = new Set(globals.map(row => row.address));
@@ -536,7 +542,7 @@ function create_m() {
                     if (rule) return rule.type;
                 }
             }
-            const graph = host.typeOfVar({name, tid, frame});
+            const graph = await lookup(false);
             return graph == null ? undefined : dwarfType({graph});
         },
         fromBtf(name) { return dwarfType({graph:host.fromBtf(name)}); },

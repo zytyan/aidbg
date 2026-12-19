@@ -157,13 +157,23 @@ macro_rules! setting {
         }
     };
 }
-setting!(
-    SchedulerLocking,
-    Replay = "replay",
-    On = "on",
-    Off = "off",
-    Step = "step"
-);
+// Compatibility syntax only. Reject locking during AST construction, even in
+// a nested block or a batch that would otherwise run an earlier command.
+#[derive(Clone, Copy)]
+pub struct UnlockedScheduler;
+impl<'a> ParseArg<'a> for UnlockedScheduler {
+    fn parse(c: &mut Cursor<'a>) -> Result<Self> {
+        let value = Word::parse(c)?.0;
+        if value == "off" || value == "of" || "replay".starts_with(value) {
+            Ok(Self)
+        } else if value == "on" || "step".starts_with(value) {
+            Err(syntax("Scheduler locking is disabled. To pause all threads for one step, use script_run: await dbg.withPauseAll(async ts => { await ts.find(t => t.tid === dbg.pid)!.stepi(); })"))
+        } else {
+            Err(syntax("Choose off or replay. Both leave peer threads runnable."))
+        }
+    }
+}
+
 setting!(
     NextFallback,
     Software = "software",

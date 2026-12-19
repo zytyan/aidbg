@@ -60,6 +60,8 @@ pub(super) fn tick(
         }
     };
     let mut exited = false;
+    let mut address_changed = false;
+    let mut retired = Vec::new();
     let mut by_tid = BTreeMap::<i32, Vec<StopEvent>>::new();
     {
         let mut state = state.borrow_mut();
@@ -75,14 +77,10 @@ pub(super) fn tick(
                     old_threads,
                     tid,
                 } => {
-                    state.shared.reset();
-                    state.gdb.reset();
-                    state.lookup_generation += 1;
+                    state.invalidate_address_space();
+                    address_changed = true;
+                    retired.extend_from_slice(&old_threads);
                     state.events.follow_fork(old_threads);
-                    state.dispatches.clear();
-                    state.contexts.clear();
-                    state.reported_signals.clear();
-                    state.dropped_signals = 0;
                     let sequence = state.events.push(
                         StopEvent {
                             kind: "fork".into(),
@@ -99,10 +97,8 @@ pub(super) fn tick(
                     }
                 }
                 Event::Exec { tid, executable } => {
-                    state.contexts.clear();
-                    state.shared.reset();
-                    state.gdb.reset();
-                    state.lookup_generation += 1;
+                    state.invalidate_address_space();
+                    address_changed = true;
                     let sequence = state.events.push(
                         StopEvent {
                             kind: "exec".into(),
@@ -218,10 +214,9 @@ pub(super) fn tick(
                 } => {
                     if process {
                         exited = true;
-                        state.contexts.clear();
-                        state.shared.reset();
-                        state.gdb.reset();
+                        state.invalidate_address_space();
                     } else {
+                        retired.push(tid);
                         state.shared.thread_exit(tid);
                     }
                     let mut row = StopEvent {
@@ -260,10 +255,8 @@ pub(super) fn tick(
         state.borrow_mut().target.as_mut().ok_or_else(no_target)?.live()?.finish_callback(tid, None)?;
     }
     let removed = std::mem::take(&mut state.borrow_mut().shared.removed_points);
-    if exited {
-        forget_points.call::<_, ()>(())?;
-    } else if !removed.is_empty() {
-        forget_points.call::<_, ()>((removed,))?;
+    if exited || address_changed || !removed.is_empty() || !retired.is_empty() {
+        forget_points.call::<_, ()>((removed, address_changed, exited, retired))?;
     }
     for (tid, rows) in by_tid {
         let sequences: Vec<_> = rows
@@ -356,6 +349,10 @@ pub(super) fn pump<'js>(
             expire.call::<_, ()>(())?;
         }
         execution.begin(core, "continuation");
+        let origin = async_context::pending_origin(ctx);
+        let _call = origin.map(|id| crate::audit::enter(
+            pending.iter().find(|script| script.id == id).and_then(|s| s.call.clone())
+        ));
         if !ctx.execute_pending_job() {
             if execution.pause_deadline.get().is_none() { break; }
             files::poll(ctx)?;
@@ -369,6 +366,7 @@ pub(super) fn pump<'js>(
             clear_exception(ctx);
             let id = failure
                 .script_id
+                .or(origin)
                 .or_else(|| (pending.len() == 1).then(|| pending[0].id));
             let mut kind = "callback_error";
             if let Some(index) = pending.iter().position(|script| Some(script.id) == id) {
@@ -400,6 +398,7 @@ pub(super) fn pump<'js>(
     }
     let generation = state.borrow().generation;
     pending.retain(|script| {
+        let _call = crate::audit::enter(script.call.clone());
         let changed = script.generation != generation;
         let result = script.promise.result::<JsValue>();
         if changed && (state.borrow().target_change_script != Some(script.id) || result.is_none()) {

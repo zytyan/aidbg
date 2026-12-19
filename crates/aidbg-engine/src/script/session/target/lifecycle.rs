@@ -18,27 +18,25 @@ impl Live {
             batch_tid: None,
             batch_pause: None,
             exit_reported: false,
-            paused: BTreeSet::new(),
+
             fatal_stops: BTreeMap::new(),
             freeze_error: None,
-            initial_attach: BTreeSet::new(),
-            callbacks: BTreeSet::new(),
-            stop_sequences: BTreeMap::new(),
+
             points: BTreeMap::new(),
             pending_points: BTreeMap::new(),
             loader_hook: None,
-            handled_stops: BTreeSet::new(),
+
             syscall_catches: BTreeMap::new(),
             syscall_entries: BTreeMap::new(),
             programmed: BTreeMap::new(),
-            temporary: None,
+            cleanup: Default::default(),
             steps: BTreeMap::new(),
             inline_stops:BTreeMap::new(),
             step_sites: BTreeMap::new(),
             runtime_probes: Default::default(),
             stack_images: Default::default(),
             watch_values: BTreeMap::new(),
-            suppress: BTreeSet::new(),
+
             linked: Vec::new(),
             dwarf: Vec::new(),
             auto_scratch: true,
@@ -75,8 +73,7 @@ impl Live {
             .freeze(Instant::now() + DEADLINE)
             .map_err(tracing_error)?;
         let mut live = Self::new(pid, root, start, trace, false);
-        live.paused.extend(live.trace.threads.keys().copied());
-        live.initial_attach.clone_from(&live.paused);
+        for t in live.trace.threads.values_mut() { t.control.hold = Some(Hold::Attach); }
         Ok(live)
     }
 
@@ -121,7 +118,7 @@ impl Live {
                     crate::snapshot_timing::measure("exec_exit", || trace.finish_launch(deadline))?;
                     let mut live = Self::new(pid, root, start, trace, true);
                     live.trace.watch_output(stdio)?;
-                    live.paused.insert(pid);
+                    live.hold(pid, Hold::Debugger);
                     return Ok(live);
                 }
                 if trace.threads.is_empty() {
@@ -236,10 +233,10 @@ impl Live {
                 Some(Stop::Interrupt | Stop::ExecBoundary)
             ) {
                 self.resume(tid)?;
-                self.paused.remove(&tid);
+                self.unhold(tid);
             } else {
                 // Let the normal event loop apply the policy for real stops.
-                self.paused.remove(&tid);
+                self.unhold(tid);
             }
         }
         self.trace.poll()?;
@@ -364,6 +361,10 @@ impl Live {
             !self.trace.threads.is_empty()
         )
         .unwrap();
+        if self.cleanup_deadline().is_some() {
+            writeln!(text, "Debugger cleanup pending. Retrying automatically.").unwrap();
+            if let Some(e) = &self.cleanup.last_error { writeln!(text, "{e}").unwrap(); }
+        }
         if !self.trace.threads.is_empty() {
             writeln!(
                 text,
@@ -462,7 +463,7 @@ impl Live {
         let owner=point.owner;
         // Decide ownership before callbacks can remove a point that another
         // thread hit in the same batch. Only native GDB points retain stops.
-        if point.native_gdb { self.paused.insert(tid); }
+        if point.native_gdb && let Some(thread) = self.trace.threads.get_mut(&tid) { thread.control.hold = Some(Hold::Debugger); }
         // A pending breakpoint survives unload/rebind of its concrete site.
         let count = self
             .pending_points
@@ -490,7 +491,9 @@ impl Live {
                             .map_or_else(|_| format!("SIG{n}"), |s| s.to_string()));
                         if self.freeze_error.is_some() { "fatal_signal_partial" } else { "fatal_signal" }
                     }
-                    _ if self.fatal_pending() && !self.paused.contains(tid) && !self.callbacks.contains(tid) => "signal_peer",
+                    _ if self.fatal_pending() && !self.paused(*tid) && !self.in_callback(*tid) => "signal_peer",
+                    _ if self.cleanup.hardware.contains(&(*tid, self.trace.threads[tid].identity)) => "hardware_rollback",
+                    _ if self.recovering_thread(*tid) => "step_cleanup",
                     Some(Stop::ExecBoundary) => "exec",
                     Some(Stop::Syscall) => "syscall",
                     Some(Stop::Breakpoint { .. } | Stop::Software { .. }) => "breakpoint",
@@ -503,7 +506,7 @@ impl Live {
                         signal_name = Some(format!("SIG{number}"));
                         "signal"
                     }
-                    _ if self.initial_attach.contains(tid) => "attach",
+                    _ if self.trace.threads[tid].control.hold == Some(Hold::Attach) => "attach",
                     _ => "pause",
                 };
                 let mut row = serde_json::to_value(Paused { tid: *tid, reason })
@@ -525,7 +528,7 @@ impl Live {
     pub fn read_batch(&mut self, tid: Option<i32>) -> Result<()> {
         if self.batch_tid != tid || self.batch_pause.as_ref().is_some_and(|(_,end)| Instant::now() >= *end) {
             self.batch_tid = None;
-            if let Some((scope,_)) = self.batch_pause.take() { self.release_scope(scope)?; }
+            if let Some((scope,_)) = self.batch_pause.take() { self.release_read(scope)?; }
         }
         self.batch_tid = tid;
         Ok(())
@@ -533,8 +536,8 @@ impl Live {
 
     pub(super) fn acquire_batch_read(&mut self, tid:i32, deadline:Instant) -> Result<()> {
         if self.batch_tid == Some(tid) && self.batch_pause.is_none() && self.thread_running(tid) {
-            let scope = self.pause_scope(Some(vec![tid]), deadline)?;
-            self.batch_pause = Some((scope, Instant::now() + Duration::from_millis(5)));
+            self.batch_pause = self.stop_for_read(tid,deadline)?
+                .map(|stop| (stop, Instant::now() + Duration::from_millis(5)));
         }
         Ok(())
     }
@@ -556,17 +559,9 @@ impl Live {
         action: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.verify()?;
-        let was_running = self.thread_running(tid);
-        self.trace.stop_thread(tid, deadline)?;
+        let owned = self.stop_for_read(tid, deadline)?;
         let result = action(self);
-        if was_running
-            && matches!(
-                self.trace.threads.get(&tid).and_then(|thread| thread.stop),
-                Some(Stop::Interrupt)
-            )
-        {
-            self.resume(tid)?;
-        }
+        if let Some(stop) = owned { self.release_read(stop)?; }
         result
     }
 
@@ -580,33 +575,10 @@ impl Live {
         action: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.verify()?;
-        let previous: BTreeSet<_> = self
-            .trace
-            .threads
-            .iter()
-            .filter_map(|(&tid, thread)| thread.stop.map(|_| tid))
-            .collect();
+        let previous = self.stopped_before();
         let result = self.trace.freeze(deadline).and_then(|()| action(self));
         let cleanup = self.restore_temporary_stops(&previous);
         result.and_then(|value| cleanup.map(|()| value))
-    }
-
-    pub(crate) fn restore_temporary_stops(&mut self, previous: &BTreeSet<i32>) -> Result<()> {
-        let mut cleanup = Ok(());
-        for tid in self.tids() {
-            if !previous.contains(&tid)
-                && !self.paused.contains(&tid)
-                && !self.callbacks.contains(&tid)
-                && matches!(
-                    self.trace.threads.get(&tid).and_then(|t| t.stop),
-                    Some(Stop::Interrupt)
-                )
-                && let Err(err) = self.resume(tid)
-            {
-                cleanup = Err(err);
-            }
-        }
-        cleanup
     }
 
     pub fn tids(&self) -> Vec<i32> {

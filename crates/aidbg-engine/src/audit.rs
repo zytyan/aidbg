@@ -61,9 +61,10 @@ thread_local! {
     static CALL: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
 }
 pub fn install(log:Arc<Log>) { LOG.set(Some(log)); }
-pub struct Call;
-pub fn enter(id:Option<Arc<str>>) -> Call { CALL.set(id); Call }
-impl Drop for Call { fn drop(&mut self) { CALL.set(None); } }
+pub struct Call(Option<Arc<str>>);
+pub fn enter(id:Option<Arc<str>>) -> Call { Call(CALL.replace(id)) }
+impl Drop for Call { fn drop(&mut self) { CALL.set(self.0.take()); } }
+
 #[inline]
 pub fn record(make:impl FnOnce()->Event) { enqueue(false,make); }
 

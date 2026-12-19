@@ -27,17 +27,31 @@ pub(super) struct StepTask {
     args: api::StepArgs,
     remaining: u64,
     destination: Option<Destination>,
-    trap: Option<ReturnTrap>,
+    phase: StepPhase,
     line:Option<LinePlan>,
     until:Option<UntilPlan>,
     escape: Option<escape::Guard>,
     finish_frame: Option<source_step::FrameId>,
-    instruction: Option<Instruction>,
-    awaiting_exit: bool,
-    frozen: Option<BTreeSet<i32>>,
     deadline: Instant,
 }
 
+// The kernel can be awaited for exactly one of these reasons. Source
+// plans and exception guards survive a change of execution phase.
+#[derive(Clone, Copy)]
+enum StepPhase {
+    Ready,
+    Instruction(Instruction),
+    SyscallExit,
+    Return(ReturnTrap),
+}
+
+impl StepPhase {
+    fn trap(self) -> Option<ReturnTrap> {
+        if let Self::Return(trap) = self { Some(trap) } else { None }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Instruction {
     exec_pc: Option<u64>,
     disarmed: bool,
@@ -50,8 +64,8 @@ impl StepTask {
         if let Some(plan)=&mut self.until {
             return Some((plan.hardware.as_mut()?,&plan.sites,guards))
         }
-        match &mut self.trap {
-            Some(ReturnTrap::Hardware(slot)) => Some((slot, std::slice::from_ref(&self.destination.as_ref()?.pc),guards)),
+        match &mut self.phase {
+            StepPhase::Return(ReturnTrap::Hardware(slot)) => Some((slot, std::slice::from_ref(&self.destination.as_ref()?.pc),guards)),
             _ => None,
         }
     }
@@ -59,18 +73,14 @@ impl StepTask {
 
 impl Live {
     pub fn running_step(&self, tid: i32) -> bool {
-        self.steps.get(&tid).is_some_and(|task| !task.args.locked && (task.trap.is_some() || task.until.as_ref().is_some_and(UntilPlan::armed)))
+        self.steps.get(&tid).is_some_and(|task| task.phase.trap().is_some() || task.until.as_ref().is_some_and(UntilPlan::armed))
             && self.trace.threads.get(&tid).is_some_and(|t| t.stop.is_none())
     }
 
     pub fn has_steps(&self) -> bool { !self.steps.is_empty() }
 
-    pub(super) fn scheduler_locked(&self) -> bool {
-        self.steps.values().any(|t| t.args.locked)
-    }
-
     pub fn discard_callback_signal(&mut self, tid: i32) -> Result<()> {
-        if !self.callbacks.contains(&tid) || !self.handled_stops.contains(&tid)
+        if !self.in_callback(tid) || !self.handled(tid)
             || !self.pending_signal(tid) || self.steps.contains_key(&tid) {
             return Err(error("this signal stop is no longer pending"));
         }
@@ -82,26 +92,24 @@ impl Live {
     pub fn start_step(&mut self, id: u64, args: api::StepArgs) -> Result<()> {
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         let tid = args.tid;
-        if !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
+        if !self.held(tid) {
             return Err(error("thread is not controlled by a callback"));
         }
         let delivering = args.mode == "deliver";
         if delivering {
-            if !self.pending_signal(tid) || !self.callbacks.contains(&tid) || !self.handled_stops.contains(&tid) {
+            if !self.pending_signal(tid) || !self.in_callback(tid) || !self.handled(tid) {
                 return Err(error("this signal stop is no longer pending"));
             }
         } else if self.pending_signal(tid) {
             return Err(error("Resolve the pending signal before stepping. Use hit.discardSignal() or await hit.deliverSignalAndStep(). A callback-end decision is deferred."));
         }
         if matches!(self.trace.threads.get(&tid).and_then(|t|t.stop),Some(Stop::Syscall))
-            && !self.handled_stops.contains(&tid) {
+            && !self.handled(tid) {
             return Err(error("Return from this callback to dispatch the next syscall catch"));
         }
+        if self.recovering_thread(tid) { return Err(error("Thread is waiting for debugger cleanup")); }
         if self.steps.contains_key(&tid) {
             return Err(error("thread already has a pending step"));
-        }
-        if self.scheduler_locked() || (args.locked && self.has_steps()) {
-            return Err(error("cannot combine scheduler locking with concurrent steps"));
         }
         self.verify()?;
         let identity = self.identity(tid)?;
@@ -138,34 +146,24 @@ impl Live {
             _ => return Err(error("unknown step mode")),
         };
         if destination.is_some() { remaining = 0; }
-        let frozen = if args.locked {
-            let previous = self.trace.threads.iter().filter_map(|(&tid, t)| t.stop.map(|_| tid)).collect();
-            if let Err(issue) = self.trace.freeze(deadline) {
-                self.restore_temporary_stops(&previous)?;
-                return Err(issue);
-            }
-            Some(previous)
-        } else { None };
         // Commit delivery synchronously. Once accepted it cannot be undone,
         // even when JS drops the promise or the thread exits immediately.
-        let instruction = if delivering {
-            if let Err(err) = self.trace.deliver_and_step(tid) {
-                if let Some(previous) = &frozen { self.restore_temporary_stops(previous)?; }
-                return Err(err);
-            }
+        let phase = if delivering {
+            self.trace.deliver_and_step(tid)?;
             self.advanced(tid);
             remaining = 0;
-            Some(Instruction { exec_pc:None, disarmed:false, pc:None })
-        } else { None };
+            StepPhase::Instruction(Instruction { exec_pc:None, disarmed:false, pc:None })
+        } else { StepPhase::Ready };
         crate::audit::record(|| crate::audit::Event::Step{tid,step:id,state:"begin",mode:match args.mode.as_str(){
             "deliver"=>"deliverSignalAndStep",
             "stepLine"=>"step","nextLine"=>"next","untilLine"=>"until",
             "finish"=>"finish","until"=>"runToAddress","step"=>"stepi","next"=>"nexti","branch"=>"runToBranch",
             _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
         },address:destination.as_ref().map(|d| d.pc)});
+        let deadline = if args.all_stop { deadline } else { now + STEP_TIMEOUT };
         self.steps.insert(tid, StepTask {
-            id, tid, identity, line, until, escape: None, finish_frame, args, remaining, destination, trap: None, instruction, awaiting_exit:false,
-            deadline: if frozen.is_some() { deadline } else { now + STEP_TIMEOUT }, frozen,
+            id, tid, identity, line, until, escape: None, finish_frame, args, remaining, destination, phase,
+            deadline,
         });
         Ok(())
     }
@@ -183,23 +181,53 @@ impl Live {
                 self.steps.insert(tid, task);
                 continue;
             }
-            let cleanup = self.end_step(&mut task);
+            let id = task.id;
+            let cleanup = self.finish_step(task);
             let issue = cleanup.err().or_else(|| outcome.err()).map(|err| err.to_string());
-            crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:if issue.is_some() {"failed"} else {"completed"},mode:"end",address:None});
-            completed.push(StepCompletion { id: task.id, error: issue });
+            crate::audit::record(|| crate::audit::Event::Step{tid,step:id,state:if issue.is_some() {"failed"} else {"completed"},mode:"end",address:None});
+            completed.push(StepCompletion { id, error: issue });
         }
         Ok(completed)
     }
 
     pub fn cancel_step(&mut self, tid: i32) -> Result<()> {
-        if let Some(mut task) = self.steps.remove(&tid) {
+        if let Some(task) = self.steps.remove(&tid) {
             crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"cancelled",mode:"end",address:None});
-            self.end_step(&mut task)?;
+            self.finish_step(task)?;
         }
         Ok(())
     }
 
+    fn finish_step(&mut self, mut task: StepTask) -> Result<()> {
+        let key = (task.tid,task.identity);
+        if let Err(e) = self.end_step(&mut task) {
+            crate::audit::record(||crate::audit::Event::Step{tid:task.tid,step:task.id,state:"cleanup_pending",mode:"end",address:None});
+            self.cleanup.tasks.insert(key,task);
+            return Err(e)
+        }
+        Ok(())
+    }
+
+    pub(super) fn retry_step_cleanup(&mut self) -> Result<()> {
+        let ready: Vec<_> = self.cleanup.tasks.keys().copied().filter(|&(tid,identity)|
+            self.trace.threads.get(&tid).is_none_or(|t| t.identity != identity || t.stop.is_some())
+        ).collect();
+        let mut result = Ok(());
+        for key in ready {
+            let task = self.cleanup.tasks.remove(&key).unwrap();
+            let id = task.id;
+            if let Err(e) = self.finish_step(task) {
+                result = Err(e);
+                continue;
+            }
+            crate::audit::record(||crate::audit::Event::Step{tid:key.0,step:id,state:"cleanup_complete",mode:"end",address:None});
+        }
+        result.and(self.retire_step_sites())
+    }
+
     fn end_step(&mut self, task: &mut StepTask) -> Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.cleanup.fail_next) { return Err(error("injected cleanup failure")); }
         let result = (|| {
             let tid = task.tid;
             if self.identity(tid).ok() == Some(task.identity) && !self.trace.exec_observed() {
@@ -209,7 +237,7 @@ impl Live {
                 {
                     return Err(issue);
                 }
-                if task.instruction.as_ref().is_some_and(|i| i.disarmed)
+                if matches!(task.phase,StepPhase::Instruction(Instruction {disarmed:true,..}))
                     && self.identity(tid).ok() == Some(task.identity)
                 {
                     self.program(tid)?;
@@ -217,14 +245,12 @@ impl Live {
             }
             self.release_step_trap(task)
         })();
-        let result=result.and(self.release_until(task)).and(self.release_guard(task));
-        if let Some(previous) = &task.frozen { self.restore_temporary_stops(previous)?; }
-        result
+        result.and(self.release_until(task)).and(self.release_guard(task))
     }
 
     pub fn wait_for_step(&mut self, until: Instant) -> Result<()> {
         if self.steps.keys().all(|tid| self.trace.threads.get(tid).is_some_and(|t| t.stop.is_none()))
-            && (self.scheduler_locked() || !self.has_runnable_stop())
+            && !self.has_runnable_stop()
         {
             self.trace.wait_for_change(until)?;
         }
@@ -233,14 +259,15 @@ impl Live {
 
     fn advance_step(&mut self, task: &mut StepTask, signals: &BTreeSet<i32>) -> Result<bool> {
         if self.fatal_pending() { return Err(error("step interrupted by pending fatal signal")); }
+        if self.recovering_thread(task.tid) { return Err(error("Step interrupted by pending hardware breakpoint rollback")); }
         let tid = task.tid;
         if self.identity(tid).ok() != Some(task.identity) || self.trace.exec_observed() || self.trace.awaiting_fork() {
             return Err(error("step interrupted by target change or thread exit"));
         }
         if Instant::now() >= task.deadline { return Err(error("step deadline reached")); }
         let Some(stop) = self.trace.threads[&tid].stop else { return Ok(false) };
-        if task.awaiting_exit {
-            task.awaiting_exit = false;
+        if matches!(task.phase,StepPhase::SyscallExit) {
+            task.phase = StepPhase::Ready;
             if !matches!(stop, Stop::Syscall) || super::super::syscalls::is_entry(tid)? {
                 return Err(error("syscall step interrupted by another target event"));
             }
@@ -250,17 +277,18 @@ impl Live {
                 if task.remaining == 0 { return Ok(true); }
                 return Err(error("step interrupted by a syscall catch"));
             }
-            self.handled_stops.insert(tid);
+            self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
         }
-        if let Some(instruction) = task.instruction.take() {
+        if let StepPhase::Instruction(instruction) = task.phase {
             if instruction.disarmed { self.program(tid)?; }
+            task.phase = StepPhase::Ready;
             if self.trace.retry_exec_step(tid, instruction.exec_pc)?
                 || (matches!(stop, Stop::Interrupt) && Some(self.step_position(tid)?.0) == instruction.pc)
             {
                 return self.single_instruction(task);
             }
             if !matches!(self.trace.threads[&tid].stop, Some(Stop::Step | Stop::Interrupt)) {
-                if self.suppress.contains(&tid) && matches!(stop, Stop::Software {..} | Stop::Breakpoint {..}) {
+                if self.suppressed(tid) && matches!(stop, Stop::Software {..} | Stop::Breakpoint {..}) {
                     return self.single_instruction(task);
                 }
                 return Err(error("step interrupted by a signal, breakpoint or target event"));
@@ -271,7 +299,7 @@ impl Live {
             self.guard_transfers(task)?;
             return self.advance_until(task,stop,signals)
         }
-        if let Some(trap) = task.trap {
+        if let StepPhase::Return(trap) = task.phase {
             if let Some(number) = delivery_number(stop)
                 && self.delivery(tid, number, signals) == Delivery::Forward
             {
@@ -336,10 +364,10 @@ impl Live {
                 }
                 let can_resume = match self.trace.threads[&tid].stop {
                     Some(Stop::Step | Stop::Interrupt | Stop::ExecBoundary) => true,
-                    Some(Stop::Syscall) => self.handled_stops.contains(&tid),
+                    Some(Stop::Syscall) => self.handled(tid),
                     _ => false,
                 };
-                let fast = !self.suppress.contains(&tid);
+                let fast = !self.suppressed(tid);
                 if fast && can_resume && pc != dest.pc && self.arm_step_trap(task, pc)? {
                     self.trace.resume(tid)?;
                     self.advanced(tid);
@@ -366,7 +394,7 @@ impl Live {
                 self.trace.step_syscall(tid)?;
                 self.advanced(tid);
                 task.remaining -= 1;
-                task.awaiting_exit = true;
+                task.phase = StepPhase::SyscallExit;
                 return Ok(false);
             }
             if task.args.mode == "step" {
@@ -424,10 +452,9 @@ impl Live {
 
     // A rejected resume leaves the same kernel stop in place. Do not let
     // dispatch see it as a new hit or invalidate an outstanding signal decision.
-    fn advanced(&mut self, tid: i32) {
+    pub(super) fn advanced(&mut self, tid: i32) {
         self.inline_stops.remove(&tid);
-        self.handled_stops.remove(&tid);
-        self.stop_sequences.remove(&tid);
+        if let Some(t) = self.trace.threads.get_mut(&tid) { t.control.advanced(); }
     }
 
     fn single_instruction(&mut self, task: &mut StepTask) -> Result<bool> {
@@ -444,12 +471,12 @@ impl Live {
             return Ok(false);
         }
         if disarmed { breakpoint::disarm(tid)?; }
-        task.instruction = Some(Instruction {exec_pc: None, disarmed, pc:Some(pc)});
-        let syscall_exit = matches!(stop,Some(Stop::Syscall)) && self.handled_stops.contains(&tid)
+        task.phase = StepPhase::Instruction(Instruction {exec_pc: None, disarmed, pc:Some(pc)});
+        let syscall_exit = matches!(stop,Some(Stop::Syscall)) && self.handled(tid)
             && !super::super::syscalls::is_entry(tid)?;
         let exec_pc = self.trace.start_single_step(tid, syscall_exit)?;
         self.advanced(tid);
-        task.instruction.as_mut().unwrap().exec_pc = exec_pc;
+        if let StepPhase::Instruction(i) = &mut task.phase { i.exec_pc = exec_pc; }
         Ok(false)
     }
 
@@ -463,7 +490,7 @@ impl Live {
         slots.push(Some((dest.pc, Kind::Hardware)));
         self.programmed.remove(&tid);
         if self.program_guarded(tid, task.deadline, task.escape.as_mut(), &mut slots, true)? {
-            task.trap = Some(ReturnTrap::Hardware(index));
+            task.phase = StepPhase::Return(ReturnTrap::Hardware(index));
             if task.escape.as_ref().is_some_and(|g|!g.hardware.is_empty()) {
                 crate::audit::record(||crate::audit::Event::Step{tid,step:task.id,state:"guard_armed",mode:"hardware",address:None});
             }
@@ -477,9 +504,8 @@ impl Live {
         {
             if pc == call { return Ok(false); }
             if let Some(guard)=&mut task.escape {self.install_guard(guard,task.deadline)?;}
-            let point = ReturnPoint {tid, identity:task.identity, target:dest.pc, trap:ReturnTrap::Scratch};
-            if self.arm_scratch_return(point, false, sp, task.deadline)? {
-                task.trap = Some(ReturnTrap::Scratch);
+            if self.arm_scratch_return(tid, dest.pc, sp)? {
+                task.phase = StepPhase::Return(ReturnTrap::Scratch);
             crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"scratchpad",address:Some(dest.pc)});
                 return Ok(true);
             }
@@ -489,7 +515,7 @@ impl Live {
             live.acquire_frozen_site(dest.pc)
         })?;
         if armed {
-            task.trap = Some(ReturnTrap::Software);
+            task.phase = StepPhase::Return(ReturnTrap::Software);
             crate::audit::record(|| crate::audit::Event::Step{tid,step:task.id,state:"armed",mode:"software",address:Some(dest.pc)});
             return Ok(true);
         }
@@ -522,7 +548,7 @@ impl Live {
     }
 
     fn release_step_trap(&mut self, task: &mut StepTask) -> Result<()> {
-        let Some(trap) = task.trap.take() else { return Ok(()) };
+        let StepPhase::Return(trap) = task.phase else { return Ok(()) };
         if let Some(guard)=&mut task.escape {guard.hardware.clear();}
         let same = self.identity(task.tid).ok() == Some(task.identity) && !self.trace.exec_observed();
         match trap {
@@ -533,6 +559,8 @@ impl Live {
                 self.trace.redirected = None;
             }
             ReturnTrap::Software => {
+                // The cleanup queue takes ownership of the last reference.
+                task.phase = StepPhase::Ready;
                 let address = task.destination.unwrap().pc;
                 if task.line.is_none() && task.remaining==0 && let Some(guard)=&mut task.escape {
                     self.release_sites(std::iter::once(address).chain(guard.drain_sites()))?;
@@ -541,6 +569,7 @@ impl Live {
                 }
             }
         }
+        task.phase = StepPhase::Ready;
         Ok(())
     }
 
@@ -549,25 +578,37 @@ impl Live {
     }
 
     fn release_sites(&mut self, sites:impl IntoIterator<Item=u64>)->Result<()> {
-        let mut remove=Vec::new();
         for address in sites {
             let count=self.step_sites.get_mut(&address).unwrap();
             *count-=1;
             if *count==0 {
                 self.step_sites.remove(&address);
-                if !self.user_site(address) { remove.push(address); }
+                if !self.user_site(address) { self.cleanup.sites.insert(address); }
             }
         }
-        if remove.is_empty() || self.trace.exec_observed() || self.trace.threads.is_empty() {return Ok(())}
+        self.retire_step_sites()
+    }
+
+    fn retire_step_sites(&mut self) -> Result<()> {
+        if self.cleanup.sites.is_empty() { return Ok(()); }
+        if self.trace.exec_observed() || self.trace.threads.is_empty() {
+            self.cleanup.sites.clear();
+            return Ok(());
+        }
         self.with_frozen(|live| {
             live.trace.rewind_software_stops()?;
             let mut result=Ok(());
             let deadline=Instant::now()+DEADLINE;
-            for address in remove {
+            for address in live.cleanup.sites.iter().copied().collect::<Vec<_>>() {
+                if live.user_site(address) || live.step_sites.contains_key(&address) {
+                    live.cleanup.sites.remove(&address);
+                    continue;
+                }
                 if let Err(e)=live.trace.remove_return_trap(address,deadline) {
                     result=result.and(Err(e));
                     continue;
                 }
+                live.cleanup.sites.remove(&address);
                 for thread in live.trace.threads.values_mut() {
                     if matches!(thread.stop, Some(Stop::Software { address: at }) if at == address) {
                         thread.stop=Some(Stop::Interrupt);
@@ -576,5 +617,39 @@ impl Live {
             }
             result
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_cleanup_retries_without_another_client_request() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let tid = child.id() as i32;
+        let mut live = Live::attach(tid).unwrap();
+        live.unhold(tid);
+        live.trace.threads.get_mut(&tid).unwrap().control.begin_callback();
+        let args = serde_json::from_value(serde_json::json!({"tid":tid,"mode":"step"})).unwrap();
+        live.start_step(1, args).unwrap();
+        live.cleanup.fail_next = true;
+        assert!(live.finish_callback(tid, None).is_err());
+        assert!(!live.in_callback(tid) && live.recovering_thread(tid));
+        assert!(!live.thread_running(tid) && live.cleanup_deadline().is_some());
+        assert!(live.resume(tid).is_err());
+        live.tick(&BTreeSet::new()).unwrap();
+        assert!(live.thread_running(tid) && live.cleanup_deadline().is_none());
+
+        let scope = live.pause_scope(2, Some(vec![tid]), Instant::now() + DEADLINE).unwrap();
+        // Reuse the same numeric tid and scope with a different incarnation.
+        let current = live.trace.threads.get_mut(&tid).unwrap();
+        let original = current.identity;
+        current.identity = original + 1;
+        live.release_scope(scope).unwrap();
+        assert!(live.paused(tid) && !live.thread_running(tid));
+        live.close().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

@@ -2,7 +2,7 @@
 import { batch } from "aidbg:runtime/expressions";
 import { checkedWord, checkedAddress, dbg, instructionCount, integer, jsState, maxFormatBytes, memberOffset, memberType, host, selection, symbolLabel, typeInfo, unsignedBits, valueStore, word } from "aidbg:runtime/index";
 import { boundedText } from "aidbg:runtime/console";
-import { annotationAt, frame } from "aidbg:runtime/dbg";
+import { annotationAt } from "aidbg:runtime/dbg";
 import { dataProperty, preview, bytesFromHex, hexdump, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { readBytes } from "aidbg:runtime/memory";
 import { dwarfType } from "aidbg:runtime/dwarf_types";
@@ -74,8 +74,8 @@ function makeFormat(id, generation) {
     const checkTarget = () => {
         if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
     };
-    const currentTid = () => jsState.callbackTid ?? selection().tid ?? dbg.pid;
-    const trace = tid => jsState.inspect.frames(tid, 25).map(frame);
+    const currentTid = () => selection().tid ?? dbg.pid;
+    const trace = tid => dbg.thread(tid).backtrace(25);
     const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
         const source = row.file ? " at " + row.file.split("/").pop() + ":" + row.line : "";
         const args = Object.entries(parametersOf(row)).map(([name, item]) => name + "=" + shownVariable(item)).join(", ");
@@ -91,8 +91,8 @@ function makeFormat(id, generation) {
     ).reduce((lines, line) => (lines.push(line), lines), [label]);
     const parametersOf = row => ({...row.unavailableParameters, ...row.parameters});
     const localsOf = row => ({...row.unavailableLocals, ...row.locals});
-    const currentFrame = () => {
-        const row = trace(currentTid())[(jsState.callbackTid === undefined ? selection().index : 0)];
+    const currentFrame = async (index = selection().index) => {
+        const row = (await trace(currentTid()))[index];
         if (!row) throw new RangeError("frame is unavailable");
         return row;
     };
@@ -127,15 +127,16 @@ function makeFormat(id, generation) {
         pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
         status() { print(jsState.inspect.status()); },
         snapshot:snapshotText,
-        async backtrace(tid = currentTid()) { await Promise.resolve(); checkTarget(); print(["Thread " + tid,...frames(trace(tid))].join("\n")); },
+        async backtrace(tid = currentTid()) { await Promise.resolve(); checkTarget(); print(["Thread " + tid,...frames(await trace(tid))].join("\n")); },
         backtraceAll:() => snapshotText({}),
-        async locals() { await Promise.resolve(); checkTarget(); print(variables("Locals:",localsOf(currentFrame())).join("\n")); },
-        async args() { await Promise.resolve(); checkTarget(); print(variables("Arguments:",parametersOf(currentFrame())).join("\n")); },
+        async locals() { await Promise.resolve(); checkTarget(); print(variables("Locals:",localsOf(await currentFrame())).join("\n")); },
+        async args() { await Promise.resolve(); checkTarget(); print(variables("Arguments:",parametersOf(await currentFrame())).join("\n")); },
         async frame() {
             await Promise.resolve();
             checkTarget();
-            const row = currentFrame();
-            print(["Frame " + frames([row]).at(-1).replace(/^#0 /,"#" + (jsState.callbackTid === undefined ? selection().index : 0) + " "),
+            const index = selection().index;
+            const row = await currentFrame(index);
+            print(["Frame " + frames([row]).at(-1).replace(/^#0 /,"#" + index + " "),
                 ...variables("Arguments:",parametersOf(row)), ...variables("Locals:",localsOf(row))].join("\n"));
         },
         async registers() {

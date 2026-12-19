@@ -1,7 +1,7 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
 import { batch, evaluate } from "aidbg:runtime/expressions";
-import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, locksScheduler, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
+import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { describeHandle, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
@@ -26,19 +26,22 @@ function frame(raw) {
 }
 
 async function resolveInBackground(id) {
-    const generation = jsState.targetGeneration();
+    const generation = jsState.addressGeneration();
     const result = await jsState.backgroundSymbols(id);
-    if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
+    if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
     return snapshot(result);
 }
 
-async function queueLookup(lookup) {
+let queuedLookups = 0;
+export async function queueLookup(lookup) {
+    if (queuedLookups >= 1024) throw new RangeError("Too many queued debugger queries. Await the current batch first.");
     const generation = jsState.addressGeneration();
     const verify = () => {
         if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
     };
     // Keep at most one queued native lookup per session, including callers
     // using Promise.all. Waiting callers remain ordinary QuickJS promises.
+    ++queuedLookups;
     const pending = jsState.lookupTail.then(() => {
         verify();
         return lookup();
@@ -51,6 +54,8 @@ async function queueLookup(lookup) {
     } catch (error) {
         if (error instanceof Error) hostErrors.add(error);
         throw error;
+    } finally {
+        --queuedLookups;
     }
 }
 
@@ -140,7 +145,7 @@ const pendingSteps = new Map();
 let nextStep = 0;
 function startStep(context, tid, fields) {
     const id = ++nextStep;
-    host.step([id, {...fields, tid, locked:locksScheduler(fields.mode)}]);
+    host.step([id, {...fields, tid}]);
     return new Promise((resolve, reject) => pendingSteps.set(id, {context, resolve, reject}));
 }
 function stepResult(id, issue) {
@@ -229,6 +234,16 @@ function makeThread(tid, controlled = false, callback) {
         if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
         if (!sameThread(host.checkedIdentity)) throw new Error("thread no longer exists");
     };
+    const stackRows = async (read, convert) => {
+        const sample = () => { check(); return read(); };
+        // A controlled stop is already held. Don't wait behind unrelated
+        // offline symbol work while the thread is paused.
+        const space = jsState.addressGeneration();
+        const rows = host.contextId() ? await sample() : await queueLookup(sample);
+        if (space !== jsState.addressGeneration()) throw new Error("debugger target changed");
+        check();
+        return rows.map(convert);
+    };
     const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
     const checkControl = () => {
         if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
@@ -264,12 +279,10 @@ function makeThread(tid, controlled = false, callback) {
             return evaluate(tid, expr, options, true, stack);
         },
         async backtrace(limit) {
-            await Promise.resolve();
-            check();
             const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;
-            return Object.freeze(jsState.inspect.frames(tid, count).map(frame));
+            return Object.freeze(await stackRows(() => jsState.inspect.frames(tid, count), frame));
         },
-        async locals() { await Promise.resolve(); check(); return host.locals(tid).map(variable); },
+        locals() { return stackRows(() => host.locals(tid), variable); },
         async waitThreadExit(timeoutMs) {
             checkControl();
             return waitEvent({kind:"thread_exit",tid,timeoutMs});
@@ -449,7 +462,7 @@ function install(type, at, callback, options = {}, once = false) {
         enable() { change(false,true); },
         remove() { change(true); },
     }, {id, type, once, ...(pending || sites ? {} : {address:word(address)})}));
-    pointCallbacks.set(id, {point, once:waiter});
+    pointCallbacks.set(id, {point, pending, once:waiter});
     action(once ? "once" : pending ? "pending" : "probe",targetOptions.tid,id,type);
     return point;
 }
@@ -547,7 +560,7 @@ function create_dbg() {
         endian:"le",
         get pid() { return host.pid(); },
         process:processIo,
-        selection:() => ({tid:jsState.callbackTid ?? selection().tid ?? dbg.pid,index:jsState.callbackTid === undefined ? selection().index : 0}),
+        selection:() => { const {tid,index}=selection(); return {tid:tid ?? dbg.pid,index}; },
         monotonicMs:() => host.monotonic(),
         /** @template T
          * @overload
@@ -604,16 +617,19 @@ function create_dbg() {
         mappings:() => Object.freeze(host.mappings().map(mapping)),
         async snapshot(options) {
             const request = typeof options === "object" ? options : {tid:options};
-            const generation = jsState.targetGeneration();
-            // Give the caller its Promise before entering the bounded stop operation.
+            const generation = jsState.addressGeneration();
             if (request?.dangerResolveSymbolsWhilePaused) action("symbols",request.tid);
+            const capture = () => {
+                if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
+                const raw = host.snapshot(request);
+                if (raw.symbolStatus !== "deferred") return snapshot(raw);
+                return resolveInBackground(raw.snapshotId);
+            };
+            if (!host.contextId()) return queueLookup(capture);
             await Promise.resolve();
-            if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
-            const raw = host.snapshot(request);
-            if (raw.symbolStatus !== "deferred") return snapshot(raw);
-            return resolveInBackground(raw.snapshotId);
+            return capture();
         },
-        snapshotSymbols:resolveInBackground,
+        snapshotSymbols:id => host.contextId() ? resolveInBackground(id) : queueLookup(() => resolveInBackground(id)),
         async backtraceAll() {
             const {threads, incomplete} = await dbg.snapshot();
             return Object.freeze({threads, incomplete});
@@ -806,7 +822,7 @@ function create_dbg() {
             const generation = jsState.targetGeneration();
             await Promise.resolve();
             if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
-            host.coredump({path, kind});
+            await host.coredump({path, kind});
         },
         async *iterDwarfTypes(pattern) {
             if (!(pattern instanceof RegExp)) throw new TypeError("expected a regular expression");

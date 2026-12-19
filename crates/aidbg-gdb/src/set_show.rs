@@ -1,12 +1,13 @@
 use crate::*;
-pub(crate) fn cmd_set_locking(ctx: &mut GdbContext<'_>, value: SchedulerLocking) -> Result<()> {
-    ctx.perform(Command::SetSchedulerLocking(value))
+pub(crate) fn cmd_set_locking(_: &mut GdbContext<'_>, _: UnlockedScheduler) -> Result<()> {
+    Ok(())
 }
 pub(crate) fn cmd_set_fallback(ctx: &mut GdbContext<'_>, value: NextFallback) -> Result<()> {
     ctx.perform(Command::SetNextFallback(value))
 }
 pub(crate) fn cmd_show_locking(ctx: &mut GdbContext<'_>) -> Result<()> {
-    ctx.perform(Command::ShowSchedulerLocking)
+    ctx.backend.emit(r#"Mode for locking scheduler during execution is "off"."#);
+    Ok(())
 }
 pub(crate) fn cmd_show_fallback(ctx: &mut GdbContext<'_>) -> Result<()> {
     ctx.perform(Command::ShowNextFallback)

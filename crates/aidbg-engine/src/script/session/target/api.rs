@@ -140,8 +140,6 @@ pub struct StepArgs {
     pub mode: String,
     pub count: Option<u64>,
     #[serde(default)]
-    pub locked: bool,
-    #[serde(default)]
     #[serde(rename = "allStop")]
     pub all_stop: bool,
     pub at: Option<VAddr>,
@@ -301,6 +299,7 @@ pub enum Reference {
         source_line: Option<XrefLine>,
     },
 }
+#[derive(serde::Serialize)]
 pub struct VariableType {
     pub graph: Option<Graph>,
     pub diagnostic: Option<String>,

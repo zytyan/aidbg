@@ -49,9 +49,7 @@ pub(crate) enum Command<'a> {
     Interrupt,
     Detach,
     Until(Vec<aidbg_model::VAddr>),
-    SetSchedulerLocking(SchedulerLocking),
     SetNextFallback(NextFallback),
-    ShowSchedulerLocking,
     ShowNextFallback,
     Paths(&'a str, &'a str),
 }

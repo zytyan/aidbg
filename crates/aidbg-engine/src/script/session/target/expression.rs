@@ -148,7 +148,7 @@ impl Target {
             && l.thread_running(tid)
         {
             let _phase = crate::snapshot_timing::phase("expression_pause");
-            pause = Some(l.pause_scope(Some(vec![tid]), Instant::now() + DEADLINE)?)
+            pause = l.stop_for_read(tid, Instant::now() + DEADLINE)?
         }
         let timing = crate::snapshot_timing::phase("expression_body");
         let held = timing.as_ref().and_then(|_| match &*self {
@@ -175,7 +175,7 @@ impl Target {
         let paused = pause.is_some();
         if let Some(scope) = pause {
             let _phase = crate::snapshot_timing::phase("expression_resume");
-            self.live()?.release_scope(scope)?;
+            self.live()?.release_read(scope)?;
             return result
                 .map(|v| (v, true))
                 .map_err(|err| Box::new(PausedError(err.to_string())) as _);

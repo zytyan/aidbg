@@ -671,6 +671,17 @@ fn promise_operations_transfer_the_top_level_wait() {
     pass("const p = Promise.resolve(1).then(async n => n + 1); const n:number = await p; console.log(n);");
     pass("const a = [1,2].map(async n => n+1); const ns:number[] = await Promise.all(a); console.log(ns);");
     pass("const p = import('node:path'); await Promise.all([p]);");
+    pass("const calls=[]; const t=dbg.thread(dbg.pid); for(let i=0;i<17;i++) calls.push(t.backtrace(1)); await Promise.all(calls)");
+    pass("const calls=[]; const p=sleep(1); calls.push(p,...[sleep(2)]); await Promise.allSettled(calls)");
+    pass("const a=[]; const b=a; b.push(sleep(1)); await Promise.all(a)");
+    pass("const a=[sleep(1)]; const b=[...a]; a.length=0; await Promise.all(b)");
+    reject("const a=[]; const b=[...a]; a.push(sleep(1)); await Promise.all(b)", "SCRIPT_UNAWAITED_PROMISE");
+    reject("const a=[]; a.push(sleep(1)); const b=a; b.length=0; await Promise.all(a)", "SCRIPT_UNAWAITED_PROMISE");
+    reject("const a=[sleep(1)]; a[0]=sleep(2); await Promise.all(a)", "SCRIPT_UNAWAITED_PROMISE");
+    reject("const calls=[]; calls.push(sleep(1)); await calls", "SCRIPT_UNAWAITED_PROMISE");
+    reject("const a=[]; const b=[]; a.push(sleep(1)); await Promise.all(b)", "SCRIPT_UNAWAITED_PROMISE");
+    reject("const a=[]; await Promise.all(a); a.push(sleep(1))", "SCRIPT_UNAWAITED_PROMISE");
+    reject("const a=[]; a.push(sleep(1)); a.pop(); await Promise.all(a)", "SCRIPT_UNAWAITED_PROMISE");
     for src in [
         "await [sleep(1)]",
         "await Promise.resolve([sleep(1)])",

@@ -327,7 +327,7 @@ impl m::ExecControl for Target {
             StepKind::Step => "step",
             StepKind::Next => "next",
             StepKind::Until => "untilLine",
-            StepKind::Finish => "untilFrame",
+            StepKind::Finish => "finish",
         };
         let args = StepArgs {
             locations:r.locations.clone(),
@@ -337,7 +337,6 @@ impl m::ExecControl for Target {
             count: Some(r.count as u64),
             all_stop: true,
             return_pc: r.source,
-            locked: r.locked,
             scratchpad: r.scratchpad,
             at: r.at,
             sp: r.sp,

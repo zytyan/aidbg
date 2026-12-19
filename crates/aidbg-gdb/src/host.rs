@@ -50,7 +50,6 @@ pub trait GdbHost {
         if let Some(tid) = selection.0 { self.select(tid,selection.1); }
         saved
     }
-    fn locking(&mut self, value: Option<SchedulerLocking>) -> SchedulerLocking;
     fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback;
     fn unset_paths(&mut self, from: Option<&str>) -> bool;
     fn paths(&mut self, from: &str, to: &str);
@@ -170,18 +169,12 @@ fn step(
         return Err(error("invalid step count"));
     }
     let tid = h.tid()?;
-    let locked = match h.locking(None) {
-        SchedulerLocking::On => true,
-        SchedulerLocking::Step => matches!(kind, StepKind::Step | StepKind::Next),
-        _ => false,
-    };
     let mut req = StepRequest {
         locations,
         tid,
         kind,
         count,
         source,
-        locked,
         scratchpad: h.fallback(None) == NextFallback::Scratchpad,
         at:None,
         sp: None,
@@ -218,18 +211,10 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
             .trim_end()
             .to_owned()
         }
-        SetSchedulerLocking(v) => {
-            h.locking(Some(v));
-            String::new()
-        }
         SetNextFallback(v) => {
             h.fallback(Some(v));
             String::new()
         }
-        ShowSchedulerLocking => format!(
-            "Mode for locking scheduler during execution is {:?}.",
-            h.locking(None).name()
-        ),
         ShowNextFallback => format!("next-fallback = {}", h.fallback(None).name()),
         Paths(a, b) => {
             h.paths(a, b);
@@ -237,8 +222,6 @@ pub(crate) fn dispatch(h: &mut dyn GdbHost, op: Command<'_>) -> Result<String> {
         }
         Continue => {
             let tid = h.tid()?;
-            // Only a bounded step owns a scheduler lock. Continue must
-            // never strand siblings until a later debugger request.
             h.control()?.continue_threads()?;
             h.select(tid, 0);
             String::new()

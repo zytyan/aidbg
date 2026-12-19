@@ -81,11 +81,10 @@ impl Live {
     pub fn fatal_pending(&self) -> bool { !self.fatal_stops.is_empty() }
 
     pub fn stopped_tids(&self) -> BTreeSet<i32> {
-        let mut held = self.paused.union(&self.callbacks).copied().collect::<BTreeSet<_>>();
-        if self.fatal_pending() {
-            held.extend(self.trace.threads.iter().filter_map(|(&tid,t)| t.stop.map(|_| tid)));
-        }
-        held
+        let fatal = self.fatal_pending();
+        self.trace.threads.iter().filter_map(|(&tid,t)| {
+            (t.stop.is_some() && (fatal || t.control.held() || self.recovering_thread(tid))).then_some(tid)
+        }).collect()
     }
 
     // The freeze is an overlay. Do not turn every sibling into a separately
@@ -98,7 +97,7 @@ impl Live {
         }
         if self.identity(tid).ok() == Some(identity) {
             self.fatal_stops.insert(tid, identity);
-            self.paused.insert(tid);
+            self.hold(tid, Hold::Signal);
         }
         Ok(())
     }

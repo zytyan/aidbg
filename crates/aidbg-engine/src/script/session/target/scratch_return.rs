@@ -1,33 +1,13 @@
-use super::{Live, ReturnPoint, ReturnTrap, Stop};
+use super::{Live, Stop};
 use crate::{Result, modules, software_breakpoint as software, trace::SavedReturn};
 use nix::{libc, sys::ptrace, unistd::Pid};
-use std::time::Instant;
 
 impl Live {
-    pub(super) fn scratch_next(
-        &mut self,
-        mut point: ReturnPoint,
-        step_call: bool,
-        caller_sp: u64,
-        locked: bool,
-        deadline: Instant,
-    ) -> Result<bool> {
-        if !self.arm_scratch_return(point, step_call, caller_sp, deadline)? {
-            return Ok(false);
-        }
-        point.trap = ReturnTrap::Scratch;
-        self.temporary = Some(point);
-        self.run_to_point(point, locked, deadline)
-    }
-
-    pub(super) fn arm_scratch_return(
-        &mut self, point: ReturnPoint, step_call: bool, caller_sp: u64, deadline: Instant,
-    ) -> Result<bool> {
+    pub(super) fn arm_scratch_return(&mut self, tid:i32, target:u64, caller_sp:u64) -> Result<bool> {
         if self.trace.redirected.is_some() { return Ok(false); }
         let Some(pad) = self.scratch.and_then(|scratch| scratch.next_stop()) else {
             return Ok(false);
         };
-        let tid = point.tid;
         let pid = Pid::from_raw(tid);
         #[cfg(target_arch = "x86_64")]
         let protected = crate::procfs::Status::read(&crate::procfs::task_path(&self.root, tid))?
@@ -45,9 +25,6 @@ impl Live {
         {
             return Ok(false);
         }
-        if step_call {
-            self.controlled_step(tid, deadline)?;
-        }
         #[cfg(target_arch = "x86_64")]
         let sp = ptrace::getregs(pid)?.rsp;
         let link = SavedReturn {
@@ -55,7 +32,7 @@ impl Live {
             #[cfg(target_arch = "x86_64")]
             slot: sp,
             pad,
-            real: point.target,
+            real: target,
         };
         // The real CALL/BL has executed. Substitute its result before any
         // callee instruction runs, without pushing an extra word or frame.

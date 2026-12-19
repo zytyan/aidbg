@@ -43,12 +43,12 @@ impl State {
         }
         let deadline = Instant::now() + target::DEADLINE;
         let live = self.target.as_mut().ok_or_else(no_target)?.live()?;
+        let id = self.next_pause.checked_add(1).ok_or_else(||error("Pause IDs exhausted"))?;
         self.execution.set_pause_deadline(Some(deadline));
-        let threads = live.pause_scope(request.tids, deadline).inspect_err(|_| {
+        let threads = live.pause_scope(id, request.tids, deadline).inspect_err(|_| {
             self.execution.set_pause_deadline(None);
         })?;
-        self.next_pause += 1;
-        let id = self.next_pause;
+        self.next_pause = id;
         let tids = threads.tids.clone();
         for &tid in &tids {crate::audit::record(||crate::audit::Event::Scope{scope:id,tid,state:"acquired"});}
         self.pause = Some(Pause { id, threads, single: request.single, deadline, input: None });

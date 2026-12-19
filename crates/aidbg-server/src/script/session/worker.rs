@@ -347,8 +347,10 @@ pub(super) fn run(
                             let _ = submitted.send(response.clone());
                         }
                         execution.begin(core, "top_level");
-                        let evaluated = crate::snapshot_timing::measure("script_execute", || Module::declare(ctx.clone(), format!("script-{id}.js"), js)
-                            .and_then(|module| module.eval()).catch(&ctx));
+                        let evaluated = async_context::with_origin(&ctx, id, || {
+                            crate::snapshot_timing::measure("script_execute", || Module::declare(ctx.clone(), format!("script-{id}.js"), js)
+                                .and_then(|module| module.eval()).catch(&ctx))
+                        });
                         if let Some(failure) = execution.failure() {
                             clear_exception(&ctx);
                             let mut state = state.borrow_mut();
@@ -360,7 +362,7 @@ pub(super) fn run(
                         } else {
                             match evaluated {
                                 Ok((module, promise)) => {
-                                    pending.push(Pending { id, generation, module, promise, declarations });
+                                    pending.push(Pending { id, call: call.clone(), generation, module, promise, declarations });
                                 }
                                 Err(err) => {
                                     let stack = exception_stack(&err);

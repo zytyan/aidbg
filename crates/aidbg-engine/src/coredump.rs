@@ -502,7 +502,7 @@ fn capture(
     let mut previous = Default::default();
     let trace = match session.as_deref_mut() {
         Some(live) => {
-            previous = live.trace.threads.iter().filter_map(|(&id,t)| t.stop.map(|_| id)).collect();
+            previous = live.stopped_before();
             &mut live.trace
         }
         None => {

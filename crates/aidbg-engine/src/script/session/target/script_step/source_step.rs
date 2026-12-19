@@ -54,9 +54,10 @@ impl UntilPlan {
 
 impl Live {
     fn disarm_until(&mut self,tid:i32,identity:u64,plan:&mut UntilPlan)->Result<()> {
-        if plan.hardware.take().is_some() && !self.trace.exec_observed() && self.identity(tid).ok()==Some(identity) {
+        if plan.hardware.is_some() && !self.trace.exec_observed() && self.identity(tid).ok()==Some(identity) {
             self.program(tid)?;
         }
+        plan.hardware = None;
         self.release_sites(plan.software.drain(..))
     }
     pub(super) fn release_until(&mut self,task:&mut StepTask)->Result<()> {
@@ -103,7 +104,7 @@ impl Live {
         }
         plan.started=true;
         if plan.sites.contains(&pc) || matches!(stop,Stop::Breakpoint{..}|Stop::Software{..})
-            || self.suppress.contains(&tid) {
+            || self.suppressed(tid) {
             return self.single_instruction(task)
         }
         let mut slots=self.slots(tid).into_iter().map(|(_,p)|Some((p.address,p.kind))).collect::<Vec<_>>();
@@ -221,7 +222,7 @@ impl Live {
         if matches!(self.trace.threads[&tid].stop,Some(Stop::Syscall)) && super::super::super::syscalls::is_entry(tid)? {
             self.trace.step_syscall(tid)?;
             self.advanced(tid);
-            task.awaiting_exit=true;
+            task.phase=StepPhase::SyscallExit;
             return Ok(Some(false))
         }
         let (decoder,width)=disassembly::decoder(regs::ARCH)?;
@@ -240,7 +241,7 @@ impl Live {
                 else {task.destination=Some(ret);return Ok(None)}
             }
             Flow::Return=>plan.returned=true,
-            Flow::Other if plan.entered.is_none() && !self.suppress.contains(&tid)=>{
+            Flow::Other if plan.entered.is_none() && !self.suppressed(tid)=>{
                 // Only skip a fully decoded straight-line prefix. Stop before
                 // calls, branches, syscall barriers and the next line.
                 let mut end=pc;

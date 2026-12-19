@@ -149,7 +149,7 @@ SET {
     "pagination" SetPagination(arg: set_show::Off) => set_show::fixed_off, "off";
     "confirm" SetConfirm(arg: set_show::Off) => set_show::fixed_off, "off";
     "may-call-functions" SetMayCallFunctions(arg: set_show::Off) => set_show::fixed_off, "off";
-    "scheduler-locking" SetSchedulerLocking(arg: SchedulerLocking) => set_show::cmd_set_locking, "off|on|step|replay";
+    "scheduler-locking" SetSchedulerLocking(arg: UnlockedScheduler) => set_show::cmd_set_locking, "off|replay";
     "next-fallback" SetNextFallback(arg: NextFallback) => set_show::cmd_set_fallback, "software|scratchpad";
     "substitute-path" SetSubstitutePath(from: Word<'a>, to: Word<'a>) => set_show::cmd_paths, "FROM TO";
 }
@@ -164,7 +164,7 @@ SHOW {
     "values" [Query] ShowValues(center: Option<usize>) => set_show::values, "[N] Show recent print history or entries around N";
     "convenience" [Query] ShowConvenience() => set_show::convenience, "List convenience variables";
     "substitute-path" ShowSubstitutePath(path: Option<Word<'a>>) => set_show::cmd_show_paths, "[PATH]";
-    "scheduler-locking" ShowSchedulerLocking() => set_show::cmd_show_locking, "off|on|step|replay";
+    "scheduler-locking" ShowSchedulerLocking() => set_show::cmd_show_locking, "Show the fixed off policy";
     "next-fallback" ShowNextFallback() => set_show::cmd_show_fallback, "software|scratchpad";
 }
 }

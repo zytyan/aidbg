@@ -132,7 +132,10 @@ fn next_thread_identity() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+pub(crate) mod control;
+
 pub struct Thread {
+    pub(crate) control: control::Control,
     pub(crate) identity: u64,
     pub before: Option<Status>,
     pub stop: Option<Stop>,
@@ -333,6 +336,7 @@ impl Trace {
             self.pid.as_raw(),
             Thread {
                 identity: next_thread_identity(),
+                control: Default::default(),
                 before: Status::read(&self.root).ok(),
                 stop: None,
                 requested: false,
@@ -428,6 +432,7 @@ impl Trace {
                             tid,
                             Thread {
                                 identity: next_thread_identity(),
+                                control: Default::default(),
                                 before: self.observed.remove(&tid).flatten(),
                                 stop: None,
                                 requested: false,
@@ -786,6 +791,7 @@ impl Trace {
         for (tid, private_fork, removed) in children {
             self.threads.entry(tid).or_insert_with(|| Thread {
                 identity: next_thread_identity(),
+                control: Default::default(),
                 before: Status::read(&task_path(&self.root, tid)).ok(),
                 stop: None,
                 requested: false,

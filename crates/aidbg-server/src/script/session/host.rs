@@ -3,7 +3,6 @@ use super::target::{api::*, elf_report::ElfReport};
 use super::*;
 use aidbg_model::{JsInt, VAddr};
 use super::serde_qjs::Js;
-use gdb::Selection;
 use target::expression::{Import,Bindings,Export};
 #[derive(serde::Serialize)]
 pub(super) struct Batch {
@@ -198,7 +197,13 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "resourceFds", |s, fd| s.target_mut()?.inspect_resource_fds(fd))?;
     bind0(&api, state, "mappings", |s| s.target_mut()?.inspect_mappings())?;
     bind(&api, state, "dataAt", |s, address| s.target_mut()?.inspect_data_at(address))?;
-    bind(&api, state, "snapshot", |s, a| s.target_mut()?.inspect_snapshot(a))?;
+    let owner = state.clone();
+    api.set("snapshot", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<aidbg_model::native::SessionSnapshotRequest>| {
+        if !args.danger_resolve_symbols_while_paused { files::check_capacity(&ctx)?; }
+        let result = measured(&ctx, || owner.borrow_mut().target_mut()?.inspect_snapshot(args));
+        crate::audit::record(||crate::audit::Event::Api{name:"snapshot",ok:result.is_ok()});
+        result
+    })?)?;
     for (name, prefix) in [("read", false), ("readPrefix", true)] {
         let meter = meter.clone();
         bind(&api, state, name, move |s, args| {
@@ -217,7 +222,21 @@ pub(super) fn bindings<'js>(
     })?;
     bind2(&api, state, "registers", |s, tid, full| s.target_mut()?.inspect_registers(tid, full))?;
     bind2(&api, state, "writeRegisters", |s, tid, values| s.target_mut()?.inspect_write_registers(tid, values))?;
-    bind(&api, state, "locals", |s, tid| s.target_mut()?.inspect_locals(tid))?;
+    let owner = state.clone();
+    api.set("locals", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, tid: i32| {
+        use rquickjs::IntoJs;
+        let mut state = owner.borrow_mut();
+        if matches!(&state.target, Some(Target::Live(live)) if live.thread_running(tid)) {
+            files::check_capacity(&ctx)?;
+        }
+        let result = match state.target_mut().and_then(|t| t.running_locals(tid)) {
+            Ok(Some(job)) => files::submit_lookup_job(&ctx, move || job().map(files::Output::Locals))?.into_js(&ctx),
+            Ok(None) => measured(&ctx, || state.target_mut()?.inspect_locals(tid))?.into_js(&ctx),
+            Err(e) => throw(&ctx, e),
+        };
+        crate::audit::record(||crate::audit::Event::Api{name:"locals",ok:result.is_ok()});
+        result
+    })?)?;
     api.set("isProxy", Function::new(ctx.clone(), |v:rquickjs::Value<'js>|v.is_proxy())?)?;
     bind(&api,state,"bindingKeys",|_,text:String|{
         let plan=aidbg_expr::batch(&text)?;
@@ -234,7 +253,23 @@ pub(super) fn bindings<'js>(
             }
         })?;
     }
-    bind(&api, state, "typeOfVar", State::host_type_of_var)?;
+    let owner = state.clone();
+    api.set("typeOfVar", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<TypeOfVarArgs>| {
+        files::check_capacity(&ctx)?;
+        let job = owner.borrow_mut().target_mut().and_then(|t| t.prepare_variable_type(args));
+        let result = match job {
+            Ok(job) => files::submit_lookup_job(&ctx, move || job().map(files::Output::VariableType)),
+            Err(e) => throw(&ctx, e),
+        };
+        crate::audit::record(||crate::audit::Event::Api{name:"typeOfVar",ok:result.is_ok()});
+        result
+    })?)?;
+    bind(&api, state, "variableWarning", |s, text: String| {
+        s.log(0, serde_json::to_value(LookupWarning {
+            kind: "diagnostic", code: "DWARF_LOOKUP_LIMIT", text: &text,
+        }).expect("serializable LookupWarning"));
+        Ok(())
+    })?;
     bind(&api, state, "beginPause", State::begin_pause)?;
     bind(&api, state, "endPause", State::end_pause)?;
     bind0(&api, state, "requireRunning", |s| s.require_outside_pause())?;
@@ -280,6 +315,12 @@ pub(super) fn bindings<'js>(
     })?;
     bind_scoped(&api, state, "step", |s, key, (id,mut a):(u64,StepArgs)| {
         s.check_context(key,Some(a.tid))?;
+        if s.pause.as_ref().is_some_and(|p| p.input.is_some()) {
+            return Err(error("Cannot step while waiting for input. Await dangerHoldThreadAndAsk() first."));
+        }
+        if s.contexts.get(key)?.frames.get(&a.tid).is_some_and(|&f| f != 0) {
+            return Err(error("Select frame 0 before stepping"));
+        }
         let deliver = a.mode == "deliver";
         if deliver && !s.contexts.get(key)?.signal_pending { return Err(error("Signal already consumed")); }
         a.deadline = s.execution.pause_deadline.get();
@@ -289,9 +330,21 @@ pub(super) fn bindings<'js>(
     })?;
     bind(&api, state, "preventOtherStops", |s, tid| s.target_mut()?.inspect_prevent_other_stops(tid))?;
     bind2(&api, state, "linkObjAt", |s, path: String, address| s.target_mut()?.inspect_link_obj_at(&path, address))?;
-    bind(&api, state, "coredump", |s, args| {
-        s.target.as_mut().ok_or_else(no_target)?.inspect_coredump(args, &s.state_dir, &s.cancelled)
-    })?;
+    let owner = state.clone();
+    api.set("coredump", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<CoredumpArgs>| {
+        files::check_capacity(&ctx)?;
+        let s = &mut *owner.borrow_mut();
+        let job = s.target.as_mut().ok_or_else(no_target)
+            .and_then(|t| t.inspect_coredump(args, &s.state_dir, &s.cancelled));
+        let result = match job {
+            Ok(job) => files::submit(&ctx, "aidbg-coredump", move || {
+                job().map(|()| files::Output::Unit).map_err(|e| std::io::Error::other(e.to_string()))
+            }),
+            Err(e) => throw(&ctx, e),
+        };
+        crate::audit::record(||crate::audit::Event::Api{name:"coredump",ok:result.is_ok()});
+        result
+    })?)?;
     bind(&api, state, "attachBtf", |s, file: String| s.target_mut()?.inspect_attach_btf(&file))?;
     bind2(&api, state, "btfTypeById", |s, id, source: String| s.target_mut()?.inspect_btf_type_by_id(id, &source))?;
     bind(&api, state, "fromBtf", |s, name: String| s.target_mut()?.inspect_from_btf(&name))?;
@@ -300,7 +353,7 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "types", |s, a| s.target_mut()?.inspect_types(a))?;
     bind_scoped(&api, state, "gdb", State::host_gdb)?;
     bind_scoped(&api, state, "resumeGdb", State::resume_gdb)?;
-    bind0(&api, state, "selection", State::host_selection)?;
+    bind_scoped(&api, state, "selection", |s,key,():()| s.context_selection(key))?;
     bind0(&api, state, "pointId", State::host_point_id)?;
     bind0(&api, state, "sourcePaths", State::host_source_paths)?;
     bind(&api, state, "substitutePath", State::host_substitute_path)?;
@@ -331,23 +384,6 @@ impl State {
         self.target.as_mut().ok_or_else(no_target)
     }
 
-    fn host_type_of_var(&mut self, args: TypeOfVarArgs) -> Result<Option<Graph>> {
-        let result = self.target_mut()?.inspect_type_of_var(args)?;
-        if let Some(text) = result.diagnostic {
-            self.log(
-                0,
-                serde_json::to_value(LookupWarning {
-                    kind: "diagnostic",
-                    code: "DWARF_LOOKUP_LIMIT",
-                    text: &text,
-                }).expect("serializable LookupWarning"),
-            );
-        }
-        Ok(result.graph)
-    }
-    pub(super) fn host_selection(&mut self) -> Result<Selection> {
-        Ok(self.shared.selection())
-    }
     pub(super) fn host_point_id(&mut self) -> Result<u32> {
         self.shared.point_id()
     }
@@ -478,6 +514,9 @@ impl State {
             }
             let tid = args.tid;
             if self.in_pause() {
+                if matches!(&self.target, Some(Target::Live(live)) if live.has_steps()) {
+                    return Err(error("Cannot ask during a pending step. Await the step before asking."));
+                }
                 let allowed = self.pause.as_ref().is_some_and(|p|
                     Some(p.id) == args.pause && p.single && p.threads.tids.first().copied() == tid
                     && p.input.is_none() && self.dispatches.is_empty());

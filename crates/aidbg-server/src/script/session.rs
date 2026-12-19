@@ -396,6 +396,7 @@ struct ScriptWait {
 
 struct Pending<'js> {
     id: u64,
+    call: Option<Arc<str>>,
     generation: u64,
     module: Module<'js, rquickjs::module::Evaluated>,
     promise: Promise<'js>,

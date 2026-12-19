@@ -282,6 +282,10 @@ def test_source_control(client_bin, server_bin):
             def gdb(command):
                 return "\n".join(row["value"].get("text","") for row in post("gdb",command=command)["output"])
             post("run",path=str(tmp/"probe.c"))
+            for mode in ("on", "step"):
+                _, body = http_req(base, "POST", "/api/gdb", {"command": f"set scheduler-locking {mode}"})
+                assert "withPauseAll" in body, body
+            assert '"off"' in gdb("set scheduler-locking replay; show scheduler-locking")
             assert "contains no code" in gdb("info line probe.c:15")
             assert "15  " in gdb("list probe.c:15")
             gdb("break probe.c:15; clear probe.c:16")

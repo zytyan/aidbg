@@ -1,6 +1,6 @@
 use super::{State, host, no_target, serde_qjs::Js, target::api::AddressMatch};
 use aidbg_model::VAddr;
-use rquickjs::{Ctx, Exception, Function, Object};
+use rquickjs::{IntoJs, Ctx, Exception, Function, Object};
 use std::{cell::RefCell, rc::Rc};
 
 pub(super) fn bind_symbol_at<'js>(
@@ -59,17 +59,19 @@ pub(super) fn install<'js>(
     inspect.set(
         "frames",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, tid: i32, limit: u32| {
-            let rows = owner
-                .borrow_mut()
-                .target
-                .as_mut()
-                .ok_or_else(no_target)
-                .and_then(|target| {
-                    aidbg_model::ThreadView::frames(target, tid, limit.min(1024) as usize)
-                        .map_err(Into::into)
-                })
-                .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
-            Ok::<_, rquickjs::Error>(super::serde_qjs::Js(rows))
+            let mut state = owner.borrow_mut();
+            let target = state.target_mut().map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
+            let limit = limit.min(1024) as usize;
+            if limit > 0 && matches!(target, super::Target::Live(live) if live.thread_running(tid)) {
+                super::files::check_capacity(&ctx)?;
+            }
+            match target.running_backtrace(tid, limit) {
+                Ok(Some(job)) => super::files::submit_lookup_job(&ctx, move || {
+                    job().map(super::files::Output::Frames)
+                })?.into_js(&ctx),
+                Ok(None) => host::measured(&ctx, || Ok(aidbg_model::ThreadView::frames(target, tid, limit)?))?.into_js(&ctx),
+                Err(e) => host::throw(&ctx, e),
+            }
         })?,
     )?;
     api.get::<_, Function>("installInspection")?

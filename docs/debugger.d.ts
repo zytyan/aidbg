@@ -17,7 +17,8 @@ export type Arch = "x86_64" | "aarch64";
 
 export type Endian = "le" | "be";
 
-export type ThreadStatus = "R" | "S" | "D" | "Unexists";
+/** Linux t = debugger stop, T = job-control stop. */
+export type ThreadStatus = "R" | "S" | "D" | "t" | "T" | "Unexists";
 
 export type MemoryProtection =
     | "none"
@@ -543,9 +544,9 @@ export interface Thread {
 
     /** 注入系统调用；根据 scratchpad 状态决定是否需暂停其他线程 */
     injectSyscall(id: bigint, ...args: bigint[]): Promise<bigint[]>;
-    /** 获取调用栈 */
+    /** 运行时短暂停住本线程复制寄存器和栈，恢复后解析。栈副本最多 1 MiB，深栈可能截断。 */
     backtrace(limit?: number): Promise<readonly StackFrame[]>;
-    /** 获取当前位置作用域内可读的局部变量（若有 DWARF 信息）。 */
+    /** 有 DWARF 时返回可读局部变量。运行时从寄存器和栈副本解析，停点内可读取完整目标内存。 */
     locals(): Promise<Variable[]>;
 
     /** 只在回调期间持有本线程。内部操作可短暂停其他线程，结束后立即归还。 */
@@ -554,15 +555,15 @@ export interface Thread {
     waitThreadExit(timeoutMs?: number): Promise<WaitResult<ExitEvent>>;
 }
 
-/** 仅限可销毁夹具。等待模型期间该线程持续暂停，可能阻塞整个服务。请显式指定短超时，优先在恢复后用 dbg.ask。 */
+/** 仅限可销毁夹具。步进与等待输入必须先后 await。等待模型期间该线程持续暂停，可能阻塞整个服务。请显式指定短超时，优先在恢复后用 dbg.ask。 */
 export interface PausedThread extends ControlledThread {
     dangerHoldThreadAndAsk(warning: "I understand this thread will remain paused while I think", payload: object, timeoutMs?: number): Promise<string>;
 }
 
 /** 在回调内 await 每次步进。同一线程一次执行一个请求，默认允许其它线程并发命中和步进。
  * 例如 await hit.thread.finish() 后用 await hit.thread.readRegisters()，得到本次返回时的寄存器。
- * 临时软件断点只在装卸和跨过指令时短暂冻结其它线程。scheduler-locking step 锁定指令步进，
- * on 还锁定 until、runToAddress 和 finish。continue 不受调度锁影响。回调结束后取消未完成请求并释放控制权。
+ * 用 withPauseSome 或 withPauseAll 显式暂停其它线程。临时软件断点只在装卸和跨过指令时短暂冻结其它线程。
+ * 回调结束后取消未完成请求并释放控制权。
  */
 export interface ControlledThread extends Thread {
     /** 只写指定字段。通用寄存器用 bigint，FPCR/FPSR 用 number，向量用 Uint8Array。 */

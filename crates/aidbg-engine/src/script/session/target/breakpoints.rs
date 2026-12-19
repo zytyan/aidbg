@@ -1,68 +1,5 @@
 use super::*;
-/// A pause owns only the threads it stopped. Preserve earlier debugger stops,
-/// and never release a recycled TID or a pending signal on scope exit.
-pub struct ScopedPause {
-    pub tids: Vec<i32>,
-    owned: Vec<(i32, u64)>,
-}
-
 impl Live {
-    pub fn pause_scope(&mut self, selected: Option<Vec<i32>>, deadline: Instant) -> Result<ScopedPause> {
-        self.verify()?;
-        let previous = self.trace.threads.iter()
-            .filter_map(|(&tid, t)| t.stop.map(|_| tid)).collect();
-        let acquire = (|| {
-            let tids = match selected {
-                Some(tids) => {
-                    if tids.is_empty() || tids.iter().collect::<BTreeSet<_>>().len() != tids.len() {
-                        return Err(error("expected a nonempty list of distinct thread IDs"));
-                    }
-                    for &tid in &tids { self.identity(tid)?; }
-                    for &tid in &tids { self.trace.stop_thread(tid, deadline)?; }
-                    tids
-                }
-                None => { self.trace.freeze(deadline)?; self.tids() }
-            };
-            if Instant::now() >= deadline { return Err(error("PAUSE_TIMEOUT")); }
-            let mut owned = Vec::new();
-            for &tid in &tids {
-                let identity = self.identity(tid)?;
-                if self.callbacks.contains(&tid) {
-                    return Err(error("thread is controlled by a callback"));
-                }
-                if !self.paused.contains(&tid) {
-                    if !matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt | Stop::Step)) {
-                        return Err(error("thread has a pending target event"));
-                    }
-                    owned.push((tid, identity));
-                }
-            }
-            self.paused.extend(tids.iter().copied());
-            Ok(ScopedPause { tids, owned })
-        })();
-        if acquire.is_err() { self.restore_temporary_stops(&previous)?; }
-        acquire
-    }
-
-    pub fn release_scope(&mut self, scope: ScopedPause) -> Result<()> {
-        let mut result = Ok(());
-        for tid in scope.tids {
-            if let Err(err) = self.cancel_step(tid) { result = Err(err); }
-        }
-        for (tid, identity) in scope.owned {
-            if self.identity(tid).ok() != Some(identity) { continue; }
-            // New signals and breakpoints belong to the normal dispatch loop.
-            if matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt | Stop::Step))
-                && !self.callbacks.contains(&tid)
-                && let Err(err) = self.resume(tid)
-            {
-                result = Err(err);
-            }
-            self.paused.remove(&tid);
-        }
-        result
-    }
-
     pub fn pause(&mut self, tid: Option<i32>) -> Result<Vec<i32>> {
         self.verify()?;
         match tid {
@@ -70,7 +7,7 @@ impl Live {
             None => self.trace.freeze(Instant::now() + DEADLINE)?,
         }
         let tids = self.original_tids(tid);
-        self.paused.extend(tids.iter().copied());
+        for &id in &tids { self.hold(id,Hold::Debugger); }
         Ok(tids)
     }
 
@@ -104,24 +41,62 @@ impl Live {
         if let Some((_, addresses, guards)) = &extra {
             slots.extend(addresses.iter().chain(guards.iter()).map(|&pc|Some((pc,Kind::Hardware))));
         }
+        #[cfg(test)]
+        if self.cleanup.fail_program > 0 {
+            self.cleanup.fail_program -= 1;
+            return Err(error("injected hardware programming failure"));
+        }
         breakpoint::session_program(tid, &slots)?;
         if let Some((slot, _, _)) = extra.take() { *slot = base; }
         self.programmed.insert(tid, self.identity(tid)?);
         Ok(())
     }
 
+    // The logical layout has already been rolled back. Mark each affected
+    // incarnation dirty BEFORE freezing, since even the freeze can fail.
+    fn queue_hardware_restore(&mut self, selected: Option<(i32, u64)>) {
+        if let Some(key) = selected {
+            self.cleanup.hardware.insert(key);
+        } else {
+            self.cleanup.hardware.extend(self.trace.threads.iter().map(|(&tid, t)| (tid, t.identity)));
+        }
+    }
+
+    pub(super) fn restore_hardware(&mut self) -> Result<()> {
+        if self.cleanup.hardware.is_empty() { return Ok(()); }
+        if self.trace.exec_observed() {
+            self.cleanup.hardware.clear();
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        for (tid, identity) in self.cleanup.hardware.iter().copied().collect::<Vec<_>>() {
+            if self.identity(tid).ok() != Some(identity) {
+                self.cleanup.hardware.remove(&(tid, identity));
+                continue;
+            }
+            let result = if self.thread_running(tid) {
+                // Don't block unrelated event dispatch. Reprogram at the stop.
+                self.trace.request_stops_in(tid, tid)
+            } else {
+                self.program(tid).map(|()| { self.cleanup.hardware.remove(&(tid, identity)); })
+            };
+            if let Err(e) = result {
+                self.programmed.remove(&tid);
+                failures.push(format!("thread {tid}: {e}"));
+            }
+        }
+        if failures.is_empty() { Ok(()) }
+        else { Err(error(format!("hardware rollback pending, retrying automatically ({})", failures.join(", ")))) }
+    }
+
     pub fn track_stop(&mut self, tid: i32, sequence: u64) {
-        if self.paused.contains(&tid) {
-            self.stop_sequences.entry(tid).or_default().insert(sequence);
+        if let Some(t) = self.trace.threads.get_mut(&tid) && t.control.paused() {
+            t.control.sequences.insert(sequence);
         }
     }
 
     pub fn holds_stop(&self, tid: i32, sequence: u64) -> bool {
-        self.paused.contains(&tid)
-            && self
-                .stop_sequences
-                .get(&tid)
-                .is_some_and(|stops| stops.contains(&sequence))
+        self.trace.threads.get(&tid).is_some_and(|t| t.control.paused() && t.control.sequences.contains(&sequence))
     }
 
     pub(super) fn pending_signal(&self, tid: i32) -> bool {
@@ -132,18 +107,18 @@ impl Live {
     }
 
     pub fn pending_signal_snapshot(&self, tid: i32) -> Option<(u64, i32, String)> {
-        if !self.paused.contains(&tid) || self.callbacks.contains(&tid) {
+        if !self.paused(tid) || self.in_callback(tid) {
             return None;
         }
         let number = delivery_number(self.trace.threads.get(&tid)?.stop?)?;
-        let sequence = *self.stop_sequences.get(&tid)?.last()?;
+        let sequence = *self.trace.threads.get(&tid)?.control.sequences.last()?;
         let name = Signal::try_from(number).map_or_else(|_| format!("SIG{number}"), |s| s.to_string());
         Some((sequence, number, name))
     }
 
     pub fn decide_signal(&mut self, tid: i32, sequence: Option<u64>, decision: SignalDecision) -> Result<()> {
-        if !self.paused.contains(&tid)
-            || self.callbacks.contains(&tid)
+        if !self.paused(tid)
+            || self.in_callback(tid)
             || !self.pending_signal(tid)
             || sequence.is_some_and(|sequence| !self.holds_stop(tid, sequence))
         {
@@ -153,7 +128,7 @@ impl Live {
         let original = self.trace.threads[&tid].stop;
         // Invalidate every handle to this delivery together, even if a different
         // fatal stop delays the actual resume. A failed decision remains retryable.
-        let sequences = self.stop_sequences.remove(&tid);
+        let sequences = std::mem::take(&mut self.trace.threads.get_mut(&tid).unwrap().control.sequences);
         if decision != SignalDecision::DeliverAndResume {
             self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
         }
@@ -163,40 +138,31 @@ impl Live {
                     thread.stop = original;
                 }
                 if let Some(identity) = held { self.fatal_stops.insert(tid, identity); }
-                if let Some(stops) = sequences { self.stop_sequences.insert(tid, stops); }
+                if let Some(t) = self.trace.threads.get_mut(&tid) { t.control.sequences = sequences; }
                 return Err(issue);
             }
-            self.paused.remove(&tid);
+            self.unhold(tid);
         }
         if !self.fatal_pending() { self.freeze_error = None; }
         Ok(())
     }
 
     pub(super) fn resume(&mut self, tid: i32) -> Result<()> {
-        self.inline_stops.remove(&tid);
         if self.fatal_pending() { return Ok(()); }
-        if self.temporary.is_some_and(|p| {
-            matches!(p.trap, ReturnTrap::Software)
-                || (p.tid == tid && matches!(p.trap, ReturnTrap::Scratch))
-        }) {
-            return Err(error(
-                "temporary return breakpoint cleanup is still pending",
-            ));
-        }
-        self.initial_attach.remove(&tid);
+        if self.recovering_thread(tid) { return Err(error("Thread is waiting for debugger cleanup")); }
         let Some(thread) = self.trace.threads.get(&tid) else {
             return Err(error("thread no longer exists"));
         };
-        self.stop_sequences.remove(&tid);
         let Some(stop) = thread.stop else {
             return Ok(());
         };
-        if self.programmed.get(&tid) != Some(&thread.identity)
+        let identity = thread.identity;
+        if self.programmed.get(&tid) != Some(&identity)
             && self
                 .points
                 .values()
                 .any(|p| p.kind != Kind::Software
-                    && p.thread.is_none_or(|scope|scope==(tid,thread.identity)))
+                    && p.thread.is_none_or(|scope|scope==(tid,identity)))
         {
             self.program(tid)?;
         }
@@ -211,7 +177,7 @@ impl Live {
                     self.trace.threads.get(&tid).and_then(|thread| thread.stop),
                     Some(Stop::Step | Stop::Interrupt)
                 ) {
-                    self.handled_stops.remove(&tid);
+                    self.advanced(tid);
                     return Ok(());
                 }
             }
@@ -228,7 +194,7 @@ impl Live {
                         self.program(tid)?;
                     }
                     if !matches!(stepped?, Some(Stop::Step | Stop::Interrupt)) {
-                        self.handled_stops.remove(&tid);
+                        self.advanced(tid);
                         return Ok(());
                     }
                 } else {
@@ -243,25 +209,28 @@ impl Live {
             }
             _ => {}
         }
-        self.handled_stops.remove(&tid);
-        self.trace.resume(tid)
+        self.trace.resume(tid)?;
+        self.advanced(tid);
+        Ok(())
     }
 
     pub fn continue_threads(&mut self, tid: Option<i32>) -> Result<()> {
-        if self.fatal_pending() { return Ok(()); }
+        if self.fatal_pending() {
+            return Err(error("Cannot continue with a pending fatal signal. Inspect t.pendingSignal() and decide how to handle it."));
+        }
         if let Some(tid) = tid {
             self.identity(tid)?;
         }
         for tid in self.original_tids(tid) {
-            if !self.paused.contains(&tid)
-                || self.callbacks.contains(&tid)
+            if !self.paused(tid)
+                || self.trace.threads[&tid].control.scope.is_some()
+                || self.in_callback(tid)
                 || self.pending_signal(tid)
             {
                 continue;
             }
             self.resume(tid)?;
-            self.paused.remove(&tid);
-            self.initial_attach.remove(&tid);
+            self.unhold(tid);
         }
         Ok(())
     }
@@ -290,10 +259,7 @@ impl Live {
                     return Err(error("target changed during hardware breakpoint update"));
                 }
                 self.program(tid)?;
-                if running && matches!(self.trace.threads[&tid].stop, Some(Stop::Interrupt))
-                    && !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
-                    self.resume(tid)?;
-                }
+                if running { self.release_interrupt(tid,identity,false)?; }
             }
         }
         Ok(())
@@ -316,24 +282,24 @@ impl Live {
         // Multiple sites, live steps and shared slot layouts keep their
         // original atomic update and rollback under a single freeze.
         if hardware && selected.is_none() && !affected.native_gdb && self.steps.is_empty()
-            && self.temporary.is_none()
+            && self.cleanup_deadline().is_none()
             && self.points.keys().all(|&other| other==id)
             && self.trace.threads.len()>=4 && self.trace.threads.values().all(|t|!t.newborn)
             && !self.trace.exec_observed() && !self.trace.awaiting_fork()
             && self.trace.threads.values().any(|t|t.stop.is_none()) {
             self.verify()?;
-            let held = self.trace.threads.iter().filter_map(|(&id,t)|t.stop.map(|_|id)).collect();
+            let held = self.stopped_before();
             let previous = self.points.remove(&id);
             if let Some(p) = point { self.points.insert(id,p); }
             if let Err(issue) = self.program_batches() {
                 self.points.remove(&id);
                 if let Some(p) = previous { self.points.insert(id,p); }
-                let rollback = self.with_frozen(|live| {
-                    if live.trace.exec_observed() { return Ok(()); }
-                    live.tids().into_iter().try_for_each(|tid|live.program(tid))
-                });
+                self.queue_hardware_restore(None);
+                let rollback = self.with_frozen(Self::restore_hardware);
                 let cleanup = self.restore_temporary_stops(&held);
-                rollback.and(cleanup)?;
+                if let Err(e) = rollback.and(cleanup) {
+                    return Err(error(format!("{issue}. Rollback failed: {e}")));
+                }
                 return Err(issue);
             }
             return Ok(());
@@ -369,7 +335,10 @@ impl Live {
                 live.points.remove(&id);
                 if let Some(previous) = previous { live.points.insert(id, previous); }
                 if hardware {
-                    for tid in live.original_tids(selected.map(|(tid,_)|tid)) { let _ = live.program(tid); }
+                    live.queue_hardware_restore(selected);
+                    if let Err(rollback) = live.restore_hardware() {
+                        return Err(error(format!("{err}. Rollback failed: {rollback}")));
+                    }
                 }
                 return Err(err);
             }
@@ -383,11 +352,7 @@ impl Live {
                 }
                 self.trace.stop_batch(tid,tid,Instant::now()+DEADLINE)?;
                 let result = apply(self);
-                if let Some(t) = self.trace.threads.get(&tid) && t.identity==identity
-                    && matches!(t.stop,Some(Stop::Interrupt))
-                    && !self.paused.contains(&tid) && !self.callbacks.contains(&tid) {
-                    self.resume(tid)?;
-                }
+                self.release_interrupt(tid,identity,false)?;
                 result
             }
             None => self.with_frozen(apply),
@@ -694,19 +659,10 @@ impl Live {
             // Finish rejected promises before replacing the target or retiring their callbacks.
             return Ok(Vec::new());
         }
-        // An uninterruptible system call can outlast timeout recovery.
-        // Keep siblings frozen until any shared instruction has been restored.
-        if let Some(point) = self.temporary
-            && self
-                .trace
-                .threads
-                .get(&point.tid)
-                .is_none_or(|t| t.stop.is_some())
-        {
-            self.clear_return_point(point)?;
-        }
-        if matches!(self.temporary.map(|p| p.trap), Some(ReturnTrap::Software)) {
-            return Ok(Vec::new());
+        if self.cleanup_deadline().is_some_and(|at| at <= Instant::now()) {
+            // Only the affected thread stays blocked. A retry must not
+            // starve delivery of other threads' stops or detach this target.
+            let _ = self.retry_cleanup();
         }
         if self.trace.awaiting_fork() {
             if let Some((pid, start, root, trace)) = self.trace.take_fork_child()? {
@@ -714,7 +670,7 @@ impl Live {
                 let old_threads = self.tids();
                 let mut child = Self::new(pid, root, start, trace, false);
                 child.auto_scratch = self.auto_scratch;
-                child.paused.insert(pid);
+                child.hold(pid, Hold::Debugger);
                 if let Some(io) = self.trace.take_output()? {
                     child.trace.watch_output(io)?;
                 }
@@ -743,6 +699,13 @@ impl Live {
         // A successful exec invalidates breakpoints and the scratch mapping.
         if self.trace.exec_observed() {
             self.trace.clear_patches();
+            self.cleanup = Default::default();
+            self.step_sites.clear();
+            self.inline_stops.clear();
+            self.runtime_probes = Default::default();
+            self.syscall_entries.clear();
+            self.fatal_stops.clear();
+            self.freeze_error = None;
             self.points.clear();
             self.loader_hook = None;
             for pending in self.pending_points.values_mut() {
@@ -756,14 +719,11 @@ impl Live {
             self.stack_images.get_mut().take();
             self.scratch = None;
             self.trace.return_sites = Default::default();
-            self.paused
-                .retain(|tid| self.trace.threads.contains_key(tid));
             for (&tid, thread) in &mut self.trace.threads {
                 if matches!(thread.stop, Some(Stop::Event(libc::PTRACE_EVENT_EXEC))) {
                     thread.stop = Some(Stop::ExecBoundary);
-                    self.paused.insert(tid);
-                    self.handled_stops.remove(&tid);
-                    self.stop_sequences.remove(&tid);
+                    thread.control = Default::default();
+                    thread.control.hold = Some(Hold::Debugger);
                     events.push(Event::Exec {
                         tid,
                         executable: fs::read_link(self.root.join("exe")).ok(),
@@ -786,13 +746,6 @@ impl Live {
         self.trace
             .syscall_threads
             .retain(|tid| self.trace.threads.contains_key(tid));
-        self.paused
-            .retain(|tid| self.trace.threads.contains_key(tid));
-        self.callbacks
-            .retain(|tid| self.trace.threads.contains_key(tid));
-        self.suppress.retain(|tid| self.callbacks.contains(tid));
-        self.handled_stops
-            .retain(|tid| self.trace.threads.contains_key(tid));
         let retired = self
             .trace
             .retired
@@ -800,7 +753,6 @@ impl Live {
             .map(std::mem::take)
             .unwrap_or_default();
         for (tid, result) in retired {
-            self.stop_sequences.remove(&tid);
             if tid != self.pid || !self.trace.threads.is_empty() {
                 events.push(Event::Exit {
                     tid,
@@ -818,26 +770,26 @@ impl Live {
             });
         }
         self.refresh_faults();
-        if self.fatal_pending() || self.scheduler_locked() { return Ok(events); }
+        if self.fatal_pending() { return Ok(events); }
         for tid in self.tids() {
-            if self.steps.contains_key(&tid) || self.callbacks.contains(&tid) {
+            if self.steps.contains_key(&tid) || self.in_callback(tid) || self.recovering_thread(tid) {
                 continue;
             }
             let Some(stop) = self.trace.threads.get(&tid).and_then(|thread| thread.stop) else {
                 continue;
             };
-            if let Some(number) = delivery_number(stop) && !self.handled_stops.contains(&tid) {
+            if let Some(number) = delivery_number(stop) && !self.handled(tid) {
                 let action = self.delivery(tid, number, signals);
                 if action == Delivery::Forward {
                     self.resume(tid)?;
                     continue;
                 }
-                self.handled_stops.insert(tid);
+                self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
                 let callback = action == Delivery::Callback;
                 events.push(self.signal_event(tid, number, callback));
                 match action {
-                    Delivery::Callback => { self.callbacks.insert(tid); }
-                    Delivery::HoldThread => { self.paused.insert(tid); }
+                    Delivery::Callback => { self.trace.threads.get_mut(&tid).unwrap().control.begin_callback(); }
+                    Delivery::HoldThread => { self.hold(tid,Hold::Signal); }
                     Delivery::HoldProcess => {
                         self.hold_fault(tid)?;
                         return Ok(events);
@@ -853,7 +805,7 @@ impl Live {
                 self.resume(tid)?;
                 continue;
             }
-            if !self.handled_stops.contains(&tid) {
+            if !self.handled(tid) {
                 let identity = self.identity(tid)?;
                 let mut handled = true;
                 let new_events: Vec<_> = match stop {
@@ -903,21 +855,53 @@ impl Live {
                     _ => Vec::new(),
                 };
                 if handled {
-                    self.handled_stops.insert(tid);
+                    self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
                 }
                 if !new_events.is_empty() {
                     if matches!(stop, Stop::Software { .. }) {
                         self.trace.rewind_software_stops()?;
                     }
                     events.extend(new_events);
-                    self.callbacks.insert(tid);
+                    self.trace.threads.get_mut(&tid).unwrap().control.begin_callback();
                     continue;
                 }
             }
-            if !self.paused.contains(&tid) {
+            if !self.paused(tid) {
                 self.resume(tid)?;
             }
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn hardware_restore_failure_blocks_resume_until_reconciled() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let tid = child.id() as i32;
+        let mut live = Live::attach(tid).unwrap();
+        let identity = live.identity(tid).unwrap();
+        let point = Point {
+            owner: 1, native_gdb: false, temporary: false, kind: Kind::Hardware,
+            address: 0x1000, thread: Some((tid, identity)), active: true, hits: 0,
+        };
+        live.cleanup.fail_program = 3;
+        let err = live.update_point(1, Some(point)).unwrap_err().to_string();
+        assert!(err.contains("Rollback failed") && !live.points.contains_key(&1));
+        assert!(live.resume(tid).is_err() && live.recovering_thread(tid));
+        assert!(live.retry_cleanup().is_err());
+        assert!(live.describe_status().contains("hardware rollback pending"));
+        assert!(!live.thread_running(tid));
+        live.retry_cleanup().unwrap();
+        assert!(!live.recovering_thread(tid) && live.cleanup_deadline().is_none());
+        assert!(live.paused(tid)); // original attach grant still belongs to the caller
+        live.resume_initial().unwrap();
+        assert!(live.thread_running(tid));
+        live.close().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

@@ -20,6 +20,7 @@ impl State {
         if live.is_some_and(Live::has_runnable_stop) {
             return Ok(());
         }
+        let deadline = deadline.into_iter().chain(live.and_then(Live::cleanup_deadline)).min();
         let pid = live.map(|live| live.pid);
         if poll
             .active
@@ -116,6 +117,22 @@ impl State {
         .expect("serializable LaunchStatus"))
     }
 
+    // A script can survive fork/exec. Its callback grants, frame selections
+    // and pending lookups belong to the old address space.
+    pub(super) fn invalidate_address_space(&mut self) {
+        self.lookup_generation += 1;
+        self.shared.reset();
+        self.gdb.reset();
+        self.contexts.clear();
+        for (_, sequences) in std::mem::take(&mut self.dispatches) {
+            for sequence in sequences { self.events.complete(sequence, false); }
+        }
+        self.pause = None;
+        self.execution.set_pause_deadline(None);
+        self.reported_signals.clear();
+        self.dropped_signals = 0;
+    }
+
     pub(super) fn replace(&mut self, target: Option<Target>) -> Vec<i32> {
         let mut released = Vec::new();
         if let Some(Target::Live(mut previous)) = std::mem::replace(&mut self.target, target) {
@@ -137,20 +154,13 @@ impl State {
         if let Some(Target::Live(live)) = &mut self.target {
             live.trace.follow_fork = self.follow_fork;
         }
+        self.invalidate_address_space();
         self.shared = Default::default();
-        self.gdb.reset();
         self.generation += 1;
         crate::audit::record(||crate::audit::Event::Target{generation:self.generation,pid:self.target.as_ref().map(Target::pid)});
-        self.lookup_generation += 1;
         self.target_change_script = None;
         self.signals.clear();
         self.events.reset();
-        self.dispatches.clear();
-        self.contexts.clear();
-        self.pause = None;
-        self.execution.set_pause_deadline(None);
-        self.reported_signals.clear();
-        self.dropped_signals = 0;
         self.timers.clear();
         self.target_error = None;
         released
@@ -231,7 +241,7 @@ impl State {
         if let Err(err) = live.finish_callback(tid, decision) {
             self.target_error = Some(err.to_string());
         }
-        let held = live.paused.contains(&tid);
+        let held = live.paused(tid);
         let mut summaries = Vec::new();
         for sequence in self.dispatches.remove(&tid).unwrap() {
             live.track_stop(tid, sequence);

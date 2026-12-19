@@ -60,8 +60,23 @@ def check_live_queries(c, fixture, root):
                 assert logs(reply) == [[True]] and not reply["paused_threads"] and not reply["signals"], reply
 
             assert_progress()
+            # Both orders must reject the second operation before exposing
+            # a paused input handler to MCP. The sibling must always progress.
+            question = 't.dangerHoldThreadAndAsk("I understand this thread will remain paused while I think",{},500)'
+            for step in ("t.stepi()", 't.fmt.gdb("si")'):
+                for first, second, expected in ((step, question, "pending step"), (question, step, "waiting for input")):
+                    response = c.script("""
+                        await dbg.thread(dbg.pid).withPauseThis(async t => {
+                            try { await Promise.all([%s, %s]); }
+                            catch(e) { console.log(String(e)); }
+                        });
+                    """ % (first, second), result_wait_ms=2000)
+                    assert not response["waiting_inputs"] and not response["paused_threads"], response
+                    assert expected in logs(response)[0][0], response
+                    counts[c.counter] = ("step/ask exclusion", 1)
+                    assert_progress()
             for script in (False, True):
-                for cmd in ("set scheduler-locking on", "continue", "set scheduler-locking off"):
+                for cmd in ("set scheduler-locking replay", "continue", "set scheduler-locking off"):
                     result = c.script(f'await fmt.gdb("{cmd}");') if script else c.tool("gdb", command=cmd)
                     assert not result["paused_threads"], result
                     assert_progress()
@@ -86,6 +101,14 @@ def check_live_queries(c, fixture, root):
                 fmt.print(t);
             """)
             counts[c.counter] = ("expired thread", 1)
+            for label, expression in (
+                ("running backtrace", "(await dbg.thread(dbg.pid).backtrace(3)).length > 0"),
+                ("running variable type", "(await m.typeOfVar('signal_beat'))?.$size === 4"),
+            ):
+                result = c.script(f"console.log({expression});")
+                assert logs(result) == [[True]] and not result["paused_threads"], result
+                counts[c.counter] = (label, 1)
+                assert_progress()
             for method in ("readRegisters", "readFullRegisters"):
                 c.script(f"""
                     const r = await dbg.thread(dbg.pid).{method}();
@@ -110,6 +133,27 @@ def check_live_queries(c, fixture, root):
                 """ % danger, result_wait_ms=5000)
                 assert logs(result) == [["best-effort",2,1,1]], result
                 counts[c.counter] = ("limited snapshot", 1)
+            # Every continuation must retain the submitting call, even after
+            # another worker wakes the session. Stack copies cannot evict raw.
+            result = c.script("""
+                const t = dbg.thread(dbg.pid);
+                const raw = await dbg.snapshot({tid:t.tid, frameLimit:1});
+                await t.backtrace(2);
+                try { await t.locals(); } catch (_) {}
+                const resolved = await dbg.snapshotSymbols(raw.snapshotId);
+                console.log(resolved.snapshotId === raw.snapshotId && resolved.timestamp === raw.timestamp);
+            """, result_wait_ms=5000)
+            assert logs(result) == [[True]] and not result["paused_threads"], result
+            counts[c.counter] = ("snapshot and independent stack queries", 3)
+            result = c.script("""
+                const t = dbg.thread(dbg.pid);
+                const samples = [];
+                for (let i=0; i<17; ++i) samples.push(t.backtrace(1));
+                console.log((await Promise.all(samples)).length);
+            """, result_wait_ms=5000)
+            assert logs(result) == [[17]] and not result["paused_threads"], result
+            counts[c.counter] = ("queued backtraces", 17)
+            assert_progress()
             c.script("""
                 const points: import("aidbg").Breakpoint[] = [];
                 try {
@@ -359,7 +403,7 @@ await dbg.waitExit(2000);'''
         for e in errors:
             assert any(b["event"]=="callback" and b["state"]=="begin" and
                        all(b[k]==e[k] for k in ("tid","probe","callback")) for b in events),e
-        steps=[i for i,e in enumerate(events) if e["event"]=="step" and e["state"]=="begin"]
+        steps=[i for i,e in enumerate(events) if e["event"]=="step" and e["state"]=="begin" and e["mode"]=="finish"]
         assert len(steps)==2
         for full,i in enumerate(steps):
             j=next(k for k in range(i,len(events)) if events[k]["event"]=="step" and events[k]["state"]=="completed")

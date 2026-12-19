@@ -79,12 +79,6 @@ impl GdbHost for SessionGdbAdapter<'_> {
         (self.shared.tid,self.shared.frame) = selection;
         saved
     }
-    fn locking(&mut self, value: Option<SchedulerLocking>) -> SchedulerLocking {
-        if let Some(v) = value {
-            self.shared.locking = v
-        }
-        self.shared.locking
-    }
     fn fallback(&mut self, value: Option<NextFallback>) -> NextFallback {
         if let Some(v) = value {
             self.shared.fallback = v

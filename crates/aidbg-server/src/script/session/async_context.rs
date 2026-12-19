@@ -12,6 +12,8 @@ pub(super) struct Enter {
 
 pub(super) struct Scope {
     pub selected: Option<i32>,
+    // Pinned batches and unqualified GDB commands share a frame per member.
+    pub frames: BTreeMap<i32, usize>,
     pub members: BTreeMap<i32, String>,
     pub signal_pending: bool,
     // Unqualified batches share this callback's selection. Explicit handles
@@ -63,7 +65,7 @@ impl State {
         self.contexts.next += 1;
         let id = self.contexts.next;
         self.contexts.active.insert(id, Scope {
-            selected, members, signal_pending, owner, generation:self.generation, pending:BTreeMap::new(),
+            selected, members, frames: BTreeMap::new(), signal_pending, owner, generation:self.generation, pending:BTreeMap::new(),
         });
         Ok(id)
     }
@@ -83,6 +85,25 @@ impl State {
         Ok(tid)
     }
 
+}
+
+// Script IDs start at zero. QuickJS reserves origin zero for unrelated jobs.
+// The tag is independent of control grants and is never exposed to JS.
+pub(super) fn with_origin<T>(ctx: &Ctx<'_>, script: u64, f: impl FnOnce() -> T) -> T {
+    // SAFETY: evaluation and job pumping run on the owner thread, and this
+    // guard is destroyed before the context can go away.
+    struct Restore(*mut qjs::JSRuntime, u64);
+    impl Drop for Restore {
+        fn drop(&mut self) { unsafe { qjs::JS_SwapJobOrigin(self.0, self.1); } }
+    }
+    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    let _restore = Restore(rt, unsafe { qjs::JS_SwapJobOrigin(rt, script + 1) });
+    f()
+}
+
+pub(super) fn pending_origin(ctx: &Ctx<'_>) -> Option<u64> {
+    // SAFETY: the session polls and runs the next job without yielding.
+    unsafe { qjs::JS_PendingJobOrigin(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) }.checked_sub(1)
 }
 
 pub(super) fn current(ctx:&Ctx<'_>) -> u64 {
@@ -109,6 +130,28 @@ pub(super) fn install<'js>(api:&Object<'js>, ctx:&Ctx<'js>) -> rquickjs::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_origin_follows_each_subscriber_not_the_resolver() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let js = rquickjs::Context::full(&rt).unwrap();
+        js.with(|ctx| {
+            ctx.eval::<(), _>("globalThis.ready = new Promise(r => globalThis.release = r);").unwrap();
+            for id in [0, 7] {
+                with_origin(&ctx, id, || {
+                    ctx.eval::<(), _>("void ready.then(() => { Promise.resolve().then(() => {}); })").unwrap();
+                });
+            }
+            with_origin(&ctx, 42, || ctx.eval::<(), _>("release()").unwrap());
+            ctx.eval::<(), _>("void Promise.resolve().then(() => {})").unwrap();
+            for expected in [Some(0), Some(7), None, Some(0), Some(7)] {
+                assert_eq!(pending_origin(&ctx), expected);
+                assert!(ctx.execute_pending_job());
+                assert_eq!(current(&ctx), 0);
+            }
+            assert!(!ctx.execute_pending_job());
+        });
+    }
 
     #[test]
     fn async_jobs_inherit_the_subscriber_and_restore_the_caller() {

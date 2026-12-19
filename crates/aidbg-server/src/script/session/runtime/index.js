@@ -1,7 +1,7 @@
 // @ts-check
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
-import { currentThread, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
+import { create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
 import { create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
@@ -123,12 +123,7 @@ class AbortController {
     }
 }
 
-const selection = () => host.selection();
-
-const locksScheduler = mode => {
-    const locking = selection().locking;
-    return locking === "on" || (locking === "step" && !["continue","until","untilLine","untilFrame","finish"].includes(mode));
-};
+const selection = () => host.selection(null);
 
 const view = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
@@ -315,7 +310,6 @@ export default {
         jsState.backgroundSymbols = resolveSymbols;
         jsState.backgroundLookup = lookup;
         host = Object.fromEntries(Object.entries(bindings).map(([key, fn]) => [key, guarded(fn)]));
-        Object.defineProperty(jsState,"callbackTid",{get:()=>currentThread()?.tid});
         jsState.arch = architecture; jsState.targetGeneration = generation; jsState.addressGeneration = addressSpace;
         const scope = new Proxy(exports,{
             get(target,key) { return target[key]?.[key]; },
@@ -358,7 +352,22 @@ export default {
         else entry.reject(new Error(text));
     },
     dispatch, expirePause, stepResult,
-    forgetPoints,
+    forgetPoints(ids, addressChanged, exited, retired) {
+        for (const tid of retired) syscallCatches.delete(tid);
+        if (exited) {
+            forgetPoints();
+            syscallCatches.clear();
+            dwarfTypes.clear();
+            return;
+        }
+        if (addressChanged) {
+            // Only deferred symbol probes are rebound by the engine.
+            for (const [id, probe] of pointCallbacks) if (!probe.pending) forgetPoints([id]);
+            dwarfTypes.clear();
+            return;
+        }
+        forgetPoints(ids);
+    },
     publish(namespace, keys) { for (const key of keys) exports[key] = namespace; },
     reset() {
         expirePause();
@@ -366,7 +375,7 @@ export default {
         timers.clear();
         for (const waiter of eventWaiters.values()) waiter.reject(new Error("target changed"));
         eventWaiters.clear();
-        pointCallbacks.clear();
+        forgetPoints();
         syscallCatches.clear();
         signals.clear();
         jsState.prettyPrinters = new WeakMap();
@@ -377,4 +386,4 @@ export default {
     },
 };
 
-export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, anonymousFields, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, locksScheduler, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };
+export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, anonymousFields, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };

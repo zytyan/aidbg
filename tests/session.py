@@ -927,9 +927,12 @@ def validate_native_gdb(client, fixture, owned):
     assert int(gdb("x/xb")[0].split(":")[0], 16) == start + 2
     # Script-created points remain manageable through GDB.
     point = logs(client.script('console.log(dbg.softwareBreakpoint("fixture_stop").id);'))[0][0]
-    gdb(f"disable {point}; set sch on")
+    denied = client.tool("gdb", command=f"disable {point}; set sch on", error=True)
+    assert "withPauseAll" in denied["error"], denied
+    assert " enabled " in gdb("info breakpoints")[0]
+    gdb(f"disable {point}; set sch off")
     state = output(client.script('await fmt.gdb("show sch; info breakpoints");'))
-    assert '"on"' in state[0] and "disabled" in state[1].lower(), state
+    assert '"off"' in state[0] and "disabled" in state[1].lower(), state
     client.script(f'await fmt.gdb("enable {point}; delete {point}");')
     client.script(RUN_TO + 'await runTo("fixture_stop");')
     stopped = client.script('console.log((await dbg.thread(dbg.pid).eval("local.length", {frame: 1})).value);')
@@ -982,7 +985,7 @@ def validate_native_gdb(client, fixture, owned):
     assert "#1" in frame[0] and frame[1] == "17", frame
     client.script("await dbg.kill();")
     owned.remove(pid)
-    assert '"replay"' in gdb("show sch")[0]
+    assert '"off"' in gdb("show sch")[0]
 
 
 def validate_disabled_gdb(client, pid):
@@ -1013,17 +1016,25 @@ def validate_disabled_gdb(client, pid):
         """)
         assert hint in logs(script)[0][0] and not script["paused_threads"], script
     # A rejected batch must not change settings or run a preceding command.
-    result = client.tool("gdb", command=f"set scheduler-locking on; info threads\nthread {pid}; ni; bt", error=True)
+    result = client.tool("gdb", command=f"set next-fallback scratchpad; info threads\nthread {pid}; ni; bt", error=True)
     assert "t.nexti()" in result["error"] and not result["output"], result
-    assert '"replay"' in str(client.tool("gdb", command="show scheduler-locking")["output"])
+    assert "software" in str(client.tool("gdb", command="show next-fallback")["output"])
     for cmd in ["c; si", "if 0; thread apply all si; end", "thr app all stepi"]:
         denied = client.tool("gdb", command=cmd, error=True)
         assert "t.stepi()" in denied["error"] and not denied["output"], denied
     assert "No matching commands" in str(client.tool("gdb", command="apropos ^stepi$")["output"])
     help_text = client.tool("gdb", command="help si")["output"][0]["value"]["text"]
     assert "AI tools" in help_text and "t.stepi()" in help_text, help_text
-    assert not client.tool("gdb", command="set scheduler-locking step; show scheduler-locking")["paused_threads"]
-    client.tool("gdb", command="set scheduler-locking replay")
+    for mode in ("on", "step", "st"):
+        cmd = f"set next-fallback scratchpad; info threads; if 0; set sched {mode}; end"
+        denied = client.tool("gdb", command=cmd, error=True)
+        assert "withPauseAll" in denied["error"] and not denied["output"], denied
+        assert "software" in str(client.tool("gdb", command="show next-fallback")["output"])
+        script = client.script(f'try {{ await fmt.gdb("set scheduler-locking {mode}"); }} catch(e) {{ console.log(String(e)); }}')
+        assert "withPauseAll" in logs(script)[0][0], script
+    for mode in ("off", "replay"):
+        result = client.tool("gdb", command=f"set scheduler-locking {mode}; show scheduler-locking")
+        assert '"off"' in str(result["output"]) and not result["paused_threads"], result
     assert not client.tool("status")["paused_threads"]
 
 
@@ -2054,6 +2065,18 @@ def validate_selected_gdb(client, fixture, owned):
                 try { await fn(); } catch { return; }
                 throw Error("accepted invalid step");
             }
+            await dbg.thread(main).withPauseThis(async t => {
+                await deny(() => fmt.gdb("frame 1; si"));
+                await fmt.gdb("frame 1");
+                await Promise.resolve();
+                if (dbg.selection().index !== 1 || !(await t.fmt.gdb("frame")).includes("Frame #1"))
+                    throw Error("frame selection lost across await");
+                await deny(() => fmt.gdb("si"));
+                await deny(() => t.fmt.gdb("ni"));
+                await deny(() => t.stepi());
+                if ((await frame()).pc !== before.pc) throw Error("advanced from a nonzero frame");
+                await t.fmt.gdb("frame 0");
+            });
             await dbg.withPauseSome([main], async threads => {
                 await deny(() => fmt.gdb("ni"));
                 await deny(() => fmt.gdb("thread " + main + "; si; thread " + peer));
@@ -2546,10 +2569,8 @@ def validate_stepping(client, fixture, owned):
         checkCode(); await checkReturn();
     """)
     check("step-schedule", start + """
-        await fmt.gdb("set scheduler-locking step");
         await t.withPauseThis(async thread => { await thread.stepi(); await thread.finish(); });
         await checkReturn();
-        await fmt.gdb("set scheduler-locking replay");
     """)
     check("step-spawn", stop_on_call("step_spawn") + "await t.withPauseThis(thread => thread.nexti()); await checkReturn();")
     check("step-threads", stop_on_call("step_driver") + """
@@ -2576,17 +2597,16 @@ def validate_stepping(client, fixture, owned):
         bp.remove();
         await checkReturn();
     """)
-    for mode in ("on", "step"):
-        check("step-schedule", start + f'await fmt.gdb("set scheduler-locking {mode}");' + """
-            try { await t.withPauseThis(thread => thread.nexti()); throw Error("peer ran despite scheduler lock"); }
-            catch (e) { if (!/deadline|PAUSE_TIMEOUT/.test(String(e))) throw e; }
-            // Peers resume as soon as the scoped step times out.
-            await fmt.gdb("set scheduler-locking step");
-            await t.withPauseThis(thread => thread.runToAddress(dest));
-            await checkReturn();
-            if (!dbg.memory.readUint32(ack)) throw Error("peer failed to resume after timeout");
-            await fmt.gdb("set scheduler-locking replay");
-        """)
+    # Only an explicit all-thread scope holds the peer that must answer.
+    check("step-schedule", start + """
+        try {
+            await dbg.withPauseAll(async ts => { await ts.find(x => x.tid === dbg.pid)!.nexti(); });
+            throw Error("peer ran despite withPauseAll");
+        } catch (e) { if (!/deadline|PAUSE_TIMEOUT/.test(String(e))) throw e; }
+        await t.withPauseThis(thread => thread.runToAddress(dest));
+        await checkReturn();
+        if (!dbg.memory.readUint32(ack)) throw Error("peer failed to resume after timeout");
+    """)
     check("step-recursion", stop_on_call("step_recursive") + "await t.withPauseThis(thread => thread.nexti()); await checkReturn();")
     check("steps", STEP_CATCH_TIMING)
     check("step-threads", STEP_FULL_TIMING)
@@ -3207,7 +3227,9 @@ def validate_signal_policy(client, fixture, owned):
     assert reasons[pid] == "fatal_signal" and "signal_peer" in reasons.values(), stopped
     assert any("SIGSEGV" in p and f"dbg.thread({pid})" in p for p in stopped["prompts"]), stopped
     before = heartbeat()
-    held = client.tool("gdb", command="continue")
+    assert logs(client.script("console.log(dbg.thread(dbg.pid).status)")) == [["t"]]
+    held = client.tool("gdb", command="continue", error=True)
+    assert "pending" in held["error"].lower(), held
     time.sleep(.06)
     assert before > 0 and heartbeat() == before and held["paused_threads"] == stopped["paused_threads"], held
     result = client.script("dbg.thread(dbg.pid).deliverSignalAndResume();" + wait_exit, result_wait_ms=5000)
@@ -3829,6 +3851,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         const bound = createCompletion();
         const pending = dbg.pendingBreakpoint("fixture_stop", bound.complete);
         if (pending.address === null) throw new Error("initial symbol was not bound");
+        const beforeFork = dbg.hardwareBreakpointOnce("fixture_sum", () => {});
         const parentView = m.u8().at(pending.address);
         const vars = { parentView };
         await fmt.gdb("set $ptr = &$parentView", vars);
@@ -3843,10 +3866,17 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         console.log(dbg.pid !== parent, dbg.resources.thread(dbg.pid).state?.startsWith("t"));
         if (!stale(parentView)) throw Error("parent view survived fork");
         if (!stale(vars.ptr)) throw Error("bound parent pointer survived fork");
+        if (beforeFork.listLocationsNow().length || beforeFork.listMatchingThreadIdsNow().length ||
+            await beforeFork.waitHit(500)) throw Error("parent probe survived fork");
+        beforeFork.remove();
+        const beforeExec = dbg.softwareBreakpointOnce("fixture_sum", () => {});
         const childView = m.u8().at(pending.address!);
         await fmt.gdb("continue");
         await waitForNativeStop(() => stale(childView));
         if (!stale(childView)) throw Error("child view survived exec");
+        if (beforeExec.listLocationsNow().length || beforeExec.listMatchingThreadIdsNow().length ||
+            await beforeExec.waitHit(500)) throw Error("child probe survived exec");
+        beforeExec.remove();
         const sum = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
         const address = (await dbg.requireSymbol("fixture_sum")).address;
         try {

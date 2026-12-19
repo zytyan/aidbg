@@ -324,6 +324,7 @@ struct JSRuntime {
     void *host_promise_rejection_tracker_opaque;
 
     uint64_t async_context_id; /* zero-initialized, owned by the host */
+    uint64_t job_origin; /* diagnostic attribution only, never a control grant */
     struct list_head job_list; /* list of JSJobEntry.link */
 
     bool module_normalize_has_attr;
@@ -997,6 +998,7 @@ typedef struct JSJobEntry {
     JSContext *ctx;
     JSJobFunc *job_func;
     uint64_t async_context_id;
+    uint64_t job_origin;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -2156,8 +2158,22 @@ JSValue JS_CallWithAsyncContextID(JSContext *ctx, uint64_t id,
     return result;
 }
 
+uint64_t JS_SwapJobOrigin(JSRuntime *rt, uint64_t origin)
+{
+    uint64_t previous = rt->job_origin;
+    rt->job_origin = origin;
+    return previous;
+}
+
+uint64_t JS_PendingJobOrigin(JSRuntime *rt)
+{
+    if (list_empty(&rt->job_list))
+        return 0;
+    return list_entry(rt->job_list.next, JSJobEntry, link)->job_origin;
+}
+
 static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
-                          int argc, JSValueConst *argv, uint64_t id)
+                          int argc, JSValueConst *argv, uint64_t id, uint64_t origin)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2171,6 +2187,7 @@ static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
     e->ctx = ctx;
     e->job_func = job_func;
     e->async_context_id = id;
+    e->job_origin = origin;
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
@@ -2182,7 +2199,7 @@ static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
 int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
                   int argc, JSValueConst *argv)
 {
-    return js_enqueue_job(ctx, job_func, argc, argv, ctx->rt->async_context_id);
+    return js_enqueue_job(ctx, job_func, argc, argv, ctx->rt->async_context_id, ctx->rt->job_origin);
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2217,8 +2234,10 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     list_del(&e->link);
     ctx = e->ctx;
     uint64_t saved = rt->async_context_id;
+    uint64_t previous_origin = JS_SwapJobOrigin(rt, e->job_origin);
     rt->async_context_id = e->async_context_id;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    rt->job_origin = previous_origin;
     rt->async_context_id = saved;
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
@@ -54322,6 +54341,7 @@ typedef struct JSPromiseReactionData {
     JSValue resolving_funcs[2];
     JSValue handler;
     uint64_t async_context_id;
+    uint64_t job_origin;
 } JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
@@ -54469,7 +54489,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context_id);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context_id, rd->job_origin);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -55243,6 +55263,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         rd->handler = js_dup(handler);
         /* Capture the subscriber, even if another task resolves the promise. */
         rd->async_context_id = ctx->rt->async_context_id;
+        rd->job_origin = ctx->rt->job_origin;
         rd_array[i] = rd;
     }
 
@@ -55264,7 +55285,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context_id);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args, rd->async_context_id, rd->job_origin);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
@@ -62032,7 +62053,7 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
                 /* Finalization has no authority from the triggering job. */
-                js_enqueue_job(fre->ctx, js_finrec_job, 2, args, 0);
+                js_enqueue_job(fre->ctx, js_finrec_job, 2, args, 0, 0);
             }
             js_finrec_free(rt, fre);
             break;

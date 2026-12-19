@@ -214,7 +214,7 @@ impl Target {
     }
     pub fn inspect_write_registers(&mut self, tid: i32, values: Registers) -> Result<()> {
         let live = self.live()?;
-        if live.thread_running(tid) || !(live.paused.contains(&tid) || live.callbacks.contains(&tid)) {
+        if live.thread_running(tid) || !(live.held(tid)) {
             return Err(error("writeRegisters requires a controlled stop on this thread"));
         }
         regs::api_write(tid, &values)
@@ -237,36 +237,39 @@ impl Target {
         self.eval_bound(&args,&Default::default(),false).map(|r|r.result)
     }
     pub fn inspect_type_of_var(&mut self, args: TypeOfVarArgs) -> Result<VariableType> {
-        let name = Some(args.name.as_str())
-            .filter(|name| !name.is_empty() && name.len() <= 1024)
-            .ok_or_else(|| error("expected a variable name"))?;
+        self.prepare_variable_type(args)?()
+    }
+
+    pub fn prepare_variable_type(&mut self, args: TypeOfVarArgs) -> Result<Query<VariableType>> {
+        let name = args.name;
+        if name.is_empty() || name.len() > 1024 { return Err(error("expected a variable name")); }
         let tid = args.tid.unwrap_or_else(|| self.pid());
         let index = args.frame.unwrap_or_default() as usize;
         let local_only = args.local_only;
-        let deadline = Instant::now() + DEADLINE;
-        let graph = match self {
-            Self::Live(live) => live.with_stopped(tid, |live| {
-                let Some(registers) = live.frame_registers(tid, index, deadline)? else {
-                    return Ok(None);
-                };
-                let pc = registers.get(regs::PC)?;
-                for attached in live.dwarf.iter().rev() {
-                    if let Some(link) = attached.link_address(pc)
-                        && let Some(graph) = attached.image.scoped_variable_type_graph(
-                            name,
-                            Some(link),
-                            local_only,
-                            deadline,
-                            false,
-                        )?
-                    {
-                        return Ok(Some(graph));
-                    }
-                }
-                symbols::inspect::variable_type_at_pc(&live.root, pc, name, local_only, deadline)
-            }),
-            Self::Core(core) => core.session_variable_type(tid, index, name, local_only, deadline, false),
-        };
+        match self {
+            Self::Live(live) => {
+                let pc = live.with_stopped(tid, |live| {
+                    live.frame_registers(tid, index, Instant::now() + DEADLINE)?
+                        .map(|r| r.get(regs::PC)).transpose()
+                })?;
+                Ok(live.symbol_query(move |symbols| {
+                    let graph = match pc {
+                        Some(pc) => symbols.variable_type(pc, &name, local_only),
+                        None => Ok(None),
+                    };
+                    Self::variable_result(&name, graph)
+                }))
+            }
+            Self::Core(core) => {
+                let core = Arc::clone(core);
+                Ok(Box::new(move || Self::variable_result(&name, core.session_variable_type(
+                    tid, index, &name, local_only, Instant::now() + DEADLINE, false,
+                ))))
+            }
+        }
+    }
+
+    fn variable_result(name: &str, graph: Result<Option<Graph>>) -> Result<VariableType> {
         match graph {
             Ok(graph) => Ok(VariableType {
                 graph,
@@ -545,13 +548,13 @@ impl Target {
     pub fn inspect_step(&mut self, args: StepArgs) -> Result<StepResult> {
         let live = self.live()?;
         let tid = args.tid;
-        live.stop_sequences.remove(&tid);
+        if let Some(t) = live.trace.threads.get_mut(&tid) { t.control.sequences.clear(); }
         live.step(tid, &args)
     }
     pub fn inspect_prevent_other_stops(&mut self, tid: i32) -> Result<()> {
         let live = self.live()?;
-        if live.callbacks.contains(&tid) {
-            live.suppress.insert(tid);
+        if live.in_callback(tid) {
+            live.trace.threads.get_mut(&tid).unwrap().control.suppress();
         }
         Ok(())
     }
@@ -592,11 +595,8 @@ impl Target {
         args: CoredumpArgs,
         state_dir: &Path,
         cancelled: &std::sync::atomic::AtomicBool,
-    ) -> Result<()> {
-        let path = Path::new(args.path.as_str());
-        self.live()?
-            .coredump(path, args.kind.as_str(), state_dir, cancelled)?;
-        Ok(())
+    ) -> Result<Query<()>> {
+        self.live()?.coredump(Path::new(&args.path), &args.kind, state_dir, cancelled)
     }
     pub fn inspect_attach_btf(&mut self, file: &str) -> Result<BtfInfo> {
         match self {
@@ -695,5 +695,21 @@ impl Target {
             At::Address(v) => Ok(*v),
             At::Name(s) => Ok(self.named_symbol(s)?.address.0),
         }
+    }
+}
+
+impl LiveSymbols<'_> {
+    fn variable_type(&self, pc: u64, name: &str, local_only: bool) -> Result<Option<Graph>> {
+        let deadline = Instant::now() + DEADLINE;
+        for attached in self.dwarf.iter().rev() {
+            if let Some(link) = attached.link_address(pc)
+                && let Some(graph) = attached.image.scoped_variable_type_graph(
+                    name, Some(link), local_only, deadline, false,
+                )?
+            {
+                return Ok(Some(graph));
+            }
+        }
+        symbols::inspect::variable_type_at_pc(self.root, pc, name, local_only, deadline)
     }
 }

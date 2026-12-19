@@ -62,7 +62,10 @@ impl Resolver for SessionResolver {
 
 struct Files;
 
-enum Output {
+pub(super) enum Output {
+    Frames(Vec<aidbg_model::Frame>),
+    Locals(Vec<aidbg_model::Variable>),
+    VariableType(super::target::api::VariableType),
     Lookup(super::target::api::LookupReply),
     Snapshot(Box<super::target::api::Snapshot>),
     Bytes(Vec<u8>),
@@ -77,6 +80,9 @@ impl<'js> IntoJs<'js> for Output {
     fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
         match self {
             Self::Bytes(bytes) => TypedArray::<u8>::new(ctx.clone(), bytes)?.into_js(ctx),
+            Self::Locals(v) => super::serde_qjs::Js(v).into_js(ctx),
+            Self::Frames(v) => super::serde_qjs::Js(v).into_js(ctx),
+            Self::VariableType(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Lookup(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Snapshot(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Text(text) => text.into_js(ctx),
@@ -216,7 +222,7 @@ pub(super) fn submit_lookup_text<'js>(
 ) -> rquickjs::Result<Promise<'js>> {
     submit_lookup_job(ctx, move || task().map(Output::Text))
 }
-fn submit_lookup_job<'js>(
+pub(super) fn submit_lookup_job<'js>(
     ctx: &Ctx<'js>,
     task: impl FnOnce() -> crate::Result<Output> + Send + 'static,
 ) -> rquickjs::Result<Promise<'js>> {
@@ -256,7 +262,7 @@ fn submit_lookup_job<'js>(
     )
 }
 
-fn submit<'js>(
+pub(super) fn submit<'js>(
     ctx: &Ctx<'js>,
     name: &'static str,
     work: impl FnOnce() -> io::Result<Output> + Send + 'static,
@@ -269,6 +275,17 @@ fn submit<'js>(
     })
 }
 
+// Capture and submission run on the same session thread with no JS job
+// between them. Check capacity before borrowing a live stop as well as at
+// the ordinary submission boundary for unrelated filesystem work.
+pub(super) fn check_capacity(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
+    if jobs.pending.borrow().len() >= 16 {
+        return Err(Exception::throw_range(ctx, "too many pending background operations"));
+    }
+    Ok(())
+}
+
 fn submit_with<'js>(
     ctx: &Ctx<'js>,
     work: impl FnOnce() -> io::Result<Output> + Send + 'static,
@@ -276,13 +293,8 @@ fn submit_with<'js>(
 ) -> rquickjs::Result<Promise<'js>> {
     let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
     let wake = jobs.wake.clone();
+    check_capacity(ctx)?;
     let mut jobs = jobs.pending.borrow_mut();
-    if jobs.len() >= 16 {
-        return Err(Exception::throw_range(
-            ctx,
-            "too many pending background operations",
-        ));
-    }
     let (promise, resolve, reject) = Promise::new(ctx)?;
     let (send, receiver) = mpsc::sync_channel(1);
     dispatch(Box::new(move || {

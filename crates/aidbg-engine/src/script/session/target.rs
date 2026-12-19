@@ -9,6 +9,7 @@ use super::super::{
     core::{self, Target as Core},
     frame::FrameSymbols,
 };
+pub type Query<T> = Box<dyn FnOnce() -> Result<T> + Send>;
 type CapturedStack = (Vec<(aidbg_model::Frame, VariableFrame)>, Option<String>);
 
 use super::symbol_lookup::{LinkedSymbols, SymbolLookup, qualified_name};
@@ -242,45 +243,36 @@ pub struct Live {
     start: u64,
     raw_snapshot: Option<Arc<RawSnapshot>>,
     batch_tid: Option<i32>,
-    batch_pause: Option<(ScopedPause, Instant)>,
+    batch_pause: Option<(ReadStop, Instant)>,
     pub root: PathBuf,
     pub trace: Trace,
     launched: bool,
     exit_reported: bool,
-    pub paused: BTreeSet<i32>,
+
     fatal_stops: BTreeMap<i32, u64>,
     freeze_error: Option<String>,
-    initial_attach: BTreeSet<i32>,
-    pub callbacks: BTreeSet<i32>,
-    stop_sequences: BTreeMap<i32, BTreeSet<u64>>,
+
     points: BTreeMap<u32, Point>,
     pending_points: BTreeMap<u32, PendingPoint>,
     loader_hook: Option<u64>,
-    handled_stops: BTreeSet<i32>,
+
     syscall_catches: BTreeMap<Option<i32>, super::syscalls::Catch>,
     syscall_entries: BTreeMap<i32, super::syscalls::Entry>,
     programmed: BTreeMap<i32, u64>,
-    // Native GDB runs one synchronous command. Scripts may have a step per thread.
-    temporary: Option<ReturnPoint>,
+    // All execution frontends share one operation per thread. Failed
+    // teardown retains ownership until the original resources are released.
+    cleanup: control::ControlCleanup,
     steps: BTreeMap<i32, script_step::StepTask>,
     inline_stops: BTreeMap<i32,(u64,u64,usize,aidbg_model::SourceLine)>,
     step_sites: BTreeMap<u64, usize>,
     runtime_probes: script_step::RuntimeProbes,
     stack_images: std::cell::RefCell<Option<FrameImages>>,
     watch_values: BTreeMap<u32, u64>,
-    suppress: BTreeSet<i32>,
+
     linked: Vec<LinkedSymbols>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub auto_scratch: bool,
     pub scratch: Option<super::inferior::Scratch>,
-}
-
-#[derive(Clone, Copy)]
-struct ReturnPoint {
-    tid: i32,
-    identity: u64,
-    target: u64,
-    trap: ReturnTrap,
 }
 
 #[derive(Clone, Copy)]
@@ -432,28 +424,7 @@ impl LiveSymbols<'_> {
                     if resolved.is_empty() {
                         continue;
                     }
-                    let mut frames = Vec::with_capacity(resolved.len());
-                    for (mut frame, context) in resolved {
-                        if Instant::now() < until
-                            && let (Some(module), Some(link), Some(cfa)) =
-                                (context.module, context.link, context.cfa)
-                            && let Ok(pc) = context.registers.get(regs::PC)
-                            && let Some(bias) = pc.checked_sub(link)
-                            && let Ok(fields) = self.unwound_frame_values(
-                                thread,
-                                context.registers,
-                                &mut images,
-                                module,
-                                link,
-                                bias,
-                                cfa,
-                                until,
-                            )
-                        {
-                            fields.apply(&mut frame);
-                        }
-                        frames.push(frame);
-                    }
+                    let frames = self.captured_frames(thread, resolved, &mut images, until);
                     if frames.iter().any(|frame| frame.symbol.is_none()) {
                         issues.push(api::Issue {
                             tid: Some(row.tid),
@@ -485,6 +456,35 @@ impl LiveSymbols<'_> {
             })
             .collect())
     }
+    fn captured_frames(
+        &self, thread: &CapturedThread, resolved: Vec<(aidbg_model::Frame, VariableFrame)>,
+        images: &mut FrameImages, until: Instant,
+    ) -> Vec<aidbg_model::Frame> {
+        let mut frames = Vec::with_capacity(resolved.len());
+        for (mut frame, context) in resolved {
+            if Instant::now() < until
+                && let (Some(module), Some(link), Some(cfa)) =
+                    (context.module, context.link, context.cfa)
+                && let Ok(pc) = context.registers.get(regs::PC)
+                && let Some(bias) = pc.checked_sub(link)
+                && let Ok(fields) = self.unwound_frame_values(
+                    thread,
+                    context.registers,
+                    images,
+                    module,
+                    link,
+                    bias,
+                    cfa,
+                    until,
+                )
+            {
+                fields.apply(&mut frame);
+            }
+            frames.push(frame);
+        }
+        frames
+    }
+
     fn frame_images(&self) -> Result<FrameImages> {
         Ok(FrameImages {
             images: Images::new(),
@@ -977,7 +977,10 @@ mod lifecycle;
 mod snapshot;
 
 mod breakpoints;
-pub use breakpoints::ScopedPause;
+mod control;
+pub use control::ScopedPause;
+use control::ReadStop;
+use crate::trace::control::Hold;
 
 mod events;
 

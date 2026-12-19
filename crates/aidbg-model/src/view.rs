@@ -272,7 +272,6 @@ pub struct StepRequest {
     pub kind: StepKind,
     pub count: usize,
     pub source: bool,
-    pub locked: bool,
     pub scratchpad: bool,
     pub at: Option<VAddr>,
     pub sp: Option<VAddr>,

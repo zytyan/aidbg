@@ -2,7 +2,7 @@ use super::target::api::*;
 use super::target::expression::{Bindings,register};
 use super::{State, Target, no_target, host::{GdbArgs,Batch}};
 use crate::{Result, error};
-use aidbg_gdb::{self as g, GdbHost, NextFallback, SchedulerLocking};
+use aidbg_gdb::{self as g, GdbHost, NextFallback};
 
 use serde_json::Value;
 
@@ -12,7 +12,6 @@ pub(super) struct SharedDebugState {
     frame: usize,
     bindings: Bindings,
     pub(super) launch_args: Option<String>,
-    locking: SchedulerLocking,
     fallback: NextFallback,
     pub(super) paths: Vec<SourcePath>,
     next_point: u32,
@@ -36,7 +35,6 @@ impl SharedDebugState {
         Selection {
             tid: self.tid,
             index: self.frame as u32,
-            locking: self.locking.name(),
             fallback: self.fallback.name(),
         }
     }
@@ -89,6 +87,15 @@ pub(super) struct PendingBatch {
 }
 
 impl State {
+    pub(super) fn context_selection(&mut self, key: u64) -> Result<Selection> {
+        let mut selection = self.shared.selection();
+        if key != 0 && let Some(tid) = self.check_context(key, None)? {
+            selection.tid = Some(tid);
+            selection.index = self.contexts.get(key)?.frames.get(&tid).copied().unwrap_or(0) as u32;
+        }
+        Ok(selection)
+    }
+
     pub(super) fn execute_gdb(&mut self, command:String, interactive:bool) -> Result<Value> {
         let mut batch = PendingBatch { id:0, command, pinned:None, plan:None, explicit:None, text:None };
         self.execute_batch(&mut batch,0,interactive)?;
@@ -141,7 +148,7 @@ impl State {
         let saved = (self.shared.tid, self.shared.frame);
         if let Some(tid) = batch.pinned.or_else(||scope.as_ref()?.selected) {
             self.shared.tid = Some(tid);
-            self.shared.frame = 0;
+            self.shared.frame = scope.as_ref().and_then(|s| s.frames.get(&tid)).copied().unwrap_or(0);
         }
         // Explicit JS records are isolated, including an empty record. Only
         // the CLI, MCP and fmt.gdb without a record share target-local state.
@@ -183,6 +190,12 @@ impl State {
         let detached = adapter.detached;
         self.shared.bindings = saved_bindings;
         if key != 0 {
+            if let Some(tid) = self.shared.tid
+                && let Ok(scope) = self.contexts.get(key)
+                && scope.members.contains_key(&tid)
+            {
+                scope.frames.insert(tid, self.shared.frame);
+            }
             (self.shared.tid, self.shared.frame) = saved;
         }
         if detached {
@@ -203,7 +216,6 @@ mod adapter;
 pub(super) struct Selection {
     tid: Option<i32>,
     index: u32,
-    locking: &'static str,
     fallback: &'static str,
 }
 

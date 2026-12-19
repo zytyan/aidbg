@@ -35,7 +35,7 @@ MCP 文本按探针合并已恢复的命中，显示本次可见的次数、线�
 | `link`、`audit_disconnected`、`audit_reconnected` | 调试连接与审计读取链路的异常及恢复 |
 | `gap`、`end` | 丢失区段或写入队列丢弃计数，以及客户端主动关闭记录的标记 |
 
-异步操作可以跨越多次工具调用。`engine.call` 表示当时正在处理的请求，空闲时也可能产生事件。用 `script` 跟踪脚本，用 `probe` 从安装追到命中，用 `callback`、`scope`、`step`、`handler` 对照各操作的起止。线程按 `identity` 区分同号 TID 的不同实例。目标切换时查看 `target.generation`。
+异步操作可以跨越多次工具调用。脚本的 Promise 在后台任务或输入完成后继续执行时，`engine.call` 沿用提交该脚本的请求编号。独立目标事件可能没有请求编号。用 `script` 跟踪脚本，用 `probe` 从安装追到命中，用 `callback`、`scope`、`step`、`handler` 对照各操作的起止。线程按 `identity` 区分同号 TID 的不同实例。目标切换时查看 `target.generation`。
 
 `thread` 的 `requested` 只表示请求停止，`stopped` 表示已观察到内核停点。检查后续的 `resumed`、`detached`、`exited` 或恢复失败。报告只统计成对观察到的调试停顿，不跨缺口计算。恢复请求成功不能证明业务心跳已经恢复。看到 SIGKILL 也无法单凭这份日志确定发送者。
 

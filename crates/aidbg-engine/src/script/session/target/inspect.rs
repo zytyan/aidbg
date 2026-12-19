@@ -181,6 +181,8 @@ impl Target {
             {
                 Some("R") => "R",
                 Some("D") => "D",
+                Some("t") => "t",
+                Some("T") => "T",
                 Some("Z" | "X") | None => "Unexists",
                 _ => "S",
             },

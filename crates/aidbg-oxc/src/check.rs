@@ -41,6 +41,8 @@ pub struct Checker<'s> {
     controlled_depth: Option<usize>,
     operation: bool,
     pending: HashSet<Span>,
+    array_owners: HashMap<SymbolId, SymbolId>,
+    array_promises: HashMap<SymbolId, HashSet<Span>>,
 }
 
 impl<'s> Checker<'s> {
@@ -69,6 +71,8 @@ impl<'s> Checker<'s> {
             depth: 0,member_depth:0,controlled_depth:None,
             operation: false,
             pending: HashSet::new(),
+            array_owners: HashMap::new(),
+            array_promises: HashMap::new(),
         }
     }
     fn err(&mut self, span: Span, code: &str, msg: impl Into<String>) -> Ty {
@@ -619,6 +623,7 @@ impl<'s> Checker<'s> {
                 self.err(e.span(),"2345",format!("{method} argument {}. {detail}",i+1));
             }
         }
+        self.track_array_promises(c);
         self.check_decision(c);
         if let Some(t) = self.targets.get(&c.span.end) {
             return t.clone();
@@ -902,6 +907,9 @@ impl<'s> Checker<'s> {
                         FunctionExpression(f)=>self.regular_function(f,hint.as_deref()),
                         e=>self.expr(e)
                     };
+                    if let Some(member) = a.left.as_member_expression() {
+                        self.invalidate_promise_array(member.object());
+                    }
                     self.check_write(&base,&key,&want,&got,a.operator.as_str(),span);
                     return got
                 }
@@ -1235,9 +1243,9 @@ impl<'s> Checker<'s> {
             self.bind(&v.id, t);
             if let (Some(alias), Some(init)) = (symbol, &v.init)
                 && !self.scope.symbol_is_mutated(alias)
-                && let Some(owner) = self.signal_owner(init)
             {
-                self.signal_owners.insert(alias, owner);
+                if let Some(owner) = self.signal_owner(init) { self.signal_owners.insert(alias, owner); }
+                self.bind_promise_array(alias, init);
             }
         }
     }
