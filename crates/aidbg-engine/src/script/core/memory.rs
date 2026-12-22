@@ -89,8 +89,24 @@ pub fn search_live(pid: i32, request: &crate::rpc::SearchMemoryRequest) -> Resul
     }
     let memory = File::open(root.join("mem"))?;
     let architecture = crate::machine(&root)?;
-    let unsafe_ranges = crate::coredump::unsafe_ranges(&root);
-    let regions = crate::modules::map_entries(&root)?
+    let regions = live_regions(&root)?;
+    let mut report = search(
+        request, architecture, &regions, Vec::new(),
+        |address, data| { memory.read_exact_at(data,address)?; Ok(()) },
+    )?;
+    if request.instruction_references {
+        annotate_references(&mut report, |address| {
+            let location = crate::symbols::resolve(pid, address, &[]).ok()?;
+            Some(location.reference_site())
+        });
+    }
+    report.pid = Some(pid);
+    Ok(report)
+}
+
+fn live_regions(root:&std::path::Path)->Result<Vec<SearchRegion>> {
+    let unsafe_ranges = crate::coredump::unsafe_ranges(root);
+    let regions = crate::modules::map_entries(root)?
         .into_iter()
         .map(|(backing, map)| {
             let readable = !unsafe_ranges.contains(&map.start)
@@ -107,24 +123,17 @@ pub fn search_live(pid: i32, request: &crate::rpc::SearchMemoryRequest) -> Resul
             }
         })
         .collect::<Vec<_>>();
-    let mut report = search(
-        request,
-        architecture,
-        &regions,
-        Vec::new(),
-        |address, data| {
-            memory.read_exact_at(data, address)?;
-            Ok(())
-        },
-    )?;
-    if request.instruction_references {
-        annotate_references(&mut report, |address| {
-            let location = crate::symbols::resolve(pid, address, &[]).ok()?;
-            Some(location.reference_site())
-        });
+    Ok(regions)
+}
+
+pub fn live_pattern(root:&std::path::Path,pattern:&[u8],start:u64,end:u64,
+    read:impl FnMut(u64,&mut [u8])->Result<()>) -> Result<Vec<VAddr>> {
+    if pattern.is_empty() || pattern.len()>65536 || end<start {
+        return Err(error("invalid memory search range or pattern"));
     }
-    report.pid = Some(pid);
-    Ok(report)
+    let result=scan_pattern(&live_regions(root)?,pattern,start..end,u64::MAX,1,65536,read)?;
+    if result.next_address.is_some(){return Err(error("memory search produced too many matches"))}
+    Ok(result.matches)
 }
 
 fn search(

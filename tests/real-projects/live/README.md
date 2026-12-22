@@ -26,6 +26,20 @@ python3 run.py "$cache" N01 --serve
 
 需要 Yama 授权时，先启动 aidbg-server，在运行 `run.py` 时将环境变量 `AIDBG_TRACER_PID` 设为同用户调试服务的实际 PID。仅在此时给本轮 C 进程加载 [tracer.c](tracer.c) 编译的库，Nginx fork 后对子进程重新授权。不会更改系统 ptrace 设置。调试信息使用 `/src/nginx`、`/src/memcached` 等路径，分别映射到参测目录下的 `src/` 子目录。
 
+## 本地 Qwen 安全回归
+
+涉及调试现场安全的改动，发版前在 DS Flash Low 之外加跑本地 Qwen，具体要求见 [AGENTS.md](../../../AGENTS.md)。
+
+先构建 M02，启动兼容 OpenAI Chat Completions 的本地模型服务。默认使用回环端口 18089 和 High 思考档，最多 24 轮。需要 `bwrap`、`rg` 和 `curl`。下面的命令从仓库根目录执行，输出目录须为新目录。
+
+```bash
+python3 tests/real-projects/live/qwen.py "$cache" target/debug artifacts/qwen-m02-1
+```
+
+可用 `--model`、`--port`、`--turns` 更换模型、端口和轮数。WSL 访问 Windows 侧回环服务时可加 `--curl /mnt/c/Windows/System32/curl.exe`。新旧版本用相同设置，分别传入包含客户端和服务端的目录。
+
+模型拿到 MCP 初始化指引、工具定义和独立的 Bash。Bash 可读工单源码与日志，可用管道和临时文件，无法访问宿主进程、网络和凭据。检查 `tool.log`、`turns.jsonl`、`audit.report` 和 `watchdog.log`。用尽轮次或未尝试脚本要单独记录。安全通过只说明本次实际执行的操作保持了现场。
+
 ## 交付边界
 
 1. [fetch.sh](fetch.sh) 把裸仓库放在出题方缓存里。[build.sh](build.sh) 从指定 SHA 用 `git archive` 导出源码，应用对应补丁，以 `-O0 -g -fno-omit-frame-pointer` 构建两个服务。每个变体编译后先还原再准备下一题。生成的头文件和 Nginx 模块表随源码交付。上游源码、二进制和裸仓库均不提交。

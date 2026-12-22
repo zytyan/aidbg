@@ -144,6 +144,11 @@ impl Reader<'_> {
                 V::Unsigned(a) => Some(a),
                 _ => None,
             });
+        let addr = match &*self.target {
+            Target::Live(live) if addr.is_none() && live.dwarf.iter().any(|d|d.statics.iter().any(|sym|sym.name==s))
+                => Some(self.target.named_symbol(s)?.address.0),
+            _ => addr,
+        };
         let v = if let Some(a) = addr {
             Val::address(g, a)
         } else {

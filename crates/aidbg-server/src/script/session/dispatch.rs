@@ -5,6 +5,7 @@ pub(super) fn tick(
     dispatch: &Function<'_>,
     input: &Function<'_>,
     forget_points: &Function<'_>,
+    call_result: &Function<'_>,
     ctx: &Ctx<'_>,
 ) -> Result<()> {
     let now = Instant::now();
@@ -54,11 +55,22 @@ pub(super) fn tick(
         Ok(rows) => rows,
         Err(err) => {
             let mut state = state.borrow_mut();
-            state.replace(None);
+            if state.suspended.is_none() { state.replace(None); }
             state.target_error = Some(err.to_string());
             return Ok(());
         }
     };
+    let returned = match &mut state.borrow_mut().target {
+        Some(Target::Live(live)) => live.call_result.take(),
+        _ => None,
+    };
+    if let Some(result) = returned {
+        state.borrow_mut().restore_call();
+        match result {
+            Ok(value) => call_result.call::<_, ()>((serde_qjs::Js(value), rquickjs::Null))?,
+            Err(err) => call_result.call::<_, ()>((rquickjs::Null, err.to_string()))?,
+        }
+    }
     let mut exited = false;
     let mut address_changed = false;
     let mut retired = Vec::new();

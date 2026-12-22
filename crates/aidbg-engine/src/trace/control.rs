@@ -45,9 +45,7 @@ mod tests {
     use super::*;
     #[test]
     fn independent_holds_and_callback() {
-        let mut c = Control::default();
-        c.hold = Some(Hold::Debugger);
-        c.scope = Some(13);
+        let mut c = Control { hold: Some(Hold::Debugger), scope: Some(13), ..Default::default() };
         c.begin_callback();
         c.suppress();
         c.end_callback();

@@ -120,7 +120,9 @@ impl Live {
         let cleanup = self.cancel_step(tid);
         // The JS grant has ended even when teardown must be retried. In
         // that case the recovery queue, never a dead callback, owns the stop.
+        let suppressed=self.suppressed(tid);
         if let Some(t) = self.trace.threads.get_mut(&tid) { t.control.end_callback(); }
+        if suppressed {self.programmed.remove(&tid);}
         cleanup?;
         if self.recovering_thread(tid) { return Ok(()); }
         // A new signal interrupting a step still needs normal dispatch. Only
@@ -159,6 +161,7 @@ impl Live {
 
     pub fn kill_and_detach(&mut self, signal: i32) -> Result<bool> {
         self.verify()?;
+        self.require_idle_call()?;
         let fd = Errno::result(unsafe { libc::syscall(libc::SYS_pidfd_open, self.pid, 0) })?;
         let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         self.verify()?;
@@ -191,6 +194,7 @@ impl Live {
     }
 
     pub(super) fn close_with_signal_delivery(&mut self, deliver_signals: bool) -> Result<()> {
+        self.require_idle_call()?;
         for tid in self.steps.keys().copied().collect::<Vec<_>>() {
             self.cancel_step(tid)?;
         }

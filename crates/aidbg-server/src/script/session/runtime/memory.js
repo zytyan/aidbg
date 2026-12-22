@@ -70,27 +70,8 @@ function create_memory() {
             if (!(needle instanceof Uint8Array) || !needle.length || needle.length > 65536) throw new TypeError("invalid search pattern");
             checkedWord(startRange); checkedWord(endRange);
             if (endRange < startRange) throw new RangeError("invalid search range");
-            const native = jsState.coreSearch(needle, checkedWord(startRange), checkedWord(endRange));
-            if (native != null) return native;
-            const matches = [], chunk = 65536n;
-            const mappings = dbg.mappings().filter(m => m.prot.startsWith("r"));
-            for (const map of mappings) {
-                let start = startRange > map.start ? startRange : map.start;
-                const end = endRange < map.end ? endRange : map.end;
-                while (start < end && start + BigInt(needle.length) <= endRange) {
-                    const stop = start + chunk < end ? start + chunk : end;
-                    const extended = stop + BigInt(needle.length - 1);
-                    const limit = extended < endRange ? extended : endRange;
-                    const bytes = host.readPrefix({address:checkedWord(start), length:Number(limit - start)});
-                    for (let i = 0; i + needle.length <= bytes.length && BigInt(i) < stop - start; i++) {
-                        if (needle.every((byte, offset) => byte === bytes[i + offset])) {
-                            if (matches.length === 65536) throw new RangeError("memory search produced too many matches");
-                            matches.push(start + BigInt(i));
-                        }
-                    }
-                    start = stop;
-                }
-            }
+            const matches = jsState.coreSearch(needle, checkedWord(startRange), checkedWord(endRange));
+            if (matches == null) throw new Error("no target");
             return matches;
         },
     };

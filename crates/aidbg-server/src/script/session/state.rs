@@ -44,7 +44,11 @@ impl State {
         use std::fmt::Write;
         let mut text = format!("Session: {}\n", self.session_id);
         text.push_str(&match &self.target {
-            Some(Target::Live(live)) => live.describe_status(),
+            Some(Target::Live(live)) => {
+                let mut status = live.describe_status();
+                if let Some(call) = live.call_status() { let _ = writeln!(status,"{call}"); }
+                status
+            },
             Some(Target::Core(core)) => {
                 let summary = &core.elf_summary;
                 let kind = if summary.source == "linux_live_kernel_core" {
@@ -60,7 +64,8 @@ impl State {
             }
             None => String::from("Target: none\n"),
         });
-        let fork = if self.follow_fork { "child" } else { "parent" };
+        let fork = if self.follow_fork && self.suspended.is_some() { "parent during target call, then child" }
+            else if self.follow_fork { "child" } else { "parent" };
         writeln!(text, "Fork policy: {fork}").unwrap();
         if matches!(self.target, Some(Target::Live(_))) {
             writeln!(text, "Signal policy: onSignal callbacks take priority. Pass caught, ignored, job control and shutdown signals. Freeze all threads for unhandled fatal signals.").unwrap();
@@ -120,6 +125,7 @@ impl State {
     // A script can survive fork/exec. Its callback grants, frame selections
     // and pending lookups belong to the old address space.
     pub(super) fn invalidate_address_space(&mut self) {
+        self.type_files.clear();
         self.lookup_generation += 1;
         self.shared.reset();
         self.gdb.reset();
@@ -230,6 +236,11 @@ impl State {
         token: u64,
         decision: Option<target::SignalDecision>,
     ) {
+        if let Some(call) = &mut self.suspended && call.tid == tid
+            && call.sequences.as_ref().and_then(|seq|seq.first()) == Some(&token) {
+            call.release = true;
+            return;
+        }
         if self.dispatches.get(&tid).and_then(|seq| seq.first()) != Some(&token) {
             return;
         };
@@ -237,7 +248,7 @@ impl State {
             return;
         };
         crate::audit::record(||crate::audit::Event::Callback{tid,callback:token,probe:None,state:"end"});
-        self.contexts.revoke(tid);
+        self.contexts.close_callback(&self.dispatches[&tid]);
         if let Err(err) = live.finish_callback(tid, decision) {
             self.target_error = Some(err.to_string());
         }

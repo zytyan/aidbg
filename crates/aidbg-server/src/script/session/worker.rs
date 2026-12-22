@@ -1,4 +1,8 @@
 use super::*;
+pub(super) struct Activity {
+    pub holding: Arc<AtomicBool>,
+    pub calling: Arc<AtomicBool>,
+}
 pub(super) fn run(
     state_dir: PathBuf,
     session_id: String,
@@ -6,7 +10,7 @@ pub(super) fn run(
     cancelled: Arc<AtomicBool>,
     wake: Arc<Wake>,
     running: Arc<Mutex<BTreeSet<u64>>>,
-    holding: Arc<AtomicBool>,
+    Activity {holding,calling}: Activity,
 ) -> Result<()> {
     let mut poll = SessionPoll::default();
     let execution = Rc::new(Execution::new(holding));
@@ -25,6 +29,7 @@ pub(super) fn run(
         watchdog.interrupted(&flag, raw_context.as_ptr())
     })));
     let state = Rc::new(RefCell::new(State {
+        calling, suspended: None, type_files: Vec::new(),
         execution: execution.clone(),
         pause: None,
         next_pause: 0,
@@ -94,6 +99,7 @@ pub(super) fn run(
         native_value::install(&ctx, &api)?;
         let dispatch: Function = api.get("dispatch")?;
         let expire: Function = api.get("expirePause")?;
+        let call_result: Function = api.get("callResult")?;
         let step_result: Function = api.get("stepResult")?;
         let event_result: Function = api.get("eventResult")?;
         let poll_waiters: Function = api.get("pollWaiters")?;
@@ -106,7 +112,7 @@ pub(super) fn run(
             let Some(completed) = state.borrow_mut().poll_steps()? else { return Ok(false) };
             if completed.is_empty() {
                 // Keep dispatching other threads while JS awaits a controlled step.
-                tick(&state, &dispatch, &input, &forget_points, &ctx)?;
+                tick(&state, &dispatch, &input, &forget_points, &call_result, &ctx)?;
             } else {
                 // Let the owner inspect its stop before dispatching new same-thread events.
                 for step in completed { step_result.call::<_, ()>((step.id, step.error))?; }
@@ -115,7 +121,7 @@ pub(super) fn run(
         };
         let dispatch_and_wake = |exports: &mut Exports, pending: &mut _| -> Result<()> {
             execution.begin(false, "callback");
-            tick(&state, &dispatch, &input, &forget_points, &ctx)?;
+            tick(&state, &dispatch, &input, &forget_points, &call_result, &ctx)?;
             // A hit can start an async step in the same turn that a timer
             // expires. Finish stop cleanup before resuming outer waiters.
             if execution.pause_deadline.get().is_some() {
@@ -125,7 +131,7 @@ pub(super) fn run(
             fire_timers(&state, &fire_timer)
         };
         let mut current_generation = 0;
-        while !cancelled.load(Ordering::Relaxed) {
+        while !cancelled.load(Ordering::Relaxed) || state.borrow().suspended.is_some() {
             wake.clear()?;
             dispatch_and_wake(&mut exports, &mut pending)?;
             files::poll(&ctx)?;
@@ -168,7 +174,7 @@ pub(super) fn run(
                 commands.pop(opening.is_some(), checking.is_some())
             };
             let Some(Message { call, cancel, mut command, reply, mut submitted }) = message else {
-                if !cancelled.load(Ordering::Relaxed) {
+                if !cancelled.load(Ordering::Relaxed) || state.borrow().suspended.is_some() {
                     state.borrow().wait_for_activity(&mut poll, &script_waits)?;
                 }
                 continue;
@@ -185,6 +191,11 @@ pub(super) fn run(
                     response.elf_summary_json = serde_json::to_vec(&core.elf_summary).unwrap();
                 }
                 let _ = reply.send(response);
+                continue;
+            }
+            if matches!(command, Command::Core(_) | Command::Run(_) | Command::Attach(..))
+                && state.borrow().suspended.is_some() {
+                state.borrow_mut().send_reply(reply, Err(error("Target call in progress. Wait for its return before replacing the target.")), &pending);
                 continue;
             }
             if let Command::Core(args) = command {

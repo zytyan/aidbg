@@ -20,7 +20,58 @@ pub(super) struct Pause {
     deadline: Instant,
 }
 
+// Only the caller's stop is lent to a running target function. Other
+// callbacks get their own deadlines and cannot release its original stop.
+pub(super) struct Suspended {
+    pub tid: i32,
+    since: Instant,
+    pause: Option<Pause>,
+    pub sequences: Option<Vec<u64>>,
+    deadline: Option<Instant>,
+    pub release: bool,
+}
+
 impl State {
+    pub(super) fn require_idle_call(&self) -> Result<()> {
+        if let Some(Target::Live(live)) = &self.target { live.require_idle_call()?; }
+        Ok(())
+    }
+
+    pub(super) fn check_call(&self) -> Result<()> {
+        self.require_idle_call()?;
+        if self.pause.as_ref().is_some_and(|p|p.input.is_some()) {
+            return Err(error("Cannot call a target function while waiting for input."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn suspend_call(&mut self, tid:i32) {
+        self.suspended = Some(Suspended {
+            tid, since: Instant::now(), pause:self.pause.take(),
+            sequences:self.dispatches.remove(&tid),
+            deadline:self.execution.pause_deadline.get(), release:false,
+        });
+        self.calling.store(true, Ordering::Release);
+        self.execution.set_pause_deadline(None);
+    }
+
+    pub(super) fn restore_call(&mut self) {
+        let Some(mut call) = self.suspended.take() else { return };
+        let elapsed = call.since.elapsed();
+        self.calling.store(false, Ordering::Release);
+        if let Some(p) = &mut call.pause { p.deadline += elapsed; }
+        self.pause = call.pause;
+        self.execution.set_pause_deadline(call.deadline.map(|end|end + elapsed));
+        if let Some(sequences) = call.sequences {
+            let token = sequences[0];
+            self.dispatches.insert(call.tid, sequences);
+            if call.release { self.complete_callback(call.tid,token,None); }
+        }
+        if call.release && let Some(p) = &self.pause {
+            let _ = self.end_pause(p.id);
+        }
+    }
+
     pub(super) fn in_pause(&self) -> bool {
         self.pause.is_some() || !self.dispatches.is_empty()
     }
@@ -38,6 +89,7 @@ impl State {
 
     pub(super) fn begin_pause(&mut self, request: Request) -> Result<Started> {
         self.require_outside_pause()?;
+        self.require_idle_call()?;
         if request.single && request.tids.as_ref().map(Vec::len) != Some(1) {
             return Err(error("withPauseThis requires exactly one thread"));
         }
@@ -87,6 +139,10 @@ impl State {
     }
 
     pub(super) fn end_pause(&mut self, id: u64) -> Result<()> {
+        if let Some(call) = &mut self.suspended && call.pause.as_ref().is_some_and(|p|p.id==id) {
+            call.release = true;
+            return Ok(());
+        }
         if self.pause.as_ref().map(|p| p.id) != Some(id) {
             return Err(error("pause scope is no longer active"));
         }

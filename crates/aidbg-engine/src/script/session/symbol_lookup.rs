@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, ops::Range, path::Path, sync::Arc};
 pub type LinkedSymbols = (Range<u64>, Arc<[SymbolInfo]>);
 
 pub enum SymbolLookup<'a> {
-    Live(i32, &'a [LinkedSymbols]),
+    Live(i32, &'a [Arc<[SymbolInfo]>]),
     Core(&'a Core),
 }
 
@@ -85,7 +85,7 @@ impl SymbolLookup<'_> {
 
 fn live_rows(
     report: symbols::Search,
-    linked: &[LinkedSymbols],
+    linked: &[Arc<[SymbolInfo]>],
     pattern: &str,
     mode: SymbolMatch,
     module: Option<&str>,
@@ -93,18 +93,14 @@ fn live_rows(
 ) -> Result<Vec<SymbolInfo>> {
     let mut rows = report.into_rows()?;
     let matcher = symbols::Matcher::new(mode, pattern)?;
-    let remaining = (limit as usize).saturating_sub(rows.len());
-    rows.extend(
-        linked
-            .iter()
-            .flat_map(|(_, group)| group.iter())
-            .filter(|row| {
-                matcher.accepts_kind(row.kind.as_deref().unwrap_or(""))
-                    && linked_symbol_matches(row, &matcher, module)
-            })
-            .take(remaining)
-            .cloned(),
-    );
+    for row in linked.iter().flat_map(|group|group.iter()) {
+        if rows.len() >= limit as usize { break; }
+        if matcher.accepts_kind(row.kind.as_deref().unwrap_or(""))
+            && linked_symbol_matches(row, &matcher, module)
+            && !rows.iter().any(|r|r.address==row.address && r.name==row.name) {
+            rows.push(row.clone());
+        }
+    }
     Ok(rows)
 }
 

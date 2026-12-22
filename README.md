@@ -47,7 +47,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 
 回环地址默认可交互（可用 `--readonly` / `--web-readonly` 锁定为只读）；非回环地址默认只读（需显式传 `--writable` / `--web-writable` 或 `--token` / `--web-token` 允许写操作）。被动刷新只调用保留缓冲区的只读 `status`，不会截胡 MCP 的脚本输出或停点事件。
 
-每个调试会话拥有一个调试目标。连接地址按显式参数、当前连接地址、`AIDBG_SERVER` 的顺序选取。Unix 上还可使用已存在的 `~/.aidbg/aidbg.sock`。服务端需通过 `--socket` 或 `--listen` 监听对应地址。客户端通过心跳维持会话，短暂断线后自动恢复原目标。服务端在 30 秒内未收到客户端请求或心跳后释放目标。客户端重启后，可在租约内传回 `connect` 返回的 `session` 令牌来恢复会话。已过期的令牌会收到明确错误。需要新建会话时可传 `new_session: true`。显式指定新令牌时也需传该选项，并使用 24 至 128 个 ASCII 字母、数字、连字符或下划线组成的未使用令牌。调用响应在断线中丢失时，先用 `status` 核对结果。 `connect` 和 `status` 均显示 client/server 的构建版本。
+每个调试会话拥有一个调试目标。连接地址按显式参数、当前连接地址、`AIDBG_SERVER` 的顺序选取。Unix 上还可使用已存在的 `~/.aidbg/aidbg.sock`。服务端需通过 `--socket` 或 `--listen` 监听对应地址。客户端通过心跳维持会话，短暂断线后自动恢复原目标。服务端连续 1 小时未收到客户端请求或心跳后释放目标。目标函数尚未返回时会话自动续租。客户端重启后，可在租约内传回 `connect` 返回的 `session` 令牌来恢复会话。已过期的令牌会收到明确错误。需要新建会话时可传 `new_session: true`。显式指定新令牌时也需传该选项，并使用 24 至 128 个 ASCII 字母、数字、连字符或下划线组成的未使用令牌。调用响应在断线中丢失时，先用 `status` 核对结果。 `connect` 和 `status` 均显示 client/server 的构建版本。
 
 ## MCP 工具
 
@@ -104,7 +104,7 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 
 `run` 和 `attach` 首次取得目标时默认准备 scratchpad。传 `scratchpad:false` 跳过自动分配，重复附加同一目标时省略该选项会保持原设置。回包以 `scratchpad`、`scratchpad_skipped` 和 `scratchpad_error` 表示可用性、主动跳过和失败原因。`await dbg.preloadDwarf()` 只预热调试信息，`await dbg.prepareScratchPad()` 可显式启用并重试。
 
-`run` 和 `attach` 用于调试。普通 fork 默认跟踪父进程，脚本可调用 `dbg.setForkPolicy("child")` 切换。用 `dbg.elfInfo({module:"main"})` 检查主程序，详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。
+`run` 和 `attach` 用于调试。注入函数内部的私有 fork 子进程如果从最外层注入函数返回，会以该返回值作为退出状态。普通 fork 默认跟踪父进程，脚本可调用 `dbg.setForkPolicy("child")` 切换。用 `dbg.elfInfo({module:"main"})` 检查主程序，详见 [ELF 查询](docs/core-workflow.md#inspect-elf-metadata)。
 
 `dbg.findThread(tid)` 未找到时返回 `undefined`。`t.existsNow()` 检查原线程身份。`bp.listMatchingThreadIdsNow()` 返回当前符合断点筛选条件的线程 ID 快照，实际命中线程由 `hit.thread.tid` 给出。
 
@@ -136,6 +136,8 @@ console.log(frames);
 
 `dbg.withPauseSome([tid1, tid2], fn)` 按传入顺序提供线程数组，`dbg.withPauseAll(fn)` 提供全部线程。只有回调里的受控线程可以步进。回调结束或失败时恢复本次暂停的线程，保留原有停点。禁止嵌套、定时器、睡眠、等待事件以及 GDB 执行控制。暂停预算为 750 ms，跨 `await` 累计，底层清理可能额外耗时。
 
+`await t.evalAllowTargetCalls("counted()")` 和 Type System 的 C 函数调用都让所选线程直接运行至专用返回停点。目标调用耗时记入审计，暂停预算在返回后接着用。一次只允许一个调用，不能同时持有其他线程的暂停。调用可能产生副作用或永久阻塞。若工具等待超时，用 `status({})` 查看进度、`script_wait({script_id})` 获取原结果，避免重复执行。
+
 优先在回调外调用 `dbg.ask(data)`。只有 `withPauseThis` 提供需要显式确认风险的 `PausedThread.dangerHoldThreadAndAsk`。输入等待单独计时，期间保持该线程暂停，可能阻塞整个服务。带 watchdog 的现场请避免此操作。
 
 顶层脚本至少要有一项执行操作，例如调用函数或读取可能触发 getter 的属性。仅声明或导出的脚本可在开头使用 `"I know this is a no-op script"`。顶层 Promise 调用应使用 `await` 或 `.then()` 处理，可用 `"I intentionally allow unawaited Promises"` 显式豁免。
@@ -144,11 +146,11 @@ console.log(frames);
 
 合成类型按目标 GCC 的布局规则计算，支持位域、枚举、匿名成员、字节序、对齐及 packing。`Type.offsetOf()` 查询静态偏移，`Type.layout()` 展示布局，`Type.$readBytes(addr)` 和 `Type.$writeBytes(addr, bytes)` 同步访问静态存储。终止指针用 `$deref()` 读取序列，用 `$writeContents()` 写入序列和终止元素。写入超过原序列范围时，结果包含 `warning`。
 
-`m.findTypes()` 查询 DWARF 类型及模块。同步 `dbg.attachDwarf(file, position?)` 可加载额外的 ELF 调试文件。`position` 支持 ELF 加载偏移或节起始地址映射，省略时要求唯一匹配模块。加载后可在下一次 `script_run` 中用 `m.fromDwarf()` 获取静态类型检查。调用栈提供 `missingDebugSections` 以标识缺少的符号和 DWARF 节。
+`m.findTypes()` 查询 DWARF 类型及模块。同步 `dbg.attachDwarf(file, position?)` 可加载额外的 ELF 调试文件。`position` 支持 ELF 加载偏移或节起始地址映射，省略时要求唯一匹配模块。加载后可在下一次 `script_run` 中用 `m.fromDwarf()` 获取静态类型检查。省略位置且 Build ID 唯一匹配运行模块时，可从调试文件的符号表补充静态数据符号。仅借用另一构建的布局时，先核对布局，再用 `dbg.loadDwarfTypes(file).fromDwarf("Packet").at(address)`，地址仍从目标获取。调用栈提供 `missingDebugSections` 以标识缺少的符号和 DWARF 节。
 
 `await dbg.addrToLine(addr)` 在后台查询源码行，找不到行号时返回 `null`。`await dbg.requireSymbol(name)` 在后台查找符号，找不到时抛错。可选符号用 `await dbg.findSymbol(name)`，找不到时返回 `null`。两者遇到同名歧义都会抛错。
 
-`await dbg.coredump(path, "minimal")` 将压缩 core 写到服务端路径。采集结束即归还临时暂停，随后完成压缩和输出。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
+在暂停作用域和回调外使用 `await dbg.coredump(path, "minimal")` 将压缩 core 写到服务端路径。采集结束即归还临时暂停，随后完成压缩和输出。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
 
 观察点只使用硬件槽位，槽位不足时安装失败。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 
@@ -195,7 +197,7 @@ npm --prefix tests/types test
 
 debug 构建单独为 QuickJS 的 `rquickjs-sys` 使用 `opt-level = 2`，aidbg 仍可增量编译。ARM64 musl 可用 `cargo build --locked --bins --target aarch64-unknown-linux-musl`。本机可用 `AIDBG_TEST_BIN_DIR=target/debug bash tests/run.sh` 验证 debug 版。
 
-集成测试使用本机 Unix 套接字及 ptrace。GCC 编译 DWARF 4 fixture，有 Clang 时同时编译 DWARF 5 版本。加上 `--lease` 会额外等待会话租约过期并检查目标已被释放。
+集成测试使用本机 Unix 套接字及 ptrace。GCC 编译 DWARF 4 fixture，有 Clang 时同时编译 DWARF 5 版本。加上 `--lease` 会断开客户端 31 秒，检查空闲会话与目标调用的恢复。服务端单元测试模拟空闲 1 小时并检查目标已被释放。
 
 运行 `python3 tests/benchmark.py run` 可按 commit 保存本机 release 性能基准和阶段计时。查看历史、固定对比版本和复测旧 commit 的方法见[性能基准](docs/debugger-benchmarks.md#本机-release-性能基准)。
 

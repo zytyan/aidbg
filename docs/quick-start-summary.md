@@ -4,12 +4,13 @@
 
 `connect({})` → `shell({command:"ps -eo pid,comm,args"})` → `attach({pid})` → `status({})`
 
-`script_run({src:"..."})` · TypeScript, top-level await
+TypeScript · top-level await · reuse one connection and attachment · `script_run({client:"probe.ts"})` → `script_run({src:"console.log(dbg.pid)"})`
+Resume within 1 hour of inactivity with `connect({session:previousToken})`. To skip scratch allocation use `attach({pid,scratchpad:false})`.
 
 ## Symbols · DWARF · memory · no pause
 
 ```ts
-const s = await dbg.requireSymbol("packet"); // findSymbol returns null on a miss
+const s = await dbg.requireSymbol("packet"); // or "libapp.so!packet" · findSymbol returns null on a miss
 const p = m.fromDwarf("Packet").at(s.address);
 console.log(p.length.$read(), p.tail[1].$read());
 if (p.node.$read() !== 0n) console.log(p.node.$deref().value.$read());

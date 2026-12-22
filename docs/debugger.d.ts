@@ -534,7 +534,8 @@ export interface Thread {
      * Uses frame 0 by default. Frame reads can temporarily stop this thread. */
     eval(expr: string, options?: { frame?: number; locals?: object }): Promise<EvalResult>;
     /** await t.evalAllowTargetCalls("counted()") runs a target function once on a live thread at frame 0.
-     * Calls can write, block or terminate the process. Never retry an unknown result. */
+     * Calls can write, block indefinitely or terminate the process. Native call time consumes no
+     * script or pause budget. On wait_timeout use script_wait with the same script_id. Never retry. */
     evalAllowTargetCalls(expr: string, options?: { frame?: number; locals?: object }): Promise<EvalResult>;
 
     /** 一次读取通用寄存器。返回前归还本次临时暂停。 */
@@ -542,7 +543,8 @@ export interface Thread {
     /** 含浮点和向量寄存器。向量为本地副本，修改字节不会写回目标。 */
     readFullRegisters(): Promise<Readonly<FullX86Registers> | Readonly<FullARM64Registers>>;
 
-    /** 注入系统调用；根据 scratchpad 状态决定是否需暂停其他线程 */
+    /** await t.injectSyscall(nr, ...args) waits for syscall exit on this thread.
+     * One injection at a time. A blocking syscall may wait indefinitely. */
     injectSyscall(id: bigint, ...args: bigint[]): Promise<bigint[]>;
     /** 运行时短暂停住本线程复制寄存器和栈，恢复后解析。栈副本最多 1 MiB，深栈可能截断。 */
     backtrace(limit?: number): Promise<readonly StackFrame[]>;
@@ -799,6 +801,9 @@ export interface Debugger {
     detach(): Promise<void>;
     /** 普通 fork 默认跟踪父进程。child 模式切换至子进程并暂停在 fork 边界。 */
     setForkPolicy(mode: "parent" | "child"): void;
+    /** const T = dbg.loadDwarfTypes("/srv/build/app.debug").fromDwarf("Packet");
+     * Server path. Imports layouts only. Verify layout compatibility before T.at(address). */
+    loadDwarfTypes(file: string): { fromDwarf(name: string): Type.Base<any> };
     /** Load additional DWARF for the active target. An explicit position may be needed for cores. */
     attachDwarf(file: string, position?: bigint | Readonly<Record<string, bigint>>): void;
     /** Inspect the QuickJS heap and the server's current memory headroom. */
@@ -824,7 +829,7 @@ export interface Debugger {
 
     /**
      * 默认在 run / attach 时执行。scratchpad:false 关闭自动分配，本方法显式开启并幂等准备。
-     * 已有 scratchpad 时可仅令当前线程执行 eval 与 injectSyscall；否则需暂停所有其他线程。
+     * injectSyscall 只借用指定线程，关闭 scratchpad 时使用 vDSO。调用 C 函数需要 scratchpad。
      */
     prepareScratchPad(): Promise<void>;
     /**
@@ -861,7 +866,7 @@ export interface Debugger {
     disassemble(at: AddressOrSymbol, count?: number): Instruction[];
 
     /**
-     * 生成 coredump（默认 zstd level 1 压缩；可用双核时采用采集+压缩双线程）。
+     * 在暂停和命中回调外生成 coredump。采集会暂停整个进程，完成后恢复，再完成压缩和写盘。
      * coredump 调试模式下调用将抛出 NotSupport 异常。
      */
     coredump(toFile: string, kind: CoredumpKind): Promise<void>;

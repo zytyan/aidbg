@@ -718,6 +718,7 @@ def validate_quick_start(client, fixture, owned):
     pid = launched["result"]["pid"]
     owned.add(pid)
     for snippet in re.findall(r"```ts\n(.*?)```", client.quick_start, re.S):
+        snippet = snippet.replace("/srv/build/libapp.so", str(fixture)).replace("libapp.so!packet",Path(fixture).name+"!packet")
         reply = client.tool("script_run", src=snippet, result_wait_ms=6000)
         assert reply["result"]["status"] == "completed", (snippet, reply)
 
@@ -745,6 +746,7 @@ def validate_quick_start(client, fixture, owned):
     pid = client.tool("run", path=fixture, arg=["attach-threads"], pause=False)["result"]["pid"]
     owned.add(pid)
     for snippet in re.findall(r"```ts\n(.*?)```", client.basic_help, re.S):
+        snippet = snippet.replace("/srv/build/libapp.so", str(fixture)).replace("libapp.so!packet",Path(fixture).name+"!packet")
         reply = client.tool("script_run", src=snippet, result_wait_ms=6000)
         assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
     client.script("await dbg.kill();")
@@ -1439,6 +1441,15 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
                     hit?.match, hit?.offset, hit?.name, dbg.symbolAt(address)?.match);
     """, result_wait_ms=5000)
     assert logs(no_dwarf) == [[True, "module", "0", None, "exact"]], no_dwarf
+    isolated = client.script(f"""
+        const types = dbg.loadDwarfTypes({json.dumps(debug_image)});
+        const T = types.fromDwarf("Spec03Packet");
+        const s = await dbg.requireSymbol("stripped-fixture!spec03_packet");
+        console.log(T.at(s.address).ipv4.$read(), m.findTypes("Spec03Packet").length,
+                    await dbg.findSymbol("manual_static_counter") === null,
+                    await m.typeOfVar("spec03_packet") === undefined);
+    """, result_wait_ms=5000)
+    assert logs(isolated) == [[0x12345678, 0, True, True]], isolated
     attached = client.script(f"""
         const address = (await dbg.requireSymbol("fixture_stop")).address;
         dbg.attachDwarf({json.dumps(debug_image)});
@@ -1447,6 +1458,11 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
             await m.typeOfVar("spec03_packet") !== undefined);
     """, result_wait_ms=5000)
     assert logs(attached) == [[True, True, True]], attached
+    manual = client.script("""
+        const s = await dbg.requireSymbol("stripped-fixture!manual_static_counter");
+        console.log(dbg.memory.readUint32(s.address), (await fmt.gdb("p manual_static_counter")).trim());
+    """, result_wait_ms=5000)
+    assert logs(manual) == [[42,"42"]], manual
     dwarf = client.script("""
         const Packet = m.fromDwarf("struct Spec03Packet");
         const packet = Packet.at((await dbg.requireSymbol("spec03_packet")).address);
@@ -3437,6 +3453,12 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
             assert not reply["paused_threads"] and reply["result"]["scratchpad_skipped"], reply
             client.script("await dbg.preloadDwarf();")
             assert not client.tool("attach", pid=service.pid)["result"]["scratchpad"]
+            other = Client(client_exe, socket, "other-owner-" + os.urandom(16).hex())
+            try:
+                conflict = other.tool("attach", pid=service.pid, error=True)
+                assert "already traced by this aidbg-server" in conflict["error"] and "connect(" in conflict["error"], conflict
+            finally:
+                other.close()
             request(b"b")
             client.tool("gdb", command="set $probe=&packet; p $probe->length")
             reply = client.script('console.log(await fmt.gdb("p $probe->tail[1]"));')
@@ -3554,34 +3576,31 @@ if ((await t.eval("6 * 7")).value !== 42 || (await t.eval("0 && counted()")).val
             assert not reply["paused_threads"], reply
             if lease:
                 previous_status = client.tool("status")["result"]
-                time.sleep(31)
-                assert client.tool("status")["result"] == previous_status
+                # Stay disconnected beyond the former 30 s lease, both with
+                # an idle target and with a native call still in progress.
                 client.close()
-                client = Client(client_exe, socket, token, resume=True, web=True)
-                assert client.tool("status")["result"] == previous_status
+                with subprocess.Popen([fixture, "attach"], stdout=subprocess.PIPE) as peer:
+                    key = "lease-call-" + os.urandom(16).hex()
+                    other = Client(client_exe, socket, key)
+                    try:
+                        assert peer.stdout.readline() == b"ready\n"
+                        other.tool("attach", pid=peer.pid)
+                        pending = other.script('console.log((await dbg.thread(dbg.pid).evalAllowTargetCalls("fixture_delayed_call(33000)")).text)', result_wait_ms=250)
+                        assert pending["result"]["status"] == "wait_timeout", pending
+                        other.close()
+                        time.sleep(31)
+                        client = Client(client_exe, socket, token, resume=True, web=True)
+                        assert client.tool("status")["result"] == previous_status
+                        other = Client(client_exe, socket, key, resume=True)
+                        done = other.tool("script_wait", script_id=pending["result"]["script_id"], result_wait_ms=5000)
+                        assert logs(done) == [["42"]] and not done["paused_threads"], done
+                        other.script("await dbg.detach()")
+                    finally:
+                        peer.kill()
+                        other.close()
                 reply = client.web_snapshot()
                 assert not reply["paused_threads"], reply
-                client.close()
-                start = time.monotonic()
-                while time.monotonic() - start < 34:
-                    tracer = next(line for line in Path(f"/proc/{target.pid}/status").read_text().splitlines()
-                                  if line.startswith("TracerPid:")).split()[1]
-                    if tracer == "0":
-                        elapsed = time.monotonic() - start
-                        assert 26 < elapsed < 34, elapsed
-                        break
-                    time.sleep(.25)
-                else:
-                    raise AssertionError("session lease did not detach the target")
-                probe = Client(client_exe, socket, "post-expiry-probe-0123456789")
-                try:
-                    stale = probe.rpc("tools/call", name="connect", arguments={
-                        "socket": socket, "session": token, "output_format": "structured"})
-                    assert stale["isError"] and stale["structuredContent"]["error_code"] == "SESSION_LOST", stale
-                finally:
-                    probe.close()
-            else:
-                client.script("await dbg.detach();")
+            client.script("await dbg.detach();")
         finally:
             target.kill()
             client.close()
@@ -3788,7 +3807,7 @@ def validate_known_issues(client, fixture, owned, directory):
     assert [rollback, bound, exited] == [[True], [True], [23]], reply
     issue = next(row["value"] for row in reply["output"] if row["value"]["kind"] == "script_error")
     assert all(part in issue["message"] for part in (
-        f"PID {pid}", "fixture_linked", "session-test.so", "stop target threads", "target exited",
+        f"PID {pid}", "fixture_linked", "session-test.so", "bind pending breakpoint", "target exited",
     )), issue
     assert (issue["line"], issue["column"], issue["sourceLine"].strip()) == (
         23, 13, 'dbg.pendingBreakpoint("fixture_linked", null, {module:"session-test.so"});'

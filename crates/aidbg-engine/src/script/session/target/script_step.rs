@@ -89,7 +89,32 @@ impl Live {
         Ok(())
     }
 
+    // At function entry the frame-pointer chain still names the caller's
+    // caller. Validate an actual call to this PC before trusting SP/LR.
+    fn entry_return(&self,tid:i32)->Option<Destination> {
+        let (pc,sp)=self.step_position(tid).ok()?;
+        #[cfg(target_arch="x86_64")]
+        {
+            let ret=self.trace.read_word(sp,8).ok()?;
+            let mut bytes=[0;5];
+            if self.trace.read_code_prefix(ret.checked_sub(5)?,&mut bytes).ok()? != 5 || bytes[0]!=0xe8 {return None}
+            let rel=i32::from_le_bytes(bytes[1..].try_into().ok()?);
+            (ret.checked_add_signed(rel as i64)==Some(pc)).then_some(Destination{pc:ret,sp:Some(sp.checked_add(8)?),call:None})
+        }
+        #[cfg(target_arch="aarch64")]
+        {
+            let ret=nix::sys::ptrace::getregs(nix::unistd::Pid::from_raw(tid)).ok()?.regs[30];
+            let site=ret.checked_sub(4)?;
+            let mut bytes=[0;4];
+            if self.trace.read_code_prefix(site,&mut bytes).ok()? != 4 {return None}
+            let insn=u32::from_le_bytes(bytes);
+            let rel=((insn << 6) as i32 >> 4) as i64;
+            (insn>>26==0b100101 && site.checked_add_signed(rel)==Some(pc)).then_some(Destination{pc:ret,sp:Some(sp),call:None})
+        }
+    }
+
     pub fn start_step(&mut self, id: u64, args: api::StepArgs) -> Result<()> {
+        self.require_idle_call()?;
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         let tid = args.tid;
         if !self.held(tid) {
@@ -141,7 +166,7 @@ impl Live {
                 finish_frame=frames.get(1).copied();
                 let frame=frames.first()?;
                 cfi.then_some(Destination { pc:frame.caller, sp:Some(frame.caller_sp), call:None })
-            }),
+            }).or_else(||self.entry_return(tid)),
             "step" | "next" | "branch" | "call" | "deliver" => None,
             _ => return Err(error("unknown step mode")),
         };
@@ -277,7 +302,11 @@ impl Live {
                 if task.remaining == 0 { return Ok(true); }
                 return Err(error("step interrupted by a syscall catch"));
             }
-            self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
+            let thread=self.trace.threads.get_mut(&tid).unwrap();
+            thread.control.handled = true;
+            if !self.trace.syscall_all && !self.trace.syscall_threads.contains(&tid) {
+                thread.stop = Some(Stop::Step);
+            }
         }
         if let StepPhase::Instruction(instruction) = task.phase {
             if instruction.disarmed { self.program(tid)?; }
@@ -327,12 +356,12 @@ impl Live {
                     self.trace.redirected.is_some_and(|link| address == link.pad && link.tid == tid),
                 _ => false,
             };
-            if ours && task.line.is_some() && matches!(trap,ReturnTrap::Software) && self.new_step_event(tid)? {
+            if ours && !self.suppressed(tid) && task.line.is_some() && matches!(trap,ReturnTrap::Software) && self.new_step_event(tid)? {
                 return Err(error("source step interrupted by user breakpoint"))
             }
             if !ours {
                 if let Stop::Software {address} = stop
-                    && self.step_sites.contains_key(&address) && !self.new_step_event(tid)?
+                    && (self.suppressed(tid) || (self.step_sites.contains_key(&address) && !self.new_step_event(tid)?))
                 {
                     // Another task owns this site. Cross it without dropping our
                     // own return point or resuming unrelated debugger stops.
@@ -367,13 +396,12 @@ impl Live {
                     Some(Stop::Syscall) => self.handled(tid),
                     _ => false,
                 };
-                let fast = !self.suppressed(tid);
-                if fast && can_resume && pc != dest.pc && self.arm_step_trap(task, pc)? {
+                if can_resume && pc != dest.pc && self.arm_step_trap(task, pc)? {
                     self.trace.resume(tid)?;
                     self.advanced(tid);
                     return Ok(false);
                 }
-                if (!fast || (pc != dest.pc && can_resume))
+                if pc != dest.pc && can_resume
                     && (self.trace.syscall_all || self.trace.syscall_threads.contains(&tid))
                 {
                     return Err(error("cannot preserve syscall capture without a temporary breakpoint"));
@@ -403,11 +431,26 @@ impl Live {
             }
             let (pc, sp) = self.step_position(tid)?;
             let (decoder, width) = disassembly::decoder(regs::ARCH)?;
-            let mut bytes = [0; 15];
-            let got = self.trace.read_code_prefix(pc, &mut bytes[..width as usize])?;
-            let decoded = decoder.disasm_count(&bytes[..got], pc, 1)?;
+            let scan=matches!(task.args.mode.as_str(),"branch"|"call"|"finish");
+            let mut bytes = [0; 4096];
+            let size=if scan {bytes.len()} else {width as usize};
+            let got = self.trace.read_code_prefix(pc, &mut bytes[..size])?;
+            let decoded = decoder.disasm_count(&bytes[..got], pc, if scan {4096} else {1})?;
             let insn = decoded.iter().next().ok_or_else(|| error("could not decode instruction"))?;
             let flow = disassembly::instruction_flow(regs::ARCH, insn.id());
+            if scan && flow==Flow::Other {
+                // Only cross decoded fall-through instructions. Never guess
+                // beyond a partial instruction, control transfer or syscall.
+                let mut last=pc;
+                for op in decoded.iter(){
+                    last=op.address();
+                    if disassembly::instruction_flow(regs::ARCH,op.id())!=Flow::Other {break}
+                }
+                if last>pc && !self.user_site(last) {
+                    task.destination=Some(Destination{pc:last,sp:None,call:None});
+                    continue
+                }
+            }
             match task.args.mode.as_str() {
                 "branch" if flow.is_branch() => {
                     task.remaining -= 1;
@@ -444,7 +487,7 @@ impl Live {
             result?;
             Ok(())
         })?;
-        if !matches!(self.trace.threads.get(&tid).and_then(|t| t.stop), Some(Stop::Step | Stop::Interrupt)) {
+        if !matches!(self.trace.threads.get(&tid).and_then(|t| t.stop), Some(Stop::Step | Stop::Interrupt | Stop::Syscall)) {
             return Err(error("step interrupted while crossing software breakpoint"));
         }
         Ok(())
@@ -460,16 +503,33 @@ impl Live {
     fn single_instruction(&mut self, task: &mut StepTask) -> Result<bool> {
         let tid = task.tid;
         let stop = self.trace.threads[&tid].stop;
-        if let Some(Stop::Software {address}) = stop {
-            self.cross_step_site(tid, address, task.deadline)?;
-            return Ok(false);
-        }
         let disarmed = matches!(stop, Some(Stop::Breakpoint {..}));
         let pc = self.step_position(tid)?.0;
-        if !disarmed && self.step_sites.contains_key(&pc) && !self.user_site(pc) {
+        let patched = matches!(stop,Some(Stop::Software {..}))
+            || (!disarmed && self.step_sites.contains_key(&pc) && !self.user_site(pc));
+        if patched {
             self.cross_step_site(tid, pc, task.deadline)?;
-            return Ok(false);
+            if !matches!(self.trace.threads[&tid].stop, Some(Stop::Syscall)) { return Ok(false); }
+        } else if self.trace.at_syscall(tid,pc) {
+            if disarmed { breakpoint::disarm(tid)?; }
+            let entry = self.trace.syscall_stop(tid, task.deadline.min(Instant::now()+DEADLINE));
+            if disarmed { self.program(tid)?; }
+            entry?;
+            self.advanced(tid);
+        } else {
+            return self.step_native_instruction(task,pc,stop,disarmed);
         }
+        if !matches!(self.trace.threads[&tid].stop, Some(Stop::Syscall))
+            || !super::super::syscalls::is_entry(tid)? || !self.filtered_syscall(tid)? {
+            return Err(error("step interrupted at syscall entry"));
+        }
+        self.trace.step_syscall(tid)?;
+        task.phase = StepPhase::SyscallExit;
+        Ok(false)
+    }
+
+    fn step_native_instruction(&mut self, task:&mut StepTask,pc:u64,stop:Option<Stop>,disarmed:bool)->Result<bool>{
+        let tid=task.tid;
         if disarmed { breakpoint::disarm(tid)?; }
         task.phase = StepPhase::Instruction(Instruction {exec_pc: None, disarmed, pc:Some(pc)});
         let syscall_exit = matches!(stop,Some(Stop::Syscall)) && self.handled(tid)

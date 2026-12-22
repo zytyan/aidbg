@@ -41,6 +41,8 @@ impl Live {
             dwarf: Vec::new(),
             auto_scratch: true,
             scratch: None,
+            injection: None,
+            call_result: None,
         }
     }
 
@@ -65,7 +67,17 @@ impl Live {
         if crate::machine(&root).map_err(|issue| proc_error("exe", issue))? != regs::ARCH {
             return Err(error("target ABI does not match the debugger"));
         }
-        let tracing_error = |issue| error(format!("attach: pid {pid}: cannot attach ({issue})"));
+        let tracing_error = |issue| {
+            let tracer = status.field("TracerPid").and_then(|s|s.parse::<i32>().ok()).filter(|&tid|tid>0);
+            if let Some(tid) = tracer {
+                if procfs::Status::read(&PathBuf::from(format!("/proc/{tid}")))
+                    .is_ok_and(|s| s.field("Tgid")==Some(&std::process::id().to_string())) {
+                    return error(format!("attach: pid {pid} already traced by this aidbg-server. Reuse the attached session or reconnect with connect({{session: <previous token>}})."));
+                }
+                return error(format!("attach: pid {pid} already traced by TID {tid} ({issue})"));
+            }
+            error(format!("attach: pid {pid}: cannot attach ({issue})"))
+        };
         let mut trace = Trace::new(pid, &root, start).map_err(tracing_error)?;
         trace.monitor();
         symbols::inspect::warm_dwarf(pid);

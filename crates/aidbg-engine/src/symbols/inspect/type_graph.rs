@@ -250,6 +250,7 @@ struct CachedGraph {
 #[derive(Default)]
 pub(super) struct GraphCache {
     entries: VecDeque<CachedGraph>,
+    pages: super::recent::Recent<(String, bool, usize), (gimli::DebugInfoOffset<usize>, Offset)>,
     bytes: usize,
 }
 impl GraphCache {
@@ -527,7 +528,15 @@ impl offline::DwarfImage {
             return Ok((Vec::new(), 0));
         }
         let mut results: Vec<(String, Graph)> = Vec::new();
-        let mut matched = 0;
+        // The extra row in an unqualified glob page is the first candidate
+        // for the next page. Keep its raw DIE position, independent of graph
+        // expansion and deduplication. Qualified names need the scope stack.
+        let page = name_match == TypeNameMatch::Glob && !qualified && limit > 1;
+        let resume = if page && offset > 0 {
+            self.graphs().pages.get(&(pattern.to_owned(), include_functions, offset)).copied()
+        } else { None };
+        let mut matched = if resume.is_some() { offset } else { 0 };
+        let mut position = matched;
         let mut complete = true;
         let matches_tag = |tag| (include_functions || tag != gimli::DW_TAG_subprogram)
             && kind.is_none_or(|expected| expected == tag);
@@ -581,6 +590,8 @@ impl offline::DwarfImage {
             let mut scanned = 0;
             let mut unscoped_only = true;
             while let Some(header) = units.next()? {
+                let unit_id = header.debug_info_offset();
+                if resume.is_some_and(|(id, _)| unit_id < Some(id)) { continue; }
                 if exact && !qualified && self.data.type_locations(pattern).is_some() {
                     // A background index completed while we were scanning.
                     // Re-run using the original spelling and pagination.
@@ -600,7 +611,10 @@ impl offline::DwarfImage {
                     unscoped_only = false;
                 }
                 let unit = Unit::new_with_abbreviations(&dwarf, header, abbrevs)?;
-                let mut entries = unit.entries();
+                let mut entries = match resume {
+                    Some((id, die)) if unit_id == Some(id) => unit.entries_at_offset(die)?,
+                    _ => unit.entries(),
+                };
                 let mut scopes = Vec::new();
                 while let Some(entry) = entries.next_dfs()? {
                     scanned += 1;
@@ -653,6 +667,11 @@ impl offline::DwarfImage {
                     if !matches {
                         continue;
                     }
+                    if page && position == offset + limit - 1 && let Some(id) = unit_id {
+                        self.graphs().pages.put((pattern.to_owned(), include_functions, position),
+                            (id, entry.offset()), 16);
+                    }
+                    position += 1;
                     if visit(&unit, entry.offset(), name)? {
                         return Ok((results, matched));
                     }

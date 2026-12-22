@@ -31,6 +31,9 @@ pub(super) struct Scopes {
 
 impl Scopes {
     pub fn clear(&mut self) { self.active.clear(); }
+    pub fn close_callback(&mut self, rows:&[u64]) {
+        self.active.retain(|_,s|s.owner.sequence.is_none_or(|seq|!rows.contains(&seq)));
+    }
     pub fn revoke(&mut self, tid:i32) { self.active.retain(|_,scope| !scope.members.contains_key(&tid)); }
     pub fn close_pause(&mut self, id:u64) { self.active.retain(|_,s|s.owner.pause != Some(id)); }
     pub fn close(&mut self, id:u64) { self.active.remove(&id); }

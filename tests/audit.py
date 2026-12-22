@@ -60,6 +60,54 @@ def check_live_queries(c, fixture, root):
                 assert logs(reply) == [[True]] and not reply["paused_threads"] and not reply["signals"], reply
 
             assert_progress()
+            # Client waits may expire. The target runs at native speed, other
+            # threads keep working, and the caller retains its pause budget.
+            start = time.monotonic()
+            pending = c.script("""
+                let hits = 0;
+                const bp = dbg.softwareBreakpointOnce("fixture_delayed_call", () => { hits++; });
+                await dbg.thread(dbg.pid).withPauseThis(async t => {
+                    const row = await t.evalAllowTargetCalls("fixture_delayed_call(3000)");
+                    if (hits !== 1) throw Error("missing or repeated nested callback");
+                    console.log(row.text, Object.keys(await t.readRegisters()).length > 0);
+                });
+            """, result_wait_ms=200)
+            assert pending["result"]["status"] == "wait_timeout", pending
+            status = c.tool("status")
+            assert "fixture_delayed_call" in str(status["result"]), status
+            assert_progress()
+            conflict = c.script("""
+                try { await dbg.thread(dbg.pid).evalAllowTargetCalls("fixture_sum(1,2)"); }
+                catch(e) { console.log(String(e).includes("in progress")); }
+                try { await dbg.detach(); } catch(e) { console.log(String(e).includes("in progress")); }
+            """)
+            assert logs(conflict) == [[True],[True]], conflict
+            done = c.tool("script_wait", script_id=pending["result"]["script_id"], result_wait_ms=5000)
+            assert logs(done) == [["42",True]] and not done["paused_threads"], done
+            assert time.monotonic()-start >= 3
+            assert_progress()
+            typed = c.script("""
+                const t = dbg.thread(dbg.pid);
+                const fn = m.function({args:[m.i32()],returns:m.i32()});
+                const addr = (await dbg.requireSymbol("fixture_delayed_call")).address;
+                console.log((await fn.at(addr,t.tid)(900)).$read());
+            """, result_wait_ms=3000)
+            assert logs(typed) == [[42]] and not typed["paused_threads"], typed
+            assert_progress()
+            # Neither charge the sleep nor reset the spent part of the 750 ms scope.
+            budget = c.tool("script_run", src="""
+                await dbg.thread(dbg.pid).withPauseThis(async t => {
+                    const before = Date.now();
+                    while (Date.now()-before < 400) {}
+                    console.log((await t.evalAllowTargetCalls("fixture_delayed_call(900)")).text);
+                    const after = Date.now();
+                    while (Date.now()-after < 450) {}
+                    console.log("budget reset");
+                });
+            """, result_wait_ms=4000, error=True)
+            assert logs(budget) == [["42"]] and "PAUSE_TIMEOUT" in str(budget["output"]), budget
+            assert not budget["paused_threads"], budget
+            assert_progress()
             # Both orders must reject the second operation before exposing
             # a paused input handler to MCP. The sibling must always progress.
             question = 't.dangerHoldThreadAndAsk("I understand this thread will remain paused while I think",{},500)'
@@ -421,6 +469,11 @@ await dbg.waitExit(2000);'''
         assert any("x"*50000 in json.dumps(r) for r in data("raw_reply"))
         verify_live_queries(data, counts)
         events=data("engine")
+        durations = [e for e in events if e["event"]=="call_duration"]
+        assert any(e["elapsed_us"] >= 3000000 for e in durations), durations
+        for entry in durations:
+            states = [e["state"] for e in events if e["event"]=="expr_call" and e.get("call")==entry["call"]]
+            assert states == ["dispatch","returned"], states
         assert any(e["event"]=="memory" and e["sampled"] for e in events)
         assert [e["seq"] for e in events]==list(range(1,len(events)+1))
         assert {"stopped","resumed","exited"} <= {e["state"] for e in events if e["event"]=="thread"}

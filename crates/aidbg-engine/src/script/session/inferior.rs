@@ -15,6 +15,62 @@ const RETURN_OFFSET: u64 = 16;
 const NEXT_OFFSET: u64 = 32;
 const STACK_BYTES: u64 = 64 * 1024;
 
+pub(super) struct Injection {
+    tid: i32,
+    syscall: bool,
+    deferred: Option<libc::user_regs_struct>,
+    identity: u64,
+    address: u64,
+    name: Option<String>,
+    start: Instant,
+    audit: Option<std::sync::Arc<str>>,
+    sp: u64,
+    caller: u64,
+    returns: String,
+    general: libc::user_regs_struct,
+    vectors: Vec<u8>,
+    stop: Stop,
+    owner: crate::trace::control::Control,
+    follow_fork: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum CallValue {
+    Raw(aidbg_model::Bytes),
+    Syscall([i64;1]),
+    Expression(super::target::api::Evaluation),
+}
+
+impl Injection {
+    fn result(&self) -> Result<CallValue> {
+        if self.syscall {
+            let word = return_word(&ptrace::getregs(Pid::from_raw(self.tid))?) as i64;
+            if matches!(word,-512 | -513 | -514 | -516) {
+                return Err(error("Injected syscall interrupted. Result unknown. Do not retry automatically."));
+            }
+            return Ok(CallValue::Syscall([word]));
+        }
+        let width = scalar_width(&self.returns)?;
+        let mut raw = [0;8];
+        if self.returns.starts_with('f') {
+            let mut vectors = regs::read_vectors(self.tid)?;
+            raw[..width].copy_from_slice(vector_slice(&mut vectors,width)?);
+        } else if width != 0 {
+            raw = return_word(&ptrace::getregs(Pid::from_raw(self.tid))?).to_le_bytes();
+            raw[width..].fill(0);
+        }
+        if self.name.is_none() {
+            return Ok(CallValue::Raw(aidbg_model::Bytes(raw[..width].to_vec())));
+        }
+        let value = super::target::decode_scalar(&self.returns,raw);
+        Ok(CallValue::Expression(super::target::api::Evaluation {
+            r#type:Some(self.returns.clone()), text:value.to_string(), value,
+        }))
+    }
+}
+
+
 #[derive(Clone, Copy)]
 pub struct Scratch {
     code: u64,
@@ -54,69 +110,88 @@ impl Live {
         Ok(map.start + offset as u64)
     }
 
-    fn raw_syscall(
-        &mut self,
-        tid: i32,
-        instruction: u64,
-        number: u64,
-        args: &[u64],
-    ) -> Result<u64> {
-        if args.len() > 6 {
-            return Err(error("Linux syscalls accept at most six arguments"));
+    fn injection_stop(&self, tid:i32) -> Result<Stop> {
+        let t = self.trace.threads.get(&tid).ok_or_else(|| error("target thread exited"))?;
+        match t.stop {
+            Some(stop @ (Stop::Interrupt | Stop::ExecBoundary | Stop::Step)) => Ok(stop),
+            Some(stop @ (Stop::Breakpoint {..} | Stop::Software {..}))
+                if t.control.held() && t.control.handled => Ok(stop),
+            _ => Err(error("Thread has a pending target event. Let its callback run before injecting a call.")),
         }
-        let original_stop = self
-            .trace
-            .threads
-            .get(&tid)
-            .and_then(|thread| thread.stop)
-            .ok_or_else(|| error("syscall thread is not stopped"))?;
-        if !matches!(
-            original_stop,
-            Stop::Interrupt
-                | Stop::ExecBoundary
-                | Stop::Step
-                | Stop::Software { .. }
-                | Stop::Breakpoint { .. }
-        ) {
-            return Err(error("syscall thread stopped for signal delivery"));
-        }
-        let pid = Pid::from_raw(tid);
-        let original = ptrace::getregs(pid)?;
-        let mut working = original;
-        set_syscall(&mut working, instruction, number, args);
-        let deadline = Instant::now() + DEADLINE;
-        breakpoint::disarm(tid)?;
-        let outcome = (|| -> Result<u64> {
-            ptrace::setregs(pid, working)?;
-            loop {
-                let stop = self.trace.step_one(tid, deadline)?;
-                let at = regs::read(tid)?.stack.get(regs::PC)?;
-                // ARM64 Linux can report the single-step after SVC as
-                // SI_USER with sender 0. The PC check below ties it to SVC.
-                let synthetic_trap = matches!(stop, Some(Stop::Delivery(Signal::SIGTRAP)))
-                    && ptrace::getsiginfo(pid).is_ok_and(|info| {
-                        matches!(
-                            info.si_code,
-                            libc::TRAP_TRACE | libc::TRAP_BRKPT | libc::SI_KERNEL
-                        ) || (cfg!(target_arch = "aarch64")
-                            && info.si_code == libc::SI_USER
-                            && unsafe { info.si_pid() } == 0)
-                    });
-                if at == instruction + SYSCALL.len() as u64
-                    && (matches!(stop, Some(Stop::Step)) || synthetic_trap)
-                {
-                    self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Step);
-                    return Ok(return_word(&ptrace::getregs(pid)?));
+    }
+
+    fn save_caller(&mut self, tid:i32, stop:Stop) -> Result<libc::user_regs_struct> {
+        let mut general = ptrace::getregs(Pid::from_raw(tid))?;
+        #[cfg(target_arch="x86_64")]
+        {
+            if let Stop::Software{address}=stop { general.rip=address; }
+            // The syscall-exit restart fixup belongs to the original kernel
+            // return, not to our later register restore. Materialize it before
+            // borrowing the thread, otherwise libc can see errno 512..516.
+            if matches!(stop,Stop::Interrupt) && general.orig_rax!=u64::MAX
+                && matches!(general.rax as i64,-512 | -513 | -514 | -516) {
+                let site=general.rip.checked_sub(2).ok_or("invalid interrupted syscall PC")?;
+                if !self.trace.at_syscall(tid,site) {
+                    return Err(error("Cannot safely restart this interrupted syscall"));
                 }
-                if at == instruction && matches!(stop, Some(Stop::Interrupt | Stop::Step)) {
-                    continue;
-                }
-                return Err(error(
-                    "syscall injection interrupted by a signal or target exit",
-                ));
+                general.rip=site;
+                general.rax=if general.rax as i64 == -516 {libc::SYS_restart_syscall as u64} else {general.orig_rax};
+                general.orig_rax=u64::MAX;
             }
+        }
+        #[cfg(target_arch="aarch64")]
+        {
+            if let Stop::Software{address}=stop { general.pc=address; }
+            // At an interrupt the kernel has rewound PC to SVC but hasn't
+            // selected restart_syscall yet. Snapshotting x8 now would restart
+            // a relative timer from zero. Observe the actual entry, cancel it
+            // before execution and save the kernel-selected number instead.
+            if matches!(stop,Stop::Interrupt) && self.trace.at_syscall(tid,general.pc)
+                && matches!(general.regs[8] as libc::c_long,libc::SYS_nanosleep |
+                    libc::SYS_clock_nanosleep | libc::SYS_futex | libc::SYS_restart_syscall)
+            {
+                let deadline=Instant::now()+DEADLINE;
+                self.syscall_boundary(tid, true, deadline)?;
+                general.regs[8]=ptrace::getregs(Pid::from_raw(tid))?.regs[8];
+                let mut skip:i32=-1;
+                let io=libc::iovec{iov_base:std::ptr::addr_of_mut!(skip).cast(),iov_len:4};
+                // NT_ARM_SYSTEM_CALL changes the in-flight syscall number.
+                nix::errno::Errno::result(unsafe {
+                    libc::ptrace(libc::PTRACE_SETREGSET as _,tid,0x404usize,&io)
+                })?;
+                self.syscall_boundary(tid, false, deadline)?;
+                ptrace::setregs(Pid::from_raw(tid),general)?;
+                self.trace.threads.get_mut(&tid).unwrap().stop=Some(stop);
+            }
+        }
+        Ok(general)
+    }
+
+    fn syscall_boundary(&mut self,tid:i32,entry:bool,deadline:Instant)->Result<()> {
+        self.trace.syscall_stop(tid,deadline)?;
+        if !matches!(self.trace.threads.get(&tid).and_then(|t| t.stop),Some(Stop::Syscall))
+            || super::syscalls::is_entry(tid)? != entry {
+            return Err(error("syscall injection interrupted by a target event"));
+        }
+        Ok(())
+    }
+
+    // Only the debugger's own mmap/mprotect/munmap operations use this
+    // synchronous path. Public syscalls yield to the normal event loop.
+    fn raw_syscall(&mut self,tid:i32,instruction:u64,number:u64,args:&[u64])->Result<u64> {
+        let stop=self.injection_stop(tid)?;
+        let original=self.save_caller(tid,stop)?;
+        let pid=Pid::from_raw(tid);
+        let mut working=original;
+        set_syscall(&mut working,instruction,number,args);
+        breakpoint::disarm(tid)?;
+        let outcome=(|| {
+            ptrace::setregs(pid,working)?;
+            self.syscall_boundary(tid,true,Instant::now()+DEADLINE)?;
+            self.syscall_boundary(tid,false,Instant::now()+DEADLINE)?;
+            Ok(return_word(&ptrace::getregs(pid)?))
         })();
-        self.restore_inferior(tid, original, original_stop, None)?;
+        self.restore_inferior(tid,original,stop,None)?;
         outcome
     }
 
@@ -153,12 +228,8 @@ impl Live {
             )?)?;
             let setup = (|| {
                 live.trace.write_memory(code, SYSCALL)?;
-                // The call completes when PC reaches this mapped executable address.
-                #[cfg(target_arch = "x86_64")]
-                let nop = &[0x90];
-                #[cfg(target_arch = "aarch64")]
-                let nop = &[0x1f, 0x20, 0x03, 0xd5];
-                live.trace.write_memory(code + RETURN_OFFSET, nop)?;
+                // A private return trap. Never patch the callee or single-step its body.
+                live.trace.write_memory(code + RETURN_OFFSET, &crate::software_breakpoint::TRAP.to_ne_bytes())?;
                 // Each trap has room for an interrupted call's return stub.
                 let mut stops = vec![0u8; (page - NEXT_OFFSET) as usize];
                 for slot in stops.as_chunks_mut::<16>().0 {
@@ -212,6 +283,7 @@ impl Live {
     }
 
     pub fn syscall(&mut self, tid: i32, number: u64, args: &[u64]) -> Result<u64> {
+        self.require_idle_call()?;
         if let Some(scratch) = self.scratch {
             self.with_stopped(tid, |live| {
                 live.raw_syscall(tid, scratch.code, number, args)
@@ -304,7 +376,7 @@ impl Live {
         }
         if matches!(
             thread.stop,
-            Some(Stop::Step | Stop::Interrupt | Stop::Breakpoint { .. })
+            Some(Stop::Step | Stop::Interrupt | Stop::Breakpoint { .. } | Stop::Syscall)
         ) {
             thread.stop = Some(stop);
         }
@@ -316,7 +388,97 @@ impl Live {
         program
     }
 
-    pub fn call(&mut self, tid: i32, args: &CallArgs) -> Result<aidbg_model::Bytes> {
+    pub fn calling(&self) -> bool { self.injection.is_some() }
+
+    pub fn call_status(&self) -> Option<String> {
+        let call = self.injection.as_ref()?;
+        Some(format!("Target call in progress: {} at {:#x}, TID {}, {} ms elapsed. Do not retry.",
+            if call.deferred.is_some() {"waiting for original timed syscall"} else { call.name.as_deref().unwrap_or("C function") }, call.address, call.tid, call.start.elapsed().as_millis()))
+    }
+
+    pub fn require_idle_call(&self) -> Result<()> {
+        if self.calling() { return Err(error(self.call_status().unwrap())); }
+        Ok(())
+    }
+
+    fn validate_caller(&self,tid:i32)->Result<()> {
+        self.require_idle_call()?;
+        if self.has_steps() || self.fatal_pending() || self.trace.awaiting_fork() {
+            return Err(error("Cannot start a target call during a step, pending fatal signal or fork transition"));
+        }
+        if self.trace.threads.iter().any(|(&other,t)|other != tid && t.control.held()) {
+            return Err(error("A target call cannot hold other threads paused. Use withPauseThis on the calling thread."));
+        }
+        Ok(())
+    }
+
+    // A nested wait (even one in libc) can overwrite the kernel's one
+    // restart_block. Let the original wait finish before borrowing that
+    // thread. Other threads and the session event loop remain runnable.
+    fn dispatch_injection(&mut self,tid:i32,general:&libc::user_regs_struct,
+        working:libc::user_regs_struct, syscall:Option<u64>)->Result<Option<libc::user_regs_struct>> {
+        #[cfg(target_arch="aarch64")]
+        let (nr,pc)=(general.regs[8],general.pc);
+        #[cfg(target_arch="x86_64")]
+        let (nr,pc)=(general.rax,general.rip);
+        if nr==libc::SYS_restart_syscall as u64 && self.trace.at_syscall(tid,pc)
+            && !matches!(syscall.map(|n|n as libc::c_long),Some(libc::SYS_getpid|libc::SYS_gettid)){
+            ptrace::setregs(Pid::from_raw(tid),*general)?;
+            self.syscall_boundary(tid,true,Instant::now()+DEADLINE)?;
+            self.trace.step_syscall(tid)?;
+            return Ok(Some(working))
+        }
+        self.dispatch_now(tid,working,syscall.is_some())?;
+        Ok(None)
+    }
+
+    fn dispatch_now(&mut self,tid:i32,working:libc::user_regs_struct,syscall:bool)->Result<()> {
+        ptrace::setregs(Pid::from_raw(tid),working)?;
+        if syscall {
+            self.syscall_boundary(tid,true,Instant::now()+DEADLINE)?;
+            self.trace.step_syscall(tid)
+        } else {
+            self.trace.resume(tid)
+        }
+    }
+
+    pub(super) fn start_syscall(&mut self,tid:i32,number:u64,args:&[u64])->Result<()> {
+        self.validate_caller(tid)?;
+        // A raw fork would resume two tasks at a private syscall site with
+        // only one saved caller. C calls have a dedicated fork return pad.
+        if matches!(number as libc::c_long,libc::SYS_clone|libc::SYS_clone3)
+            || cfg!(target_arch="x86_64") && matches!(number,57|58) {
+            return Err(error("Use evalAllowTargetCalls with a C wrapper for process creation."));
+        }
+        if args.len()>6 {return Err(error("Linux syscalls accept at most six arguments"));}
+        let site=match self.scratch { Some(pad)=>pad.code, None=>self.vdso_syscall()? };
+        self.with_stopped(tid,|live|{
+            let stop=live.injection_stop(tid)?;
+            let general=live.save_caller(tid,stop)?;
+            let mut working=general;
+            set_syscall(&mut working,site,number,args);
+            breakpoint::disarm(tid)?;
+            let deferred=match live.dispatch_injection(tid,&general,working,Some(number)) {
+                Ok(deferred)=>deferred,
+                Err(e)=>{
+                    live.restore_inferior(tid,general,stop,None)?;
+                    return Err(e)
+                }
+            };
+            let thread=live.trace.threads.get_mut(&tid).unwrap();
+            live.injection=Some(Injection{
+                tid,syscall:true,deferred,identity:thread.identity,address:number,name:Some(format!("syscall {number}")),
+                start:Instant::now(),audit:crate::audit::current_call(),sp:0,caller:site,
+                returns:String::new(), general,vectors:Vec::new(),stop,
+                owner:std::mem::take(&mut thread.control),
+                follow_fork:std::mem::take(&mut live.trace.follow_fork),
+            });
+            Ok(())
+        })
+    }
+
+    pub(super) fn start_call(&mut self, tid: i32, args: &CallArgs, name:Option<&str>) -> Result<()> {
+        self.validate_caller(tid)?;
         let address = args.address.0;
         if !modules::is_executable_address(&self.root, address)? {
             return Err(error("C function address is not executable"));
@@ -326,7 +488,7 @@ impl Live {
             return Err(error("too many C arguments"));
         }
         let returns = args.returns.as_str();
-        let return_width = scalar_width(returns)?;
+        scalar_width(returns)?;
         let variadic = args.variadic;
         let fixed = args.fixed.map_or(arguments.len(), |n| n as usize);
         let mut int = Vec::new();
@@ -359,25 +521,8 @@ impl Live {
         self.prepare_scratch(Some(tid))?;
         let scratch = self.scratch.unwrap();
         self.with_stopped(tid, |live| {
-            let stop = live
-                .trace
-                .threads
-                .get(&tid)
-                .ok_or_else(|| crate::error("thread exited"))?
-                .stop
-                .ok_or_else(|| error("thread is not stopped"))?;
-            if !matches!(
-                stop,
-                Stop::Interrupt
-                    | Stop::ExecBoundary
-                    | Stop::Step
-                    | Stop::Breakpoint { .. }
-                    | Stop::Software { .. }
-            ) {
-                return Err(error("function call thread stopped for signal delivery"));
-            }
-            let pid = Pid::from_raw(tid);
-            let general = ptrace::getregs(pid)?;
+            let stop=live.injection_stop(tid)?;
+            let general=live.save_caller(tid,stop)?;
             let mut vectors = regs::read_vectors(tid)?;
             let caller = scratch.code + RETURN_OFFSET;
             let top = (scratch.code + scratch.size - (stack.len() * 8) as u64) & !15;
@@ -418,31 +563,89 @@ impl Live {
                     &int,
                     if variadic { fp.len() } else { 0 },
                 );
-                breakpoint::disarm(tid)?;
-                ptrace::setregs(pid, working)?;
-                let deadline = Instant::now() + DEADLINE;
-                for _ in 0..20_000 {
-                    let stop = live.trace.step_one(tid, deadline)?;
-                    if !matches!(stop, Some(Stop::Step | Stop::Interrupt)) {
-                        return Err(error("C call interrupted by a signal or breakpoint"));
-                    }
-                    let regs = regs::read(tid)?.stack;
-                    if regs.get(regs::PC)? == caller && regs.get(regs::SP)? == top {
-                        let bytes = if returns.starts_with('f') {
-                            let mut vectors = regs::read_vectors(tid)?;
-                            vector_slice(&mut vectors, return_width)?.to_vec()
-                        } else {
-                            return_word(&ptrace::getregs(pid)?).to_le_bytes()[..return_width]
-                                .to_vec()
-                        };
-                        return Ok(aidbg_model::Bytes(bytes.to_vec()));
+                live.dispatch_injection(tid,&general,working,None)
+            })();
+            if let Err(issue) = program {
+                live.restore_inferior(tid, general, stop, Some(&mut vectors))?;
+                return Err(issue);
+            }
+            let thread = live.trace.threads.get_mut(&tid).unwrap();
+            live.trace.call_return=Some((tid,caller));
+            live.injection = Some(Injection {
+                tid, syscall:false, deferred:program?, identity:thread.identity, address, name:name.map(str::to_owned), start:Instant::now(),
+                audit:crate::audit::current_call(), sp:top, caller, returns:returns.into(), general, vectors, stop,
+                owner:std::mem::take(&mut thread.control),
+                // The restore point belongs to this process. Never detach
+                // the caller to follow a fork while the call is outstanding.
+                follow_fork:std::mem::take(&mut live.trace.follow_fork),
+            });
+            crate::audit::record(||crate::audit::Event::ExprCall{tid,address,state:"dispatch"});
+            Ok(())
+        })
+    }
+
+    // Called after waitpid, before ordinary SIGTRAP dispatch. SIGTRAP sent by
+    // another process, user breakpoints and intervening signals keep their owners.
+    pub(super) fn poll_call(&mut self) -> Result<bool> {
+        let Some(call) = &self.injection else { return Ok(false) };
+        let tid = call.tid;
+        let gone = self.trace.exec_observed() ||
+            self.trace.threads.get(&tid).is_none_or(|t| t.identity != call.identity);
+        let mut fault=None;
+        if !gone {
+            let Some(stop)=self.trace.threads[&tid].stop else { return Ok(false) };
+            if call.deferred.is_some() {
+                if !matches!(stop,Stop::Syscall) || super::syscalls::is_entry(tid)? {return Ok(false)}
+                let call=self.injection.as_mut().unwrap();
+                call.general=ptrace::getregs(Pid::from_raw(tid))?;
+                let working=call.deferred.take().unwrap();
+                let syscall=call.syscall;
+                if matches!(return_word(&call.general) as i64,-512 | -513 | -514 | -516) {
+                    fault=Some(error("Caller wait was interrupted before injection."));
+                } else {
+                    match self.dispatch_now(tid,working,syscall) {
+                        Ok(())=>return Ok(false),
+                        Err(e)=>fault=Some(e),
                     }
                 }
-                Err(error("C function exceeded the step budget"))
-            })();
-            live.restore_inferior(tid, general, stop, Some(&mut vectors))?;
-            program
-        })
+            } else if let Stop::Delivery(sig @ (Signal::SIGSEGV|Signal::SIGBUS|Signal::SIGILL|Signal::SIGFPE))=stop
+                && ptrace::getsiginfo(Pid::from_raw(tid))?.si_code>0
+                && self.unhandled_fault(tid,sig as i32) {
+                fault=Some(error(format!("Injected call faulted with {sig} at {:#x}. Caller registers restored. Side effects may remain. Do not retry.",crate::software_breakpoint::pc(tid)?)));
+            } else if call.syscall {
+                if !matches!(stop,Stop::Syscall) || super::syscalls::is_entry(tid)? {return Ok(false)}
+            } else if !matches!(stop,Stop::Delivery(Signal::SIGTRAP))
+                || crate::software_breakpoint::trap_address(tid) != Some(call.caller)
+                || !matches!(ptrace::getsiginfo(Pid::from_raw(tid))?.si_code,libc::SI_KERNEL | libc::TRAP_BRKPT)
+                || regs::read(tid)?.stack.get(regs::SP)? != call.sp { return Ok(false); }
+        }
+        self.trace.call_return=None;
+        let mut call = self.injection.take().unwrap();
+        self.trace.follow_fork = call.follow_fork;
+        let _scope = crate::audit::enter(call.audit.take());
+        let address = call.address;
+        let result = if gone {
+            Err(error("Target thread exited or executed a new image during a call. Result unknown. Do not retry."))
+        } else {
+            let result = match fault {Some(e)=>Err(e),None=>call.result()};
+            // An async callback may have removed the caller's breakpoint
+            // while its original, already rewound PC was saved.
+            if let Stop::Software { address } = call.stop && !self.trace.has_patch(address) {
+                call.stop = Stop::Interrupt;
+            }
+            let thread = self.trace.threads.get_mut(&tid).unwrap();
+            thread.stop = Some(Stop::Interrupt);
+            thread.control = call.owner;
+            let held = thread.control.held();
+            self.restore_inferior(tid,call.general,call.stop,(!call.syscall).then_some(&mut call.vectors))
+                .and_then(|_| if held { Ok(()) } else { self.resume(tid) })
+                .and(result)
+        };
+        crate::audit::record(||crate::audit::Event::ExprCall{tid,address,
+            state:if result.is_ok() {"returned"} else {"result_unknown"}});
+        crate::audit::record(||crate::audit::Event::CallDuration{tid,address,elapsed_us:call.start.elapsed().as_micros() as u64});
+        self.call_result = Some(result);
+        Ok(true)
     }
 }
 
@@ -504,6 +707,7 @@ fn set_call(
 ) {
     regs.rip = pc;
     regs.rsp = sp;
+    regs.eflags &= !(1 << 10); // System V requires DF clear at function entry.
     regs.rax = xmm as u64;
     regs.orig_rax = u64::MAX;
     let slots = [

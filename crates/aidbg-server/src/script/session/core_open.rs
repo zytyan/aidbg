@@ -83,6 +83,7 @@ impl Opening {
             return None;
         }
         let result = result.and_then(|(core, mut info)| {
+            state.require_idle_call()?;
             if state.generation != self.generation {
                 return Err(error("target changed while opening core"));
             }

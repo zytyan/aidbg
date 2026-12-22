@@ -3,7 +3,7 @@
 aidbg debugs Linux processes and core dumps. Connect to aidbg-server with
 `connect({socket: "/absolute/path/to/aidbg.sock"})` or supply its HTTP endpoint.
 With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
-returned `session` token after a client restart. A stale token returns a
+returned `session` token after a client restart. The session expires after one hour without a request or heartbeat. A stale token returns a
 session error. Use `connect({new_session: true})` to start a fresh session.
 Find a PID with `shell({command:"ps -eo pid,ppid,comm,args"})`.
 Use `shell({command:"tail -n 40 error.log", cwd:"/srv/app", timeout_ms:3000})`
@@ -14,6 +14,9 @@ group. Structured responses retain the first 64 KiB each of `stdout` and
 `stderr` and flag truncation. Use `core_open` for postmortem debugging.
 
 - Use `attach({pid})` for an existing service. No `continue` needed.
+  Keep the server and session. Run `script_run({client:"setup.ts"})` once,
+  then `script_run({client:"probe.ts"})` as often as needed. Use `server`
+  for files on the target host. A new session cannot attach to a traced PID.
   Use `dbg.findThread(tid)` to look up a worker. Check `t.existsNow()` before
   reusing a saved thread. A reused TID does not revive an old handle.
 - `run({path})` starts a new process paused at exec. In a separate
@@ -228,9 +231,24 @@ To hold peers for one step, use `await dbg.withPauseAll(async ts => { await ts.f
 Finish each step before asking for input. Prefer `await dbg.ask(payload)` after leaving the callback.
 
 `t.eval` and GDB expressions cannot run target code. Use `whatis counted()`
-to inspect its return type. Only `await t.evalAllowTargetCalls("counted()")` can
-execute the function (live frame 0, one supported C call). It can change
-the process or block. Never retry a call whose outcome is unknown.
+to inspect its return type. `await t.evalAllowTargetCalls("counted()")` (live
+frame 0) and typed C functions execute code on the chosen thread. Use one
+call at a time with no other threads held by the callback. A call can change
+the process, deadlock or exit. The debugger waits for its return without a
+deadline. Native call time counts toward elapsed time only. The debugger stays
+with the parent during a call and restores the fork policy on return. Only
+call functions that return normally on the calling thread. On `wait_timeout`,
+use `status({})` and `script_wait({script_id,result_wait_ms:5000})`. Never retry
+a call whose outcome is unknown.
+
+`await t.injectSyscall(nr, ...args)` waits for syscall exit on the selected thread.
+An injection can wait for an existing timed syscall to finish first.
+Both forms can block indefinitely. Use a C wrapper for process creation.
+If a private fork child returns from the injected outer function, it exits
+with the return value as its status. A synchronous unhandled memory or
+arithmetic fault in the injected code fails the call and restores caller
+registers. Memory writes and other side effects remain.
+Run `await dbg.coredump(path, "standard")` outside callbacks and pause scopes.
 
 Use the `gdb` tool with `help` to list supported commands. For instructions use
 `x/80i main` or `disassemble /m main`. Inspect memory with `x/16xb $sp`,
@@ -263,6 +281,20 @@ For optional symbols, `await dbg.findSymbol(name)` returns `null` on a miss.
 Both methods throw on ambiguity.
 Find type candidates with `m.findTypes("Header")` and select one with
 `m.fromDwarf("libapp.so!app::Header")`.
+
+For a stripped module with a matching debug file, run
+`dbg.attachDwarf("/srv/symbols/libapp.so.debug")` once. A unique build ID match
+also supplies local data symbols from the debug file's symbol table.
+
+For another build with a verified compatible layout, import types only.
+Addresses come from the live module. File types are checked at runtime.
+
+```ts
+const types = dbg.loadDwarfTypes("/srv/build/libapp.so");
+const sym = await dbg.requireSymbol("libapp.so!packet");
+const packet = types.fromDwarf("Packet").at(sym.address);
+console.log(packet.length.$read());
+```
 
 In aidbg, `JSON.stringify({pc: 0x1000n})` returns `'{"pc":"4096"}'`.
 Use `BigInt(row.pc)` after parsing. Mapping bounds are `start` and

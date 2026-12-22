@@ -193,6 +193,7 @@ impl Request {
 }
 
 pub struct Worker {
+    calling: Arc<AtomicBool>,
     holding: Arc<AtomicBool>,
     wake: Arc<Wake>,
     queue: CommandQueue,
@@ -202,6 +203,7 @@ pub struct Worker {
 }
 
 impl Worker {
+    pub fn calling(&self) -> bool { self.calling.load(Ordering::Acquire) }
     pub fn start(state_dir: PathBuf, session_id: String) -> Result<Self> {
         Self::start_with_audit(state_dir,session_id,Arc::default())
     }
@@ -222,13 +224,15 @@ impl Worker {
         let running = Arc::new(Mutex::new(BTreeSet::new()));
         let active = running.clone();
         let holding = Arc::new(AtomicBool::new(false));
+        let calling = Arc::new(AtomicBool::new(false));
+        let worker_calling = calling.clone();
         let worker_holding = holding.clone();
         let thread = thread::Builder::new()
             .name("aidbg-session".into())
             .spawn(move || {
                 let _permit = permit;
                 crate::audit::install(log);
-                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active, worker_holding) {
+                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active, Activity{holding:worker_holding,calling:worker_calling}) {
                     eprintln!("aidbg session: {err}");
                 }
             })?;
@@ -237,7 +241,7 @@ impl Worker {
             queue,
             cancelled,
             running,
-            holding,
+            holding, calling,
             thread: Some(thread),
         })
     }
@@ -316,6 +320,9 @@ struct Waiting {
 }
 
 struct State {
+    calling: Arc<AtomicBool>,
+    suspended: Option<pause::Suspended>,
+    type_files: Vec<target::TypeSource>,
     execution: Rc<Execution>,
     pause: Option<pause::Pause>,
     next_pause: u64,

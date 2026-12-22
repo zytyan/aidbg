@@ -820,7 +820,7 @@ impl Target {
                         })
                     }
                     Lookup::Symbol(name) => {
-                        let linked = live.linked.clone();
+                        let linked = live.extra_symbols();
                         Box::new(move || {
                             Ok(api::LookupReply::Symbol(
                                 SymbolLookup::Live(pid, &linked).unique(&name)?,

@@ -1099,6 +1099,22 @@ mod tests {
     }
 
     #[test]
+    fn glob_resume_matches_cold_page_across_units() -> Result<()> {
+        let sizes = [4, 8, 4, 2];
+        let image = type_fixture(16, &sizes)?;
+        let page = |img: &offline::DwarfImage, offset| img.type_graphs(
+            "fixture_*", type_graph::TypeNameMatch::Glob, false, offset, 2,
+            Instant::now() + Duration::from_secs(2));
+        assert_eq!(page(&image, 0)?.1, 2);
+        let (resumed, count) = page(&image, 1)?;
+        let (cold, expected) = page(&type_fixture(16, &sizes)?, 1)?;
+        assert_eq!(count, expected);
+        assert!(resumed == cold);
+        assert_eq!(resumed[0].1.size(), Some(8));
+        Ok(())
+    }
+
+    #[test]
     fn type_index_preserves_duplicates_ambiguity_and_pagination() -> Result<()> {
         for sizes in [&[4, 4][..], &[4, 8][..]] {
             let image = type_fixture(0, sizes)?;

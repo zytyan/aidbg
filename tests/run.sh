@@ -38,6 +38,8 @@ if command -v clang >/dev/null; then
   targets+=("$fixtures/clang-fixture")
 fi
 if [[ $# == 0 || ${1:-} == --lease ]]; then
+  "${CC:-gcc}" "${flags[@]}" -gdwarf-4 tests/inferior.c -o "$fixtures/inferior"
+  python3 tests/inferior.py "$binaries" "$fixtures/inferior"
   python3 tests/source_step.py "$binaries"
   python3 tests/async_timing.py "$binaries" "$fixtures/gcc-fixture"
   python3 tests/audit.py "$binaries" "$fixtures/gcc-fixture"

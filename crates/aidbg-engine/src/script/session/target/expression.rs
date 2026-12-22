@@ -16,7 +16,7 @@ pub use bindings::{Bindings, Export, Import, register};
 
 #[derive(serde::Serialize)]
 pub struct Outcome {
-    pub result: Evaluation,
+    pub result: Option<Evaluation>,
     pub paused: bool,
     pub called: bool,
 }
@@ -266,9 +266,9 @@ impl Target {
                         })
                         .collect::<Result<Vec<_>>>()
                 })?;
-            let result = self.evaluate_call(a.tid, name, &values)?;
+            self.start_expression_call(a.tid, name, &values)?;
             return Ok(Outcome {
-                result,
+                result:None,
                 paused,
                 called: true,
             });
@@ -278,7 +278,7 @@ impl Target {
         })?;
         let result = capture.render(self, false)?;
         Ok(Outcome {
-            result,
+            result:Some(result),
             paused,
             called: false,
         })

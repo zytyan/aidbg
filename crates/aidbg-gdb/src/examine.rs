@@ -59,16 +59,26 @@ pub(crate) fn examine(
     let mut lines = Vec::new();
     if f == 's' {
         let mut pos = at;
+        let mut window = Vec::new();
+        let mut offset = 0usize;
         for _ in 0..n {
-            let bytes = h.view()?.read_prefix(pos, 4096)?;
-            let len = bytes
-                .iter()
-                .position(|b| *b == 0)
-                .ok_or_else(|| error("unterminated or unreadable string"))?;
+            let tail=&window[offset..];
+            let len=match memchr::memchr(0,tail) {
+                Some(len)=>len,
+                None=>{
+                    // A string can straddle two reads. Keep the per-string
+                    // limit even when the next 4 KiB window overlaps it.
+                    window=h.view()?.read_prefix(pos,4096)?;
+                    offset=0;
+                    memchr::memchr(0,&window).ok_or_else(||error("unterminated or unreadable string"))?
+                }
+            };
+            let bytes=&window[offset..offset+len];
+            offset+=len+1;
             lines.push(format!(
                 "{}: {:?}",
                 pos,
-                String::from_utf8_lossy(&bytes[..len])
+                String::from_utf8_lossy(bytes)
             ));
             h.automatic("_",pos.0,1);
             pos = pos.checked_add(len as u64 + 1).ok_or_else(overflow)?;

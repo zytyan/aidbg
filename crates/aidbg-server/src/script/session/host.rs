@@ -250,10 +250,11 @@ pub(super) fn bindings<'js>(
     })?;
     for (name,allow) in [("eval",false),("evalAllowTargetCalls",true)]{
         bind2(&api,state,name,move |s,a:EvalArgs,imports:Vec<Import>|{
+            if allow { s.check_call()?; }
             let target=s.target_mut()?;
             let vars=Bindings::imports(target,imports)?;
             match target.eval_bound(&a,&vars,allow){
-                Ok(v)=>Ok((Some(v),None)),
+                Ok(v)=>{ if v.called { s.suspend_call(a.tid); } Ok((Some(v),None)) },
                 Err(err) if err.is::<target::expression::PausedError>()=>Ok((None,Some(err.to_string()))),
                 Err(err)=>Err(err),
             }
@@ -285,13 +286,25 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "waitDuringHit", State::wait_during_hit)?;
     bind(&api, state, "catchSyscall", |s, a| s.target_mut()?.inspect_catch_syscall(a))?;
     bind(&api, state, "detach", State::host_detach)?;
-    bind(&api, state, "syscall", |s, a| s.target_mut()?.inspect_syscall(a))?;
+    bind(&api, state, "syscall", |s, a:target::api::SyscallArgs| {
+        let tid=a.tid;
+        s.check_call()?;
+        s.target_mut()?.inspect_syscall(a)?;
+        s.suspend_call(tid);
+        Ok(())
+    })?;
     bind(&api, state, "stdio", |s, a| s.target_mut()?.inspect_stdio(a))?;
     bind0(&api, state, "prepareScratchPad", |s| s.target_mut()?.inspect_prepare_scratch_pad())?;
     bind(&api, state, "allocate", |s, a| s.target_mut()?.inspect_allocate(a))?;
     bind(&api, state, "free", |s, a| s.target_mut()?.inspect_free(a))?;
     bind(&api, state, "protect", |s, a| s.target_mut()?.inspect_protect(a))?;
-    bind(&api, state, "call", |s, a| s.target_mut()?.inspect_call(a))?;
+    bind(&api, state, "call", |s, a:target::api::CallArgs| {
+        let tid = a.tid;
+        s.check_call()?;
+        s.target_mut()?.inspect_call(a)?;
+        s.suspend_call(tid);
+        Ok(())
+    })?;
     bind0(&api, state, "preloadDwarf", |s| s.target_mut()?.inspect_preload_dwarf())?;
     bind2(&api, state, "lineToAddr", |s, file: String, line| s.target_mut()?.inspect_line_to_addr(&file, line))?;
     bind(&api, state, "listSource", |s, a| s.target_mut()?.inspect_list_source(a))?;
@@ -340,7 +353,8 @@ pub(super) fn bindings<'js>(
     api.set("coredump", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<CoredumpArgs>| {
         files::check_capacity(&ctx)?;
         let s = &mut *owner.borrow_mut();
-        let job = s.target.as_mut().ok_or_else(no_target)
+        let job = s.require_outside_pause().and_then(|()|s.require_idle_call())
+            .and_then(|()|s.target.as_mut().ok_or_else(no_target))
             .and_then(|t| t.inspect_coredump(args, &s.state_dir, &s.cancelled));
         let result = match job {
             Ok(job) => files::submit(&ctx, "aidbg-coredump", move || {
@@ -354,6 +368,21 @@ pub(super) fn bindings<'js>(
     bind(&api, state, "attachBtf", |s, file: String| s.target_mut()?.inspect_attach_btf(&file))?;
     bind2(&api, state, "btfTypeById", |s, id, source: String| s.target_mut()?.inspect_btf_type_by_id(id, &source))?;
     bind(&api, state, "fromBtf", |s, name: String| s.target_mut()?.inspect_from_btf(&name))?;
+    bind(&api, state, "loadDwarfTypes", |s, file:String| {
+        s.target_mut()?;
+        let path = std::fs::canonicalize(&file)?;
+        if let Some(index) = s.type_files.iter().position(|item|
+            item.file_path() == Some(path.as_path())) {
+            return Ok(index as u32);
+        }
+        let index = s.type_files.len();
+        if index >= 8 { return Err(error("too many DWARF type files")); }
+        s.type_files.push(target::TypeSource::load_file(&file)?);
+        Ok(index as u32)
+    })?;
+    bind2(&api, state, "fileDwarfType", |s, index:u32, name:String| {
+        s.type_files.get(index as usize).ok_or("stale DWARF type file")?.resolve_dwarf_type(&name)
+    })?;
     bind2(&api, state, "attachDwarf", |s, file: String, position| s.target_mut()?.inspect_attach_dwarf(&file, position))?;
     bind(&api, state, "fromDwarf", |s, name: String| s.target_mut()?.inspect_from_dwarf(&name))?;
     bind(&api, state, "types", |s, a| s.target_mut()?.inspect_types(a))?;
@@ -599,6 +628,7 @@ impl State {
         Ok(())
     }
     pub(super) fn host_set_fork_policy(&mut self, mode: &str) -> Result<()> {
+        self.require_idle_call()?;
         self.follow_fork = match Some(mode) {
             Some("parent") => false,
             Some("child") => true,

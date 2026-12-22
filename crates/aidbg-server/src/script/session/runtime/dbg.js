@@ -1,7 +1,7 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
 import { batch, evaluate } from "aidbg:runtime/expressions";
-import { action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
+import { waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { describeHandle, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
@@ -164,7 +164,7 @@ function discardSteps(context) {
 
 function expirePause() {
     for (const context of activeScopes) {
-        if (context.input && inputs.has(context.input)) continue;
+        if (waitingInCall(context.binding) || context.input && inputs.has(context.input)) continue;
         context.active = false;
         leave(context);
         activeScopes.delete(context);
@@ -308,7 +308,8 @@ function makeThread(tid, controlled = false, callback) {
         discardSignalAndStayPaused() { access(host.decideSignal, {generation, decision:"discardAndStayPaused"}); action("discardAndStayPaused",tid); },
         discardSignalAndResume() { access(host.decideSignal, {generation, decision:"discardAndResume"}); action("discardAndResume",tid); },
         async injectSyscall(id, ...args) {
-            const result = access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))});
+            access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))});
+            const result = await waitCall();
             action("syscall",tid,undefined,String(id));
             return result;
         },
@@ -646,6 +647,20 @@ function create_dbg() {
         scriptHeap() { return jsState.heapInfo(); },
         setScriptHeapLimit(bytes) { return jsState.heapInfo(integer(bytes, "invalid script heap limit")); },
         attachBtf(file) { return host.attachBtf(file); },
+        loadDwarfTypes(file) {
+            const generation = jsState.addressGeneration();
+            const index = host.loadDwarfTypes(file);
+            const cache = new Map();
+            return Object.freeze({fromDwarf(name) {
+                if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
+                if (!cache.has(name)) {
+                    const graph = host.fileDwarfType(index,name);
+                    // Keep file layouts out of target refinements and the global type cache.
+                    cache.set(name,dwarfType({graph:{...graph,identity:undefined,buildId:undefined}}));
+                }
+                return cache.get(name);
+            }});
+        },
         attachDwarf(file, position) {
             if (position !== undefined && typeof position !== "bigint" &&
                 (!position || typeof position !== "object" || Array.isArray(position))) {

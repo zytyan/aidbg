@@ -81,11 +81,11 @@ impl Live {
                     plan.sites.iter().enumerate().any(|(i,&at)|pc==at &&
                         if cfg!(target_arch="x86_64"){slots==1<<(base+i)}else{address==Some(at)})
                 }),
-                Stop::Software{address} if !self.new_step_event(tid)?=>plan.software.contains(&address),
+                Stop::Software{address} if self.suppressed(tid) || !self.new_step_event(tid)?=>plan.software.contains(&address),
                 _=>false,
             };
             if !ours {
-                if let Stop::Software{address}=stop && self.step_sites.contains_key(&address) && !self.new_step_event(tid)? {
+                if let Stop::Software{address}=stop && (self.suppressed(tid) || (self.step_sites.contains_key(&address) && !self.new_step_event(tid)?)) {
                     self.cross_step_site(tid,address,task.deadline)?;
                     self.trace.resume(tid)?;
                     return Ok(false)
@@ -104,7 +104,7 @@ impl Live {
         }
         plan.started=true;
         if plan.sites.contains(&pc) || matches!(stop,Stop::Breakpoint{..}|Stop::Software{..})
-            || self.suppressed(tid) {
+        {
             return self.single_instruction(task)
         }
         let mut slots=self.slots(tid).into_iter().map(|(_,p)|Some((p.address,p.kind))).collect::<Vec<_>>();
@@ -241,7 +241,7 @@ impl Live {
                 else {task.destination=Some(ret);return Ok(None)}
             }
             Flow::Return=>plan.returned=true,
-            Flow::Other if plan.entered.is_none() && !self.suppressed(tid)=>{
+            Flow::Other if plan.entered.is_none() =>{
                 // Only skip a fully decoded straight-line prefix. Stop before
                 // calls, branches, syscall barriers and the next line.
                 let mut end=pc;

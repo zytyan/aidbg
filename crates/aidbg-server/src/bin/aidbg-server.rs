@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
 use tonic::{Request, Response, Status, transport::Server};
 
-const LEASE: Duration = Duration::from_secs(30);
+const LEASE: Duration = Duration::from_secs(60 * 60);
 const MAX_SESSIONS: usize = 16;
 type Reply = std::result::Result<Response<ToolReply>, Status>;
 
@@ -41,6 +41,15 @@ struct Lease {
     id: String,
     renewed: Instant,
     worker: Option<Worker>,
+}
+
+impl Lease {
+    fn keep(&mut self) -> bool {
+        if self.worker.as_ref().is_some_and(Worker::calling) {
+            self.renewed = Instant::now();
+        }
+        self.renewed.elapsed() < LEASE
+    }
 }
 
 struct Service {
@@ -65,7 +74,7 @@ impl Service {
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
             })
             .ok_or_else(|| Status::invalid_argument("a valid aidbg-session token is required"))?;
-        sessions.retain(|_, lease| lease.renewed.elapsed() < LEASE);
+        sessions.retain(|_, lease| lease.keep());
         use sha2::{Digest, Sha256};
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let exists = sessions.contains_key(&key);
@@ -335,7 +344,7 @@ async fn serve() -> Result<()> {
             interval.tick().await;
             let Some(service) = weak.upgrade() else { break };
             if let Ok(mut sessions) = service.sessions.lock() {
-                sessions.retain(|_, lease| lease.renewed.elapsed() < LEASE);
+                sessions.retain(|_, lease| lease.keep());
             }
         }
     });
@@ -413,6 +422,42 @@ async fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_hour_releases_the_attached_target() -> Result<()> {
+        let mut request = Request::new(HeartbeatRequest::default());
+        request.metadata_mut().insert("aidbg-session", "fixture-idle-lease-12345678".parse()?);
+        let mut sessions = BTreeMap::new();
+        let dir = tempfile::tempdir()?;
+        let lease = Service::lease(&request, &mut sessions, Some(true))?;
+        let worker = Worker::start(dir.path().into(), lease.id.clone())?;
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn()?;
+        let pid = child.id() as i32;
+        let traced = || -> io::Result<bool> {
+            let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+            Ok(status.lines().any(|line|line.strip_prefix("TracerPid:").is_some_and(|v|v.trim()!="0")))
+        };
+        worker.request(Command::Attach(pid, Some(false)))?.receive().await?;
+        assert!(traced()?);
+        lease.worker = Some(worker);
+
+        // Age only this lease. Audit reads must not extend it. A reconnect does.
+        lease.renewed = Instant::now() - Duration::from_secs(3599);
+        let old = lease.renewed;
+        assert_eq!(Service::lease(&request, &mut sessions, None)?.renewed, old);
+        let resumed = Service::command_lease(&request, &mut sessions)?;
+        assert!(resumed.renewed > old && traced()?);
+        resumed.renewed = Instant::now() - Duration::from_secs(3600);
+        assert_eq!(Service::command_lease(&request, &mut sessions).err().unwrap().code(), tonic::Code::NotFound);
+        let end = Instant::now() + Duration::from_secs(2);
+        while traced()? && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!traced()? && child.try_wait()?.is_none());
+        child.kill()?;
+        child.wait()?;
+        Ok(())
+    }
 
     #[test]
     fn strict_session_cannot_be_recreated_by_resume_or_command() {

@@ -78,6 +78,10 @@ impl Live {
         })
     }
 
+    pub(in crate::script::session) fn unhandled_fault(&self,tid:i32,number:i32)->bool {
+        self.default_delivery(tid,number)==Delivery::HoldProcess
+    }
+
     pub fn fatal_pending(&self) -> bool { !self.fatal_stops.is_empty() }
 
     pub fn stopped_tids(&self) -> BTreeSet<i32> {

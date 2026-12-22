@@ -228,12 +228,14 @@ impl Target {
     }
     pub fn inspect_write_registers(&mut self, tid: i32, values: Registers) -> Result<()> {
         let live = self.live()?;
+        live.require_idle_call()?;
         if live.thread_running(tid) || !(live.held(tid)) {
             return Err(error("writeRegisters requires a controlled stop on this thread"));
         }
         regs::api_write(tid, &values)
     }
     pub fn inspect_locals(&mut self, tid: i32) -> Result<Vec<aidbg_model::Variable>> {
+        if let Some(resolve)=self.running_locals(tid)? {return resolve()}
         match self {
             Self::Live(live) => {
                 live.with_stopped(tid, |live| {
@@ -248,7 +250,7 @@ impl Target {
         }
     }
     pub fn inspect_eval(&mut self, args: EvalArgs) -> Result<Evaluation> {
-        self.eval_bound(&args,&Default::default(),false).map(|r|r.result)
+        self.eval_bound(&args,&Default::default(),false)?.result.ok_or_else(||error("missing read-only result"))
     }
     pub fn inspect_type_of_var(&mut self, args: TypeOfVarArgs) -> Result<VariableType> {
         self.prepare_variable_type(args)?()
@@ -333,12 +335,12 @@ impl Target {
             None => live.with_frozen(update),
         }
     }
-    pub fn inspect_syscall(&mut self, args: SyscallArgs) -> Result<Vec<i64>> {
-        Ok(vec![self.live()?.syscall(
+    pub fn inspect_syscall(&mut self, args: SyscallArgs) -> Result<()> {
+        self.live()?.start_syscall(
             args.tid,
             args.number.0,
             &args.args.iter().map(|v| v.0).collect::<Vec<_>>(),
-        )? as i64])
+        )
     }
     pub fn inspect_stdio(&mut self, args: StdioArgs) -> Result<Stdio> {
         let live = self.live()?;
@@ -386,8 +388,8 @@ impl Target {
             .memory_operation(args.tid, MemoryAction::Protect(args))?;
         Ok(())
     }
-    pub fn inspect_call(&mut self, args: CallArgs) -> Result<Bytes> {
-        self.live()?.call(args.tid, &args)
+    pub fn inspect_call(&mut self, args: CallArgs) -> Result<()> {
+        self.live()?.start_call(args.tid, &args, None)
     }
     pub fn inspect_preload_dwarf(&mut self) -> Result<()> {
         if let Self::Live(live) = self {
@@ -460,9 +462,9 @@ impl Target {
         match self {
             Self::Live(l) => {
                 l.verify()?;
-                Ok(l.linked
+                Ok(l.extra_symbols()
                     .iter()
-                    .flat_map(|(_, s)| s.iter().cloned())
+                    .flat_map(|s| s.iter().cloned())
                     .collect())
             }
             Self::Core(_) => Ok(vec![]),
@@ -636,18 +638,23 @@ impl Target {
             Self::Live(live) => {
                 live.verify()?;
 
-                crate::script::session::dwarf::AttachedDwarf::load(
+                let mut statics = Vec::new();
+                let mut file = crate::script::session::dwarf::AttachedDwarf::load(
                     path.clone(),
                     position.as_ref(),
                     |object, path| {
-                        crate::script::session::dwarf::infer_bias(
+                        let (bias, symbols) = crate::script::session::dwarf::infer_bias(
                             &live.root,
                             object,
                             path,
                             Instant::now() + DEADLINE,
-                        )
+                        )?;
+                        statics = symbols;
+                        Ok(bias)
                     },
-                )?
+                )?;
+                file.statics = statics.into();
+                file
             }
             Self::Core(core) => crate::script::session::dwarf::AttachedDwarf::load(
                 path.clone(),
@@ -724,6 +731,14 @@ impl LiveSymbols<'_> {
                 return Ok(Some(graph));
             }
         }
-        symbols::inspect::variable_type_at_pc(self.root, pc, name, local_only, deadline)
+        let graph = symbols::inspect::variable_type_at_pc(self.root, pc, name, local_only, deadline)?;
+        if graph.is_some() || local_only { return Ok(graph); }
+        for attached in self.dwarf.iter().rev() {
+            if attached.statics.iter().any(|s|s.name==name)
+                && let Some(graph) = attached.image.scoped_variable_type_graph(name,None,false,deadline,false)? {
+                return Ok(Some(graph));
+            }
+        }
+        Ok(None)
     }
 }

@@ -1,5 +1,6 @@
 use super::api::SymbolInfo;
 use super::*;
+use object::ObjectSymbolTable;
 use serde::{Deserialize, Serialize};
 
 const PAGE_ITEMS: usize = 256;
@@ -9,6 +10,8 @@ const PAGE_ENTRIES: usize = 4096;
 pub struct Cursor {
     pub module: usize,
     pub instance: usize,
+    #[serde(default)]
+    table: usize,
     pub entry: usize,
 }
 
@@ -17,11 +20,13 @@ impl Cursor {
         self.module += 1;
         self.instance = 0;
         self.entry = 0;
+        self.table = 0;
     }
 
     pub fn next_instance(&mut self) {
         self.instance += 1;
         self.entry = 0;
+        self.table = 0;
     }
 }
 
@@ -32,12 +37,24 @@ pub(crate) fn read<'data, R: object::ReadRef<'data>>(
     cursor: &mut Cursor,
     address: impl Fn(u64) -> Option<u64>,
 ) -> Option<Vec<SymbolInfo>> {
-    let mut symbols = symbol_entries(object, debug.map(|(_, object)| object)).skip(cursor.entry);
+    // ELF indices start at 1. Keep the same order as symbol_entries
+    // without walking all the preceding pages again on every request.
+    let tables = [
+        object.symbol_table(),
+        object.dynamic_symbol_table(),
+        debug.and_then(|(_, file)| file.symbol_table()),
+    ];
     let mut rows = Vec::new();
     for _ in 0..PAGE_ENTRIES {
-        let Some((symbol, _, _)) = symbols.next() else {
+        let Some(table) = tables.get(cursor.table) else {
             cursor.next_instance();
             return (!rows.is_empty()).then_some(rows);
+        };
+        let index = object::SymbolIndex(cursor.entry.saturating_add(1));
+        let Some(symbol) = table.as_ref().and_then(|t| t.symbol_by_index(index).ok()) else {
+            cursor.table += 1;
+            cursor.entry = 0;
+            continue;
         };
         cursor.entry += 1;
         if !has_elf_address(&symbol) {

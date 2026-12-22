@@ -15,6 +15,7 @@ impl Live {
         let Some(thread) = self.trace.threads.get(&tid) else {
             return vec![];
         };
+        if thread.control.suppressed() {return vec![]}
         let identity = thread.identity;
         self.points
             .iter()
@@ -147,7 +148,7 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn resume(&mut self, tid: i32) -> Result<()> {
+    pub(in crate::script::session) fn resume(&mut self, tid: i32) -> Result<()> {
         if self.fatal_pending() { return Ok(()); }
         if self.recovering_thread(tid) { return Err(error("Thread is waiting for debugger cleanup")); }
         let Some(thread) = self.trace.threads.get(&tid) else {
@@ -434,14 +435,21 @@ impl Live {
                 point.active && point.kind == Kind::Software && point.address == address
             })
         {
-            self.add_point(
-                id,
-                "software_breakpoint",
-                address,
-                &api::AddPointArgs { temporary: pending.temporary, ..Default::default() },
-            )
-            .map_err(|issue| error(format!("patch symbol at {}: {issue}", hex(address))))?;
-            self.pending_points.get_mut(&id).unwrap().site = Some(site);
+            let temporary = pending.temporary;
+            // A concurrent dlclose may have reused the address while the
+            // symbol was being resolved. Validate the owner under the freeze.
+            self.with_frozen(|live| {
+                if !site.still_mapped(&live.root)? { return Ok(()) }
+                live.add_point(
+                    id,
+                    "software_breakpoint",
+                    address,
+                    &api::AddPointArgs { temporary, ..Default::default() },
+                )
+                .map_err(|issue| error(format!("patch symbol at {}: {issue}", hex(address))))?;
+                live.pending_points.get_mut(&id).unwrap().site = Some(site);
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -458,34 +466,19 @@ impl Live {
             || format!("{name:?}"),
             |module| format!("{module:?}!{name:?}"),
         );
-        let mut operation = "stop target threads";
+        // Loader and symbol lookup can touch many ELF images. Each patch
+        // already owns a short freeze and checks its mapping before writing.
+        self.pending_points.insert(id, PendingPoint{
+            temporary,hits:0,name:name.to_owned(),module,site:None,enabled:true,
+        });
+        let mut operation = "install loader hook";
         let mut rollback = Ok(());
-        let result = self.with_frozen(|live| {
-            live.pending_points.insert(
-                id,
-                PendingPoint {
-                    temporary,
-                    hits: 0,
-                    name: name.to_owned(),
-                    module,
-                    site: None,
-                    enabled: true,
-                },
-            );
-            operation = "install loader hook";
-            let result = live.install_loader_hook().and_then(|()| {
-                operation = "bind pending breakpoint";
-                live.refresh_pending_point(id)?;
-                operation = "verify target after binding";
-                live.trace.poll()?;
-                live.verify()
-            });
-            if result.is_err() {
-                rollback = live.remove_pending_site(id, had_loader_hook);
-            } else {
-                operation = "restore target threads";
-            }
-            result
+        let result=self.install_loader_hook().and_then(|()|{
+            operation = "bind pending breakpoint";
+            self.refresh_pending_point(id)?;
+            operation = "verify target after binding";
+            self.trace.poll()?;
+            self.verify()
         });
         if let Err(issue) = result {
             let state = if self.verify().is_err() {
@@ -497,7 +490,7 @@ impl Live {
                     "target process no longer exists"
                 }
             } else {
-                if self.pending_points.contains_key(&id) && rollback.is_ok() {
+                if self.pending_points.contains_key(&id) {
                     rollback =
                         self.with_frozen(|live| live.remove_pending_site(id, had_loader_hook));
                 }
@@ -653,6 +646,7 @@ impl Live {
 
     pub fn tick(&mut self, signals: &BTreeSet<i32>) -> Result<Vec<Event>> {
         self.trace.poll()?;
+        if self.poll_call()? { return Ok(Vec::new()); }
         if self.has_steps() && (self.trace.exec_observed() || self.trace.awaiting_fork()
             || self.steps.keys().any(|tid| !self.trace.threads.contains_key(tid)))
         {
@@ -734,7 +728,9 @@ impl Live {
             self.refresh_pending_points()?;
         }
         self.trace.detach_foreign_children()?;
-        if self.trace.foreign_software {
+        // A vfork can invalidate software sites. Let the parent finish an
+        // in-flight call and restore its registers before reporting the error.
+        if self.trace.foreign_software && !self.calling() {
             return Err(error(
                 "software breakpoints invalidated by a shared-address-space fork; detach and reattach",
             ));
@@ -800,7 +796,7 @@ impl Live {
             }
             if matches!(stop, Stop::Software { address, .. } if Some(address) == self.loader_hook) {
                 if self.loader_rendezvous().is_none_or(|(_, state)| state == 0) {
-                    self.with_frozen(|live| live.refresh_pending_points())?;
+                    self.refresh_pending_points()?;
                 }
                 self.resume(tid)?;
                 continue;

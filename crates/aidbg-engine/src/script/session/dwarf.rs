@@ -4,7 +4,8 @@ use crate::{
     error, modules,
     symbols::inspect::offline::DwarfImage,
 };
-use object::{Object, ObjectSection, SectionFlags};
+use super::target::api::SymbolInfo;
+use object::{ObjectSymbol, Object, ObjectSection, SectionFlags};
 use std::{
     fs,
     ops::Range,
@@ -17,6 +18,7 @@ const MAX_IMAGE: u64 = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AttachedDwarf {
     pub(crate) image: DwarfImage,
+    pub(crate) statics: std::sync::Arc<[SymbolInfo]>,
     regions: Vec<(Range<u64>, u64)>,
     bias: Option<u64>,
 }
@@ -87,7 +89,7 @@ impl AttachedDwarf {
         )?
         .ok_or_else(|| error("stripped dwarf: missing .debug_info"))?;
         Ok(Self {
-            image,
+            image, statics: Default::default(),
             regions,
             bias,
         })
@@ -123,7 +125,7 @@ pub(crate) fn infer_bias(
     debug: &ElfObject<'_>,
     path: &Path,
     deadline: Instant,
-) -> Result<u64> {
+) -> Result<(u64, Vec<SymbolInfo>)> {
     let build_id = debug.build_id()?;
     let exe = fs::metadata(root.join("exe")).ok();
     let name = path
@@ -132,7 +134,9 @@ pub(crate) fn infer_bias(
         .unwrap_or_default();
     let basename = name.strip_suffix(".debug").unwrap_or(name);
     let mut candidates = Vec::new();
-    for module in modules::read(root)? {
+    let space = modules::address_space(root)?;
+    let mut matched = None;
+    for module in space.modules {
         if Instant::now() >= deadline {
             return Err(error("ELF module matching timed out; supply a position"));
         }
@@ -156,11 +160,29 @@ pub(crate) fn infer_bias(
         let Ok(layout) = modules::Layout::new(&object, &module) else {
             continue;
         };
-        for instance in layout.instances {
+        for instance in &layout.instances {
             candidates.push((module.path(), instance.bias));
         }
+        if build_id.is_some_and(|id| !id.is_empty()) && layout.instances.len()==1 {
+            matched = Some((module,layout));
+        }
     }
-    unique_bias(&candidates)
+    let bias = unique_bias(&candidates)?;
+    let mut statics = Vec::new();
+    // Only trust data addresses from a uniquely identified live build. A
+    // basename, an explicit bias or a similar type layout cannot prove this.
+    if let Some((module,layout)) = matched {
+        let path = module.path().to_string_lossy().into_owned();
+        for symbol in debug.symbols() {
+            if !symbol.is_local() || !symbol.is_definition() || symbol.kind()!=object::SymbolKind::Data { continue }
+            let Ok(name) = symbol.name() else { continue };
+            if name.is_empty() { continue }
+            let Some(address) = layout.runtime(layout.instances[0],symbol.address(),&module,&space.anonymous) else { continue };
+            statics.push(SymbolInfo::new(name.into(),aidbg_model::VAddr(address),symbol.size(),
+                path.clone(),Some("data".into()),None)?);
+        }
+    }
+    Ok((bias,statics))
 }
 
 pub fn unique_bias(candidates: &[(PathBuf, i128)]) -> Result<u64> {

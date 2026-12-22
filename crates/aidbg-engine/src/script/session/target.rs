@@ -275,6 +275,8 @@ pub struct Live {
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub auto_scratch: bool,
     pub scratch: Option<super::inferior::Scratch>,
+    pub(super) injection: Option<super::inferior::Injection>,
+    pub call_result: Option<Result<super::inferior::CallValue>>,
 }
 
 #[derive(Clone, Copy)]
@@ -661,6 +663,7 @@ impl Drop for Live {
 
 /// File-backed lookups only. The ptrace owner stays on the session thread.
 pub enum TypeSource {
+    File(super::dwarf::AttachedDwarf),
     Core(Arc<Core>),
     Live {
         root: PathBuf,
@@ -670,6 +673,17 @@ pub enum TypeSource {
 }
 
 impl TypeSource {
+    pub fn file_path(&self) -> Option<&std::path::Path> {
+        if let Self::File(file) = self { Some(&file.image.path) } else { None }
+    }
+
+    pub fn load_file(file: &str) -> Result<Self> {
+        let dwarf = super::dwarf::AttachedDwarf::load(
+            fs::canonicalize(file)?, None, |_,_| Ok(0),
+        )?;
+        Ok(Self::File(dwarf))
+    }
+
     fn type_graphs(
         &self,
         pattern: &str,
@@ -684,6 +698,13 @@ impl TypeSource {
         }
         let deadline = Instant::now() + DEADLINE;
         match self {
+            Self::File(file) => {
+                if module.is_some_and(|m| !symbols::matches_module_path(&file.image.path, m)) {
+                    return Ok(Vec::new());
+                }
+                file.image.type_graphs(pattern, name_match, include_functions, offset, limit, deadline)
+                    .map(|(items,_)|items)
+            }
             Self::Core(core) => core.session_types(
                 pattern,
                 name_match,
@@ -737,7 +758,7 @@ impl TypeSource {
     pub fn resolve_btf_type(&self, name: &str) -> Result<symbols::inspect::type_graph::Graph> {
         match self {
             Self::Core(core) => core.btf_type(name),
-            Self::Live { .. } => Err(crate::unsupported("BTF requires a core target")),
+            Self::Live { .. } | Self::File(_) => Err(crate::unsupported("BTF requires a core target")),
         }
     }
 
@@ -797,6 +818,10 @@ impl TypeSource {
                     module,
                 )?;
             }
+        }
+        if matches!(self,Self::File(_)) {
+            let reason = if missing { "missing" } else { "ambiguous" };
+            return Err(error(format!("{reason} DWARF type {qualified:?} in this file")));
         }
         let candidates = matches
             .iter()
@@ -956,7 +981,7 @@ fn encode_scalar(kind: &str, text: &str) -> Result<Vec<u8>> {
     Ok(bits.to_le_bytes()[..width].to_vec())
 }
 
-fn decode_scalar(kind: &str, bytes: [u8; 8]) -> aidbg_model::VarValue {
+pub(super) fn decode_scalar(kind: &str, bytes: [u8; 8]) -> aidbg_model::VarValue {
     use aidbg_model::VarValue as V;
     let n = u64::from_le_bytes(bytes);
     match kind {

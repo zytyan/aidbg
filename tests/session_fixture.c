@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 #include "session_connections.h"
 
 fixture_conn **fixture_connections;
@@ -247,6 +248,13 @@ void fixture_dense_disassembly(void) {
 
 void fixture_oversized_disassembly(void) {
     __asm__ volatile (".space 16388");
+}
+
+static volatile int manual_static_counter = 42;
+__attribute__((noinline)) int32_t fixture_delayed_call(int32_t ms) {
+    struct timespec left = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&left, &left) && errno == EINTR) {}
+    return manual_static_counter;
 }
 
 __attribute__((noinline)) int32_t fixture_sum(int32_t a, int32_t b) {

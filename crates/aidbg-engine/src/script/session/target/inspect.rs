@@ -1,5 +1,23 @@
 use super::*;
 impl Target {
+    pub fn search_pattern(&self,pattern:&[u8],start:u64,end:u64,mut check:impl FnMut(usize)->Result<()>)->Result<Vec<aidbg_model::VAddr>>{
+        match self {
+            Self::Core(core)=>core.search_pattern(pattern,start,end,|at,out|{
+                check(out.len())?;
+                core.read_at(at,out)
+            }),
+            Self::Live(live)=>{
+                live.verify()?;
+                core::memory::live_pattern(&live.root,pattern,start,end,|at,out|{
+                    check(out.len())?;
+                    live.trace.read_memory(at,out)?;
+                    crate::audit::memory(false,at,out);
+                    Ok(())
+                })
+            }
+        }
+    }
+
     pub fn read(&self, address: u64, length: usize) -> Result<Vec<u8>> {
         Self::check_read_range(address, length)?;
         let mut bytes = vec![0; length];
@@ -64,7 +82,7 @@ impl Target {
         match self {
             Self::Live(live) => {
                 live.verify()?;
-                let result = query(SymbolLookup::Live(live.pid, &live.linked));
+                let result = query(SymbolLookup::Live(live.pid, &live.extra_symbols()));
                 live.verify()?;
                 result
             }
@@ -190,6 +208,7 @@ impl Target {
     }
 
     pub fn backtrace(&mut self, tid: i32, limit: usize) -> Result<Vec<aidbg_model::Frame>> {
+        if let Some(resolve)=self.running_backtrace(tid,limit)? {return resolve()}
         match self {
             Self::Live(live) => live.with_stopped(tid, |live| {
                 let mut frames=live.frames(tid, limit)?;
@@ -207,22 +226,32 @@ impl Target {
         }
     }
 
-    pub(super) fn evaluate_call(
+    pub(super) fn start_expression_call(
         &mut self,
         tid: i32,
         name: &str,
         expressions: &[api::Evaluation],
-    ) -> Result<api::Evaluation> {
+    ) -> Result<()> {
         if matches!(self, Self::Core(_)) {
             return Err(crate::unsupported("inferior calls require a live target"));
         }
+        let rows = self.symbols(name, SymbolMatch::Exact, 2)?;
+        let [symbol] = rows.as_slice() else {
+            return Err(error("inferior call requires a unique function symbol"));
+        };
+        // Only the defining module can verify this symbol's ABI. An
+        // explicitly attached debug image may have a different filename.
+        let module = match self {
+            Self::Live(live) if live.dwarf.is_empty() => symbol.module.as_deref(),
+            _ => None,
+        };
         let mut graphs = self.type_source().type_graphs(
             name,
             symbols::inspect::type_graph::TypeNameMatch::Exact,
             true,
             0,
             2,
-            None,
+            module,
         )?;
         if graphs.len() != 1 {
             return Err(error(
@@ -238,10 +267,6 @@ impl Target {
         {
             return Err(error("incorrect C argument count"));
         }
-        let rows = self.symbols(name, SymbolMatch::Exact, 2)?;
-        let [symbol] = rows.as_slice() else {
-            return Err(error("inferior call requires a unique function symbol"));
-        };
         let live = self.live()?;
         let mut arguments = Vec::new();
         for (index, expression) in expressions.iter().enumerate() {
@@ -257,9 +282,7 @@ impl Target {
                 bytes: aidbg_model::Bytes(bytes),
             });
         }
-        let audit=|state|crate::audit::record(||crate::audit::Event::ExprCall{tid,address:symbol.address.0,state});
-        audit("dispatch");
-        let result = live.call(
+        live.start_call(
             tid,
             &api::CallArgs {
                 tid,
@@ -269,17 +292,8 @@ impl Target {
                 fixed: Some(signature.len() as u32),
                 variadic,
             },
-        ).inspect_err(|_|audit("result_unknown"))?;
-        audit("returned");
-        let mut bytes = [0; 8];
-        let raw = result.0;
-        bytes[..raw.len()].copy_from_slice(&raw);
-        let value = decode_scalar(returns, bytes);
-        Ok(api::Evaluation {
-            r#type: Some(returns.into()),
-            text: value.to_string(),
-            value,
-        })
+            Some(name),
+        )
     }
 
     pub fn type_source(&self) -> TypeSource {
@@ -291,5 +305,13 @@ impl Target {
                 dwarf: live.dwarf.clone(),
             },
         }
+    }
+}
+
+impl Live {
+    pub(super) fn extra_symbols(&self) -> Vec<Arc<[api::SymbolInfo]>> {
+        self.linked.iter().map(|(_,rows)| rows.clone())
+            .chain(self.dwarf.iter().filter(|file|!file.statics.is_empty()).map(|file|file.statics.clone()))
+            .collect()
     }
 }

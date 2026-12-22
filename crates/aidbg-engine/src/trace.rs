@@ -194,6 +194,8 @@ pub struct Trace {
     pub(crate) return_sites: ReturnSites,
     pub(crate) redirected: Option<SavedReturn>,
     inherited_returns: BTreeMap<i32, SavedReturn>,
+    pub(crate) call_return: Option<(i32,u64)>,
+    fork_returns: BTreeMap<i32,u64>,
     pub foreign_software: bool,
     _same_thread: PhantomData<Rc<()>>,
 }
@@ -278,6 +280,7 @@ impl Trace {
             return_sites: ReturnSites::default(),
             redirected: None,
             inherited_returns: BTreeMap::new(),
+            call_return:None, fork_returns:BTreeMap::new(),
             foreign_software: false,
             _same_thread: PhantomData,
         })
@@ -624,6 +627,9 @@ impl Trace {
                                 {
                                     self.inherited_returns.insert(child as i32, link);
                                 }
+                                if private_fork && let Some((owner,pad))=self.call_return && owner==tid {
+                                    self.fork_returns.insert(child as i32,pad);
+                                }
                                 if self.follow_fork && private_fork {
                                     self.follow_child.get_or_insert(child as i32);
                                 }
@@ -802,6 +808,22 @@ impl Trace {
                 delivering_step: false,
             });
         }
+        // The child of fork() has no debugger caller. Only in its private
+        // copy, make a return from the injected outermost function behave
+        // like returning from main. exec/_exit paths never reach this pad.
+        self.fork_returns.retain(|tid,pad|{
+            let Some(t)=self.threads.get(tid) else {return false};
+            if t.stop.is_none(){return true}
+            #[cfg(target_arch="x86_64")]
+            let finish = u64::from_le_bytes([0x89,0xc7,0x6a,60,0x58,0x0f,0x05,0x90]); // mov edi,eax; push SYS_exit; pop rax; syscall
+            #[cfg(target_arch="aarch64")]
+            let finish = 0xd4000001_d2800ba8u64; // mov x8,#SYS_exit; svc #0 (status in x0)
+            if let Err(e)=ptrace::write(Pid::from_raw(*tid),*pad as ptrace::AddressType,finish as libc::c_long) {
+                failure.get_or_insert(e.into());
+                return true;
+            }
+            false
+        });
         if !self.inherited_returns.is_empty() {
             // A newborn may reach its first stop after the parent link was
             // restored. Complete its repair before detach or fork handover.
@@ -954,6 +976,8 @@ impl Trace {
         for thread in self.threads.values_mut() { thread.removed.clear(); }
         self.foreign_software = false;
     }
+
+    pub(crate) fn has_patch(&self, address:u64) -> bool { self.patches.contains_key(&address) }
 
     pub fn patch(&mut self, address: u64) -> Result<()> {
         let mapping = modules::private_code_mapping(&self.root, address, true)?
@@ -1153,7 +1177,7 @@ impl Trace {
         self.wait_for_thread(tid, deadline)
     }
 
-    fn wait_for_thread(&mut self, tid: i32, deadline: Instant) -> Result<()> {
+    pub(crate) fn wait_for_thread(&mut self, tid: i32, deadline: Instant) -> Result<()> {
         loop {
             self.poll()?;
             self.detach_foreign_children()?;
@@ -1171,9 +1195,37 @@ impl Trace {
         }
     }
 
+    // Crossing an SVC/SYSCALL via SINGLESTEP can block for arbitrarily
+    // long and produces an ambiguous SIGTRAP on both supported platforms.
+    // Stop at *entry* instead. At that point the original instruction is
+    // behind us and a software patch can already be put back.
+    pub(crate) fn at_syscall(&self, tid: i32, pc: u64) -> bool {
+        let pid = Pid::from_raw(tid);
+        let read = |addr| ptrace::read(pid, addr as ptrace::AddressType).ok();
+        #[cfg(target_arch="aarch64")]
+        {
+            let Some(word) = read(pc & !7) else { return false };
+            ((word as u64 >> ((pc & 7)*8)) as u32 & 0xffe0001f) == 0xd4000001
+        }
+        #[cfg(target_arch="x86_64")]
+        {
+            let word = read(pc).or_else(|| Some(read(pc.checked_sub(6)?)? >> 48));
+            matches!(word.map(|v|v as u16),Some(0x050f | 0x80cd))
+        }
+    }
+
+    pub(crate) fn syscall_stop(&mut self,tid:i32,deadline:Instant)->Result<()> {
+        self.step_syscall(tid)?;
+        self.wait_for_thread(tid,deadline)
+    }
+
     pub fn step_one(&mut self, tid: i32, deadline: Instant) -> Result<Option<Stop>> {
         if Instant::now() >= deadline {
             return Err(error("single-step deadline reached"));
+        }
+        if self.at_syscall(tid, software::pc(tid)?) {
+            self.syscall_stop(tid, deadline)?;
+            return Ok(self.threads.get(&tid).and_then(|t| t.stop));
         }
         let exec_pc = self.start_single_step(tid, false)?;
         self.wait_for_thread(tid, deadline)?;

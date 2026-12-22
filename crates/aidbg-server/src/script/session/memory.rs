@@ -1,5 +1,5 @@
 use super::serde_qjs::Js;
-use super::{State, Target, execution::Execution, heap, no_target};
+use super::{State, execution::Execution, heap, no_target};
 use crate::{Result, error};
 use aidbg_model::VAddr;
 use rquickjs::{Ctx, Exception, Function, Object, TypedArray, function::Opt};
@@ -17,19 +17,18 @@ pub(super) fn core_search<'js>(
               Js(VAddr(start)): Js<VAddr>,
               Js(VAddr(end)): Js<VAddr>| {
             let state = state.borrow();
-            let Some(Target::Core(core)) = &state.target else {
+            let Some(target) = &state.target else {
                 return Ok(None);
             };
             let result = (|| -> Result<_> {
                 let pattern = pattern
                     .as_bytes()
                     .ok_or_else(|| error("detached search pattern"))?;
-                let matches = core.search_pattern(pattern, start, end, |address, bytes| {
+                let matches = target.search_pattern(pattern, start, end, |length| {
                     if unsafe { execution.interrupted(&state.cancelled, ctx.as_raw().as_ptr()) } {
                         return Err(error("memory search interrupted"));
                     }
-                    core.read_at(address, bytes)?;
-                    execution.read(bytes.len() as u64);
+                    execution.read(length as u64);
                     Ok(())
                 })?;
                 Ok(super::serde_qjs::Js(matches))

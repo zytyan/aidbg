@@ -352,6 +352,12 @@ export default {
         else entry.reject(new Error(text));
     },
     dispatch, expirePause, stepResult,
+    callResult(value, issue) {
+        const pending = pendingCall;
+        pendingCall = undefined;
+        if (issue) pending.reject(new Error(issue));
+        else pending.resolve(value);
+    },
     forgetPoints(ids, addressChanged, exited, retired) {
         for (const tid of retired) syscallCatches.delete(tid);
         if (exited) {
@@ -387,3 +393,9 @@ export default {
 };
 
 export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, anonymousFields, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };
+
+let pendingCall;
+export function waitCall() {
+    return new Promise((resolve, reject) => { pendingCall = {resolve, reject, context:host.contextId()}; });
+}
+export function waitingInCall(key) { return key !== undefined && pendingCall?.context === key; }

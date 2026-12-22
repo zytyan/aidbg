@@ -1,4 +1,4 @@
-import { action, host, integer, jsState, memberOffset, memberType, typeInfo, valueKeys, valueStore } from "aidbg:runtime/index";
+import { waitCall, action, host, integer, jsState, memberOffset, memberType, typeInfo, valueKeys, valueStore } from "aidbg:runtime/index";
 import { currentThread, untilLocations } from "aidbg:runtime/dbg";
 import { bound } from "aidbg:runtime/types";
 import { makeValue } from "aidbg:runtime/value";
@@ -109,7 +109,10 @@ export function evaluate(tid,expr,{frame=0,locals:vars}={},allow,stack) {
     const [row,failure]=allow?host.evalAllowTargetCalls(args,values):host.eval(args,values);
     if(failure||row.paused) action("evalRunning",tid,undefined,undefined,stack);
     if(failure) throw new Error(failure);
-    if(row.called) action("call",tid,undefined,undefined,stack);
+    if(row.called) return waitCall().then(result => {
+        action("call",tid,undefined,undefined,stack);
+        return result;
+    });
     return row.result;
 }
 export async function batch(args,vars) {

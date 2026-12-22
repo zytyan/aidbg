@@ -34,7 +34,7 @@ For TCP (including Windows clients), use a trusted network or SSH forwarding:
 Configure the MCP host to run aidbg with args [\"mcp\"]. Then call the connect tool
 with socket set to the absolute socket path or endpoint set to http://HOST:PORT.
 Set AIDBG_SERVER to a socket path or HTTP endpoint to use connect without an address.
-Reuse the session token to resume after a client restart within the 30-second lease.";
+Reuse the session token to resume after a client restart within the one-hour idle lease.";
 
 #[derive(Parser)]
 #[command(version = aidbg::BUILD_VERSION, about = "Expose the aidbg debugger over MCP stdio", after_help = START_SERVER)]
@@ -82,7 +82,7 @@ enum Command {
         /// TCP endpoint in the form http://HOST:PORT.
         #[arg(long)]
         endpoint: Option<String>,
-        /// Session token to reuse within the 30-second lease.
+        /// Session token to reuse within the one-hour idle lease.
         #[arg(long)]
         session: Option<String>,
         /// Explicitly start a fresh session on connect.
@@ -108,7 +108,7 @@ struct ConnectArgs {
     #[schemars(description = "TCP endpoint in the form http://HOST:PORT")]
     endpoint: Option<String>,
     #[schemars(
-        description = "Session token to reuse within 30 seconds (24–128 ASCII letters, digits, hyphens, or underscores)"
+        description = "Session token to resume within one hour of the last request or heartbeat (24–128 ASCII letters, digits, hyphens, or underscores)"
     )]
     session: Option<String>,
     /// Explicitly start a fresh session. A supplied token must be unused.
