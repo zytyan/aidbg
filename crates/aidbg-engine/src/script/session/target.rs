@@ -1022,3 +1022,18 @@ mod stepping;
 pub mod window;
 
 pub mod expression;
+
+// Fault-injection tests require a stable post-exec stop. The recovery code
+// intentionally discards state from an old image when it observes exec.
+#[cfg(test)]
+fn ready_child() -> std::process::Child {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"R").unwrap();
+    let mut byte = [0];
+    child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"R");
+    child
+}

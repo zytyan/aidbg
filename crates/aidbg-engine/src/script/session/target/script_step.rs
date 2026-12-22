@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn callback_cleanup_retries_without_another_client_request() {
-        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let mut child = ready_child();
         let tid = child.id() as i32;
         let mut live = Live::attach(tid).unwrap();
         live.unhold(tid);
@@ -699,7 +699,7 @@ mod tests {
         assert!(!live.thread_running(tid) && live.cleanup_deadline().is_some());
         assert!(live.resume(tid).is_err());
         live.tick(&BTreeSet::new()).unwrap();
-        assert!(live.thread_running(tid) && live.cleanup_deadline().is_none());
+        assert!(live.thread_running(tid) && live.cleanup_deadline().is_none(), "{}", live.describe_status());
 
         let scope = live.pause_scope(2, Some(vec![tid]), Instant::now() + DEADLINE).unwrap();
         // Reuse the same numeric tid and scope with a different incarnation.
@@ -709,7 +709,7 @@ mod tests {
         live.release_scope(scope).unwrap();
         assert!(live.paused(tid) && !live.thread_running(tid));
         live.close().unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
     }
 }

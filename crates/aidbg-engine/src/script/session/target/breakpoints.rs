@@ -877,15 +877,7 @@ mod rollback_tests {
     #[test]
     fn hardware_restore_failure_blocks_resume_until_reconciled() {
         use std::io::{Read, Write};
-        use std::process::{Command, Stdio};
-        // The rollback path deliberately discards stale slots at an exec
-        // boundary. Synchronize with the new image before fault injection.
-        let mut child = Command::new("/bin/cat")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.as_mut().unwrap().write_all(b"R").unwrap();
-        let mut byte = [0];
-        child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
-        assert_eq!(byte, *b"R");
+        let mut child = ready_child();
         let tid = child.id() as i32;
         let mut live = Live::attach(tid).unwrap();
         let identity = live.identity(tid).unwrap();
@@ -911,6 +903,7 @@ mod rollback_tests {
         child.stdin.as_mut().unwrap().write_all(b"S").unwrap();
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
+        let mut byte = [0];
         child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"S");
     }
