@@ -876,7 +876,16 @@ mod rollback_tests {
 
     #[test]
     fn hardware_restore_failure_blocks_resume_until_reconciled() {
-        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        // The rollback path deliberately discards stale slots at an exec
+        // boundary. Synchronize with the new image before fault injection.
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"R").unwrap();
+        let mut byte = [0];
+        child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"R");
         let tid = child.id() as i32;
         let mut live = Live::attach(tid).unwrap();
         let identity = live.identity(tid).unwrap();
@@ -886,7 +895,9 @@ mod rollback_tests {
         };
         live.cleanup.fail_program = 3;
         let err = live.update_point(1, Some(point)).unwrap_err().to_string();
-        assert!(err.contains("Rollback failed") && !live.points.contains_key(&1));
+        assert!(err.contains("Rollback failed"), "{err}, remaining failures {}, exec observed {}",
+            live.cleanup.fail_program, live.trace.exec_observed());
+        assert!(!live.points.contains_key(&1));
         assert!(live.resume(tid).is_err() && live.recovering_thread(tid));
         assert!(live.retry_cleanup().is_err());
         assert!(live.describe_status().contains("hardware rollback pending"));
@@ -897,7 +908,10 @@ mod rollback_tests {
         live.resume_initial().unwrap();
         assert!(live.thread_running(tid));
         live.close().unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"S").unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"S");
     }
 }
