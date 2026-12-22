@@ -753,6 +753,19 @@ def validate_quick_start(client, fixture, owned):
     owned.remove(pid)
 
 
+def wait_probe_installed(client, reply):
+    # A script can still be in the type checker when result_wait_ms elapses.
+    # Synchronize with installation before sending the first service request.
+    script_id = reply["result"]["script_id"]
+    deadline = time.monotonic() + 3
+    while True:
+        assert reply["running_scripts"] and time.monotonic() < deadline, reply
+        if any(row["script_id"] == script_id and row["value"].get("action") in ("once", "probe")
+               for row in reply["output"]):
+            return
+        reply = client.tool("script_wait", script_id=script_id, result_wait_ms=10)
+
+
 def validate_help_live(client, pid, request):
     # Execute each block unchanged. Drive the service only after the script
     # has installed its probe, and verify forward progress after every block.
@@ -764,9 +777,9 @@ def validate_help_live(client, pid, request):
     assert len(snippets) == 6 and "m.fromDwarf" in snippets[0]
     for snippet in snippets:
         count = 1 if ".waitHit(" in snippet else 3 if "createCompletion()" in snippet else 0
-        reply = client.script(snippet, result_wait_ms=30 if count else 5000)
+        reply = client.script(snippet, result_wait_ms=0 if count else 5000)
         if count:
-            assert reply["running_scripts"], (snippet, reply)
+            wait_probe_installed(client, reply)
             for i in range(count):
                 request(bytes([65+i]))
             reply = client.tool("script_wait", script_id=reply["result"]["script_id"], result_wait_ms=3000)
@@ -3287,8 +3300,15 @@ def validate_signal_policy(client, fixture, owned):
     check_progress()
     state = client.tool("shell", command=":")
     assert not state["paused_threads"] and not state["signals"], state
-    os.kill(pid, signal.SIGTERM)
-    result = client.script(wait_exit, result_wait_ms=5000)
+    # An exit during compilation correctly invalidates a script's target.
+    # Observe the exit before compiling the query for the recorded status.
+    def wait_external_exit(pid, sig):
+        os.kill(pid, sig)
+        await_state(client, lambda r: any(e["kind"] == "exit" and e.get("scope") == "process"
+            and e["tid"] == pid and e.get("signal") == sig for e in r["session"]["events"]))
+        return client.script(wait_exit, result_wait_ms=5000)
+
+    result = wait_external_exit(pid, signal.SIGTERM)
     assert logs(result) == [[-signal.SIGTERM]], result
     owned.remove(pid)
 
@@ -3305,8 +3325,7 @@ def validate_signal_policy(client, fixture, owned):
             os.kill(target.pid, signal.SIGABRT)
             stopped = await_state(client, lambda r: bool(r["paused_threads"]))
             assert stopped["paused_stops"][0]["reason"] == "fatal_signal", stopped
-            os.kill(target.pid, signal.SIGKILL)
-            result = client.script(wait_exit, result_wait_ms=5000)
+            result = wait_external_exit(target.pid, signal.SIGKILL)
             assert logs(result) == [[-signal.SIGKILL]] and not result["paused_threads"], result
             assert target.wait(timeout=3) == -signal.SIGKILL
         finally:
@@ -3498,7 +3517,8 @@ if ((await t.eval("6 * 7")).value !== 42 || (await t.eval("0 && counted()")).val
             section = client.quick_start.split("## Collect breakpoint results\n", 1)[1]
             section = section.split("### Repeated hits", 1)[1]
             snippet = section.split("```ts\n", 1)[1].split("```", 1)[0]
-            reply = client.script(snippet, result_wait_ms=20)
+            reply = client.script(snippet, result_wait_ms=0)
+            wait_probe_installed(client, reply)
             script_id = reply["result"]["script_id"]
             request(b"1")
             pending = client.tool("script_wait", script_id=script_id, result_wait_ms=10)
@@ -3538,8 +3558,8 @@ if ((await t.eval("6 * 7")).value !== 42 || (await t.eval("0 && counted()")).val
                         await sleep(1);
                         console.log("released");
                     } finally { point.remove(); }
-                """, result_wait_ms=20)
-                assert reply["running_scripts"], reply
+                """, result_wait_ms=0)
+                wait_probe_installed(client, reply)
                 request(b"h")
                 reply = client.tool("script_wait", script_id=reply["result"]["script_id"], result_wait_ms=3000)
                 assert reply["result"]["status"] == "completed" and logs(reply) == [["released"]], reply
