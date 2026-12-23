@@ -600,16 +600,21 @@ impl Builder<'_> {
                     {
                         return Err(error("invalid C bitfield"));
                     }
+                    if width == 0 {
+                        // AAPCS64 keeps the natural alignment of a zero-width
+                        // bitfield even when its enclosing record is packed.
+                        if cfg!(target_arch = "aarch64") {
+                            align = align.max(natural);
+                        }
+                        bits = bits.max(start.next_multiple_of(unit));
+                        continue;
+                    }
                     let contributes = field.is_some() || cfg!(target_arch = "aarch64");
                     if contributes {
                         align = align.max(boundary)
                     }
-                    if width == 0 || (!packed && start % unit + width > unit) {
+                    if !packed && start % unit + width > unit {
                         start = start.next_multiple_of(unit)
-                    }
-                    if width == 0 {
-                        bits = bits.max(start);
-                        continue;
                     }
                     bit = Some(((start % 8) as u64, width as u64));
                     if union && contributes {
@@ -671,6 +676,18 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_zero_width_bitfield() -> Result<()> {
+        let mut ns = Namespace::default();
+        ns.define("struct Z { char a; unsigned field:30, :0; char b; } __attribute__((packed));", None)?;
+        let graph = ns.get("Z").unwrap();
+        let Node::Aggregate { size, align, fields, .. } = &graph.nodes[graph.root] else { panic!() };
+        assert_eq!(fields.last().unwrap().offset, 8);
+        let expected = if cfg!(target_arch = "aarch64") { (12, 4) } else { (9, 1) };
+        assert_eq!((*size, *align), expected);
+        Ok(())
+    }
+
     #[test]
     fn declarations_and_layouts() -> Result<()> {
         let mut ns = Namespace::default();
