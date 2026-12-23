@@ -33,7 +33,9 @@ pub trait GdbHost {
     fn eval_prepared(&mut self, expr: &Prepared<'_>) -> Result<m::EvalValue> {
         Ok(self.eval_list(std::slice::from_ref(expr))?.remove(0))
     }
-    fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool>;
+    /// Conditions and assignments may skip the clock only for immediate
+    /// scalar execution. Check the budget before entering the full evaluator.
+    fn condition(&mut self, expr: &Prepared<'_>, budget: LoopBudget) -> Result<bool>;
     // Only unformatted p commands on direct fields of the same object.
     // Declining keeps the normal per-command diagnostics and history.
     fn print_fields(&mut self, _fields:&[&Prepared<'_>]) -> Result<Option<Vec<String>>> { Ok(None) }
@@ -46,7 +48,7 @@ pub trait GdbHost {
     }
     fn binding_names(&self) -> Vec<String> { vec![] }
     fn check_binding(&self,_key:&str)->Result<()>{Ok(())}
-    fn assign(&mut self,_key:&str,_s:&Prepared<'_>)->Result<()>{Err(syntax("bindings unavailable"))}
+    fn assign(&mut self,_key:&str,_s:&Prepared<'_>,_budget:LoopBudget)->Result<()>{Err(syntax("bindings unavailable"))}
     fn selected_tid(&self) -> Option<i32>;
     fn selected_frame(&self) -> usize;
     fn select(&mut self, tid: i32, frame: usize);

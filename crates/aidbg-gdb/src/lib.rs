@@ -4,7 +4,7 @@ pub use linespec::LocationSpec;
 mod script_guard;
 mod control;
 pub use control::{ScriptPlan, ScriptStep};
-use aidbg_expr::Prepared;
+use aidbg_expr::{Prepared, bytecode::LoopBudget};
 pub use backend::*;
 mod args;
 mod breakpoint;
@@ -131,6 +131,7 @@ impl Default for ExamineState {
 }
 
 pub struct GdbContext<'a> {
+    budget: LoopBudget,
     page: &'a mut Option<inspect::SourcePage>,
     pub examine: &'a mut ExamineState,
     pub backend: &'a mut dyn GdbHost,
@@ -408,14 +409,21 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[derive(Default)]
-    struct FakeBackend {
+    pub(super) struct FakeBackend {
         script: bool,
+        iterations: usize,
         paths: Vec<(String, String)>,
         steps: u64,
         selected: Option<(i32, usize)>,
         core: bool,
         stack: Vec<m::Frame>,
         output: Vec<String>,
+    }
+
+    impl FakeBackend {
+        pub(super) fn scripted() -> Self {
+            Self { script:true, selected:Some((1001,0)), ..Default::default() }
+        }
     }
 
     use aidbg_model as m;
@@ -718,10 +726,15 @@ mod tests {
     impl GdbHost for FakeBackend {
         fn script_steps(&self) -> bool { self.script }
         fn script_tid(&self) -> Option<i32> { self.script.then_some(1001) }
-        fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool> {
+        fn condition(&mut self, expr: &Prepared<'_>, _budget: LoopBudget) -> Result<bool> {
             match expr.source() {
                 "1" => Ok(true),
                 "0" => Ok(false),
+                "$more" => {
+                    let more = self.iterations > 0;
+                    self.iterations = self.iterations.saturating_sub(1);
+                    Ok(more)
+                }
                 _ => Err(syntax("fixture expects a literal condition")),
             }
         }
@@ -1067,9 +1080,9 @@ mod tests {
     }
 
     #[test]
-    fn bytecode_pc_survives_script_yields_and_counts_original_steps() {
+    fn bytecode_pc_survives_script_yields() {
         let mut g = GdbFrontend::default();
-        let mut b = FakeBackend { script:true, selected:Some((1001,0)), ..Default::default() };
+        let mut b = FakeBackend::scripted();
         let mut plan = ScriptPlan::new(&b,
             "if 0; echo skipped; end; si; if 0; echo no; else; echo yes; end; ni; echo done".into()).unwrap();
         assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method,"stepi");
@@ -1078,11 +1091,15 @@ mod tests {
         assert_eq!(b.output,["yes"]);
         assert!(plan.advance(&mut g,&mut b).unwrap().is_none());
         assert_eq!(b.output,["yes","done"]);
-        b.output.clear();
-        b.script=false;
-        let err=g.execute(&mut b,"while 1; echo x; end").unwrap_err();
-        assert!(err.to_string().contains("budget"),"{err}");
-        assert_eq!(b.output.len(),4096/3);
+    }
+
+    #[test]
+    fn finite_loop_can_run_past_the_old_step_limit() {
+        let mut g = GdbFrontend::default();
+        let mut b = FakeBackend { iterations:5000, ..Default::default() };
+        g.execute(&mut b, "while $more; loop_continue; end; echo done").unwrap();
+        assert_eq!(b.iterations,0);
+        assert_eq!(b.output,["done"]);
     }
 
     #[test]

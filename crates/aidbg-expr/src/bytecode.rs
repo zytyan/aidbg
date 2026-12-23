@@ -2,6 +2,23 @@
 //! expression evaluator. PC and relative displacements count 32-bit words.
 use crate::{Expr, Kind};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Instant;
+
+/// Shared by the command dispatcher and the guarded expression evaluator.
+/// An absent deadline leaves ordinary, non-looping batches unchanged.
+#[derive(Clone, Copy, Default)]
+pub struct LoopBudget(pub Option<Instant>);
+
+impl LoopBudget {
+    #[inline]
+    pub fn check(self) -> Result<(), &'static str> {
+        if self.0.is_some_and(|end| Instant::now() >= end) {
+            Err("GDB loop budget exceeded (250 ms). Narrow the range or split the scan into smaller batches.")
+        } else {
+            Ok(())
+        }
+    }
+}
 
 macro_rules! opcodes {
     ($($op:ident),* ; $($ext:ident),*) => {

@@ -3,7 +3,7 @@
 use super::api::{EvalArgs, Evaluation, Graph, Node, TypeOfVarArgs};
 use super::*;
 use std::sync::Arc;
-use aidbg_expr::{Prepared, Access, DENIED, Expr, Kind, Syntax, needs_frame};
+use aidbg_expr::{bytecode::LoopBudget, Prepared, Access, DENIED, Expr, Kind, Syntax, needs_frame};
 use aidbg_model::{VAddr, VarValue as V};
 use symbols::inspect::expression::{Number as N, arithmetic, literal};
 mod cache;
@@ -149,8 +149,8 @@ fn bind_read(t: &Target, expr: &Prepared<'_>, types: &mut Types) -> Result<Arc<S
 }
 
 impl Target {
-    pub fn eval_condition(&mut self, tid: i32, frame: u32, vars: &Bindings, expr: &Prepared<'_>) -> Result<bool> {
-        let result = vm::run(expr,vars);
+    pub fn eval_condition(&mut self, tid: i32, frame: u32, vars: &Bindings, expr: &Prepared<'_>, budget: LoopBudget) -> Result<bool> {
+        let result = vm::operand(expr,vars,budget)?;
         if let Some(vm::Output::Scalar(n)) = result { return Ok(n.truth()); }
         let mut types = Types::default();
         let tree = bind_read(self, expr, &mut types)?;

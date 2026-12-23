@@ -65,7 +65,7 @@ ROOT {
     "output" [Query] Output(fmt: Slash<PrintFmt>, expr: Prepared<'a> as borrow) => inspect::output, "[/xduotac] EXPR";
     "echo" [Output] Echo(arg: inspect::Echo as borrow) => inspect::echo, "TEXT";
     "if" @If, "EXPR; COMMANDS; [else; COMMANDS;] end";
-    "while" @While, "EXPR; COMMANDS; end (4096 steps or 250 ms)";
+    "while" @While, "EXPR; COMMANDS; end (250 ms shared loop budget)";
     "else" @Else, "Alternative arm of if";
     "end" @End, "End if or while";
     "loop_break" @LoopBreak, "Leave the innermost while";

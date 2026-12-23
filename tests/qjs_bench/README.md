@@ -56,3 +56,22 @@ python3 tests/qjs_bench/bench.py "$cache" "$dir/compact" "$dir/base" "$dir/resul
 python3 tests/qjs_bench/bench.py "$cache" "$dir/wide" "$dir/compact" "$dir/width" --client "$dir/base/aidbg"
 python3 tests/qjs_bench/bench.py "$cache" "$dir/compact" "$dir/wide" "$dir/width/reverse" --mode timing --client "$dir/base/aidbg"
 ```
+
+## 单条命令扫描 1024 槽
+
+[循环预算测试](check_loop.py)在新的 M02 实例上先执行一次无限循环，检查 250 ms 超时后所有线程都已恢复。然后重放 v0.28.0 回归中 DeepSeek Flash 的原始脚本 21 次。每次检查 10 个连接的字段输出、后续类型查询、最终下标 1024、2118 次内存读取和 14 个线程的暂停与恢复。首轮单列，后 20 轮统计暂停中位数和 P95。全程使用业务监测，无需调用模型。
+
+从仓库根目录运行，缓存路径沿用前文设置。历史对照仍用固定的两段扫描，便于与有步数限制的版本比较。
+
+```bash
+bin=target/x86_64-unknown-linux-musl/release
+cargo build --locked --release --target x86_64-unknown-linux-musl -p aidbg-client -p aidbg-server
+python3 tests/qjs_bench/check_loop.py "$cache" "$bin/aidbg" "$bin/aidbg-server"
+```
+
+取消步数上限后的两轮本机 x86_64 musl Release 实测如下。数值均为单次请求中最长的单线程暂停时长，单位为 ms。两轮各自从新实例开始，所有扫描均完成，超时后 14 个线程全部恢复，业务监测通过。第二轮还逐次检查了脚本拼接返回的字段和线程结构体文本。
+
+| 轮次 | 无限循环 | 首次扫描 | 后 20 次中位数 | P95 | 最大值 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 251.154 | 8.951 | 4.173 | 11.594 | 15.342 |
+| 2 | 251.213 | 7.723 | 5.327 | 8.559 | 9.398 |

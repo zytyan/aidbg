@@ -1,6 +1,7 @@
 //! Build the structured command tree before touching the target, then lower
 //! it to a flat program. Back edges only revisit prepared operands.
 use crate::*;
+use std::time::{Duration, Instant};
 use aidbg_expr::bytecode::{Code, Instruction, Op as Opcode};
 
 struct Invocation<'a> {
@@ -42,6 +43,7 @@ impl<'a> Invocation<'a> {
 
     fn apply(&self, ctx: &mut GdbContext<'_>) -> Result<()> {
         for tid in ctx.backend.threads()? {
+            ctx.budget.check().map_err(syntax)?;
             let saved = ctx.backend.swap_selection((Some(tid), 0));
             if !matches!(self.op, Op::Backtrace(..)) { ctx.backend.emit(&format!("Thread {tid}:")); }
             let result = self.execute(ctx);
@@ -345,29 +347,36 @@ impl Program<'_> {
     }
 
     pub(super) fn run(self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost) -> Result<()> {
-        self.advance(frontend, backend, &mut Position::default(), false)?;
+        self.advance(frontend, backend, &mut Position::new(self.looping), false)?;
         Ok(())
     }
 
     fn advance(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
                pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
+        // Re-entering after a script step never renews the original budget.
+        pos.budget.check().map_err(syntax)?;
         backend.cache_expressions(self.reusable);
         let result = self.run_steps(frontend, backend, pos, script);
         backend.cache_expressions(false);
         // Also release on a failed command, budget exhaustion or async yield.
         backend.read_batch(false)?;
-        result
+        let step = result?;
+        // Include a short final block and time spent resolving a script step.
+        pos.budget.check().map_err(syntax)?;
+        Ok(step)
     }
 
     fn run_steps(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
                  pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
-        let mut ctx = GdbContext { page: &mut frontend.page, examine: &mut frontend.examine, backend };
+        let mut ctx = GdbContext { budget: pos.budget, page: &mut frontend.page, examine: &mut frontend.examine, backend };
         let mut sharing = false;
         while let Some(inst) = self.code.next(&mut pos.pc) {
-            if self.looping && (pos.executed >= 4096 || pos.started.elapsed() >= std::time::Duration::from_millis(250)) {
-                return Err(syntax("GDB loop budget exceeded (4096 steps or 250 ms). Narrow the range or use script_run."));
-            }
             let cmd=(inst.op==Opcode::Command).then(|| &self.commands[inst.bx() as usize]);
+            if self.looping {
+                // Test and Set also check on entry to the slow expression path.
+                let slow = inst.op == Opcode::Apply || cmd.is_some_and(|c| !matches!(c.op, Op::Set(_)));
+                pos.tick(slow)?;
+            }
             if !self.looping && !sharing && let Some((root,first)) = cmd.and_then(Invocation::print_field)
                 && self.command(pos.pc).and_then(Invocation::print_field).is_some_and(|(r,_)| r == root)
             {
@@ -382,7 +391,6 @@ impl Program<'_> {
                 if let Some(rows) = ctx.backend.print_fields(&fields)? {
                     for row in rows { ctx.backend.emit(&row); }
                     pos.pc += (fields.len()-1)*stride;
-                    pos.executed += fields.len();
                     continue;
                 }
             }
@@ -390,12 +398,9 @@ impl Program<'_> {
                 || self.command(pos.pc).is_some_and(Invocation::batch_read)
                 || cmd.is_some_and(|cmd| matches!(cmd.op, Op::InfoLine(..))));
             ctx.backend.read_batch(sharing)?;
-            // Charge the original GDB step once. The PC is already past all
-            // extension words when stepping suspends the command stream.
-            pos.executed += 1;
             match inst.op {
                 Opcode::Jump | Opcode::Test => {
-                    if inst.op==Opcode::Jump || !ctx.backend.condition(&self.tests[inst.bx() as usize])? {
+                    if inst.op==Opcode::Jump || !ctx.backend.condition(&self.tests[inst.bx() as usize], ctx.budget)? {
                         pos.pc=pos.pc.checked_add_signed(inst.displacement() as isize)
                             .expect("linked GDB branch");
                     }
@@ -446,12 +451,21 @@ impl Invocation<'_> {
 
 struct Position {
     pc: usize,
-    executed: usize,
-    started: std::time::Instant,
+    steps: u8,
+    budget: LoopBudget,
 }
-impl Default for Position {
-    fn default() -> Self {
-        Self { pc:0, executed:0, started:std::time::Instant::now() }
+impl Position {
+    fn new(looping: bool) -> Self {
+        let deadline = looping.then(|| Instant::now() + Duration::from_millis(250));
+        Self { pc:0, steps:0, budget:LoopBudget(deadline) }
+    }
+
+    #[inline]
+    fn tick(&mut self, slow: bool) -> Result<()> {
+        // One tick per command, test or jump. The counter wraps every 256 steps.
+        self.steps = self.steps.wrapping_add(1);
+        if slow || self.steps == 0 { self.budget.check().map_err(syntax)?; }
+        Ok(())
     }
 }
 
@@ -474,11 +488,42 @@ impl ScriptPlan {
     pub fn new(backend: &dyn GdbHost, command: String) -> Result<Self> {
         if !backend.script_steps() { return Err(syntax("No single-thread callback")); }
         let code = OwnedProgram::try_new(command, |text| compile(backend, text))?;
-        Ok(Self { code, pos:Position::default() })
+        let pos = code.with_dependent(|_, program| Position::new(program.looping));
+        Ok(Self { code, pos })
     }
 
     pub fn advance(&mut self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost)
         -> Result<Option<ScriptStep>> {
         self.code.with_dependent(|_, code| code.advance(frontend, backend, &mut self.pos, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_clock_is_sampled_every_256_steps_and_before_slow_commands() {
+        let mut pos = Position::new(true);
+        pos.budget = LoopBudget(Some(Instant::now()));
+        for _ in 0..255 { pos.tick(false).unwrap(); }
+        assert!(pos.tick(false).unwrap_err().to_string().contains("250 ms"));
+        assert!(pos.tick(true).is_err());
+
+        let mut plain = Position::new(false);
+        assert!(plain.budget.0.is_none());
+        for _ in 0..512 { plain.tick(true).unwrap(); }
+    }
+
+    #[test]
+    fn expired_loop_is_rejected_on_resume_even_at_the_end_of_the_batch() {
+        let mut b = crate::tests::FakeBackend::scripted();
+        let mut g = GdbFrontend::default();
+        let mut plan = ScriptPlan::new(&b,"while 0; end; si".into()).unwrap();
+        let deadline = plan.pos.budget.0.unwrap();
+        assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method, "stepi");
+        assert_eq!(plan.pos.budget.0, Some(deadline));
+        plan.pos.budget = LoopBudget(Some(Instant::now()));
+        assert!(matches!(plan.advance(&mut g,&mut b), Err(e) if e.to_string().contains("budget")));
     }
 }

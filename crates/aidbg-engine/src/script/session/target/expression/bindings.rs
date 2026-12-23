@@ -222,14 +222,14 @@ impl Bindings {
     pub fn names(&self) -> impl Iterator<Item=&str> {
         self.values.keys().map(AsRef::as_ref).chain(self.automatic.keys().map(String::as_str))
     }
-    pub fn assign(&mut self, t: &mut Target, a: &EvalArgs, key: &str, expr: &Prepared<'_>) -> Result<()> {
+    pub fn assign(&mut self, t: &mut Target, a: &EvalArgs, key: &str, expr: &Prepared<'_>, budget: LoopBudget) -> Result<()> {
         if register(key) {
             return Err(error("registers are read-only"));
         }
         if self.values.len() >= 256 && !self.values.contains_key(key) {
             return Err(error("limit of 256 convenience variables reached"));
         }
-        let result = vm::run(expr,self);
+        let result = vm::operand(expr,self,budget)?;
         if let Some(vm::Output::Scalar(n)) = result {
             self.automatic.remove(key);
             self.store(key, Val::number(n), true);
@@ -378,6 +378,22 @@ mod bytecode_tests {
         assert!(matches!(vm::run(&compile("$i != 0"),&vars),Some(vm::Output::Scalar(N::I32(1)))));
         vars.store("i",Val::address(scalar("i32"),1234),false);
         assert!(vm::run(&expr,&vars).is_none(), "target memory needs a read scope");
+    }
+
+    #[test]
+    fn deadline_is_checked_when_a_scalar_guard_fails_or_a_load_is_required() {
+        let expired = LoopBudget(Some(Instant::now()));
+        let expr = compile("$i+1");
+        let mut vars = Bindings::default();
+        vars.store("i",Val::number(N::I32(2)),true);
+        // Pure arithmetic is covered by the dispatcher's periodic check.
+        assert!(matches!(vm::operand(&expr,&vars,expired),Ok(Some(vm::Output::Scalar(N::I32(3))))));
+        assert!(vm::operand(&compile("conns[$i]"),&vars,expired).is_err());
+        vars.store("i",Val::address(scalar("i32"),1234),true);
+        assert!(vm::operand(&expr,&vars,expired).is_err());
+        let fallback = Prepared::read("sizeof(int)").unwrap();
+        assert!(vm::operand(&fallback,&vars,expired).is_err());
+        assert!(vm::operand(&fallback,&vars,LoopBudget::default()).unwrap().is_none());
     }
 
     #[test]

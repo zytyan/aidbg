@@ -195,7 +195,7 @@ impl<'a> ParseArg<'a> for Assignment<'a> {
     }
 }
 pub(crate) fn assign(ctx: &mut GdbContext<'_>, arg: &Assignment<'_>) -> Result<()> {
-    ctx.backend.assign(arg.key, &arg.value)
+    ctx.backend.assign(arg.key, &arg.value, ctx.budget)
 }
 
 pub(super) type Printf<'a> = aidbg_expr::printf::Format<'a>;

@@ -238,8 +238,8 @@ await fmt.gdb("show convenience");
 - `x/3uh &packet.tail[0]; p $_; p $__` shows the last examined address and integer word.
   `find/h &packet.tail[0], +6, 9; p $numfound; p $_` shows the count and last match.
 - Send a complete `if … else … end` or `while … end` block in one request.
-  `loop_break` and `loop_continue` apply to the innermost loop. Loop batches share
-  4096 execution steps and a 250 ms budget, checked between steps.
+  `loop_break` and `loop_continue` apply to the innermost loop. A batch containing loops has
+  a shared 250 ms time budget. Split long scans into smaller batches.
   Blocks nest up to 64 levels. All branches are parsed before execution.
   Execution control and breakpoint changes are unavailable inside blocks.
 - `thread apply all info locals`, `thread apply all info registers` and

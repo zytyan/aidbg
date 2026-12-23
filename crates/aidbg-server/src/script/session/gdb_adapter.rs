@@ -1,5 +1,5 @@
 use super::*;
-use aidbg_expr::Prepared;
+use aidbg_expr::{Prepared, bytecode::LoopBudget};
 fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
     crate::into_model_error(e).into()
 }
@@ -125,10 +125,10 @@ impl GdbHost for SessionGdbAdapter<'_> {
         let rows=target.eval_many(args.tid,args.frame,self.vars,src).map_err(backend)?;
         Ok(rows.into_iter().map(evaluated).collect())
     }
-    fn condition(&mut self, expr: &Prepared<'_>) -> g::Result<bool> {
+    fn condition(&mut self, expr: &Prepared<'_>, budget: LoopBudget) -> g::Result<bool> {
         let args = self.args("")?;
         self.target.as_mut().ok_or_else(no_target).map_err(backend)?
-            .eval_condition(args.tid, args.frame, self.vars, expr).map_err(backend)
+            .eval_condition(args.tid, args.frame, self.vars, expr, budget).map_err(backend)
     }
     fn print_fields(&mut self, fields:&[&Prepared<'_>]) -> g::Result<Option<Vec<String>>> {
         let args = self.args("")?;
@@ -198,9 +198,9 @@ impl GdbHost for SessionGdbAdapter<'_> {
         if register(key){return Err(g::Error::Syntax(format!("register ${key} is read-only")))}
         Ok(())
     }
-    fn assign(&mut self,key:&str,s:&Prepared<'_>)->g::Result<()>{
+    fn assign(&mut self,key:&str,s:&Prepared<'_>,budget:LoopBudget)->g::Result<()>{
         let args=self.args("")?;
-        self.vars.assign(self.target.as_mut().ok_or_else(no_target).map_err(backend)?,&args,key,s).map_err(backend)
+        self.vars.assign(self.target.as_mut().ok_or_else(no_target).map_err(backend)?,&args,key,s,budget).map_err(backend)
     }
     fn fragment(&mut self, s: &str) {
         // printf, output and echo do not imply a newline.

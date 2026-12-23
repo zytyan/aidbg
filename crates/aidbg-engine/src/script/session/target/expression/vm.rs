@@ -14,6 +14,15 @@ pub(super) enum AccessPath<'a> {
     Member { arrow:bool, key:&'a String },
 }
 
+pub(super) fn operand<'a>(expr: &'a Prepared<'_>, vars: &Bindings, budget: LoopBudget) -> Result<Option<Output<'a>>> {
+    let result = run(expr,vars);
+    // A guard miss can turn even a compiled scalar into a target read.
+    if !matches!(result, Some(Output::Scalar(_))) {
+        budget.check().map_err(error)?;
+    }
+    Ok(result)
+}
+
 pub(super) fn run<'a>(expr: &'a Prepared<'_>, vars: &Bindings) -> Option<Output<'a>> {
     let program = expr.program()?;
     // Register reuse is bounded by the expression nesting depth. Keep the
