@@ -390,8 +390,9 @@ impl Reader<'_> {
                     }
                     let mut g = left.g;
                     let id = g.nodes.len();
-                    g.nodes.push(Node::Array {
-                        element: g.root,
+                    let element = g.root;
+                    g.nodes_mut().push(Node::Array {
+                        element,
                         dimensions: vec![count as u64],
                     });
                     let array = Val::address(at(g, id), base);

@@ -1047,7 +1047,8 @@ mod tests {
         assert_eq!(count, 1);
         let mut graph = rows.pop().unwrap().1;
         assert_eq!(graph.size(), Some(4));
-        graph.nodes.push(type_graph::Node::Pointer { element: graph.root });
+        let element = graph.root;
+        graph.nodes_mut().push(type_graph::Node::Pointer { element });
         let mut other_path = image.clone();
         other_path.path = PathBuf::from("same-image-different-path");
         let (cached, _) = exact(&other_path, "fixture_word", 0, 5)?;

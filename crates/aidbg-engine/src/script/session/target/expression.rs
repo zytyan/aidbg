@@ -371,12 +371,13 @@ fn lookup_type(t: &Target, s: &str, suggest: bool, types: &mut Types) -> Result<
             }
             let mut g = types.lookup(t, s, suggest)?;
             if matches!(node(&g), Node::Scalar { .. }) {
-                Arc::make_mut(&mut g.info).aliases.insert(g.root, s.into());
+                let root = g.root;
+                g.info_mut().aliases.insert(root, s.into());
             }
             return Ok(g);
         }
     };
     let mut g = scalar(k);
-    Arc::make_mut(&mut g.info).aliases.insert(0, name);
+    g.info_mut().aliases.insert(0, name);
     Ok(g)
 }

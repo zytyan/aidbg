@@ -11,15 +11,23 @@ pub struct Graph {
     // The cache on Data strips this reference to avoid a reference cycle.
     #[serde(skip)]
     source: Option<Arc<cache::Data>>,
-    #[serde(skip)]
-    pub(crate) info: Arc<ExprInfo>,
     // A selected field can have its own typedef spelling. Keep that local
     // to the expression instead of cloning all shared DWARF metadata.
     #[serde(skip)]
-    pub(crate) display_alias: Option<(usize, String)>,
+    pub(crate) display_alias: Option<(usize, Arc<str>)>,
     #[serde(serialize_with = "layout_int::index")]
     pub root: usize,
-    pub(crate) identity: Option<String>,
+    pub(crate) identity: Option<Arc<str>>,
+    #[serde(flatten)]
+    data: Arc<GraphData>,
+}
+
+// Selecting a field only changes the view above. Even module names and
+// previously derived pointer/array nodes stay shared on the read path.
+#[derive(Clone, Serialize)]
+pub struct GraphData {
+    #[serde(skip)]
+    pub(crate) info: Arc<ExprInfo>,
     #[serde(rename = "buildId", skip_serializing_if = "Option::is_none")]
     build_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "qualifiedName")]
@@ -28,6 +36,21 @@ pub struct Graph {
     standard_name: Option<String>,
     pub nodes: Nodes,
     pub(crate) module: std::path::PathBuf,
+}
+
+impl std::ops::Deref for Graph {
+    type Target = GraphData;
+    fn deref(&self) -> &GraphData { &self.data }
+}
+
+impl Graph {
+    pub(crate) fn nodes_mut(&mut self) -> &mut Nodes {
+        &mut Arc::make_mut(&mut self.data).nodes
+    }
+
+    pub(crate) fn info_mut(&mut self) -> &mut ExprInfo {
+        Arc::make_mut(&mut Arc::make_mut(&mut self.data).info)
+    }
 }
 
 // Structural equality still deduplicates equivalent definitions found by the
@@ -258,7 +281,9 @@ impl GraphCache {
         let i = self.entries.iter().position(|e| &e.key == key)?;
         let entry = self.entries.remove(i)?;
         let mut graph = entry.graph.clone();
-        graph.module = image.path.clone();
+        if graph.module != image.path {
+            Arc::make_mut(&mut graph.data).module = image.path.clone();
+        }
         if !graph.info.deferred.is_empty() {
             graph.source = Some(image.data.clone());
         }
@@ -294,7 +319,7 @@ impl Graph {
             return false;
         }
         if !other.info.deferred.is_empty() {
-            let info = Arc::make_mut(&mut self.info);
+            let info = self.info_mut();
             for (id, locations) in &other.info.deferred {
                 info.deferred.get_mut(id).unwrap().extend_from_slice(locations);
             }
@@ -305,10 +330,11 @@ impl Graph {
     // A hot expression may receive a different type through a convenience
     // variable or conditional. Structural equality alone ignores DWARF metadata.
     pub(crate) fn same_view(&self, other: &Self) -> bool {
-        self.root == other.root && Arc::ptr_eq(&self.info, &other.info)
-            && Arc::ptr_eq(&self.nodes.base, &other.nodes.base)
-            && self.nodes.derived == other.nodes.derived
-            && self.display_alias == other.display_alias
+        self.root == other.root && self.display_alias == other.display_alias
+            && (Arc::ptr_eq(&self.data, &other.data)
+                || (Arc::ptr_eq(&self.info, &other.info)
+                    && Arc::ptr_eq(&self.nodes.base, &other.nodes.base)
+                    && self.nodes.derived == other.nodes.derived))
     }
 
     pub(crate) fn expand(self, deadline: Instant) -> Result<Self> {
@@ -344,7 +370,7 @@ impl Graph {
 
     fn cache_bytes(&self) -> usize {
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
-        let mut bytes = 512 + self.module.as_os_str().len() + text(&self.identity)
+        let mut bytes = 512 + self.module.as_os_str().len() + self.identity.as_deref().map_or(0, str::len)
             + text(&self.qualified_name) + text(&self.standard_name) + text(&self.build_id)
             + self.nodes.base.capacity() * std::mem::size_of::<Node>();
         for node in self.nodes.iter() {
@@ -366,7 +392,7 @@ impl Graph {
             .map(|v| 96 + v.capacity() * std::mem::size_of::<LocationId>()).sum::<usize>();
         bytes += (self.info.refs.len() + self.info.members.len()) * 80;
         bytes += self.info.aliases.values().map(|s| 96 + s.capacity()).sum::<usize>();
-        bytes += self.info.fields.iter().map(|((_, k), v)| 128 + k.capacity() + v.capacity()).sum::<usize>();
+        bytes += self.info.fields.iter().map(|((_, k), v)| 144 + k.capacity() + v.len()).sum::<usize>();
         for ((_, key), methods) in &self.info.methods {
             bytes += 128 + key.capacity() + methods.capacity() * 40;
             for (args, _, _) in methods {
@@ -411,14 +437,16 @@ impl offline::DwarfImage {
             root,
             // Expression graphs never leave this evaluation as TypeSystem
             // descriptors, so they don't require hashing all debug sections.
-            identity: if lazy { None } else { graph_identity(self.data.id(), &builder, root) },
-            build_id: self.data.build_id.clone(),
-            qualified_name: None,
-            standard_name: None,
-            info: Arc::new(builder.info),
+            identity: if lazy { None } else { graph_identity(self.data.id(), &builder, root).map(Into::into) },
             display_alias: None,
-            nodes: builder.nodes.into(),
-            module: self.path.clone(),
+            data: Arc::new(GraphData {
+                build_id: self.data.build_id.clone(),
+                qualified_name: None,
+                standard_name: None,
+                info: Arc::new(builder.info),
+                nodes: builder.nodes.into(),
+                module: self.path.clone(),
+            }),
         })
     }
 
@@ -570,8 +598,9 @@ impl offline::DwarfImage {
                 }
             }
             results.retain(|(key, old)| *key != name || !graph.completes(old));
-            graph.qualified_name = qualified.then(|| name.clone());
-            graph.standard_name = crate::cpp_names::standard_type_alias(&name);
+            let data = Arc::make_mut(&mut graph.data);
+            data.qualified_name = qualified.then(|| name.clone());
+            data.standard_name = crate::cpp_names::standard_type_alias(&name);
             results.push((name, graph));
             Ok(results.len() >= limit)
         };
@@ -798,7 +827,7 @@ type MethodSignature = (Vec<String>, usize, bool);
 pub(crate) struct ExprInfo {
     deferred: BTreeMap<usize, Vec<LocationId>>,
     pub aliases: BTreeMap<usize,String>,
-    pub fields: BTreeMap<(usize,String),String>,
+    pub fields: BTreeMap<(usize,String),Arc<str>>,
     pub refs: BTreeSet<usize>,
     pub members: BTreeMap<usize,(usize,usize)>,
     pub methods: BTreeMap<(usize,String),Vec<MethodSignature>>,
@@ -1066,7 +1095,7 @@ impl Builder<'_, '_> {
                     if let Some(field) = &name
                         && let Some((_, Some(alias))) = self.resolved.get(&target)
                     {
-                        self.info.fields.insert((id, field.clone()), alias.clone());
+                        self.info.fields.insert((id, field.clone()), Arc::from(alias.as_str()));
                     }
                     let bit_size = child
                         .attr_value(gimli::DW_AT_bit_size)
@@ -1317,7 +1346,13 @@ pub(crate) fn node_layout(nodes: &[Node], derived: &[Node], mut id: usize) -> Op
 }
 impl Graph {
     pub(crate) fn simple(node:Node)->Self {
-        Self{source:None,display_alias:None,root:0,info:Default::default(),identity:None,build_id:None,qualified_name:None,standard_name:None,nodes:vec![node].into(),module:Default::default()}
+        Self {
+            source: None, display_alias: None, root: 0, identity: None,
+            data: Arc::new(GraphData {
+                info: Default::default(), build_id: None, qualified_name: None,
+                standard_name: None, nodes: vec![node].into(), module: Default::default(),
+            }),
+        }
     }
 
     // Different translation units may see a forward declaration or a full
@@ -1589,4 +1624,40 @@ pub fn type_layout(graph: &Graph, layout: bool) -> String {
         out.push_str("\n}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_clones_share_derived_nodes_until_mutation() {
+        let mut graph = Graph::simple(Node::Void);
+        graph.identity = Some("fixture".into());
+        graph.nodes_mut().push(Node::Pointer { element: 0 });
+        graph.root = 1;
+        let mut other = graph.clone();
+        assert!(Arc::ptr_eq(&graph.data, &other.data));
+        assert!(graph.same_view(&other));
+        other.display_alias = Some((1, "handle".into()));
+        assert!(!graph.same_view(&other));
+        other.display_alias = None;
+        other.root = 0;
+        assert!(!graph.same_view(&other));
+        assert!(Arc::ptr_eq(&graph.data, &other.data));
+
+        other.root = 1;
+        other.nodes_mut().push(Node::Pointer { element: 1 });
+        assert!(!graph.same_view(&other));
+        assert!(Arc::ptr_eq(&graph.nodes.base, &other.nodes.base));
+        assert_eq!(graph.nodes.len(), 2);
+        let mut renamed = graph.clone();
+        renamed.info_mut().aliases.insert(1, "new_name".into());
+        assert!(graph.info.aliases.is_empty());
+        assert!(!graph.same_view(&renamed));
+        assert_eq!(serde_json::to_value(&graph).unwrap(), serde_json::json!({
+            "root": 1, "identity": "fixture", "module": "",
+            "nodes": [{"kind":"void"}, {"kind":"pointer", "element":0}]
+        }));
+    }
 }

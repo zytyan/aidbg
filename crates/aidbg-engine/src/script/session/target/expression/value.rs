@@ -24,7 +24,8 @@ pub(super) fn at(mut g: Graph, id: usize) -> Graph {
     g
 }
 pub(super) fn ptr(mut g: Graph) -> Graph {
-    g.nodes.push(Node::Pointer { element: g.root });
+    let element = g.root;
+    g.nodes_mut().push(Node::Pointer { element });
     let id = g.nodes.len() - 1;
     at(g, id)
 }
@@ -39,7 +40,7 @@ pub(super) fn element(mut g: Graph) -> Result<Graph> {
                 element: *element,
                 dimensions: dimensions[1..].to_vec(),
             };
-            g.nodes.push(inner);
+            g.nodes_mut().push(inner);
             g.nodes.len() - 1
         }
         Node::Array { element, .. } => *element,
@@ -59,8 +60,7 @@ pub(super) fn typename(g: &Graph) -> String {
     text
 }
 
-// Render directly from the field's node. Changing the root of a cloned
-// graph for every field also copies the graph's display metadata.
+// Render directly from the field's node.
 fn append_name(out: &mut String, g: &Graph, i: usize, depth: usize) {
     use std::fmt::Write;
     if depth > 32 { return out.push('…'); }
@@ -159,20 +159,27 @@ impl Val {
         }
     }
     pub fn number(n: N) -> Self {
-        let g = match n {
-            Pointer(_) => ptr(Graph::simple(Node::Void)),
-            _ => scalar(match n {
-                I32(_) => "i32",
-                U32(_) => "u32",
-                I64(_) => "i64",
-                U64(_) => "u64",
-                F32(_) => "f32",
-                F64(_) => "f64",
-                Bool(_) => "bool",
-                Pointer(_) => unreachable!(),
-            }),
+        // Loop counters and literals only need a fresh value, not a new type.
+        use std::sync::LazyLock;
+        static INT: LazyLock<Graph> = LazyLock::new(|| scalar("i32"));
+        static UINT: LazyLock<Graph> = LazyLock::new(|| scalar("u32"));
+        static LONG: LazyLock<Graph> = LazyLock::new(|| scalar("i64"));
+        static ULONG: LazyLock<Graph> = LazyLock::new(|| scalar("u64"));
+        static FLOAT: LazyLock<Graph> = LazyLock::new(|| scalar("f32"));
+        static DOUBLE: LazyLock<Graph> = LazyLock::new(|| scalar("f64"));
+        static BOOL: LazyLock<Graph> = LazyLock::new(|| scalar("bool"));
+        static PTR: LazyLock<Graph> = LazyLock::new(|| ptr(Graph::simple(Node::Void)));
+        let g: &Graph = match n {
+            I32(_) => &INT,
+            U32(_) => &UINT,
+            I64(_) => &LONG,
+            U64(_) => &ULONG,
+            F32(_) => &FLOAT,
+            F64(_) => &DOUBLE,
+            Bool(_) => &BOOL,
+            Pointer(_) => &PTR,
         };
-        Self::immediate(g, n)
+        Self::immediate(g.clone(), n)
     }
     pub fn is_ptr(&self) -> bool {
         matches!(node(&self.g), Node::Pointer { .. } | Node::Array { .. })
@@ -404,4 +411,23 @@ pub(super) fn convert(g: &Graph, v: N) -> Result<N> {
         },
         _ => return Err(error("conversion requires a scalar or pointer type")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_share_types_but_keep_values_and_casts_local() {
+        let mut a = Val::number(I32(3));
+        let b = Val::number(I32(7));
+        assert!(a.g.same_view(&b.g));
+        assert!(!a.g.same_view(&Val::number(U32(3)).g));
+        assert!(matches!(a.n, Some(I32(3))));
+        assert!(matches!(b.n, Some(I32(7))));
+        a.g.info_mut().aliases.insert(0, "custom_int".into());
+        assert_eq!(typename(&a.g), "custom_int");
+        assert_eq!(typename(&b.g), "int");
+        assert_eq!(typename(&Val::number(I32(4)).g), "int");
+    }
 }

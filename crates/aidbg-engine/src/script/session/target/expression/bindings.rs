@@ -287,6 +287,6 @@ fn import_shape(nodes: Vec<Shape>) -> Result<Graph> {
         };
         imported.push(item)
     }
-    graph.nodes = imported.into();
+    *graph.nodes_mut() = imported.into();
     Ok(graph)
 }

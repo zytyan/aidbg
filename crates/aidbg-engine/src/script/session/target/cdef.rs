@@ -87,7 +87,7 @@ impl Namespace {
             });
             nodes[index] = node;
         }
-        graph.nodes = nodes.into();
+        *graph.nodes_mut() = nodes.into();
         Self::identify(graph);
     }
 
@@ -100,7 +100,7 @@ impl Namespace {
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            graph.identity = Some(format!("cdef:{key}"));
+            graph.identity = Some(format!("cdef:{key}").into());
         }
     }
 

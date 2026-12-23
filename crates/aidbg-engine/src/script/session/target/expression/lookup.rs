@@ -125,10 +125,11 @@ impl Reader<'_> {
         let slot = if let Some(slot) = self.roots.slot(id, s) { slot } else {
             let mut root = self.bind(s)?;
             let g = &mut root.graph;
+            let root_id = g.root;
             if let Some((namespace, _)) = name.rsplit_once("::")
                 && let Node::Scalar { enumerators, .. } = node(g)
                 && !enumerators.is_empty()
-                && let Some(n) = Arc::make_mut(&mut g.info).aliases.get_mut(&g.root)
+                && let Some(n) = g.info_mut().aliases.get_mut(&root_id)
             {
                 *n = format!("{namespace}::{n}")
             }
@@ -223,9 +224,8 @@ impl Reader<'_> {
                 } else {
                     ""
                 };
-                Arc::make_mut(&mut ret.info)
-                    .aliases
-                    .insert(ret.root, format!("{prefix}{owner}::{alias}"));
+                let root = ret.root;
+                ret.info_mut().aliases.insert(root, format!("{prefix}{owner}::{alias}"));
             }
         }
         Ok(Val::typed(ret))

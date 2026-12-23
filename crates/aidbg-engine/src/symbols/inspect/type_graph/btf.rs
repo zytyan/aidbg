@@ -269,15 +269,17 @@ impl Btf {
         builder.finish_layouts()?;
         Ok(Graph {
             source: None,
-            info: Default::default(),
             display_alias: None,
             root,
-            identity: Some(format!("btf:{}:{id}", self.digest)),
-            build_id: None,
-            qualified_name: name.map(str::to_owned),
-            standard_name: None,
-            nodes: builder.nodes.into(),
-            module: self.path.clone(),
+            identity: Some(format!("btf:{}:{id}", self.digest).into()),
+            data: Arc::new(super::GraphData {
+                info: Default::default(),
+                build_id: None,
+                qualified_name: name.map(str::to_owned),
+                standard_name: None,
+                nodes: builder.nodes.into(),
+                module: self.path.clone(),
+            }),
         })
     }
 }
