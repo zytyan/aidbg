@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aidbg-client"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-model",
  "aidbg-protocol",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "aidbg-engine"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-expr",
  "aidbg-model",
@@ -63,11 +63,11 @@ dependencies = [
 
 [[package]]
 name = "aidbg-expr"
-version = "0.26.1"
+version = "0.27.0"
 
 [[package]]
 name = "aidbg-gdb"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-expr",
  "aidbg-model",
@@ -79,14 +79,14 @@ dependencies = [
 
 [[package]]
 name = "aidbg-model"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "aidbg-oxc"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-expr",
  "aidbg-model",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aidbg-protocol"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-model",
  "hyper-util",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "aidbg-server"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-engine",
  "aidbg-expr",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aidbg-ts"
-version = "0.26.1"
+version = "0.27.0"
 dependencies = [
  "aidbg-model",
  "regex",
