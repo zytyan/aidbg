@@ -13,6 +13,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::{IoSlice, IoSliceMut};
 use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::sleep;
@@ -180,6 +181,9 @@ pub struct Trace {
     pub observed: BTreeMap<i32, Option<Status>>,
     pub started: Option<Instant>,
     pid: Pid,
+    // One process handle per trace, including when following a fork.
+    // Keep the original error so signal delivery never falls back to a numeric PID.
+    pidfd: nix::Result<OwnedFd>,
     root: PathBuf,
     start_ticks: u64,
     monitored: bool,
@@ -259,7 +263,18 @@ struct Patch {
 
 impl Trace {
     pub fn new(pid: i32, root: &Path, start_ticks: u64) -> Result<Self> {
+        let pidfd = match Errno::result(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) }) {
+            Ok(fd) => Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) }),
+            // Older kernels and sandboxes may not expose pidfd_open.
+            Err(e @ (Errno::ENOSYS | Errno::EPERM | Errno::EACCES)) => Err(e),
+            Err(e) => return Err(e.into()),
+        };
+        // Bind the descriptor to the instance observed before pidfd_open.
+        if crate::procfs::start_ticks(root)? != start_ticks {
+            return Err(error("target identity changed"));
+        }
         Ok(Self {
+            pidfd,
             stops: crate::wait::Stops::new()?,
             stdio: None,
             threads: BTreeMap::new(),
@@ -284,6 +299,37 @@ impl Trace {
             foreign_software: false,
             _same_thread: PhantomData,
         })
+    }
+
+    pub(crate) fn pidfd(&self) -> nix::Result<&OwnedFd> {
+        self.pidfd.as_ref().map_err(|e| *e)
+    }
+
+    pub(crate) fn verify_identity(&self) -> Result<()> {
+        if let Ok(fd) = self.pidfd() {
+            let mut event = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            loop {
+                match Errno::result(unsafe { libc::poll(&mut event, 1, 0) }) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => break, // exited, reaped, or an unusable descriptor
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        } else if start_ticks(&self.root).ok() == Some(self.start_ticks) {
+            return Ok(());
+        }
+        Err(error("target process no longer exists. Check status for the last exit, then run or attach to inspect a live target."))
+    }
+
+    // process_vm_readv takes a numeric PID. Validate AFTER the last transfer
+    // and before exposing any bytes, even when a read returned only a prefix.
+    fn finish_read<T>(&self, buf: &mut [u8], result: Result<T>) -> Result<T> {
+        if let Err(e) = self.verify_identity() {
+            buf.fill(0);
+            return Err(e);
+        }
+        result
     }
 
     pub(crate) fn watch_output(&mut self, stdio: crate::process_io::ProcessIo) -> Result<()> {
@@ -393,9 +439,7 @@ impl Trace {
             if Instant::now() >= deadline {
                 return Err(error("thread freeze deadline"));
             }
-            if start_ticks(&self.root)? != self.start_ticks {
-                return Err(error("target identity changed"));
-            }
+            self.verify_identity()?;
             let ids = task_ids(&self.root)?;
             for tid in ids {
                 check()?;
@@ -474,9 +518,7 @@ impl Trace {
                     .iter()
                     .all(|tid| self.threads.get(tid).is_some_and(|t| t.stop.is_some()))
             {
-                if start_ticks(&self.root)? != self.start_ticks {
-                    return Err(error("target identity changed"));
-                }
+                self.verify_identity()?;
                 return Ok(());
             }
         }
@@ -1309,11 +1351,18 @@ impl Trace {
     }
 
     pub fn read_word(&self, addr: u64, size: usize) -> Result<u64> {
-        read_process_word(self.pid.as_raw(), addr, size)
+        let result = read_process_word(self.pid.as_raw(), addr, size);
+        self.verify_identity()?;
+        result
+    }
+
+    pub(crate) fn read_prefix(&self, address: u64, bytes: &mut [u8]) -> Result<usize> {
+        let result = read_process_prefix(self.pid.as_raw(), address, bytes, || true);
+        self.finish_read(bytes, result)
     }
 
     pub(crate) fn read_code_prefix(&self, address: u64, bytes: &mut [u8]) -> Result<usize> {
-        let count = read_process_prefix(self.pid.as_raw(), address, bytes, || true)?;
+        let count = self.read_prefix(address, bytes)?;
         let width = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
         let end = address.saturating_add(count as u64);
         for (&site, patch) in self.patches.range(address.saturating_sub(width - 1)..end) {
@@ -1340,7 +1389,8 @@ impl Trace {
     }
 
     pub fn read_memory(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
-        read_process_memory_exact(self.pid.as_raw(), addr, buf)
+        let result = read_process_memory_exact(self.pid.as_raw(), addr, buf);
+        self.finish_read(buf, result)
     }
 
     pub fn write_memory(&self, addr: u64, buf: &[u8]) -> Result<()> {
@@ -1351,6 +1401,7 @@ impl Trace {
             base: usize::try_from(addr)?,
             len,
         }];
+        self.verify_identity()?;
         let got = uio::process_vm_writev(self.pid, &[IoSlice::new(buf)], &remote)?;
         if got != len {
             return Err(error(format!("short remote write: {got}/{len}")));
@@ -1581,4 +1632,71 @@ pub(crate) fn read_process_prefix(
         }
     }
     Ok(offset)
+}
+
+#[cfg(test)]
+mod process_identity_tests {
+    use super::*;
+
+    #[test]
+    fn pidfd_rejects_read_results_after_exit_and_reap() -> Result<()> {
+        use std::process::{Command, Stdio};
+        // The child waits for EOF, even if a test assertion unwinds.
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn()?;
+        let pid = child.id() as i32;
+        let root = PathBuf::from(format!("/proc/{pid}"));
+        let start = start_ticks(&root)?;
+        assert!(Trace::new(pid, &root, start.wrapping_add(1)).is_err());
+        let mut trace = Trace::new(pid, &root, start)?;
+        trace.verify_identity()?;
+        let pidfd = trace.pidfd.is_ok();
+        if pidfd {
+            // A live procfs entry must not hide a dead descriptor. Conversely,
+            // a missing stat file must not invalidate a live descriptor.
+            trace.root = PathBuf::new();
+            trace.verify_identity()?;
+            trace.root = PathBuf::from("/proc/self");
+            trace.start_ticks = start_ticks(&trace.root)?;
+        }
+        drop(child.stdin.take());
+        if let Ok(fd) = trace.pidfd() {
+            let mut event = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            while unsafe { libc::poll(&mut event, 1, 2000) } < 0 {
+                assert_eq!(Errno::last(), Errno::EINTR);
+            }
+            assert_ne!(event.revents & libc::POLLIN, 0);
+            assert!(trace.verify_identity().is_err());
+        }
+        assert!(child.wait()?.success());
+        // Simulate reuse without racing the system PID allocator. The numeric
+        // lookup can now succeed against a different, readable address space.
+        let source = [42u8; 8];
+        let addr = source.as_ptr() as u64;
+        let mut bytes = [0; 8];
+        trace.pid = Pid::this();
+        read_process_memory_exact(trace.pid.as_raw(), addr, &mut bytes)?;
+        assert_eq!(bytes, source);
+        assert!(trace.read_memory(addr, &mut bytes).is_err());
+        assert_eq!(bytes, [0; 8]);
+        assert!(trace.read_prefix(addr, &mut bytes).is_err());
+        assert_eq!(bytes, [0; 8]);
+        assert!(trace.read_word(addr, 8).is_err());
+        let mut destination = [42u8; 8];
+        assert!(trace.write_memory(destination.as_mut_ptr() as u64, &[0; 8]).is_err());
+        assert_eq!(destination, [42; 8]);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_pidfd_checks_proc_start_time() -> Result<()> {
+        let root = Path::new("/proc/self");
+        let start = start_ticks(root)?;
+        let mut trace = Trace::new(std::process::id() as i32, root, start)?;
+        trace.pidfd = Err(Errno::ENOSYS);
+        trace.verify_identity()?;
+        trace.start_ticks = start.wrapping_add(1);
+        assert!(trace.verify_identity().is_err());
+        assert_eq!(trace.pidfd().unwrap_err(), Errno::ENOSYS);
+        Ok(())
+    }
 }

@@ -39,7 +39,7 @@ impl Target {
         }
         match self {
             Self::Live(live) => {
-                live.verify()?;
+                live.require_traced()?;
                 live.trace.read_memory(address, bytes)
             }
             Self::Core(core) => core.read_at(address, bytes),
@@ -53,8 +53,8 @@ impl Target {
         let mut bytes = vec![0; length];
         let count = match self {
             Self::Live(live) => {
-                live.verify()?;
-                read_process_prefix(live.pid, address, &mut bytes, || true)?
+                live.require_traced()?;
+                live.trace.read_prefix(address, &mut bytes)?
             }
             Self::Core(core) => core.read_prefix(address, &mut bytes)?,
         };

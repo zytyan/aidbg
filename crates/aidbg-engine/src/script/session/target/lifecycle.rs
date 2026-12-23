@@ -455,8 +455,12 @@ impl Live {
     }
 
     pub fn verify(&self) -> Result<()> {
-        if self.trace.threads.is_empty() || procfs::start_ticks(&self.root).ok() != Some(self.start)
-        {
+        self.require_traced()?;
+        self.trace.verify_identity()
+    }
+
+    pub(super) fn require_traced(&self) -> Result<()> {
+        if self.trace.threads.is_empty() {
             return Err(error(
                 "target process no longer exists. Check status for the last exit, then run or attach to inspect a live target.",
             ));

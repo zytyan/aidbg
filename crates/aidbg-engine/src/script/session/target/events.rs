@@ -162,10 +162,9 @@ impl Live {
     pub fn kill_and_detach(&mut self, signal: i32) -> Result<bool> {
         self.verify()?;
         self.require_idle_call()?;
-        let fd = Errno::result(unsafe { libc::syscall(libc::SYS_pidfd_open, self.pid, 0) })?;
-        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        self.verify()?;
+        self.trace.pidfd()?;
         let cleanup = self.close_with_signal_delivery(false);
+        let pidfd = self.trace.pidfd()?;
         let delivery = Errno::result(unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,

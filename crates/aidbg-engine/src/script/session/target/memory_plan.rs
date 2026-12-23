@@ -47,8 +47,8 @@ impl ReadPlan {
                 }
             }
             Target::Live(live) => {
-                live.verify()?;
-                gather(&mut self.ranges, &mut buf, |ranges, output| {
+                live.require_traced()?;
+                gather(&mut self.ranges, &mut buf, || live.trace.verify_identity(), |ranges, output| {
                     process_vm_readv(Pid::from_raw(live.pid), &mut [IoSliceMut::new(output)], ranges)
                 })?;
             }
@@ -60,9 +60,13 @@ impl ReadPlan {
 // A short gather may end between ranges or inside one. Retry only the
 // unconsumed suffix. A hole is an error, never zero-filled target memory.
 fn gather(mut ranges: &mut [RemoteIoVec], mut buf: &mut [u8],
+          verify: impl Fn() -> Result<()>,
           mut transfer: impl FnMut(&[RemoteIoVec], &mut [u8]) -> nix::Result<usize>) -> Result<()> {
     while !ranges.is_empty() {
-        let mut n = match transfer(ranges, buf) {
+        let result = transfer(ranges, buf);
+        // Each successful transfer is audited below, including short gathers.
+        verify()?;
+        let mut n = match result {
             Err(Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
             Ok(0) => return Err(error("short remote read: no progress")),
@@ -102,7 +106,7 @@ mod tests {
         assert!(p.push(0,MAX_MEMORY).is_err());
         let mut calls = 0;
         let mut buf = [0;13];
-        gather(&mut p.ranges, &mut buf, |ranges, out| {
+        gather(&mut p.ranges, &mut buf, || Ok(()), |ranges, out| {
             calls += 1;
             let n = match calls {
                 1 => return Err(Errno::EINTR),
@@ -117,10 +121,26 @@ mod tests {
     }
 
     #[test]
+    fn changed_identity_stops_gather_before_consuming_bytes() {
+        let mut ranges = [RemoteIoVec { base: 100, len: 4 }];
+        let transferred = std::cell::Cell::new(false);
+        let failure = gather(&mut ranges, &mut [0; 4], || {
+            assert!(transferred.get());
+            Err(error("exited"))
+        }, |_, out| {
+            transferred.set(true);
+            out.fill(42);
+            Ok(2)
+        });
+        assert_eq!(failure.unwrap_err().to_string(), "exited");
+        assert_eq!((ranges[0].base, ranges[0].len), (100, 4));
+    }
+
+    #[test]
     fn short_read_never_returns_an_incomplete_value() {
         for failure in [Ok(0), Err(Errno::EFAULT)] {
             let mut ranges = [RemoteIoVec { base:4095, len:4 }];
-            assert!(gather(&mut ranges, &mut [0;4], |r,_| {
+            assert!(gather(&mut ranges, &mut [0;4], || Ok(()), |r,_| {
                 if r[0].base == 4095 { Ok(1) } else { failure }
             }).is_err());
             assert_eq!(ranges[0].base,4096);
