@@ -1,10 +1,11 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
+import { cachedGetter, methodGetter, outputFactory, stateOf, threadInstance, threadState } from "aidbg:runtime/api";
 import { localValue } from "aidbg:runtime/value";
 import { batch, evaluate } from "aidbg:runtime/expressions";
 import { valueStore, waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
-import { describeHandle, describeThreadList, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
+import { describeHandle, describeThreadList, threadList, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
 import { clearTimeout, createCompletion, reportError, setTimeout } from "aidbg:runtime/timers";
 
@@ -139,11 +140,8 @@ function leave(context) {
     host.closeContext(key);
 }
 
-const threadStates = new WeakMap();
-// Never pass the private callback state to a script-supplied .bind().
-const bindMethod = Function.prototype.call.bind(Function.prototype.bind);
 export function untilLocations(thread, locations) {
-    return threadStates.get(thread).step({mode:"untilLine",locations});
+    return stateOf(thread, threadProto).step({mode:"untilLine",locations});
 }
 const pendingSteps = new Map();
 let nextStep = 0;
@@ -217,27 +215,36 @@ async function scopedPause(tids, single, callback) {
     }
 }
 
-// Capture identities at acquisition, even for indices first accessed after
-// resume. A recycled TID must never become a member of an old snapshot.
+// Share the index getters across pauses. They retain only an index, never a
+// callback. Keep the acquired identities for indices first read after resume.
+const indices = Object.create(null);
+const defineIndex = Object.defineProperty;
+const freezeList = Object.freeze;
+function threadIndex(i) {
+    return {__proto__:null, enumerable:true, get() {
+        const snapshot = threadList(this);
+        if (!snapshot || i >= snapshot.tids.length) throw new TypeError("invalid thread list");
+        const {tids, identities, generation, callback, handles} = snapshot;
+        return handles[i] ??= threadHandle(tids[i], generation, identities[i], callback);
+    }};
+}
 function pausedThreads(tids, identities, generation, callback) {
     const list = [];
+    describeThreadList(list, {tids, identities, generation, callback, handles:{__proto__:null}});
     for (let i = 0; i < tids.length; ++i) {
-        let thread;
-        Object.defineProperty(list, i, {enumerable:true, get() {
-            return thread ??= threadHandle(tids[i], generation, identities[i], callback);
-        }});
+        // Bound retained metadata even after a very large target detaches.
+        const descriptor = i < 256 ? indices[i] ??= threadIndex(i) : threadIndex(i);
+        defineIndex(list, i, descriptor);
     }
-    describeThreadList(list, tids);
-    return Object.freeze(list);
+    return freezeList(list);
 }
 
 class ThreadState {
-    constructor(tid, generation, identity, callback) {
-        this.tid = tid;
-        this.generation = generation;
-        this.identity = identity;
-        this.callback = callback;
-    }
+    // Accessors installed on the prototype by native_api.
+    /** @type {number} */ tid;
+    /** @type {any} */ generation;
+    /** @type {any} */ identity;
+    /** @type {any} */ callback;
     sameThread(lookup) {
         if (this.generation !== jsState.targetGeneration() || this.identity === undefined) return false;
         try { return lookup(this.tid) === this.identity; }
@@ -287,6 +294,7 @@ class ThreadState {
 }
 
 const threadMethods = {
+    toJSON() { return Object.freeze({tid:this.tid}); },
     existsNow() { return this.status() !== "Unexists"; },
     async readRegisters() { await Promise.resolve(); this.check(); return Object.freeze(host.registers(this.tid, false)); },
     async readFullRegisters() { await Promise.resolve(); this.check(); return Object.freeze(host.registers(this.tid, true)); },
@@ -367,41 +375,28 @@ const threadMethods = {
     },
 };
 
-// Share implementations but keep extracted methods (const {eval} = t)
-// bound to their original handle. Only methods actually read need a binding.
-// Keep bindings off ThreadState. A bound method holds its state alive and
-// storing it there would require cycle collection for each short-lived handle.
-const threadBindings = new WeakMap();
-function bindingsFor(thread) {
-    let cache = threadBindings.get(thread);
-    if (!cache) {
-        cache = Object.create(null);
-        threadBindings.set(thread, cache);
-    }
-    return cache;
-}
+export const threadStatePrototype = ThreadState.prototype;
 
-function threadPrototype(parent, methods, properties = {}) {
+/** @param {Function} [format] */
+function threadPrototype(parent, methods, properties = {}, format = undefined) {
     const proto = Object.create(parent, properties);
+    if (format) Object.defineProperty(proto, "fmt", {get:cachedGetter(proto, format)});
     for (const [name, method] of Object.entries(methods)) {
-        Object.defineProperty(proto, name, {get() {
-            const state = threadStates.get(this);
-            if (!state || !proto.isPrototypeOf(this)) throw new TypeError("invalid thread handle");
-            return bindingsFor(this)[name] ??= bindMethod(method, state);
-        }});
+        Object.defineProperty(proto, name, {get:methodGetter(proto, method)});
     }
     return Object.freeze(proto);
 }
 
 const threadProto = threadPrototype(Object.prototype, threadMethods, {
-    tid:{get() { const state = threadStates.get(this); state.check(); return state.tid; }},
-    status:{get() { return threadStates.get(this).status(); }},
+    tid:{get() { const state = stateOf(this, threadProto); state.check(); return state.tid; }},
+    status:{get() { return stateOf(this, threadProto).status(); }},
 });
 
 async function threadGdb(command, vars) {
     this.checkBinding();
     return batch({command,tid:this.tid,generation:this.generation,id:0,stack:new Error().stack},vars);
 }
+const makeThreadFormat = outputFactory({gdb:threadGdb});
 const controlledProto = threadPrototype(threadProto, {
     async writeRegisters(values) {
         const encoded = Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]));
@@ -436,13 +431,7 @@ const controlledProto = threadPrototype(threadProto, {
     async allocate(size, prot = "rw") { return this.control(host.allocate, {size, prot:protection(prot)}); },
     async free(address, size) { this.control(host.free, {address:checkedWord(address), size}); },
     async protect(address, size, prot) { this.control(host.protect, {address:checkedWord(address), size, prot:protection(prot)}); },
-}, {
-    fmt:{get() {
-        const state = threadStates.get(this);
-        if (!state?.callback) throw new TypeError("expected a controlled thread");
-        return bindingsFor(this).fmt ??= Object.freeze({gdb:bindMethod(threadGdb, state)});
-    }},
-});
+}, {}, makeThreadFormat);
 
 const singleProto = threadPrototype(controlledProto, {
     async dangerHoldThreadAndAsk(ack, payload, timeoutMs) {
@@ -455,10 +444,9 @@ const singleProto = threadPrototype(controlledProto, {
 });
 
 function threadHandle(tid, generation, identity, callback) {
-    const thread = Object.create(callback?.single ? singleProto : callback ? controlledProto : threadProto);
-    threadStates.set(thread, new ThreadState(tid, generation, identity, callback));
-    describeHandle(thread, {tid});
-    return Object.freeze(thread);
+    const proto = callback?.single ? singleProto : callback ? controlledProto : threadProto;
+    const state = threadState(threadStatePrototype, tid, generation, identity, callback);
+    return threadInstance(proto, state);
 }
 
 /** @overload

@@ -1,4 +1,5 @@
 // @ts-check
+import { outputFactory } from "aidbg:runtime/api";
 import { jsState, maxFormatBytes, host, stringify, valueStore } from "aidbg:runtime/index";
 import { jsonText, preview } from "aidbg:runtime/bridge";
 
@@ -80,19 +81,14 @@ function consoleText(values) {
     return chunks.join("");
 }
 
-function makeConsole(id, generation) {
-    const check = () => {
+const makeConsole = outputFactory({
+    log(...values) {
+        const {id, generation} = this;
         if (generation !== jsState.targetGeneration() && !host.ownsReleasedOutput({id,generation})) throw new Error("debugger target changed");
-    };
-    return Object.freeze({
-        log(...values) {
-            check();
-            const text = boundedText(consoleText(values));
-            const raw = jsonText(values);
-            host.logConsole(id, [text, raw.length > 240000 ? undefined : raw]);
-        },
-
-    });
-}
+        const text = boundedText(consoleText(values));
+        const raw = jsonText(values);
+        host.logConsole(id, [text, raw.length > 240000 ? undefined : raw]);
+    },
+});
 
 export { boundedText, makeConsole };

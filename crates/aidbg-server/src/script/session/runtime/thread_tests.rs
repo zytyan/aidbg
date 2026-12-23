@@ -10,15 +10,13 @@ fn lazy_thread_lists_preserve_snapshot_and_callback_ownership() {
         super::super::native_value::install(&ctx, &api).unwrap();
         let inspect: Object = ctx.eval(r#"({ threadStatus: () => "Paused" })"#).unwrap();
         api.get::<_, Function>("installInspection").unwrap().call::<_, ()>((inspect,)).unwrap();
+        use super::super::native_api::THREAD_COUNT;
+        THREAD_COUNT.set(0);
+        ctx.globals().set("handles", Function::new(ctx.clone(), || THREAD_COUNT.get()).unwrap()).unwrap();
         let host: Object = ctx.eval(r#"
-            let binding, next = 0, ended = 0, handles = 0;
+            let binding, next = 0, ended = 0;
             const identity = new Map([[11, 101n], [22, 102n], [33, 9007199254740993n]]);
             const log = [];
-            const define = Object.defineProperty;
-            Object.defineProperty = (obj, key, descriptor) => {
-                if (key === "toJSON") handles++;
-                return define(obj, key, descriptor);
-            };
             function check(ok, message) { if (!ok) throw Error(message); }
             ({
                 identity: tid => identity.get(tid),
@@ -45,15 +43,15 @@ fn lazy_thread_lists_preserve_snapshot_and_callback_ownership() {
         ctx.eval::<Promise, _>(r#"(async () => {
             const [console, fmt] = __aidbgOutput(2, 1);
             const result = await dbg.withPauseAll(() => fmt.gdb("p 1"));
-            check(result === "all" && handles === 0 && ended === 1, "unused list");
+            check(result === "all" && handles() === 0 && ended === 1, "unused list");
             let saved, read;
             await dbg.withPauseSome([11,22,33], async list => {
                 saved = list;
                 check(Array.isArray(list) && Object.isFrozen(list) && list.length === 3, "frozen list");
                 console.log(list);
-                check(handles === 0 && log[0][1] === '[[{"tid":11},{"tid":22},{"tid":33}]]', "preview");
+                check(handles() === 0 && log[0][1] === '[[{"tid":11},{"tid":22},{"tid":33}]]', "preview");
                 const t = list[2];
-                check(handles === 1 && t === list[2] && Object.isFrozen(t) && t.tid === 33, "lazy index");
+                check(handles() === 1 && t === list[2] && Object.isFrozen(t) && t.tid === 33, "lazy index");
                 check(!("dangerHoldThreadAndAsk" in t), "group capability");
                 read = t.readRegisters;
                 check(read === t.readRegisters && (await read()).tid === 33, "extracted method");

@@ -1,6 +1,7 @@
 use rquickjs::{Ctx, Module, Object};
 pub(super) const MODULES: &[(&str, &str)] = &[
     ("aidbg:runtime/index", include_str!("runtime/index.js")),
+    ("aidbg:runtime/api", include_str!("runtime/api.js")),
     ("aidbg:runtime/bridge", include_str!("runtime/bridge.js")),
     ("aidbg:runtime/value", include_str!("runtime/value.js")),
     ("aidbg:runtime/expressions", include_str!("runtime/expressions.js")),
@@ -26,7 +27,9 @@ pub(super) const MODULES: &[(&str, &str)] = &[
 pub(super) fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     let (module, ready) = Module::declare(ctx.clone(), MODULES[0].0, MODULES[0].1)?.eval()?;
     ready.finish::<()>()?;
-    module.get("default")
+    let api = module.get("default")?;
+    super::native_api::install(ctx, &api)?;
+    Ok(api)
 }
 
 #[test]

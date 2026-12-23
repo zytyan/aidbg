@@ -1,7 +1,8 @@
 // @ts-check
+import { installApi, outputState } from "aidbg:runtime/api";
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
-import { create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
+import { threadStatePrototype, create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
 import { scriptTypes, create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
@@ -285,6 +286,7 @@ const dwarfTypeFinalizer = new FinalizationRegistry(([key,ref]) => {
 });
 
 export default {
+    installApi, threadStatePrototype,
     jsonBigInt() { action("jsonBigInt"); },
     nativeValueKeys: valueKeys,
     nativeValueHooks,
@@ -323,7 +325,8 @@ export default {
         });
         for (const [name,value] of Object.entries({dbg,m,$:scope,__aidbgOutput(id,generation) { const prepared = jsState.prepared;
             if (prepared?.id === id) jsState.prepared = undefined;
-            return [makeConsole(id,generation),makeFormat(id,generation),prepared?.id === id ? prepared.types : m]; },setTimeout,clearTimeout,queueMicrotask,sleep,createCompletion,AbortController})) {
+            const state = outputState(id, generation);
+            return [makeConsole(state),makeFormat(state),prepared?.id === id ? prepared.types : m]; },setTimeout,clearTimeout,queueMicrotask,sleep,createCompletion,AbortController})) {
             Object.defineProperty(globalThis,name,{value});
         }
     },

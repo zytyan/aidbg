@@ -1,4 +1,5 @@
 // @ts-check
+import { outputFactory } from "aidbg:runtime/api";
 import { batch } from "aidbg:runtime/expressions";
 import { checkedWord, checkedAddress, dbg, instructionCount, integer, jsState, maxFormatBytes, memberOffset, memberType, host, selection, symbolLabel, typeInfo, unsignedBits, valueStore, word } from "aidbg:runtime/index";
 import { boundedText } from "aidbg:runtime/console";
@@ -51,174 +52,172 @@ function checkedFallback(mode) {
     return mode;
 }
 
-function makeFormat(id, generation) {
-    const write = text => {
-        if (generation !== jsState.targetGeneration() && !host.ownsReleasedOutput({id,generation})) throw new Error("debugger target changed");
-        host.logFmt(id, boundedText(text));
-    };
-    const print = (...items) => {
-        const parts = [];
-        let size = 0;
-        for (const item of items) {
-            if (size >= maxFormatBytes) {
-                parts.push("\n* Output truncated for display.");
-                break;
-            }
-            const text = display(item);
-            parts.push(text);
-            size += text.length + 1;
-        }
-        write(parts.join(" "));
-    };
-    const resolveAddress = at => typeof at === "string" ? host.address(at) : checkedWord(at);
-    const checkTarget = () => {
-        if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
-    };
-    const currentTid = () => selection().tid ?? dbg.pid;
-    const trace = tid => dbg.thread(tid).backtrace(25);
-    const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
-        const source = row.file ? " at " + row.file.split("/").pop() + ":" + row.line : "";
-        const args = Object.entries(parametersOf(row)).map(([name, item]) => name + "=" + shownVariable(item)).join(", ");
-        const inline = (row.inlineFrames ?? []).slice(0,8).map(item =>
-            "    [inline] " + item.symbol + (item.callFile ? " at " + item.callFile.split("/").pop() + ":" + item.callLine : ""));
-        return [...inline, "#" + i + " " + (row.demangledName ?? row.symbol ?? word(row.pc)) + "(" + args + ")" + source];
-    }).concat(rows.length > 24 ? ["… more captured frames hidden for display"] : []);
-    const shownVariable = item => item.value == null ? ({
-        optimized_out:"<optimized out>", read_failed:"<unreadable>", missing_page:"<unreadable>",
-    }[item.availability] ?? "<not available>") : display(item.value);
-    const variables = (label, values) => Object.entries(values ?? {}).map(([name, item]) =>
-        "  " + name + (item.type ? ": " + item.type : "") + " = " + shownVariable(item)
-    ).reduce((lines, line) => (lines.push(line), lines), [label]);
-    const parametersOf = row => ({...row.unavailableParameters, ...row.parameters});
-    const localsOf = row => ({...row.unavailableLocals, ...row.locals});
-    const currentFrame = async (index = selection().index) => {
-        const row = (await trace(currentTid()))[index];
-        if (!row) throw new RangeError("frame is unavailable");
-        return row;
-    };
-    const snapshotText = async options => {
-        const request = typeof options === "object" ? {...options} : {tid:options};
-        const row = await dbg.snapshot(request);
-        const lines = [row.incomplete?.length ? "Snapshot: partial" : "Snapshot",
-            "Captured threads: " + row.threads.length + "/" + (row.threadCount ?? row.threads.length)];
-        let size = 0, shown = 0;
-        for (const thread of row.threads) {
-            const group = ["Thread " + thread.tid, ...frames(thread.frames)];
-            size += group.reduce((total,line) => total + line.length + 1,0);
-            if (shown > 0 && size > 9 * 1024) break;
-            lines.push(...group);
-            shown++;
-        }
-        const hidden = row.threads.length - shown;
-        if (hidden > 0) lines.push("* Display truncated: " + hidden + " captured threads hidden.");
-        if (row.threadsOmitted) lines.push("* Thread capture limit omitted " + row.threadsOmitted + " threads.");
-        for (const item of row.incomplete ?? []) {
-            lines.push((item.tid ? "Thread " + item.tid + ": " : "") + item.stage + ": " + item.error);
-        }
-        print(lines.join("\n"));
-    };
-    const location = (address, row = dbg.symbolAt(address)) => {
-        return word(address) + symbolLabel(row);
-    };
-    const fmt = {
-        print,
-        printf(format,...args) { write(sprintf(format,...args)); },
-        sprintf, hexdump, bytesFromHex,
-        pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
-        status() { print(jsState.inspect.status()); },
-        snapshot:snapshotText,
-        async backtrace(tid = currentTid()) { await Promise.resolve(); checkTarget(); print(["Thread " + tid,...frames(await trace(tid))].join("\n")); },
-        backtraceAll:() => snapshotText({}),
-        async locals() { await Promise.resolve(); checkTarget(); print(variables("Locals:",localsOf(await currentFrame())).join("\n")); },
-        async args() { await Promise.resolve(); checkTarget(); print(variables("Arguments:",parametersOf(await currentFrame())).join("\n")); },
-        async frame() {
-            await Promise.resolve();
-            checkTarget();
-            const index = selection().index;
-            const row = await currentFrame(index);
-            print(["Frame " + frames([row]).at(-1).replace(/^#0 /,"#" + index + " "),
-                ...variables("Arguments:",parametersOf(row)), ...variables("Locals:",localsOf(row))].join("\n"));
-        },
-        async registers() {
-            await Promise.resolve();
-            checkTarget();
-            const raw = host.registers(currentTid(),false);
-            const maps = dbg.mappings();
-            print(Object.entries(raw).map(([name, value]) => {
-                if (typeof value !== "bigint") return name + "  " + display(value);
-                const map = maps.find(row => row.start <= value && value < row.end);
-                return name.padEnd(5) + (map ? location(value) + (map.name?.startsWith("[") ? " " + map.name : "") :
-                    word(value) + (value > 0n && value < 65536n ? " (" + value + ")" : ""));
-            }).join("\n"));
-        },
-        async address(at) {
-            const address = resolveAddress(at);
-            const map = dbg.mappings().find(row => row.start <= address && address < row.end);
-            const line = await dbg.addrToLine(address);
-            const row = dbg.symbolAt(address);
-            const typed = row?.kind === "data" && row.match !== "nearest"
-                ? host.dataAt(checkedWord(address)) : null;
-            const rule = annotationAt(address);
-            const data = rule ? ["Annotation: " + jsonText(rule.location),
-                "Type: " + rule.type.layout(), ...(typed ? ["DWARF type: " + typed.type] : []),
-                "Value: " + rule.type.at(address).$format()] : typed ? describeDataAddress(row,typed) : [];
-            print(["Address: " + location(address,row),
-                ...(row?.match === "nearest" ? ["Nearest preceding symbol: " + row.name + "+" + word(row.offset)] : []),
-                ...(row?.section ? ["Section: " + row.section] : []),
-                ...(map ? ["Mapping: " + word(map.start) + "-" + word(map.end) + " " + map.prot + " " + (map.name || "anonymous")] : []),
-                ...(line ? ["Source: " + line.file + ":" + line.line] : []), ...data].join("\n"));
-        },
-        memory(at, length) {
-            const address = resolveAddress(at);
-            const count = Math.min(integer(length, "invalid memory length"), 512);
-            print([location(address), hexdump(readBytes(address,count), {showAscii:true}),
-                ...(length > count ? ["… " + (length - count) + " more bytes"] : [])].join("\n"));
-        },
-        disassemble(at, count) {
-            nativeDisassembly("print", id, generation, checkedAddress(at), instructionCount(count), undefined, "script");
-        },
-        modules() {
-            const paths = new Map();
-            for (const map of dbg.mappings()) {
-                if (map.name?.startsWith("/") && !paths.has(map.name)) paths.set(map.name,map.start);
-            }
-            print([...paths].map(([path,address]) => word(address) + "  " + path).join("\n"));
-        },
-        async symbols(options = {}) {
-            let {pattern = /.*/, limit, functionsOnly = false, dataOnly = false, all = false} =
-                typeof options === "string" ? {pattern:options} : options;
-            if (all) {
-                if (typeof pattern !== "string" || !pattern) throw new TypeError("all requires a symbol name as pattern");
-                limit = integer(limit ?? 4095, "invalid symbol limit");
-                if (limit > 4095) throw new RangeError("symbol limit exceeds 4095");
-                const matches = host.sameNameSymbols(pattern, 4096);
-                const rows = matches.filter(row => (!functionsOnly || row.kind === "text") && (!dataOnly || row.kind === "data"));
-                for (let offset = 0; offset < Math.min(limit, rows.length); offset += 16) {
-                    print(rows.slice(offset, Math.min(offset + 16, limit)).map(row =>
-                        word(row.address) + "  " + (row.demangledName ?? row.name) +
-                        (row.module ? "  " + row.module : "")).join("\n"));
-                }
-                if (rows.length > limit || matches.length === 4096) print("… more symbols");
-                else if (!rows.length) print("No loaded symbols match " + JSON.stringify(pattern));
-                return;
-            }
-            limit ??= 32;
-            if (typeof pattern === "string") pattern = new RegExp(pattern);
-            integer(limit, "invalid symbol limit");
-            if (limit > 128) throw new RangeError("symbol limit exceeds 128");
-            const rows = [];
-            for await (const row of dbg.iterSymbols(pattern)) {
-                if (functionsOnly && row.kind !== "text" || dataOnly && row.kind !== "data") continue;
-                if (rows.length === limit) { rows.push("… more symbols"); break; }
-                rows.push(word(row.address) + "  " + (row.demangledName ?? row.name));
-            }
-            print(rows.join("\n"));
-        },
-        diff(before, after) { print(diffData(before,after).join("\n") || "No changes"); },
-        gdb(command,vars) { return batch({command,id,generation},vars); },
-    };
-    return Object.freeze(fmt);
+function write({id,generation}, text) {
+    if (generation !== jsState.targetGeneration() && !host.ownsReleasedOutput({id,generation})) throw new Error("debugger target changed");
+    host.logFmt(id, boundedText(text));
 }
+function printItems(state, items) {
+    const parts = [];
+    let size = 0;
+    for (const item of items) {
+        if (size >= maxFormatBytes) {
+            parts.push("\n* Output truncated for display.");
+            break;
+        }
+        const text = display(item);
+        parts.push(text);
+        size += text.length + 1;
+    }
+    write(state, parts.join(" "));
+}
+function print(state, ...items) { printItems(state, items); }
+const resolveAddress = at => typeof at === "string" ? host.address(at) : checkedWord(at);
+function checkTarget({generation}) {
+    if (generation !== jsState.targetGeneration()) throw new Error("debugger target changed");
+}
+const currentTid = () => selection().tid ?? dbg.pid;
+const trace = tid => dbg.thread(tid).backtrace(25);
+const frames = rows => rows.slice(0, 24).flatMap((row, i) => {
+    const source = row.file ? " at " + row.file.split("/").pop() + ":" + row.line : "";
+    const args = Object.entries(parametersOf(row)).map(([name, item]) => name + "=" + shownVariable(item)).join(", ");
+    const inline = (row.inlineFrames ?? []).slice(0,8).map(item =>
+        "    [inline] " + item.symbol + (item.callFile ? " at " + item.callFile.split("/").pop() + ":" + item.callLine : ""));
+    return [...inline, "#" + i + " " + (row.demangledName ?? row.symbol ?? word(row.pc)) + "(" + args + ")" + source];
+}).concat(rows.length > 24 ? ["… more captured frames hidden for display"] : []);
+const shownVariable = item => item.value == null ? ({
+    optimized_out:"<optimized out>", read_failed:"<unreadable>", missing_page:"<unreadable>",
+}[item.availability] ?? "<not available>") : display(item.value);
+const variables = (label, values) => Object.entries(values ?? {}).map(([name, item]) =>
+    "  " + name + (item.type ? ": " + item.type : "") + " = " + shownVariable(item)
+).reduce((lines, line) => (lines.push(line), lines), [label]);
+const parametersOf = row => ({...row.unavailableParameters, ...row.parameters});
+const localsOf = row => ({...row.unavailableLocals, ...row.locals});
+const currentFrame = async (index = selection().index) => {
+    const row = (await trace(currentTid()))[index];
+    if (!row) throw new RangeError("frame is unavailable");
+    return row;
+};
+async function snapshotText(state, options) {
+    const request = typeof options === "object" ? {...options} : {tid:options};
+    const row = await dbg.snapshot(request);
+    const lines = [row.incomplete?.length ? "Snapshot: partial" : "Snapshot",
+        "Captured threads: " + row.threads.length + "/" + (row.threadCount ?? row.threads.length)];
+    let size = 0, shown = 0;
+    for (const thread of row.threads) {
+        const group = ["Thread " + thread.tid, ...frames(thread.frames)];
+        size += group.reduce((total,line) => total + line.length + 1,0);
+        if (shown > 0 && size > 9 * 1024) break;
+        lines.push(...group);
+        shown++;
+    }
+    const hidden = row.threads.length - shown;
+    if (hidden > 0) lines.push("* Display truncated: " + hidden + " captured threads hidden.");
+    if (row.threadsOmitted) lines.push("* Thread capture limit omitted " + row.threadsOmitted + " threads.");
+    for (const item of row.incomplete ?? []) {
+        lines.push((item.tid ? "Thread " + item.tid + ": " : "") + item.stage + ": " + item.error);
+    }
+    print(state, lines.join("\n"));
+}
+const location = (address, row = dbg.symbolAt(address)) => {
+    return word(address) + symbolLabel(row);
+};
+const makeFormat = outputFactory({
+    print(...items) { printItems(this, items); },
+    printf(format,...args) { write(this, sprintf(format,...args)); },
+    sprintf, hexdump, bytesFromHex,
+    pType(...items) { print(this, ...items.map(item => (item?.$type ?? item).layout())); },
+    status() { print(this, jsState.inspect.status()); },
+    snapshot(options) { return snapshotText(this, options); },
+    async backtrace(tid = currentTid()) { await Promise.resolve(); checkTarget(this); print(this, ["Thread " + tid,...frames(await trace(tid))].join("\n")); },
+    backtraceAll() { return snapshotText(this, {}); },
+    async locals() { await Promise.resolve(); checkTarget(this); print(this, variables("Locals:",localsOf(await currentFrame())).join("\n")); },
+    async args() { await Promise.resolve(); checkTarget(this); print(this, variables("Arguments:",parametersOf(await currentFrame())).join("\n")); },
+    async frame() {
+        await Promise.resolve();
+        checkTarget(this);
+        const index = selection().index;
+        const row = await currentFrame(index);
+        print(this, ["Frame " + frames([row]).at(-1).replace(/^#0 /,"#" + index + " "),
+            ...variables("Arguments:",parametersOf(row)), ...variables("Locals:",localsOf(row))].join("\n"));
+    },
+    async registers() {
+        await Promise.resolve();
+        checkTarget(this);
+        const raw = host.registers(currentTid(),false);
+        const maps = dbg.mappings();
+        print(this, Object.entries(raw).map(([name, value]) => {
+            if (typeof value !== "bigint") return name + "  " + display(value);
+            const map = maps.find(row => row.start <= value && value < row.end);
+            return name.padEnd(5) + (map ? location(value) + (map.name?.startsWith("[") ? " " + map.name : "") :
+                word(value) + (value > 0n && value < 65536n ? " (" + value + ")" : ""));
+        }).join("\n"));
+    },
+    async address(at) {
+        const address = resolveAddress(at);
+        const map = dbg.mappings().find(row => row.start <= address && address < row.end);
+        const line = await dbg.addrToLine(address);
+        const row = dbg.symbolAt(address);
+        const typed = row?.kind === "data" && row.match !== "nearest"
+            ? host.dataAt(checkedWord(address)) : null;
+        const rule = annotationAt(address);
+        const data = rule ? ["Annotation: " + jsonText(rule.location),
+            "Type: " + rule.type.layout(), ...(typed ? ["DWARF type: " + typed.type] : []),
+            "Value: " + rule.type.at(address).$format()] : typed ? describeDataAddress(row,typed) : [];
+        print(this, ["Address: " + location(address,row),
+            ...(row?.match === "nearest" ? ["Nearest preceding symbol: " + row.name + "+" + word(row.offset)] : []),
+            ...(row?.section ? ["Section: " + row.section] : []),
+            ...(map ? ["Mapping: " + word(map.start) + "-" + word(map.end) + " " + map.prot + " " + (map.name || "anonymous")] : []),
+            ...(line ? ["Source: " + line.file + ":" + line.line] : []), ...data].join("\n"));
+    },
+    memory(at, length) {
+        const address = resolveAddress(at);
+        const count = Math.min(integer(length, "invalid memory length"), 512);
+        print(this, [location(address), hexdump(readBytes(address,count), {showAscii:true}),
+            ...(length > count ? ["… " + (length - count) + " more bytes"] : [])].join("\n"));
+    },
+    disassemble(at, count) {
+        nativeDisassembly("print", this.id, this.generation, checkedAddress(at), instructionCount(count), undefined, "script");
+    },
+    modules() {
+        const paths = new Map();
+        for (const map of dbg.mappings()) {
+            if (map.name?.startsWith("/") && !paths.has(map.name)) paths.set(map.name,map.start);
+        }
+        print(this, [...paths].map(([path,address]) => word(address) + "  " + path).join("\n"));
+    },
+    async symbols(options = {}) {
+        let {pattern = /.*/, limit, functionsOnly = false, dataOnly = false, all = false} =
+            typeof options === "string" ? {pattern:options} : options;
+        if (all) {
+            if (typeof pattern !== "string" || !pattern) throw new TypeError("all requires a symbol name as pattern");
+            limit = integer(limit ?? 4095, "invalid symbol limit");
+            if (limit > 4095) throw new RangeError("symbol limit exceeds 4095");
+            const matches = host.sameNameSymbols(pattern, 4096);
+            const rows = matches.filter(row => (!functionsOnly || row.kind === "text") && (!dataOnly || row.kind === "data"));
+            for (let offset = 0; offset < Math.min(limit, rows.length); offset += 16) {
+                print(this, rows.slice(offset, Math.min(offset + 16, limit)).map(row =>
+                    word(row.address) + "  " + (row.demangledName ?? row.name) +
+                    (row.module ? "  " + row.module : "")).join("\n"));
+            }
+            if (rows.length > limit || matches.length === 4096) print(this, "… more symbols");
+            else if (!rows.length) print(this, "No loaded symbols match " + JSON.stringify(pattern));
+            return;
+        }
+        limit ??= 32;
+        if (typeof pattern === "string") pattern = new RegExp(pattern);
+        integer(limit, "invalid symbol limit");
+        if (limit > 128) throw new RangeError("symbol limit exceeds 128");
+        const rows = [];
+        for await (const row of dbg.iterSymbols(pattern)) {
+            if (functionsOnly && row.kind !== "text" || dataOnly && row.kind !== "data") continue;
+            if (rows.length === limit) { rows.push("… more symbols"); break; }
+            rows.push(word(row.address) + "  " + (row.demangledName ?? row.name));
+        }
+        print(this, rows.join("\n"));
+    },
+    diff(before, after) { print(this, diffData(before,after).join("\n") || "No changes"); },
+    gdb(command,vars) { return batch({command,id:this.id,generation:this.generation},vars); },
+}, {sprintf, hexdump, bytesFromHex});
 
 function describeDataAddress(symbol, typed) {
     const type = dwarfType(typed);

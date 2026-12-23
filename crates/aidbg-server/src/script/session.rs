@@ -11,6 +11,7 @@ mod gdb;
 mod heap;
 mod inspection;
 mod memory;
+mod native_api;
 mod native_value;
 mod runtime;
 mod serde_qjs;

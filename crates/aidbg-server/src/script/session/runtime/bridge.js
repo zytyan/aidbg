@@ -1,4 +1,5 @@
 // @ts-check
+import { previewThread } from "aidbg:runtime/api";
 import { host, hostErrors, integer, jsState, maxInstructions, stringify, valueKeys, valueStore, word } from "aidbg:runtime/index";
 import { summarize, valueJsonBudget } from "aidbg:runtime/value";
 
@@ -101,9 +102,8 @@ function hexdump(data, options = {}) {
 // callback ownership checks when a handle outlives the stop that created it.
 const handles = new WeakMap();
 const threadLists = new WeakMap();
-export function describeThreadList(list, tids) {
-    threadLists.set(list, tids);
-}
+export const describeThreadList = threadLists.set.bind(threadLists);
+export const threadList = threadLists.get.bind(threadLists);
 export function describeHandle(handle, data) {
     const description = Object.freeze(data);
     handles.set(handle, description);
@@ -112,9 +112,9 @@ export function describeHandle(handle, data) {
 }
 
 export function preview(value) {
-    const handle = handles.get(value);
+    const handle = handles.get(value) ?? (value && typeof value === "object" && previewThread(value));
     if (handle) return handle;
-    const tids = threadLists.get(value);
+    const tids = threadList(value)?.tids;
     if (tids) return tids.map(tid => ({tid}));
     const store = valueStore(value);
     const address = store?.[valueKeys.address];
