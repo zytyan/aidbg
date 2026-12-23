@@ -150,7 +150,7 @@ def validate_core_scripts(client, directory, core):
     raw, elf = make_btf(directory)
     info = client.tool("core_open", path=str(core), btf=str(raw))["result"]
     assert info["btf"]["type_count"] == 3, info
-    assert any("m.struct" in (row.get("hint") or "") for row in info["warnings"]), info
+    assert any("m.cdef" in (row.get("hint") or "") for row in info["warnings"]), info
     reply = client.script(f"""
         const at = {marker}n;
         const start = at - 65534n;
@@ -170,11 +170,11 @@ def validate_core_scripts(client, directory, core):
     """)
     assert probe_values(reply) == [[83, 8, 0, 83, 52, 0, True, 0, 0], [16, 6, "function"]], reply
     client.script(f"""
-        export const DList = m.struct({{next: m.pointer(m.self()), prev: m.pointer(m.self())}});
-        export const someCustomVar = DList.at({marker}n);
+        m.cdef("struct DList {{struct DList *next, *prev;}};");
+        export const someCustomVar = m.DList.at({marker}n);
     """)
     reuse = client.script(f"""
-        const node = $.DList.at({marker}n);
+        const node = m.DList.at({marker}n);
         console.log(node.next.$read() === $.someCustomVar.next.$read());
     """)
     assert probe_values(reuse) == [[True]], reuse
@@ -183,21 +183,32 @@ def validate_core_scripts(client, directory, core):
         console.log(dbg.attachBtf({json.dumps(str(elf))}).type_count);
     """)
     assert probe_values(attach) == [[64 * 1024 * 1024], [3]], attach
+    imported = client.script("""
+        m.cdef(`
+            struct Link { struct Payload *payload; };
+            struct Payload { struct Link *link; int code; };
+            struct Container { struct node n; };
+        `);
+        console.log(m.node.$size, m.Container.$size, m.Link.field("payload").pointee().$size);
+    """)
+    assert probe_values(imported) == [[16, 16, 16]], imported
     replacement = directory / "replacement.btf"
     changed = bytearray(raw.read_bytes())
     struct.pack_into("<I", changed, 24 + 16 + 12 + 8, 24)
     replacement.write_bytes(changed)
     swapped = client.script(f"""
         dbg.attachBtf({json.dumps(str(replacement))});
-        const layout = m.fromBtf("node");
+        const layout = (await m.resolve("node"));
         console.log(layout.$size);
         dbg.attachBtf({json.dumps(str(elf))});
     """)
     assert probe_values(swapped) == [[24]], swapped
+    stale = client.tool("script_run", src="console.log(m.Container.$size)", result_wait_ms=5000)
+    assert stale["result"]["status"] == "check_failed", stale
     bad = directory / "malformed.btf"
     bad.write_bytes(raw.read_bytes()[:-1])
     failed_attach = client.script(f"""
-        try {{ dbg.attachBtf({json.dumps(str(bad))}); }} catch {{ console.log(m.fromBtf("node").$size); }}
+        try {{ dbg.attachBtf({json.dumps(str(bad))}); }} catch {{ console.log((await m.resolve("node")).$size); }}
     """)
     assert probe_values(failed_attach) == [[16]], failed_attach
 

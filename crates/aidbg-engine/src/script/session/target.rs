@@ -1,3 +1,4 @@
+pub mod cdef;
 mod memory_plan;
 use memory_plan::ReadPlan;
 mod scratch_return;
@@ -762,6 +763,10 @@ impl TypeSource {
         }
     }
 
+    pub fn resolve_auto_type(&self, name:&str)->Result<api::Graph> {
+        self.lookup_type(name, true, true)
+    }
+
     pub fn resolve_dwarf_type(
         &self,
         qualified: &str,
@@ -774,6 +779,10 @@ impl TypeSource {
         qualified: &str,
         suggest: bool,
     ) -> Result<symbols::inspect::type_graph::Graph> {
+        self.lookup_type(qualified, suggest, false)
+    }
+
+    fn lookup_type(&self, qualified: &str, suggest: bool, include_btf: bool) -> Result<api::Graph> {
         use symbols::inspect::type_graph::TypeNameMatch;
         let (module, name) = qualified_name(qualified);
         let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 5, module)?;
@@ -789,6 +798,13 @@ impl TypeSource {
                     .as_ref()
                     .is_none_or(|identity| seen.insert(identity.clone()))
             });
+        }
+        if include_btf && module.is_none() && let Self::Core(core) = self
+            && let Some(btf) = core.lookup_btf(name)? {
+            if matches.is_empty() {
+                return Ok(btf);
+            }
+            return Err(error(format!("ambiguous type {name:?}; choose m.fromDwarf or m.fromBtf")));
         }
         if matches.len() == 1 {
             return Ok(matches.pop().unwrap().1);
@@ -840,7 +856,7 @@ impl TypeSource {
             "ambiguous DWARF type"
         };
         Err(error(format!(
-            "{reason}: {qualified:?}. Candidates: [{candidates}]. Use m.findTypes({name:?}) to list candidate names and modules, then use m.fromDwarf(\"module!Namespace::Type\") with the exact candidate name and module path."
+            "{reason}: {qualified:?}. Candidates: [{candidates}]. Use await m.findTypes({name:?}) to list candidate names and modules, then use m.fromDwarf(\"module!Namespace::Type\") with the exact candidate name and module path."
         )))
     }
 }

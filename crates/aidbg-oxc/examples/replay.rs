@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(queries
                 .iter()
                 .map(|(origin, name, _)| {
-                    if *origin != TypeOrigin::Dwarf {
+                    if !matches!(origin, TypeOrigin::Dwarf | TypeOrigin::Auto) {
                         return None;
                     }
                     let fields = layouts.get(name)?.as_object()?;

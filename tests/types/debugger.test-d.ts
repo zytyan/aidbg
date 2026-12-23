@@ -141,7 +141,10 @@ dbg.softwareBreakpoint("main", hit => {
 expectType<bigint>(dbg.memory.readPointer(1n));
 expectError(dbg.memory.readPointer(1));
 
-const Layout = m.struct({ size: m.u32(), ptr: m.pointer(m.u8()), flags: m.array(m.u16(), 3) });
+expectType<void>(m.cdef("struct Layout { uint32_t size; uint8_t *ptr; uint16_t flags[3]; };"));
+expectType<Promise<Type.Base<any>>>(m.resolve("Layout"));
+expectError(m.struct({size:m.u32()}));
+declare const Layout: Type.Aggregate<{size:Type.Integer<number>, ptr:Type.Pointer<Type.Integer<number>>, flags:Type.Array<Type.Integer<number>>}>;
 const layout = Layout.at(0n);
 expectType<Uint8Array>(Layout.$readBytes(0n));
 expectType<void>(Layout.$writeBytes(0n, new Uint8Array()));
@@ -151,10 +154,6 @@ expectType<Type.Array<Type.Integer<number>>>(m.opaque(32));
 expectType<string>(m.cStr().at(0n).$deref());
 expectType<string[]>(m.pointer(m.cStr()).nullTerminate().at(0n).$deref());
 expectType<number[]>(m.pointer(m.u32()).nullTerminate().at(0n).$deref());
-expectType<number>(m.u32().enum({ OK: 1 }).value("OK").$read());
-expectError(m.u32().enum({ OK: 1 }).value("UNKNOWN"));
-const Anonymous = m.struct({ ...m.anonymous(m.union({ n: m.u32() })) });
-expectType<number>(Anonymous.at(0n).n.$read());
 expectType<Value.Scalar<number>>(layout.size);
 expectType<number>(layout.flags[0].$read());
 expectType<bigint>(layout.ptr.$read());
@@ -163,11 +162,11 @@ expectError(Layout.refine({ missing: m.u8() }));
 expectType<void>(layout.size.$write(9));
 expectError(layout.size.$write(9n));
 
-const call = m.function({ args: [m.i64(), m.u32()], returns: m.i32() }).at(0n, 1);
+declare const call: Value.Fn<[Type.Integer<bigint>, Type.Integer<number>], Type.Integer<number>>;
 expectType<Promise<Value.Scalar<number>>>(call(1n, m.u32().value(1)));
 expectError(call(1, 1));
 expectError(call(1n));
-const variadic = m.function({ args: [m.u32()], returns: m.void(), variadic: true }).at(0n, 1);
+declare const variadic: Value.Fn<[Type.Integer<number>], Type.Base<void>, true>;
 expectType<Promise<void>>(variadic(1, m.f64().value(1)));
 expectError(variadic(1, 2));
 

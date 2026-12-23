@@ -18,7 +18,7 @@ JSONL
 ## 一次解析用户脚本
 
 1. `Compiler::new` 索引 [调试 API](../../docs/debugger.d.ts)、[文件模块](../aidbg-protocol/src/node.d.ts)和 [JavaScript 内建类型](src/builtins.d.ts)。每次提交单独加载服务端提供的会话导出快照。
-2. Oxc 解析用户脚本并建立符号绑定。扫描同一棵语法树，记录待擦除的类型范围，收集 `m.fromDwarf` 和 `m.fromBtf` 的常量名称。查询按来源和名称去重，在服务端检查线程本地解析。脚本中出现动态加载类型的操作时跳过该来源的预查询。
+2. Oxc 解析用户脚本并建立符号绑定。扫描同一棵语法树，记录待擦除的类型范围，收集顶层 `m.cdef`、`m.Name`、`m.fromDwarf` 和 `m.fromBtf` 的常量名称。查询按来源和名称去重，在服务端检查线程本地解析。加载新调试信息后，同一脚本内用 `await m.resolve(name)`，下一份脚本可直接访问静态类型。
 3. 单独解析目标返回的声明，将布局关联到对应调用。检查器沿符号和分支推断类型，直接检查 C 字段、索引和赋值。无需追加检查代码或重新编译用户脚本。
 4. 只输出从模块导出可达的声明，保留递归引用。成功执行后，后续脚本通过 `$` 读取导出。服务端在执行前核对目标、类型来源和会话导出是否仍与编译时一致。
 5. 擦除类型时保留换行和 UTF-16 列宽。服务端按原始坐标映射异常栈与动作反馈，扣除运行时注入的第一行。仅测试与离线回放会再次解析生成的 JavaScript。
@@ -33,13 +33,11 @@ JSONL
 
 ## TypeSystem 与写入
 
-检查器直接理解结构体、联合、指针、数组、枚举、位域、函数描述符和常见模板。递归字段保留对描述符的引用。长度回调可访问所在结构体和上层的 `ctx.$parent`。
+检查线程将 C 声明和目标调试信息解析为类型图，用同一份布局检查字段和执行脚本。递归指针保留图中的引用。
 
 ~~~ts
-const Packet = m.struct({
-    length: m.u32(),
-    data: m.pointer(m.u8(), ctx => ctx.length),
-});
+m.cdef("struct Packet { uint32_t length; uint8_t *data; };");
+const Packet = m.Packet;
 const sym = await dbg.findSymbol("packet");
 if (sym) {
     const packet = Packet.at(sym.address);
@@ -47,7 +45,7 @@ if (sym) {
 }
 ~~~
 
-上例要求手写布局与目标一致。有调试信息时优先直接用 `m.fromDwarf("Packet")`。读数用 `field.$read()`，需要写入时首选 `field.$write(value)`。
+上例要求手写布局与目标一致。有调试信息时优先直接用 `m.Packet`，指定来源时用 `m.fromDwarf("Packet")`。读数用 `field.$read()`，需要写入时首选 `field.$write(value)`。
 
 | 表达式 | 行为 |
 | --- | --- |

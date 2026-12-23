@@ -279,11 +279,11 @@ List same-name symbols with `await fmt.symbols({pattern: "open", all: true})`.
 Select one with `await dbg.requireSymbol("libapp.so!app::open(int)")`.
 For optional symbols, `await dbg.findSymbol(name)` returns `null` on a miss.
 Both methods throw on ambiguity.
-Find type candidates with `m.findTypes("Header")` and select one with
+Find type candidates with `await m.findTypes("Header")` and select one with
 `m.fromDwarf("libapp.so!app::Header")`.
 
 For a stripped module with a matching debug file, run
-`dbg.attachDwarf("/srv/symbols/libapp.so.debug")` once. A unique build ID match
+`await dbg.attachDwarf("/srv/symbols/libapp.so.debug")` once. A unique build ID match
 also supplies local data symbols from the debug file's symbol table.
 
 For another build with a verified compatible layout, import types only.
@@ -292,7 +292,7 @@ Addresses come from the live module. File types are checked at runtime.
 ```ts
 const types = dbg.loadDwarfTypes("/srv/build/libapp.so");
 const sym = await dbg.requireSymbol("libapp.so!packet");
-const packet = types.fromDwarf("Packet").at(sym.address);
+const packet = (await types.fromDwarf("Packet")).at(sym.address);
 console.log(packet.length.$read());
 ```
 
@@ -405,7 +405,7 @@ The example looks up a global with this layout. Use a symbol and field layout
 from your target. `typeOfVar` checks the selected frame for locals first and searches loaded modules for globals. It reports ambiguous definitions and returns `undefined` when the type is unavailable.
 
 ```ts
-const Header = m.struct({type: m.u32(), length: m.u32(), data: m.pointer(m.void())});
+const Header = m.Header;
 fmt.pType(Header);
 const symbol = await dbg.findSymbol("global_context");
 if (symbol) {
@@ -455,7 +455,11 @@ its node limit, select a smaller range or serialize only the fields you need.
 `m.cStr().at(address)` reads a pointer slot. If you have the address of
 the first character, use `dbg.memory.readCString(address, maxLen)`.
 
-`m.fromDwarf(name)` accepts runtime strings and qualified C++ names. For
+Use `m.Packet` for a fixed name and `m["libapp.so!app::Header"]` for a qualified name.
+Use `await m.findTypes("Header")` to list DWARF candidates and
+`const T = await m.resolve(name)` for a runtime string. Resolve before taking
+a temporary pause. Use `m.fromDwarf("Packet")` or `m.fromBtf("struct task_struct")`
+to select a source explicitly. Submit a new script after attaching debug information. For
 standard-library templates, use the full name for a custom allocator. For
 recognized libstdc++ and libc++ layouts, `$format()` displays strings and
 string views (including wide and UTF aliases), arrays, vectors, deques, lists,
@@ -466,26 +470,33 @@ show `nullopt` when empty. Shared and unique pointers honor the pointer
 dereference limit. Weak pointers display the stored address. Unknown layouts
 use field formatting.
 
-Use `m.self()` for a pointer to the enclosing structure. `withFormatter()`
-returns a new descriptor of the same type.
+## C declarations and saved type rules
+
+When debug information is missing, copy the C declarations into a top-level
+`m.cdef`. Use a literal string or a constant template without substitutions.
 
 ```ts
-const Node = m.struct({next: m.pointer(m.self()), value: m.i32()});
-const FormattedNode = Node.withFormatter(node => String(node.value.$read()));
-console.log(FormattedNode.layout());
+m.cdef(`
+    struct Node { int value; struct Node *next; };
+    typedef struct { struct Node *head; uint32_t count; } List;
+`);
+console.log(m.List.layout(), m.Node.offsetOf("next"));
 ```
 
-## Templates and saved type rules
+The declaration batch becomes visible when the script passes checks and is
+accepted. Reuse `m.List` and `m.Node` in later scripts or files for this target.
+An identical declaration is safe to repeat. Conflicts reject the whole batch.
+An execution error after acceptance leaves declarations available.
+Pure C declarations persist for the session. If any declaration imports a
+target type, changing the address space or attaching new debug information
+clears the C namespace. Submit the declarations again for the new target.
 
-`m.class(fields, {name})` uses the aggregate layout rules. A template accepts
-type descriptors in argument order. Its instances support `layout()`, `at()`
-and `fromField(path, memberAddress)`. The last method returns the containing
-value for a statically located member.
-
-```ts
-const Pair = m.template((T, U) => m.class({first:T, second:U}, {name:"Pair"}));
-fmt.pType(Pair, Pair.of(m.i32(), m.u64()));
-```
+Use C structs, unions, typedefs, fixed arrays, pointers, integer bitfields,
+enums and scalar function prototypes. Use `struct Name;` for a forward
+declaration. An unresolved field tag such as `struct conn *p;` can refer to
+a target type. Local declarations take priority. Use `m["struct Name"]`
+when a tag collides with a debugger method. Omit includes and macros.
+Check sizes and offsets against the target before using a hand-written layout.
 
 To prepare an address rule, use `m.storageLocation(address)` on a verified ELF
 mapping. Save its build ID and offset in a TypeScript file, or use the build ID
@@ -647,12 +658,12 @@ Call `docs({section: "core_dump"})` for custom layouts, bulk reads and BTF.
 Run this script first.
 
 ```ts
-export const Header = m.struct({type: m.u32(), length: m.u32()});
+m.cdef("struct ContextHeader { uint32_t type, length; };");
 ```
 
 Then run this script in the same session, before switching targets.
 
 ```ts
 const symbol = await dbg.findSymbol("global_context");
-if (symbol) fmt.print($.Header.at(symbol.address).$format());
+if (symbol) fmt.print(m.ContextHeader.at(symbol.address).$format());
 ```

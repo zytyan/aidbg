@@ -215,6 +215,10 @@ impl Btf {
     }
 
     pub(crate) fn graph(&self, name: &str) -> Result<Graph> {
+        self.lookup_graph(name)?.ok_or_else(|| error(format!("BTF type {name:?} was not found")))
+    }
+
+    pub(crate) fn lookup_graph(&self, name: &str) -> Result<Option<Graph>> {
         let (kind, query) = match name.split_once(' ') {
             Some(("struct", name)) => (Some(STRUCT), name),
             Some(("union", name)) => (Some(UNION), name),
@@ -243,8 +247,7 @@ impl Btf {
             }
             root = Some(id);
         }
-        let id = root.ok_or_else(|| error(format!("BTF type {name:?} was not found")))?;
-        self.graph_for(id, Some(name))
+        root.map(|id| self.graph_for(id, Some(name))).transpose()
     }
 
     pub(crate) fn graph_by_id(&self, id: u32, source: &str) -> Result<Graph> {

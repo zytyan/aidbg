@@ -29,7 +29,7 @@ pub(super) fn run(
         watchdog.interrupted(&flag, raw_context.as_ptr())
     })));
     let state = Rc::new(RefCell::new(State {
-        calling, suspended: None, type_files: Vec::new(),
+        calling, suspended: None, type_files:Default::default(),type_revision:0, c_types:Default::default(),
         execution: execution.clone(),
         pause: None,
         next_pause: 0,
@@ -86,6 +86,9 @@ pub(super) fn run(
         let generation = Function::new(ctx.clone(), move || generation_state.borrow().generation)?;
         let address_state = state.clone();
         let address_generation = Function::new(ctx.clone(), move || address_state.borrow().lookup_generation)?;
+        let type_state = state.clone();
+        let type_revision = Function::new(ctx.clone(), move || type_state.borrow().type_revision)?;
+        bindings.set("typeRevision", type_revision)?;
         let background = snapshot_worker(&ctx,state.clone())?;
         let lookup = lookup_worker(&ctx, state.clone())?;
         let search = memory::core_search(&ctx, state.clone(), execution.clone())?;
@@ -134,7 +137,7 @@ pub(super) fn run(
         while !cancelled.load(Ordering::Relaxed) || state.borrow().suspended.is_some() {
             wake.clear()?;
             dispatch_and_wake(&mut exports, &mut pending)?;
-            files::poll(&ctx)?;
+            files::poll(&ctx,&state)?;
             pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
             resolve_events(&state,&event_result)?;
             pump(&ctx, &state, &expire, &publish, &mut exports, &mut pending, &progress_steps)?;
@@ -262,6 +265,7 @@ pub(super) fn run(
                     let current = state.borrow();
                     checker.submit(check::Submission {
                         id, src, generation, lookup_generation:current.lookup_generation,
+                        type_revision:current.type_revision,namespace:current.c_types.clone(),prepared:Vec::new(),
                         globals:exports.declarations(), timing:_timing.take(),
                     }, &current, cancel.clone(), observer.take())
                 })();
@@ -317,9 +321,12 @@ pub(super) fn run(
                     }
                     Command::Script(..) => {
                         let checked = checked.expect("script check completed");
-                        let check::Submission {id, src, generation, lookup_generation, globals, ..} = checked.script;
+                        let check::Submission {id, src, generation, lookup_generation, globals, namespace, prepared, type_revision, ..} = checked.script;
                         if generation != current_generation || lookup_generation != state.borrow().lookup_generation {
                             return Err(error("target changed while checking script"));
+                        }
+                        if type_revision!=state.borrow().type_revision {
+                            return Err(error("debug information changed during type checking; retry with the current target"));
                         }
                         if globals != exports.declarations() {
                             return Err(error("script exports changed while checking script; retry with current declarations"));
@@ -346,7 +353,10 @@ pub(super) fn run(
                         if current.source_maps.len()>=512 {current.source_maps.pop_first();}
                         current.source_maps.insert(id,source_map::SourceMap::parse(&map,src,_timing.as_ref().and_then(|t|t.request_id()))?);
                         drop(current);
-                        let js = format!("const [console, fmt] = globalThis.__aidbgOutput({id}, {generation});\n{js}");
+                        let prepare:Function=api.get("prepareTypes")?;
+                        prepare.call::<_,()>((id,serde_qjs::Js(prepared))).catch(&ctx).map_err(|e|error(e.to_string()))?;
+                        state.borrow_mut().c_types=namespace;
+                        let js = format!("const [console, fmt, m] = globalThis.__aidbgOutput({id}, {generation});\n{js}");
                         response["status"] = serde_json::Value::from("accepted");
                         let core = {
                             let mut state = state.borrow_mut();

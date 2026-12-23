@@ -122,10 +122,20 @@ impl State {
         .expect("serializable LaunchStatus"))
     }
 
+    pub(super) fn debug_info_changed(&mut self) {
+        self.type_revision += 1;
+        // Imported layouts can be nested, including through pointers.
+        // Invalidate the namespace as a unit if it depends on a target.
+        if self.c_types.imports_target() {
+            self.c_types = Default::default();
+        }
+    }
+
     // A script can survive fork/exec. Its callback grants, frame selections
     // and pending lookups belong to the old address space.
     pub(super) fn invalidate_address_space(&mut self) {
-        self.type_files.clear();
+        self.type_files=Default::default();
+        self.debug_info_changed();
         self.lookup_generation += 1;
         self.shared.reset();
         self.gdb.reset();

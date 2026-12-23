@@ -4,7 +4,7 @@
  * 目标：
  * - 服务端用 Oxc 解析脚本，执行前检查调试器 API、参数、分支与目标类型。
  * - 统一 live 调试（run / attach）与 coredump 调试（core_open）接口；不支持的操作在运行时抛出 NotSupport 异常。
- * - `fromDwarf`、`fromBtf`、`lazy`、`self` 与 `Length` 回调中的 `ctx` 由检查器直接推断。
+ * - `fromDwarf`、`fromBtf`、`m.Name` 与 `m.cdef` 的字段由检查器直接推断。
  * - 全局命名空间 `$`（GlobalScope）通过每次 `script_run` 导出的声明增量合并维护强类型。
  */
 
@@ -801,11 +801,11 @@ export interface Debugger {
     detach(): Promise<void>;
     /** 普通 fork 默认跟踪父进程。child 模式切换至子进程并暂停在 fork 边界。 */
     setForkPolicy(mode: "parent" | "child"): void;
-    /** const T = dbg.loadDwarfTypes("/srv/build/app.debug").fromDwarf("Packet");
+    /** const T = await dbg.loadDwarfTypes("/srv/build/app.debug").fromDwarf("Packet");
      * Server path. Imports layouts only. Verify layout compatibility before T.at(address). */
-    loadDwarfTypes(file: string): { fromDwarf(name: string): Type.Base<any> };
+    loadDwarfTypes(file: string): { fromDwarf(name: string): Promise<Type.Base<any>> };
     /** Load additional DWARF for the active target. An explicit position may be needed for cores. */
-    attachDwarf(file: string, position?: bigint | Readonly<Record<string, bigint>>): void;
+    attachDwarf(file: string, position?: bigint | Readonly<Record<string, bigint>>): Promise<void>;
     /** Inspect the QuickJS heap and the server's current memory headroom. */
     scriptHeap(): ScriptHeap;
     /** Change the heap limit in bytes for the rest of the current session. */
@@ -1246,31 +1246,16 @@ export type Args<A extends readonly Type.Base<unknown>[]> = {
     -readonly [K in keyof A]: Arg<Infer<A[K]>>;
 };
 
-export interface AggregateOptions {
-    align?: number;
-    pack?: number;
-}
-
 export type IntegerLike =
     | number
     | bigint
     | (Value.Base & Read<number | bigint>);
 
-/** 检查器从包围该字段的结构体推断 ctx，嵌套结构用 ctx.$parent 访问外层 */
+/** 动态长度回调在读取时求值 */
 export type Length =
     | number
     | bigint
     | ((ctx: any) => IntegerLike);
-
-export type Signature<
-    A extends readonly Type.Base<unknown>[],
-    R extends Type.Base<unknown>,
-    V extends boolean = false
-> = {
-    args: A;
-    returns: R;
-    variadic?: V;
-} & (true extends V ? { variadic: V } : unknown);
 
 // Value 能力接口（仅用于静态类型检查）
 
@@ -1403,12 +1388,9 @@ export declare namespace Type {
     }
 
     export interface Integer<T extends number | bigint> extends Scalar<T> {
-        bitfield(width: number): Base<Value.Bitfield<T>>;
-        enum<const E extends Readonly<Record<string, T>>>(values: E): Enum<T, Extract<keyof E, string>>;
     }
 
     export interface EndianInteger<T extends number | bigint> extends Integer<T>, EndianScalar<T> {
-        enum<const E extends Readonly<Record<string, T>>>(values: E): EndianEnum<T, Extract<keyof E, string>>;
     }
 
     export interface Enum<T extends number | bigint, K extends string> extends Base<Value.Enum<T, K>> {
@@ -1451,7 +1433,6 @@ export declare namespace Type {
         extends Base<Value.Aggregate<F>> {
         field<K extends keyof F>(name: K): F[K];
         align(bytes: number): this;
-        pack(bytes: number): this;
 
         refine<const P extends Fields>(
             fields: P & Record<Exclude<keyof P, keyof F>, never>
@@ -1459,17 +1440,19 @@ export declare namespace Type {
     }
 }
 
-// TypeSystem：声明式类型构造接口
+// TypeSystem 会话类型与运行时查询
 
 export interface TypeSystem {
+    /** Top level only. m.cdef(`struct Node { int id; struct Node *next; };`); use m.Node.at(address) in this or later scripts. */
+    cdef(declarations: string): void;
+    /** Resolve a dynamic type name off the session thread. For a fixed name use m.Packet.at(address). */
+    resolve(name: string): Promise<Type.Base<any>>;
     dwarfIdentity(type: Type.Base<unknown>): DwarfIdentity | undefined;
     refineType<F extends Fields, const P extends Fields>(original:Type.Aggregate<F>, expected:DwarfIdentity,
         fields:P & Record<Exclude<keyof P,keyof F>,never>): Type.Aggregate<RefinedFields<F,P>>;
     storageLocation(address:bigint): StorageLocation;
     annotate(location:StorageLocation, type:Type.Base<unknown>):bigint;
     storageAt(address:bigint):Value.Base | undefined;
-    class<F extends Fields>(fields: F, options?: AggregateOptions & {name?: string}): Type.Aggregate<F>;
-    template<F extends (...args: Type.Base<unknown>[]) => Type.Base<unknown>>(factory: F): { of: F; layout(): string };
     void(): Type.Base<void>;
 
     u8(): Type.Integer<number>;
@@ -1484,43 +1467,19 @@ export interface TypeSystem {
     f32(): Type.EndianScalar<number>;
     f64(): Type.EndianScalar<number>;
 
-    struct<F extends Fields>(
-        fields: F,
-        option?: AggregateOptions
-    ): Type.Aggregate<F>;
-    union<F extends Fields>(
-        fields: F,
-        option?: AggregateOptions
-    ): Type.Aggregate<F>;
-
     array<T extends Type.Base<unknown>>(type: T, length?: Length): Type.Array<T>;
     opaque(length: number): Type.Array<Type.Integer<number>>;
     char(): Type.Char;
     cStr(maxLength?: number): Type.TerminatedPointer<Type.Char, string, string>;
-    anonymous<F extends Fields>(type: Type.Aggregate<F>): F;
-    anonymous(type: Type.Base<Value.Bitfield<number | bigint>>): {};
     pointer<T extends Type.Base<unknown>>(type: T, length?: Length): Type.Pointer<T>;
 
-    /** 变参由运行时按照 C 默认参数提升规则处理 */
-    function<
-        const A extends readonly Type.Base<unknown>[],
-        R extends Type.Base<unknown>,
-        const V extends boolean = false
-    >(signature: Signature<A, R, V>): Type.Base<Value.Fn<A, R, V>>;
-
-    /** 延迟求值。可用 m.lazy(() => Tree) 引用递归类型 */
-    lazy<T extends Type.Base<unknown>>(getter: () => T): T;
-    /** lazy 的语法糖，简化树、链表等常见自递归结构 */
-    self(): Type.Base<unknown>;
-
-    /** 名称为字符串常量时，检查器批量查询目标字段 */
-    /** Use the exact qualified type name, or "module!Namespace::Type" to select one module. */
+    /** Use a fixed name such as "module!Namespace::Type". For a dynamic name use await m.resolve(name). */
     fromDwarf(name: string): Type.Base<unknown>;
     /** Resolve a type by name in the BTF loaded for the current core. */
     fromBtf(name: string): Type.Base<unknown>;
     /** 为同一类型描述符注册结构化日志和调试值的格式化函数。 */
     setPrettyPrinter<V>(type: Type.Base<V>, printer: ((value: V) => string | undefined) | null): void;
-    findTypes(query: string, options?: { exact?: boolean; module?: string }): readonly { readonly name: string; readonly module: string; readonly size: number | null }[];
+    findTypes(query: string, options?: { exact?: boolean; module?: string }): Promise<readonly { readonly name: string; readonly module: string; readonly size: number | null }[]>;
     /**
      * Get a variable type in the selected frame, or the callback thread’s top
      * frame inside a callback. The default is the main thread’s top frame.

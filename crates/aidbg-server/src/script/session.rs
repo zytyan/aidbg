@@ -322,7 +322,9 @@ struct Waiting {
 struct State {
     calling: Arc<AtomicBool>,
     suspended: Option<pause::Suspended>,
-    type_files: Vec<target::TypeSource>,
+    type_files: Arc<Mutex<Vec<target::TypeSource>>>,
+    type_revision: u64,
+    c_types: Arc<target::cdef::Namespace>,
     execution: Rc<Execution>,
     pause: Option<pause::Pause>,
     next_pause: u64,

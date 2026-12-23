@@ -15,8 +15,25 @@ fn compiler() -> Compiler {
     ))
     .unwrap()
 }
+// Compiler fixture for the Rust layout provider, including a recursive edge.
+fn layouts(q:&[(TypeOrigin,String,String)])->Result<Vec<Option<TypeTsDef>>,Box<dyn std::error::Error+Send+Sync>>{
+    Ok(q.iter().map(|(origin,name,k)|{
+        if *origin!=TypeOrigin::Auto{return None}
+        let fields=match name.as_str(){
+            "Record"=>"fd:Type.Integer<number>, next:Type.Pointer<Type.Integer<bigint>>",
+            "Header"=>"type:Type.Integer<number>, length:Type.Integer<number>, data:Type.Pointer<Type.Base<void>>",
+            "Display"=>"name:Type.Pointer<Type.Char>, buf:Type.Pointer<Type.Integer<bigint>,number>, tag:Type.Bitfield<number>, next:Type.Pointer<SELF>",
+            "Nested"=>"child:Type.Aggregate<{n:Type.Integer<bigint>}>, s:Type.Pointer<Type.Char>, items:Type.Array<Type.Integer<number>>",
+            "Node"=>"n:Type.Integer<number>, count:Type.Integer<number>, array:Type.Array<Type.Integer<bigint>>, next:Type.Pointer<SELF>",
+            "Flags"=>"tag:Type.Enum<number,'Ready'|'Busy'>, n:Type.EndianInteger<number>",
+            "Settings"=>"reqs_per_event:Type.Integer<number>",
+            _=>return None
+        };
+        Some(TypeTsDef{ty:k.clone(),definitions:format!("type {k} = Type.Aggregate<{{{}}}>;",fields.replace("SELF",k))})
+    }).collect())
+}
 fn check(src: &str) -> Report {
-    compiler().check(src, |_| panic!("unexpected lookup")).unwrap()
+    compiler().check(src, layouts).unwrap()
 }
 fn pass(src: &str) -> String {
     let r = check(src);
@@ -95,18 +112,16 @@ fn options_and_scalars() {
     reject("console.log(1n+1)", "2365");
     reject("m.i32().at(8n).$write(1n)", "2345");
     pass(
-        "const t=m.struct({fd:m.i32(),next:m.pointer(m.u64())});const v=t.at(8n);const n:number=v.fd.$read();const p:bigint=v.next.$deref().$read();console.log(n,p)",
+        "const t=m.Record;const v=t.at(8n);const n:number=v.fd.$read();const p:bigint=v.next.$deref().$read();console.log(n,p)",
     );
 }
 #[test]
 fn to_js_projects_the_layout_without_proxy_methods() {
-    let header = "const H=m.struct({type:m.u32(),length:m.u32(),data:m.pointer(m.void())});const h=H.at(8n);";
+    let header = "const H=m.Header;const h=H.at(8n);";
     pass(&format!("{header} const n:number=h.$toJS().type; const p:bigint|null=h.$toJS().data; console.log(n,p)"));
     pass(&format!("{header} const rows=m.array(H,2).at(0n).$toJS({{pointer:'string'}}); const p:string|null=rows[0].data; const {{length}}=rows[0]; console.log(length,p)"));
     pass("
-        const v=m.struct({
-            name:m.cStr(), buf:m.pointer(m.u64(),3), tag:m.u32().bitfield(2), next:m.pointer(m.self())
-        }).at(0n).$toJS();
+        const v=m.Display.at(0n).$toJS();
         const name:string|null=v.name;
         const buf:bigint[]|null=v.buf;
         const tag:number=v.tag;
@@ -114,7 +129,7 @@ fn to_js_projects_the_layout_without_proxy_methods() {
         console.log(name,buf,tag,p);
     ");
     pass("
-        const t=m.struct({child:m.struct({n:m.u64()}),s:m.pointer(m.char()),items:m.array(m.i32(),2)});
+        const t=m.Nested;
         const v=t.at(0n).$toJS();
         const n:bigint=v.child.n;
         const s:string|null=v.s;
@@ -387,7 +402,7 @@ fn signal_callback_forms_and_return_expression() {
 fn session_exports_and_aliases() {
     let mut c = compiler();
     let globals="interface AidbgGlobals {}";
-    let (d,m)=c.session_compile("export const triple=(n:number)=>n*3; export const gate={open:false};export const node=m.struct({next:m.pointer(m.self()),count:m.u32()});console.log(1)",globals,2,|_|unreachable!()).unwrap();
+    let (d,m)=c.session_compile("export const triple=(n:number)=>n*3; export const gate={open:false};export const node=m.Node;console.log(1)",globals,2,layouts).unwrap();
     let (_,decl,map)=m.unwrap_or_else(||panic!("{d:?}"));
     assert!(map.contains("identity"));
     let globals=format!(r#"interface AidbgGlobals {{
@@ -404,14 +419,16 @@ fn session_exports_and_aliases() {
 }
 #[test]
 fn native_aggregate_and_write_semantics(){
-    let s="const s=m.struct({n:m.u32(),array:m.array(m.u64(),ctx=>ctx.n),next:m.pointer(m.self())}).at(0n);";
+    let s="const s=m.Node.at(0n);";
     pass(&format!("{s} s.n=3;s.array[0]=1n;s.next.$deref().n=s.n;"));
     for bad in ["s.n+=1","s.n++","s.array[0]--","s.n=3n","s.next=1","s.array[0]='x'","s['n']*=2"]{
         reject(&format!("{s}{bad}"),"VALUE_ASSIGNMENT");
     }
-    reject("m.self()","RECURSIVE_TYPE");
-    reject("m.struct({n:m.u8(),data:m.array(m.char(),ctx=>ctx.lne)})","2339");
-    pass("const pair=m.template((T,U)=>m.struct({x:T,y:m.array(U,2),next:m.pointer(m.self())})); const a=pair.of(m.u8(),m.u64()).at(0n); const b:bigint=a.next.$deref().y[1].$read();console.log(b)");
+    reject("m.self()","CDEF");
+    reject("m.struct({n:m.u8()})","CDEF");
+    reject("if (true) m.cdef('struct X {int id;};');","CDEF");
+    let js=pass("m.cdef('struct Node {int n;};'); const n:number=m.Node.at(8n).n.$read();");
+    assert!(!js.contains("cdef"));
 }
 #[test]
 fn discriminants_and_guards(){
@@ -430,8 +447,6 @@ fn scalar_proxy_conversion_explains_how_to_read() {
         assert!(r.diagnostics.iter().any(|d|d.message.contains("field.$read()")), "{op}: {:?}", r.diagnostics);
     }
     pass("const field=m.i32().at(0n); console.log(Number(field.$read()));");
-    pass("m.struct({n:m.u32(), child:m.struct({inner:m.struct({buf:m.array(m.char(), ctx=>ctx.$parent.$parent.n)})})})");
-    reject("m.struct({n:m.u32(), child:m.struct({inner:m.struct({buf:m.array(m.char(), ctx=>ctx.$parent.n)})})})","2339");
 }
 
 #[test]
@@ -446,13 +461,12 @@ fn inline_type_specifiers_and_unicode_locations() {
 
 #[test]
 fn scalar_assignments_keep_value_and_variable_semantics_separate() {
-    let s="const v=m.struct({tag:m.u32().enum({Ready:1,Busy:2}),n:m.u32()}).at(0n);";
+    let s="const v=m.Flags.at(0n);";
     pass(&format!("{s} v.tag='Ready'; v.tag=2; const n:number=(v.n=3); console.log(n);"));
     reject(&format!("{s} v.tag='Typo'"),"VALUE_ASSIGNMENT");
     reject(&format!("{s} let local=v.n; local=3;"),"2322");
     reject(&format!("{s} let local=v.n; local++;"),"VALUE_ASSIGNMENT");
     pass(&format!("{s} let local=v.n; local=m.u32().at(4n); local.$write(3)"));
-    pass("m.struct({data:m.pointer(m.u8(),ctx=>ctx.size),size:m.u32()})");
 }
 
 fn diagnostic(src:&str, code:&str, expected:&str) {
@@ -464,7 +478,7 @@ fn diagnostic(src:&str, code:&str, expected:&str) {
 #[test]
 fn native_indexing_diagnostics_show_the_receiver() {
     for desc in ["m.pointer(m.u32())", "m.array(m.u32(), 4)"] {
-        let setup = format!("const c=m.struct({{connections:{desc}}}).at(0n); const i=1;");
+        let setup = format!("const c={{connections:{desc}.at(0n)}}; const i=1;");
         pass(&format!("{setup} const n:number=c.connections[i].$read(); console.log(n)"));
         for key in ["$index", "index"] {
             diagnostic(&format!("{setup} c.connections.{key}(i)"),"2339","c.connections[i]");
@@ -494,7 +508,7 @@ fn model_mistakes_lead_to_checked_read_only_examples() {
 
 #[test]
 fn hints_follow_actual_receiver_and_do_not_repeat_side_effects() {
-    let start = "const s=m.struct({reqs_per_event:m.i32()}).at(0n);";
+    let start = "const s=m.Settings.at(0n);";
     for expr in ["s.reqs_per_event.int32()", "s.reqs_per_event.toNumber()", "s.reqs_per_event.read()"] {
         diagnostic(&format!("{start} {expr}"),"2339","s.reqs_per_event.$read()");
     }

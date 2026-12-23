@@ -1,4 +1,4 @@
-import { checkedWord, addr, alignment, annotations, anonymousFields, dbg, dwarfIdentities, hostErrors, integer, jsState, lookupOnlyMember, m, maxAddress, memberOffset, memberStride, memberType, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, typeInfo, typeMethods, typeProperties, types, valueKeys, valueStore, view, voidType, word } from "aidbg:runtime/index";
+import { checkedWord, addr, alignment, annotations, dbg, dwarfIdentities, hostErrors, integer, jsState, lookupOnlyMember, m, maxAddress, memberOffset, memberStride, memberType, refinements, rounded, host, scalar, scalarSpec, selection, typeInfo, typeMethods, typeProperties, types, valueKeys, valueStore, view, voidType, word } from "aidbg:runtime/index";
 import { makeValue } from "aidbg:runtime/value";
 import { readBytes, writeBytes } from "aidbg:runtime/memory";
 import { annotationAt, storageAddress, queueLookup } from "aidbg:runtime/dbg";
@@ -77,23 +77,6 @@ function create_typeMethods() {
         },
         be: type => descriptor({...typeInfo(type), littleEndian:false}),
         le: type => descriptor({...typeInfo(type), littleEndian:true}),
-        bitfield(type,width) {
-            const info = typeInfo(type);
-            width = integer(width, "invalid bitfield width");
-            if (width > info.size * 8 || info.littleEndian === false || info.explicitAlign || info.enumerators) {
-                throw new TypeError("unsupported bitfield type or width");
-            }
-            return descriptor({...info, kind:"bitfield", bit:[0,width]});
-        },
-        enum(type,values) {
-            const info = typeInfo(type);
-            const enumerators = Object.assign(Object.create(null), values);
-            for (const [name, value] of Object.entries(enumerators)) {
-                if (!/^[a-zA-Z_]\w*$/.test(name)) throw new TypeError("invalid enum name " + name);
-                scalarBytes(info.scalar, value);
-            }
-            return descriptor({...info, enumerators:Object.freeze(enumerators)});
-        },
         value(type,value) {
             return makeValue(type, {[valueKeys.bytes]:encodeValue(typeInfo(type), value)});
         },
@@ -122,14 +105,6 @@ function create_typeMethods() {
             if (typeof formatter !== "function") throw new TypeError("expected a formatter function");
             return descriptor({...typeInfo(type),formatter});
         },
-        pack(type,value) {
-            const info = typeInfo(type);
-            if (!info.entries) throw new TypeError("cannot repack a resolved or refined layout");
-            const entries = info.entries === repackFromMembers
-                ? Object.fromEntries(Object.keys(info.fields).map(name => [name, info.members[info.fields[name] + memberType]]))
-                : info.entries;
-            return aggregate(info.kind, entries, {pack:value,align:info.explicitAlign}, info.className);
-        },
     };
 }
 
@@ -157,10 +132,6 @@ function descriptor(info) {
         properties.be = typeProperties.be;
         properties.le = typeProperties.le;
     }
-    if (info.kind === "scalar" && /^[ui]/.test(info.scalar)) {
-        properties.bitfield = typeProperties.bitfield;
-        properties.enum = typeProperties.enum;
-    }
     if (info.kind === "scalar" || info.kind === "ptr") properties.value = typeProperties.value;
     if (info.kind === "ptr") {
         properties.pointee = typeProperties.pointee;
@@ -170,7 +141,6 @@ function descriptor(info) {
     if (info.fields) {
         properties.field = typeProperties.field;
         properties.refine = typeProperties.refine;
-        properties.pack = typeProperties.pack;
     }
     const type = Object.defineProperties({},properties);
     types.set(type,info);
@@ -361,79 +331,16 @@ function promoteMembers(fields, members, overlaps, info, offset, duplicatePrefix
     }
 }
 
-function aggregate(kind, fields, option = {}, className) {
-    const pack = option.pack === undefined || option.pack === 0 ? Infinity : alignment(option.pack);
-    if (pack !== Infinity && pack > 16) throw new RangeError("GCC packing must be 0, 1, 2, 4, 8 or 16");
-    const entries = Reflect.ownKeys(fields).filter(key => Object.prototype.propertyIsEnumerable.call(fields,key));
-    const layout = Object.create(null);
-    const members = [];
-    const overlaps = new Set();
-    let occupiedBits = 0, natural = 1, tail;
-    for (const [index,name] of entries.entries()) {
-        const type = fields[name];
-        const anonymous = typeof name === "string" && name.startsWith("$") && anonymousFields.has(type);
-        if (!anonymous && (typeof name !== "string" || name.startsWith("$") ||
-            (/^(0|[1-9]\d*)$/.test(name) && Number(name) < 4294967295))) {
-            throw new TypeError("invalid C field name " + String(name));
-        }
-        const member = anonymous ? type.type : type;
-        const info = typeInfo(resolve(member));
-        if (info.kind === "bitfield" && info.size !== undefined) {
-            const width = info.bit[1], unit = info.size * 8;
-            if (width === 0) {
-                if (!anonymous) throw new TypeError("zero-width bitfields must be unnamed");
-                if (jsState.arch === "aarch64") natural = Math.max(natural,info.align);
-                if (kind === "struct") occupiedBits = rounded(occupiedBits,info.align * 8);
-                addMember(layout,members,undefined,member,kind === "struct" ? occupiedBits / 8 : 0);
-                continue;
-            }
-            const align = Math.min(info.align,pack);
-            const contributesAlignment = !anonymous || jsState.arch === "aarch64";
-            if (contributesAlignment) natural = Math.max(natural,align);
-            let start = kind === "union" ? 0 : occupiedBits;
-            if (pack >= info.align && start % unit + width > unit) start = rounded(start,unit);
-            const offset = Math.floor(start / 8);
-            const placed = descriptor({...info,bit:[start % 8,width]});
-            addMember(layout,members,anonymous ? undefined : name,placed,offset);
-            const end = kind === "union" && contributesAlignment ? Math.max(width,align * 8) : start + width;
-            occupiedBits = Math.max(occupiedBits,end);
-            continue;
-        }
-        if (!info.align || info.kind === "void" || info.kind === "fn") throw new TypeError("field " + name + " does not have a C object type");
-        const align = Math.min(info.align,pack);
-        natural = Math.max(natural,align);
-        const offset = kind === "struct" ? rounded(Math.ceil(occupiedBits / 8),align) : 0;
-        if (anonymous) {
-            if (!info.fields || info.tail !== undefined) throw new TypeError("expected an anonymous fixed aggregate");
-            promoteMembers(layout,members,overlaps,info,offset);
-        }
-        addMember(layout,members,anonymous ? undefined : name,member,offset);
-        if (info.size === undefined) {
-            if (kind !== "struct" || index !== entries.length - 1 || info.kind !== "array") {
-                throw new TypeError("an unsized array must be the final struct field");
-            }
-            tail = name;
-        }
-        occupiedBits = Math.max(occupiedBits, (offset + (info.size ?? 0)) * 8);
-    }
-    const explicitAlign = option.align === undefined ? undefined : alignment(option.align);
-    const align = Math.max(natural, explicitAlign ?? 1);
-    const size = rounded(Math.ceil(occupiedBits / 8),align);
-    const packOption = option.pack;
-    const originalEntries = entries.map(key => [key,fields[key]]);
-    // Bitfields, anonymous entries and changing getters can require the original input.
-    const packEntries = originalEntries.every(([name,type]) =>
-        Object.hasOwn(layout,name) && members[layout[name] + memberType] === type)
-        ? repackFromMembers : Object.fromEntries(originalEntries);
-    return descriptor({kind, className, name:className, fields:layout, tail, size, align, explicitAlign,
-        pack:packOption, members, overlaps, entries:packEntries});
-}
-
-function refine(type, fields) {
-    const info = typeInfo(type);
+function refine(originalType, fields) {
+    const info = typeInfo(originalType);
     const layout = Object.assign(Object.create(null),info.fields);
     const members = info.members.slice();
-    for (const [name,type] of Object.entries(fields)) {
+    let result;
+    for (const [name,replacement] of Object.entries(fields)) {
+        const r = typeInfo(replacement);
+        // A bounded recursive pointer should keep referring to the refined record.
+        const type = r.kind === "ptr" && r.element === originalType ?
+            descriptor({...r,element:descriptor({kind:"lazy",getter:() => result})}) : replacement;
         const original = layout[name];
         if (original === undefined) throw new TypeError("unknown C field " + name);
         const before = typeInfo(resolve(members[original + memberType])), after = typeInfo(resolve(type));
@@ -443,49 +350,48 @@ function refine(type, fields) {
         layout[name] = members.length;
         members.push(lookupOnlyMember,type,members[original + memberOffset]);
     }
-    return descriptor({...info,fields:layout,members,entries:undefined});
+    result = descriptor({...info,fields:layout,members});
+    return result;
+}
+
+// A module and its callbacks retain exactly the layouts checked for it.
+// Never scan debug images from a synchronous property access.
+function scriptTypes(rows) {
+    const revision = jsState.typeRevision();
+    const api = Object.create(m);
+    const explicit = {dwarf:new Map(), btf:new Map()};
+    for (const [origin,name,graph,error] of rows) {
+        let type;
+        const read = () => {
+            if (origin !== "c" && revision !== jsState.typeRevision()) throw new Error("target or debug information changed; resolve the type again");
+            if (error) throw new Error(error);
+            if (type === undefined) type = dwarfType({graph});
+            const id = dwarfIdentities.get(type);
+            return id && refinements.get(id.buildId + ":" + id.identity) || type;
+        };
+        if (origin === "auto" || origin === "c") Object.defineProperty(api,name,{get:read});
+        else explicit[origin].set(name,read);
+    }
+    const lookup = table => name => {
+        const read = table.get(name);
+        if (!read) throw new Error("Type not prepared. Use a literal type name or await m.resolve(name). After attaching debug information use a new script.");
+        return read();
+    };
+    Object.defineProperties(api,{
+        fromDwarf:{value:lookup(explicit.dwarf)},
+        fromBtf:{value:lookup(explicit.btf)},
+    });
+    return Object.freeze(api);
 }
 
 function create_m() {
     return {
         void: () => voidType,
-        struct: (fields, options) => aggregate("struct",fields,options),
-        class(fields, options = {}) {
-            if (options.name !== undefined && typeof options.name !== "string") throw new TypeError("expected class name");
-            return aggregate("struct", fields, options, options.name ?? "<anonymous>");
-        },
-        template(factory) {
-            if (typeof factory !== "function") throw new TypeError("expected a template definition");
-            return Object.freeze({
-                layout: () => "template " + Function.prototype.toString.call(factory),
-                of(...args) {
-                    if (args.length !== factory.length) throw new TypeError("expected " + factory.length + " template arguments");
-                    for (const type of args) typeInfo(type);
-                    const result = factory(...args);
-                    if (typeInfo(result).className === undefined) throw new TypeError("template definition must return m.class()");
-                    return result;
-                },
-            });
-        },
-        union: (fields, options) => aggregate("union",fields,options),
         array: (type,length) => sequence("array",type,length),
         opaque: length => sequence("array",scalar("u8"),integer(length,"invalid opaque byte count")),
-        anonymous(type) {
-            typeInfo(type);
-            const member = Object.freeze({type});
-            anonymousFields.add(member);
-            return {["$anonymous" + jsState.nextAnonymousField++]:member};
-        },
         pointer: (type,length) => sequence("ptr",type,length),
         char: () => descriptor({...typeInfo(scalar(jsState.arch === "aarch64" ? "u8" : "i8")), char:true}),
         cStr: limit => m.pointer(m.char()).nullTerminate(limit),
-        function(signature) {
-            for (const type of signature.args) typeInfo(type);
-            typeInfo(signature.returns);
-            return descriptor({kind:"fn",args:[...signature.args],returns:signature.returns,variadic:!!signature.variadic});
-        },
-        lazy(getter) { return descriptor({kind:"lazy",getter}); },
-        self() { return selfType; },
         dwarfIdentity(type) { return dwarfIdentities.get(type); },
         refineType(original,expected,fields) {
             const actual = dwarfIdentities.get(original);
@@ -545,9 +451,12 @@ function create_m() {
             const graph = await lookup(false);
             return graph == null ? undefined : dwarfType({graph});
         },
-        fromBtf(name) { return dwarfType({graph:host.fromBtf(name)}); },
-        fromDwarf(name) {
-            return dwarfType({graph:host.fromDwarf(name)});
+        async resolve(name) {
+            if (typeof name !== "string" || !name) throw new TypeError("expected a type name");
+            const revision = jsState.typeRevision();
+            const graph = await host.resolveType(name);
+            if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+            return dwarfType({graph});
         },
         setPrettyPrinter(type, printer) {
             typeInfo(type);
@@ -557,13 +466,11 @@ function create_m() {
                 jsState.prettyPrinters.set(type, printer);
             }
         },
-        findTypes(query, {exact = false, module:modulePath} = {}) {
+        async findTypes(query, {exact = false, module:modulePath} = {}) {
             if (typeof query !== "string" || !query) throw new TypeError("expected a DWARF type query");
             const pattern = exact || /[*?\[]/.test(query) ? query : "*" + query + "*";
             const rows = [];
-            for (const {name,module,size} of dwarfRows(pattern, exact, true, modulePath)) {
-                rows.push({name,module,size});
-            }
+            for await (const row of dwarfRows(pattern, exact, true, modulePath)) rows.push(row);
             return rows;
         },
     };
@@ -585,4 +492,4 @@ function dynamicLength(info, store) {
     return integer(length,"dynamic length must be a nonnegative safe integer");
 }
 
-export { addMember, bound, create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor, dynamicLength, encodeValue, promoteMembers, resolve, scalarBytes, terminatedBytes };
+export { scriptTypes, addMember, bound, create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor, dynamicLength, encodeValue, promoteMembers, resolve, scalarBytes, terminatedBytes };

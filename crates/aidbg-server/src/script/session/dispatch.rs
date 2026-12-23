@@ -367,7 +367,7 @@ pub(super) fn pump<'js>(
         ));
         if !ctx.execute_pending_job() {
             if execution.pause_deadline.get().is_none() { break; }
-            files::poll(ctx)?;
+            files::poll(ctx,state)?;
             if progress_steps()? { continue; }
             thread::sleep(Duration::from_millis(1));
             continue;

@@ -365,27 +365,62 @@ pub(super) fn bindings<'js>(
         crate::audit::record(||crate::audit::Event::Api{name:"coredump",ok:result.is_ok()});
         result
     })?)?;
-    bind(&api, state, "attachBtf", |s, file: String| s.target_mut()?.inspect_attach_btf(&file))?;
+    bind(&api, state, "attachBtf", |s, file: String| {
+        let result=s.target_mut()?.inspect_attach_btf(&file)?;
+        s.debug_info_changed();
+        Ok(result)
+    })?;
     bind2(&api, state, "btfTypeById", |s, id, source: String| s.target_mut()?.inspect_btf_type_by_id(id, &source))?;
-    bind(&api, state, "fromBtf", |s, name: String| s.target_mut()?.inspect_from_btf(&name))?;
-    bind(&api, state, "loadDwarfTypes", |s, file:String| {
-        s.target_mut()?;
-        let path = std::fs::canonicalize(&file)?;
-        if let Some(index) = s.type_files.iter().position(|item|
-            item.file_path() == Some(path.as_path())) {
-            return Ok(index as u32);
-        }
-        let index = s.type_files.len();
-        if index >= 8 { return Err(error("too many DWARF type files")); }
-        s.type_files.push(target::TypeSource::load_file(&file)?);
-        Ok(index as u32)
-    })?;
-    bind2(&api, state, "fileDwarfType", |s, index:u32, name:String| {
-        s.type_files.get(index as usize).ok_or("stale DWARF type file")?.resolve_dwarf_type(&name)
-    })?;
-    bind2(&api, state, "attachDwarf", |s, file: String, position| s.target_mut()?.inspect_attach_dwarf(&file, position))?;
-    bind(&api, state, "fromDwarf", |s, name: String| s.target_mut()?.inspect_from_dwarf(&name))?;
-    bind(&api, state, "types", |s, a| s.target_mut()?.inspect_types(a))?;
+    let owner=state.clone();
+    api.set("resolveType", Function::new(ctx.clone(),move |ctx:Ctx<'js>, name:String| {
+        let s=owner.borrow();
+        let c=s.c_types.clone();
+        let source=s.target.as_ref().map(|t|t.type_source());
+        files::submit_lookup_job(&ctx,move ||{
+            let graph=match c.get(&name){
+                Some(graph)=>graph,
+                None=>source.ok_or_else(no_target)?.resolve_auto_type(&name)?,
+            };
+            Ok(files::Output::TypeGraph(Box::new(graph)))
+        })
+    })?)?;
+
+    let owner=state.clone();
+    api.set("fileDwarfType", Function::new(ctx.clone(),move |ctx:Ctx<'js>,file:String,name:String|{
+        let s=owner.borrow();
+        if s.target.is_none(){return throw(&ctx,no_target())}
+        // This cache is only locked by the lookup worker. On target changes
+        // the session drops its Arc without waiting for in-flight I/O.
+        let cache=s.type_files.clone();
+        files::submit_lookup_job(&ctx,move ||{
+            let path=std::fs::canonicalize(&file)?;
+            let mut files=cache.lock().unwrap_or_else(|e|e.into_inner());
+            let source=match files.iter().position(|f|f.file_path()==Some(path.as_path())){
+                Some(i)=>&files[i],
+                None=>{
+                    if files.len()>=8{return Err(error("too many DWARF type files"))}
+                    files.push(target::TypeSource::load_file(&file)?);
+                    files.last().unwrap()
+                }
+            };
+            Ok(files::Output::TypeGraph(Box::new(source.resolve_dwarf_type(&name)?)))
+        })
+    })?)?;
+    let owner=state.clone();
+    api.set("attachDwarf",Function::new(ctx.clone(),move |ctx:Ctx<'js>,file:String,Js(position):Js<Option<Position>>|{
+        let s=owner.borrow();
+        let source=s.target.as_ref().map(|t|t.type_source());
+        let generation=s.lookup_generation;
+        files::submit_lookup_job(&ctx,move ||{
+            let dwarf=source.ok_or_else(no_target)?.prepare_dwarf(&file,position)?;
+            Ok(files::Output::Attachment(generation,Box::new(dwarf)))
+        })
+    })?)?;
+    let owner=state.clone();
+    api.set("types",Function::new(ctx.clone(),move |ctx:Ctx<'js>,Js(a):Js<TypesArgs>|{
+        let source=owner.borrow().target.as_ref().map(|t|t.type_source());
+        files::submit_lookup_job(&ctx,move ||source.ok_or_else(no_target)?.inspect_types(a).map(files::Output::DwarfPage))
+    })?)?;
     bind_scoped(&api, state, "gdb", State::host_gdb)?;
     bind_scoped(&api, state, "resumeGdb", State::resume_gdb)?;
     bind_scoped(&api, state, "selection", |s,key,():()| s.context_selection(key))?;

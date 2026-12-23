@@ -1,12 +1,14 @@
 // @ts-check
-import { dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, m, refinements, host, scalar, standardPreviews, stringify, typeInfo, unsignedBits, voidType } from "aidbg:runtime/index";
+import { jsState, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, m, refinements, host, scalar, standardPreviews, stringify, typeInfo, unsignedBits, voidType } from "aidbg:runtime/index";
 import { addMember, descriptor, promoteMembers } from "aidbg:runtime/types";
 import { standardPreview } from "aidbg:runtime/stl_previews";
 
-function *dwarfRows(pattern, exact = false, typesOnly = false, module) {
+async function *dwarfRows(pattern, exact = false, typesOnly = false, module) {
+    const revision = jsState.typeRevision();
     let offset = 0;
     do {
-        const page = host.types({pattern,exact,typesOnly,offset,module});
+        const page = await host.types({pattern,exact,typesOnly,offset,module});
+        if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
         for (const row of page.items) yield row;
         offset = page.next_offset;
     } while (offset != null);
@@ -40,7 +42,12 @@ function dwarfType(row) {
             }
             break;
         }
-        case "pointer": type = m.pointer(m.lazy(() => node(info.element))); break;
+        case "pointer": {
+            const item = nodes[info.element];
+            type = m.pointer(item.kind === "void" || item.kind === "scalar"
+                ? node(info.element) : descriptor({kind:"lazy",getter:() => node(info.element)}));
+            break;
+        }
         case "array":
             type = node(info.element);
             for (const size of info.dimensions.length ? [...info.dimensions].reverse() : [undefined]) {
@@ -65,7 +72,7 @@ function dwarfType(row) {
             break;
         }
         case "function":
-            type = m.function({args:info.args.map(node),returns:node(info.returns),variadic:info.variadic});
+            type = descriptor({kind:"fn",args:info.args.map(node),returns:node(info.returns),variadic:info.variadic});
             break;
         case "incomplete": type = descriptor({kind:"void",name:info.name,align:1}); break;
         case "btf_reference":

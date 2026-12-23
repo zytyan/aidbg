@@ -29,8 +29,6 @@ pub struct Checker<'s> {
     out: &'s mut Report,
     pub script:u64,
     default_export:Option<Ty>,
-    layouts:Vec<Ty>,
-    template_vars:Vec<String>,
     pub targets: HashMap<u32, Ty>,
     pub expressions: HashMap<Span,String>,
     env: Env,
@@ -62,7 +60,7 @@ impl<'s> Checker<'s> {
             nodes,
             inferred_functions: HashMap::new(),
             out,
-            default_export:None,script:0,layouts:vec![],template_vars:vec![],
+            default_export:None,script:0,
             targets: HashMap::new(),
             expressions: HashMap::new(),
             env: Env::default(),
@@ -709,6 +707,7 @@ impl<'s> Checker<'s> {
     }
     fn expr(&mut self, e: &Expression<'_>) -> Ty {
         use Expression::*;
+        if matches!(e,StaticMemberExpression(_)|ComputedMemberExpression(_)) && let Some(t)=self.targets.get(&e.span().end){return t.clone()}
         if self.depth == 0
             && matches!(
                 e,

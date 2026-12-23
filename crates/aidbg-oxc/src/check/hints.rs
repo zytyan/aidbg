@@ -38,7 +38,7 @@ impl<'a> Site<'a> {
             ("TypeSystem","sym"|"global"|"symbol"|"getSymbol"|"resolveSymbol")
                 if self.argument.is_some() || self.missing_call.is_none() || key == "global" => {
                 let name = self.argument.unwrap_or("name");
-                return format!(" Use const sym = await dbg.requireSymbol({name}); For typed fields use m.fromDwarf(typeName).at(sym.address). For optional symbols use await dbg.findSymbol({name}) and check for null.");
+                return format!(" Use const sym = await dbg.requireSymbol({name}); For typed fields use m.TypeName.at(sym.address). For optional symbols use await dbg.findSymbol({name}) and check for null.");
             }
             ("StackFrame","function"|"address") => {
                 let frame = self.path.unwrap_or("frame");
@@ -181,7 +181,7 @@ pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
         ("Debugger","requireSymbol") => " Use const s = await dbg.requireSymbol(name); console.log(s.address);",
         ("MemoryView","readBytes") => " Use dbg.memory.readBytes(address, length) with a bigint address and a number of bytes.",
         (n,"at") if n.starts_with("Type.") => " For a C descriptor use type.at(address) with a bigint address from a checked symbol or pointer.",
-        ("TypeSystem","fromDwarf") => " Use m.fromDwarf(\"TypeName\").at(address). Check names with m.findTypes(\"TypeName\").",
+        ("TypeSystem","fromDwarf") => " Use m.fromDwarf(\"TypeName\").at(address). Check names with await m.findTypes(\"TypeName\").",
         ("Thread"|"ControlledThread"|"PausedThread","backtrace") => " Pass a frame count, e.g. await hit.thread.backtrace(8). For all threads use await dbg.backtraceAll().",
         ("Thread"|"ControlledThread"|"PausedThread","withPauseThis") => " Use const frames = await dbg.thread(tid).withPauseThis(t => t.backtrace(8)); console.log(frames);",
         _ => ""
@@ -190,14 +190,13 @@ pub(super) fn usage(receiver:&str,method:&str) -> &'static str {
 
 pub(crate) fn unsupported(reason:&str) -> String {
     let hint = match reason {
-        "target type unavailable" => "Use a literal name in m.fromDwarf(\"TypeName\") or m.fromBtf(\"TypeName\"). Load debug information in a separate script first. For DWARF names use console.log(m.findTypes(\"TypeName\"));",
+        "target type unavailable" => "Use a literal name in m.fromDwarf(\"TypeName\") or m.fromBtf(\"TypeName\"). Load debug information in a separate script first. For DWARF names use console.log(await m.findTypes(\"TypeName\"));",
         "destructuring assignment" => "Declare new bindings with const {length} = packet; console.log(length.$read()); For existing locals assign each one separately.",
         "untyped parameter" => "Add a parameter type, e.g. (address: bigint) => dbg.memory.readUint32(address), or inline the callback where the debugger API can infer it.",
         "recursive return type" => "Add an explicit return type, e.g. function walk(n: number): number { return n ? walk(n - 1) : 0; }",
         "unresolved local" => "Declare the local before using it. For earlier script exports use $.name.",
         "constructor" => "Use the supported QuickJS built-ins. For byte buffers use new Uint8Array(size).",
         "object spread"|"computed C field"|"unresolved C field spread"|"C field method" => "List fields explicitly. For a known C layout use m.fromDwarf(\"TypeName\").",
-        "C argument spread"|"C signature spread" => "List the signature explicitly, e.g. m.function({args: [m.i32()], returns: m.i32()}).",
         "iteration" => "For a C array check its length and use a bounded numeric index. For a JS array use for (const item of items) { console.log(item) }.",
         _ => "Split this expression into typed local variables or use a simpler statement."
     };

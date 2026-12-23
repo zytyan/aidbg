@@ -23,7 +23,7 @@ GDB = {
     "repeat": "p packet.tail[0]@3",
 }
 HEADER = """
-    const H = m.struct({type:m.u32(),length:m.u32(),data:m.pointer(m.void())});
+    m.cdef("struct Record {unsigned a,b;}; struct H {unsigned type,length; void *data;};"); const H=m.H;
     const base = (await dbg.requireSymbol("global_context")).address;
     const h = H.at(base);
 """
@@ -32,7 +32,7 @@ JS = {
     "toJS": "h.$toJS()",
     "format": "h.$format()",
     "toJson": "h.$toJson()",
-    "records": "m.array(m.struct({a:m.u32(),b:m.u32()}),2).at(base).$format()",
+    "records": "m.array(m.Record,2).at(base).$format()",
 }
 
 

@@ -52,6 +52,16 @@ def check(bin_dir, fixture):
                 assert launched["result"]["reason"] == "exec" and launched["result"]["scratchpad"], launched
                 frame = client.script("console.log(String((await dbg.thread(dbg.pid).backtrace(1))[0].pc));")
                 assert int(logs(frame)[0][0]) == entry_pc(pid), frame
+                # Timers run on the session loop, outside the JS promise queue.
+                # A cold file lookup must yield even for this small fixture.
+                layout = client.script(f"""
+                    let fired = false;
+                    setTimeout(() => {{ fired = true; }}, 0);
+                    const T = await dbg.loadDwarfTypes({json.dumps(str(fixture.resolve()))}).fromDwarf("Spec03Packet");
+                    console.log(fired, T.offsetOf("ipv4"));
+                """, result_wait_ms=5000)
+                assert logs(layout) == [[True, 4]], layout
+                print("Verified session timer progress during a DWARF file lookup")
                 reply = client.tool(
                     "script_run",
                     src='await dbg.waitExit(60); await dbg.ask({kind:"test"},3000);',

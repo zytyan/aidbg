@@ -446,30 +446,32 @@ def validate_types_and_input(client):
     """)
     assert slices["result"]["status"] == "completed" and logs(slices) == [["finished chain"]], slices
     pair = client.script("""
-        const Chain = m.template(T => m.class({value:T, next:m.pointer(m.self())}));
-        const chain = Chain.of(m.i32());
+        m.cdef(`struct Chain {int value; struct Chain *next;};
+            typedef struct { int first; uint64_t items[2]; } Pair;`);
+        const chain = m.Chain;
         function recursiveField(): number { return chain.at(0n).next.$deref().value.$read(); }
-        const Pair = m.template((T,U) => m.class({first:T, items:m.array(U,2)}, {name:"Pair"}));
-        const concrete = Pair.of(m.i32(),m.u64());
+        const concrete = m.Pair;
         function fieldTypes() {
             const n: number = concrete.at(0n).first.$read();
             const b: bigint = concrete.at(0n).items[1].$read();
             return [n,b];
         }
-        console.log(concrete.$size, concrete.offsetOf("items"), concrete.layout().includes("class Pair"));
+        console.log(concrete.$size, concrete.offsetOf("items"), concrete.layout().includes("items"));
     """)
     assert logs(pair) == [[24,8,True]], pair
     client.script('m.template(T => m.class({field:T})).at(0n);', invalid=True)
     client.script('$.triple("wrong")', invalid=True)
     client.script("function f() { let $ = 1; return $; }", invalid=True)
-    client.script("const Packet = m.struct({len: m.u32(), data: m.array(m.u8(), ctx => ctx.lne)});", invalid=True)
-    client.script("const p = m.struct({ptr: m.pointer(m.u8())}).at(0n); p.ptr = 3;", invalid=True)
+    client.script("m.cdef('struct Broken { int x; int x; };');", invalid=True)
+    client.script("m.Chain.at(0n).next = 3;", invalid=True)
     result = client.script("""
-        const Tree = m.struct({ left:m.pointer(m.lazy(() => Tree)), value:m.i32() });
-        const Node = m.struct({ next:m.pointer(m.self()), value:m.i32() });
-        const nested = m.struct({ size:m.u16(), item:m.struct({
-            pointer:m.pointer(m.u8(), (ctx) => ctx.$parent.size),
-        }) });
+        m.cdef(`
+            struct Tree {struct Tree *left; int value;};
+            struct Nested {uint16_t size; struct {uint8_t *pointer;} item;};
+        `);
+        const Tree = m.Tree;
+        const Node = m.Chain;
+        const nested = m.Nested;
         function verify() { return Tree.at(0n).left.$deref().value.$read() + Node.at(0n).next.$deref().value.$read(); }
         console.log(Tree.$size, Node.$size, nested.$size);
     """)
@@ -774,7 +776,7 @@ def validate_help_live(client, pid, request):
     src, _ = json.JSONDecoder().raw_decode(description.split("script_run({src: ", 1)[1])
     assert logs(client.script(src)) == [[3]]
     snippets = re.findall(r"```ts\n(.*?)```", client.instructions, re.S)
-    assert len(snippets) == 6 and "m.fromDwarf" in snippets[0]
+    assert len(snippets) == 6 and "m.Packet.at" in snippets[0]
     for snippet in snippets:
         count = 1 if ".waitHit(" in snippet else 3 if "createCompletion()" in snippet else 0
         reply = client.script(snippet, result_wait_ms=0 if count else 5000)
@@ -786,7 +788,7 @@ def validate_help_live(client, pid, request):
         assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
         assert not any(row["value"]["kind"].endswith("_error") for row in reply["output"]), reply
         values = logs(reply)
-        if "m.fromDwarf" in snippet:
+        if "m.Packet.at" in snippet:
             assert values[:2] == [[3, 9], [12]] and json.loads(values[2][0])["length"] == 3, reply
         elif "fmt.gdb(" in snippet:
             rendered = [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
@@ -794,7 +796,7 @@ def validate_help_live(client, pid, request):
             layout, length, memory, instructions = rendered
             assert "length" in layout and length == "3" and len(memory.splitlines()) == 16, reply
             assert memory.splitlines()[0].endswith(": 0x3") and "ret" in instructions, reply
-        elif "m.struct(" in snippet:
+        elif "m.cdef(" in snippet:
             assert values == [[32, 24, 65], [123]], reply
         elif count == 1:
             address = logs(client.script('console.log(String((await dbg.requireSymbol("packet")).address));'))[0][0]
@@ -1265,24 +1267,27 @@ def validate_spec03(client, fixture, owned):
     pid = client.tool("run", pause=True, path=fixture, arg=["memory"])["result"]["pid"]
     owned.add(pid)
     reply = client.script(RUN_TO + """
-        const Type = m.struct({
-            ack: m.u32().bitfield(1), req: m.u32().bitfield(4),
-            ...m.anonymous(m.u32().bitfield(3)),
-            unused: m.opaque(3),
-            ...m.anonymous(m.union({ipv4:m.u32(),ipv6:m.array(m.u8(),16)})),
-            type: m.u32().enum({OK:1,ERR:2}),
-            ptr: m.pointer(m.void()).align(16),
-        });
-        const packed = m.struct({kind:m.u8(),length:m.u32().be().align(16)}).pack(1);
-        const zero = m.struct({a:m.char(),field:m.u32().bitfield(30),...m.anonymous(m.u32().bitfield(0)),b:m.char()}).pack(1);
-        const unnamed = m.struct({a:m.char(),...m.anonymous(m.u32().bitfield(31)),b:m.char()});
-        const union = m.union({...m.anonymous(m.u32().bitfield(0)),a:m.char()});
+        m.cdef(`
+            struct Manual {
+                unsigned ack:1, req:4, :3;
+                uint8_t unused[3];
+                union { uint32_t ipv4; uint8_t ipv6[16]; };
+                enum { OK=1, ERR=2 } type;
+                void *ptr __attribute__((aligned(16)));
+            };
+            struct Packed {uint8_t kind; uint32_t length;} __attribute__((packed));
+            struct Zero {char a; unsigned field:30, :0; char b;} __attribute__((packed));
+            struct Unnamed {char a; unsigned :31; char b;};
+            union ZeroUnion {unsigned :0; char a;};
+            enum Reply {ANSWER=42};
+        `);
+        const Type = m.Manual, packed = m.Packed, zero = m.Zero, unnamed = m.Unnamed, union = m.ZeroUnion;
         const actual = [Type.$size, Type.$align, Type.offsetOf("unused"), Type.offsetOf("ipv4"),
             Type.offsetOf("type"), Type.offsetOf("ptr"), packed.$size, packed.$align, packed.offsetOf("length"),
             zero.$size, zero.$align, zero.offsetOf("b"), unnamed.$size, unnamed.$align, unnamed.offsetOf("b"),
             union.$size, union.$align];
         const abi = m.array(m.u32(), actual.length).at((await dbg.requireSymbol("spec03_layout")).address);
-        for (let i = 0; i < actual.length; i++) if (abi[i].$read() !== actual[i]) throw new Error(Type.layout());
+        for (let i = 0; i < actual.length; i++) if (abi[i].$read() !== actual[i]) throw new Error("layout mismatch at " + i + ": " + actual[i] + " vs " + abi[i].$read());
         if (Type.offsetOf("ipv6[3]") !== 7 || Type.layout().includes("$anonymous")) throw new Error("layout");
         await runTo("fixture_stop");
         const address = (await dbg.requireSymbol("spec03_packet")).address;
@@ -1307,7 +1312,7 @@ def validate_spec03(client, fixture, owned):
         const locator = m.storageLocation(global.address);
         const raw = m.fromDwarf("Header");
         const identity = m.dwarfIdentity(raw)!;
-        const refined = m.refineType(raw,identity,{type:m.u32().enum({ANSWER:42})});
+        const refined = m.refineType(raw,identity,{type:m.Reply});
         if (m.fromDwarf("Header") !== refined || !refined.at(global.address).$format().includes("ANSWER")) throw Error("DWARF identity");
         const base = m.annotate({buildId:locator.buildId,symbol:"global_context"},m.u32());
         if (base !== global.address || m.storageAt(base)?.$format() !== "42" ||
@@ -1354,7 +1359,7 @@ def validate_spec03(client, fixture, owned):
         let failed = false;
         try { edge.$writeContents("1234"); } catch { failed = true; }
         if (!failed) throw new Error("write into protected page");
-        const discovered = m.findTypes("Spec03Packet");
+        const discovered = (await m.findTypes("Spec03Packet"));
         if (!discovered.some(row => row.size === Type.$size && row.module)) throw new Error("type discovery");
         if (discovered.some(row => row.name === "Spec03Packet_function")) throw new Error("function in type discovery");
         const variableName: string = ["spec03", "packet"].join("_");
@@ -1368,13 +1373,15 @@ def validate_spec03(client, fixture, owned):
         output += logs(final)
     assert len(output) == 1 and output[0][0][:9] == [48, 16, 1, 4, 20, 32, 5, 1, 1], (reply, output)
     connection = client.script("""
-        const Conn = m.fromDwarf("fixture_conn");
+        m.cdef("struct Wrap {struct fixture_conn *conn;};");
+        const Conn = m.fixture_conn;
+        if (m.Wrap.field("conn").pointee().$size !== Conn.$size) throw Error("mixed cdef and DWARF");
         const v = Conn.at((await dbg.requireSymbol("fixture_connection")).address);
         console.log(v.rbytes.$read(), v.queue.$deref().count.$read(),
             m.fromDwarf("struct fixture_conn").offsetOf("rbytes"),
             (await m.typeOfVar("fixture_connections"))?.$size,
-            m.findTypes("fixture_conn", {exact:true}).length,
-            m.findTypes("fixture_conflict", {exact:true}).length);
+            (await m.findTypes("fixture_conn", {exact:true})).length,
+            (await m.findTypes("fixture_conflict", {exact:true})).length);
     """)
     assert logs(connection) == [[36, 4, 16, 8, 1, 2]], connection
     client.script("await dbg.kill();")
@@ -1456,18 +1463,18 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
     assert logs(no_dwarf) == [[True, "module", "0", None, "exact"]], no_dwarf
     isolated = client.script(f"""
         const types = dbg.loadDwarfTypes({json.dumps(debug_image)});
-        const T = types.fromDwarf("Spec03Packet");
+        const T = await types.fromDwarf("Spec03Packet");
         const s = await dbg.requireSymbol("stripped-fixture!spec03_packet");
-        console.log(T.at(s.address).ipv4.$read(), m.findTypes("Spec03Packet").length,
+        console.log(T.at(s.address).ipv4.$read(), (await m.findTypes("Spec03Packet")).length,
                     await dbg.findSymbol("manual_static_counter") === null,
                     await m.typeOfVar("spec03_packet") === undefined);
     """, result_wait_ms=5000)
     assert logs(isolated) == [[0x12345678, 0, True, True]], isolated
     attached = client.script(f"""
         const address = (await dbg.requireSymbol("fixture_stop")).address;
-        dbg.attachDwarf({json.dumps(debug_image)});
+        await dbg.attachDwarf({json.dumps(debug_image)});
         console.log((await dbg.addrToLine(address))?.file.endsWith("session_fixture.c"),
-            m.findTypes("Spec03Packet").some(row => row.module.endsWith("manual.debug")),
+            (await m.findTypes("Spec03Packet")).some(row => row.module.endsWith("manual.debug")),
             await m.typeOfVar("spec03_packet") !== undefined);
     """, result_wait_ms=5000)
     assert logs(attached) == [[True, True, True]], attached
@@ -1490,9 +1497,9 @@ def validate_stripped_cfi(client, binary, debug_image, owned):
     relocated = client.script(f"""
         const address = (await dbg.requireSymbol("fixture_stop")).address;
         const bias = address - {link_symbol}n;
-        dbg.attachDwarf({json.dumps(debug_image)}, bias);
+        await dbg.attachDwarf({json.dumps(debug_image)}, bias);
         const byBias = (await dbg.addrToLine(address))?.line;
-        dbg.attachDwarf({json.dumps(debug_image)}, {{".text": bias + {link_text}n}});
+        await dbg.attachDwarf({json.dumps(debug_image)}, {{".text": bias + {link_text}n}});
         console.log(byBias !== undefined && (await dbg.addrToLine(address))?.line === byBias);
     """, result_wait_ms=5000)
     assert logs(relocated) == [[True]], relocated
@@ -1556,7 +1563,7 @@ def validate_variable_query_budget(client, binary, directory, owned):
     result = client.tool("script_run", result_wait_ms=6000, src=RUN_TO + """
         await runTo("fixture_stop");
         if (await m.typeOfVar("aidbg_proven_absent") !== undefined) throw Error("unexpected variable");
-        if (m.findTypes("LookupFixtureType", {exact:true}).length) throw Error("unexpected type");
+        if ((await m.findTypes("LookupFixtureType", {exact:true})).length) throw Error("unexpected type");
         const start = Date.now();
         console.log(await m.typeOfVar("aidbg_beyond_scan_limit") === undefined, Date.now() - start, "continued");
     """)
@@ -1719,8 +1726,8 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     assert logs(symbols) == [[["fixture_sum"]]], symbols
     validate_xref(client)
     reply = client.tool("script_run", result_wait_ms=5000, src="""
-        function lookup(name: string) { return m.fromDwarf(name); }
-        console.log(lookup("Packet") === m.fromDwarf("Packet"));
+        function lookup(name: string) { return m.resolve(name); }
+        console.log((await lookup("Packet")) === m.fromDwarf("Packet"));
         try {
             m.fromDwarf("NoSuchType");
         } catch (error) {
@@ -1773,7 +1780,7 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     assert hit["paused_threads"] == [pid], hit
     reply = client.script("""
         const thread = dbg.thread(dbg.pid);
-        const fn = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
+        m.cdef("int FixtureSum(int,int);"); const fn = m.FixtureSum;
         const addr = (await dbg.requireSymbol("fixture_sum")).address;
         console.log((await fn.at(addr, thread.tid)(7, 12)).$read(), (await thread.evalAllowTargetCalls("fixture_sum(30, -1)")).value);
         const packet = m.fromDwarf("Packet").at((await dbg.requireSymbol("packet")).address);
@@ -1782,12 +1789,13 @@ def validate_debugging(client, fixture, directory, object_file, owned):
     assert logs(reply) == [[19, 29], [29]], reply
     if object_file:
         reply = client.script(f"""
+            m.cdef("int Linked(int);");
             await dbg.thread(dbg.pid).withPauseThis(async t => {{
             const addr = await t.allocate(4096);
             await dbg.linkObjAt({json.dumps(object_file)},addr);
             await t.protect(addr,4096,"rx");
             const linked = await dbg.requireSymbol("fixture_linked");
-            const fn = m.function({{args:[m.i32()],returns:m.i32()}}).at(linked.address,t.tid);
+            const fn = m.Linked.at(linked.address,t.tid);
             console.log((await fn(8)).$read());
             await t.free(addr,4096);
             }});
@@ -3916,7 +3924,7 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
         if (beforeExec.listLocationsNow().length || beforeExec.listMatchingThreadIdsNow().length ||
             await beforeExec.waitHit(500)) throw Error("child probe survived exec");
         beforeExec.remove();
-        const sum = m.function({args:[m.i32(),m.i32()], returns:m.i32()});
+        m.cdef("int Sum(int,int);"); const sum = m.Sum;
         const address = (await dbg.requireSymbol("fixture_sum")).address;
         try {
             await sum.at(address, dbg.pid)(7, 12);
@@ -3966,14 +3974,14 @@ def validate_process_lifecycle(client, fixture, library, owned, *, verify_frame_
                 }
                 const qualified = await dbg.requireSymbol("session-test.so!duplicate_global");
                 if (dbg.memory.readInt32(qualified.address) !== 1) throw Error("wrong qualified symbol");
-                const types = m.findTypes("LookupFixtureType", {exact:true});
+                const types = (await m.findTypes("LookupFixtureType", {exact:true}));
                 let ambiguousType = false;
-                try { m.fromDwarf("LookupFixtureType"); }
+                try { await m.resolve("LookupFixtureType"); }
                 catch (error) { ambiguousType = String(error).includes("module!Namespace::Type"); }
-                if (types.length !== 2 || m.fromDwarf("session-test.so!LookupFixtureType").$size !== 4) {
+                if (types.length !== 2 || (await m.resolve("session-test.so!LookupFixtureType")).$size !== 4) {
                     throw Error("wrong qualified DWARF type: " + JSON.stringify(types));
                 }
-                if (!ambiguousType || m.findTypes("LookupFixtureType", {exact:true, module:"session-test.so"}).length !== 1) {
+                if (!ambiguousType || (await m.findTypes("LookupFixtureType", {exact:true, module:"session-test.so"})).length !== 1) {
                     throw Error("missing module disambiguation for DWARF types");
                 }
                 await fmt.symbols({pattern:"duplicate_global", all:true});
@@ -4210,7 +4218,7 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
         import type { Value } from "aidbg";
         await runTo("main");
         async function preview(type: string, symbol: string, maxStringLength = 256) {
-            const value = m.fromDwarf(type).at((await dbg.requireSymbol(symbol)).address) as Value.Base;
+            const value = (await m.resolve(type)).at((await dbg.requireSymbol(symbol)).address) as Value.Base;
             return value.$format({maxStringLength});
         }
         if (await preview("std::vector<bool>", "stdlib_bits") !== "[true, false, true, false, false, true, false, true, true]") {
@@ -4289,9 +4297,9 @@ def validate_stdlib(client, fixture, owned, other_fixture=None):
     offsets = logs(oracle)[0][0]
     if other_fixture is not None:
         ambiguity = client.tool("script_run", result_wait_ms=5000, src=f"""
-            dbg.attachDwarf({json.dumps(other_fixture)}, 0n);
+            await dbg.attachDwarf({json.dumps(other_fixture)}, 0n);
             try {{
-                m.fromDwarf("std::vector<app::MyType>");
+                await m.resolve("std::vector<app::MyType>");
             }} catch (error) {{
                 console.log(String(error).includes("ambiguous DWARF type"));
             }}

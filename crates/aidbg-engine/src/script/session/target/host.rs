@@ -626,42 +626,9 @@ impl Target {
             Self::Live(_) => Err(crate::unsupported("BTF requires a core target")),
         }
     }
-    pub fn inspect_from_btf(&mut self, name: &str) -> Result<Graph> {
-        self.type_source().resolve_btf_type(name)
-    }
-    pub fn inspect_attach_dwarf(&mut self, file: &str, position: Option<Position>) -> Result<()> {
-        let file = Some(file)
-            .filter(|file| !file.is_empty())
-            .ok_or_else(|| error("expected DWARF file path"))?;
-        let path = fs::canonicalize(file)?;
-        let dwarf = match self {
-            Self::Live(live) => {
-                live.verify()?;
-
-                let mut statics = Vec::new();
-                let mut file = crate::script::session::dwarf::AttachedDwarf::load(
-                    path.clone(),
-                    position.as_ref(),
-                    |object, path| {
-                        let (bias, symbols) = crate::script::session::dwarf::infer_bias(
-                            &live.root,
-                            object,
-                            path,
-                            Instant::now() + DEADLINE,
-                        )?;
-                        statics = symbols;
-                        Ok(bias)
-                    },
-                )?;
-                file.statics = statics.into();
-                file
-            }
-            Self::Core(core) => crate::script::session::dwarf::AttachedDwarf::load(
-                path.clone(),
-                position.as_ref(),
-                |object, path| core.infer_dwarf_bias(object, path),
-            )?,
-        };
+    pub fn install_dwarf(&mut self, dwarf:crate::script::session::dwarf::AttachedDwarf)->Result<()> {
+        let path = dwarf.image.path.clone();
+        if let Self::Live(live)=self {live.verify()?;}
         let mut core_guard;
         let files = match self {
             Self::Live(live) => &mut live.dwarf,
@@ -679,37 +646,6 @@ impl Target {
         files.retain(|dwarf| dwarf.image.path != path);
         files.push(dwarf);
         Ok(())
-    }
-    pub fn inspect_from_dwarf(&mut self, name: &str) -> Result<Graph> {
-        self.type_source().resolve_dwarf_type(name)
-    }
-    pub fn inspect_types(&mut self, args: TypesArgs) -> Result<Types> {
-        let offset = args.offset.unwrap_or(0) as usize;
-        let rows = self.type_source().type_graphs(
-            args.pattern.as_deref().unwrap_or("*"),
-            symbols::inspect::type_graph::TypeNameMatch::from_exact(args.exact),
-            !args.types_only,
-            offset,
-            33,
-            args.module.as_deref(),
-        )?;
-        let next_offset = (rows.len() > 32).then_some((offset + 32) as u32);
-        let items = rows
-            .into_iter()
-            .take(32)
-            .map(|(name, graph)| {
-                Ok(TypeItem {
-                    name,
-                    module: graph.module.clone(),
-                    size: graph
-                        .size()
-                        .map(|s| aidbg_model::JsInt::try_from(s as i64))
-                        .transpose()?,
-                    graph,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Types { items, next_offset })
     }
     pub fn resolve_at(&self, at: &At) -> Result<u64> {
         match at {
@@ -740,5 +676,72 @@ impl LiveSymbols<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+impl TypeSource {
+    pub fn prepare_dwarf(&self, file:&str, position:Option<Position>) -> Result<crate::script::session::dwarf::AttachedDwarf> {
+        let file = Some(file)
+            .filter(|file| !file.is_empty())
+            .ok_or_else(|| error("expected DWARF file path"))?;
+        let path = fs::canonicalize(file)?;
+        let dwarf = match self {
+            Self::Live{root,start,..} => {
+                if procfs::start_ticks(root).ok()!=Some(*start) {return Err(error("target process no longer exists"))}
+
+                let mut statics = Vec::new();
+                let mut file = crate::script::session::dwarf::AttachedDwarf::load(
+                    path.clone(),
+                    position.as_ref(),
+                    |object, path| {
+                        let (bias, symbols) = crate::script::session::dwarf::infer_bias(
+                            root,
+                            object,
+                            path,
+                            Instant::now() + DEADLINE,
+                        )?;
+                        statics = symbols;
+                        Ok(bias)
+                    },
+                )?;
+                file.statics = statics.into();
+                file
+            }
+            Self::File(_) => return Err(error("cannot attach a debug file to another file")),
+            Self::Core(core) => crate::script::session::dwarf::AttachedDwarf::load(
+                path.clone(),
+                position.as_ref(),
+                |object, path| core.infer_dwarf_bias(object, path),
+            )?,
+        };
+        Ok(dwarf)
+    }
+    pub fn inspect_types(&self, args: TypesArgs) -> Result<Types> {
+        let offset = args.offset.unwrap_or(0) as usize;
+        let rows = self.type_graphs(
+            args.pattern.as_deref().unwrap_or("*"),
+            symbols::inspect::type_graph::TypeNameMatch::from_exact(args.exact),
+            !args.types_only,
+            offset,
+            33,
+            args.module.as_deref(),
+        )?;
+        let next_offset = (rows.len() > 32).then_some((offset + 32) as u32);
+        let items = rows
+            .into_iter()
+            .take(32)
+            .map(|(name, graph)| {
+                Ok(TypeItem {
+                    name,
+                    module: graph.module.clone(),
+                    size: graph
+                        .size()
+                        .map(|s| aidbg_model::JsInt::try_from(s as i64))
+                        .transpose()?,
+                    graph: (!args.types_only).then_some(graph),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Types { items, next_offset })
     }
 }

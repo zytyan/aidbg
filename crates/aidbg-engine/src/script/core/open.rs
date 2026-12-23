@@ -238,7 +238,7 @@ impl Target {
             warnings.push(aidbg_model::DiagnosticInfo::new(
                 "NO_DWARF",
                 "No verified DWARF image is available",
-                Some("Supply matching debug symbols, or define layouts with m.struct. See docs({section: 'core'})."),
+                Some("Supply matching debug symbols, or define layouts with m.cdef. See docs({section: 'core'})."),
             ));
         }
         target.warnings = warnings.clone();

@@ -2,7 +2,7 @@
 import { create_instructionCount, create_symbolLabel, jsonText } from "aidbg:runtime/bridge";
 import { create_memory, readBytes, writeBytes } from "aidbg:runtime/memory";
 import { create_dbg, create_processIo, dispatch, expirePause, forgetPoints, stepResult, stopEvent } from "aidbg:runtime/dbg";
-import { create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
+import { scriptTypes, create_m, create_typeMethods, create_typeProperties, create_valueKeys, descriptor } from "aidbg:runtime/types";
 import { create_nativeValueHooks, create_valueHandler, summarize, valueAtIndex, valueJsonBudget } from "aidbg:runtime/value";
 import { makeConsole } from "aidbg:runtime/console";
 import { makeFormat } from "aidbg:runtime/format";
@@ -215,9 +215,7 @@ const scalarSpec = {
 
 const scalarDescriptors = {};
 
-const anonymousFields = new WeakSet();
 
-jsState.nextAnonymousField = 0;
 
 const typeMethods = create_typeMethods();
 
@@ -243,13 +241,11 @@ const memberType = 1, memberOffset = 2, memberStride = 3;
 
 const lookupOnlyMember = Symbol();
 
-const repackFromMembers = Symbol();
 
 const m = create_m();
 
 const voidType = descriptor({kind:"void"});
 
-const selfType = descriptor({kind:"self"});
 
 for (const kind of Object.keys(scalarSpec)) if (kind !== "ptr") m[kind] = () => scalar(kind);
 
@@ -306,6 +302,7 @@ export default {
         jsState.heapInfo = heap;
     },
     initialize(bindings, architecture, generation, resolveSymbols, search, lookup, addressSpace = generation) {
+        jsState.typeRevision = bindings.typeRevision ?? addressSpace;
         jsState.coreSearch = search;
         jsState.backgroundSymbols = resolveSymbols;
         jsState.backgroundLookup = lookup;
@@ -324,9 +321,14 @@ export default {
                     : undefined;
             },
         });
-        for (const [name,value] of Object.entries({dbg,m,$:scope,__aidbgOutput(id,generation) { return [makeConsole(id,generation),makeFormat(id,generation)]; },setTimeout,clearTimeout,queueMicrotask,sleep,createCompletion,AbortController})) {
+        for (const [name,value] of Object.entries({dbg,m,$:scope,__aidbgOutput(id,generation) { const prepared = jsState.prepared;
+            if (prepared?.id === id) jsState.prepared = undefined;
+            return [makeConsole(id,generation),makeFormat(id,generation),prepared?.id === id ? prepared.types : m]; },setTimeout,clearTimeout,queueMicrotask,sleep,createCompletion,AbortController})) {
             Object.defineProperty(globalThis,name,{value});
         }
+    },
+    prepareTypes(id,rows) {
+        jsState.prepared = {id,types:scriptTypes(rows)};
     },
     pollWaiters() {
         flushCompletions();
@@ -392,7 +394,7 @@ export default {
     },
 };
 
-export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, anonymousFields, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, repackFromMembers, rounded, host, scalar, scalarSpec, selection, selfType, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };
+export { UnreadableValue, abortSignals, activePrinters, addr, alignment, annotations, apply, arrayBufferLength, arrayIndex, checkedAddress, dbg, derefPointer, dwarfIdentities, dwarfTypeFinalizer, dwarfTypes, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, isIndexed, jsState, lookupOnlyMember, m, maxAddress, maxFormatBytes, maxInstructions, memberOffset, memberStride, memberType, memory, missingValueProperty, outputWaiters, parse, pointCallbacks, processIo, protection, refinements, rounded, host, scalar, scalarSpec, selection, signals, standardPreviews, stringify, summarizeValue, symbol, symbolLabel, syscallCatches, timers, typeInfo, typeMethods, typeProperties, typedArrayBuffer, types, uncheckedIndex, unsignedBits, valueHandler, valueKeys, valueStore, valueTargets, values, view, voidType, word };
 
 let pendingCall;
 export function waitCall() {

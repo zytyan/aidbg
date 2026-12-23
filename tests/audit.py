@@ -88,7 +88,7 @@ def check_live_queries(c, fixture, root):
             assert_progress()
             typed = c.script("""
                 const t = dbg.thread(dbg.pid);
-                const fn = m.function({args:[m.i32()],returns:m.i32()});
+                m.cdef("int Delayed(int);"); const fn = m.Delayed;
                 const addr = (await dbg.requireSymbol("fixture_delayed_call")).address;
                 console.log((await fn.at(addr,t.tid)(900)).$read());
             """, result_wait_ms=3000)
@@ -247,11 +247,11 @@ def check_live_queries(c, fixture, root):
                                  ("h.$toJS()", [16]), ("h.$toJS().type", [16]), ("h.$toJson()", [16]),
                                  ('m.fromDwarf("Header").at(base).$toJS().type', [16]),
                                  ("m.array(H,1).at(base).$format()", [16]),
-                                 ("m.array(m.struct({a:m.u32(),b:m.u32()}),2).at(base).$format()", [16]),
-                                 ("m.array(m.struct({a:m.u32(),b:m.u32()}),2).at(base).$toJson()", [16]),
+                                 ("m.array(m.Record,2).at(base).$format()", [16]),
+                                 ("m.array(m.Record,2).at(base).$toJson()", [16]),
                                  ("h.type.$read(), h.length.$read(), h.data.$read()", [4,4,8])):
                 result = c.script("""
-                    const H=m.struct({type:m.u32(),length:m.u32(),data:m.pointer(m.void())});
+                    m.cdef("struct Record {unsigned a,b;}; struct H {unsigned type,length; void *data;};"); const H=m.H;
                     const base=(await dbg.requireSymbol("global_context")).address;
                     const h=H.at(base);
                     console.log(%s);

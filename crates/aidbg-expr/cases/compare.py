@@ -128,7 +128,7 @@ console.log(text);
     assert evaluate(client,"p visits")==baseline
     test("""
 const addr=(await t.eval("&first")).value as bigint;
-const pair=m.struct({state:m.i32(), bytes:m.i32()}).at(addr);
+m.cdef("struct Pair {int state, bytes;};"); const pair=m.Pair.at(addr);
 const ints=m.array(m.i32(),2).at(addr);
 const vars={pair,ints};
 console.log((await t.eval("$pair.bytes + $ints[0]",{locals:vars})).value);

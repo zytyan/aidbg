@@ -4,7 +4,7 @@
    `dbg.mappings()` for the expected range and use `dbg.memory.search` to
    locate known bytes. A mapped range can contain uncaptured bytes.
 2. Compare several records and infer field offsets, widths, and byte order.
-3. Describe the proposed layout with `m.struct`. Check it with
+3. Describe the proposed layout with `m.cdef`. Check it with
    `Type.layout()` and `Type.offsetOf()`.
 4. Use `Type.at(address)` and explicit field reads to validate the layout at
    multiple candidate addresses. For a list, check that neighboring nodes
@@ -13,11 +13,8 @@
 Replace the example addresses with captured record addresses from your core.
 
 ```ts
-export const DList = m.struct({
-    next: m.pointer(m.self()),
-    prev: m.pointer(m.self()),
-});
-export const someCustomVar = DList.at(0x1234n);
+m.cdef("struct DList { struct DList *next, *prev; };");
+export const someCustomVar = m.DList.at(0x1234n);
 ```
 
 In the next script, reuse the layout and address view from the same session.
@@ -25,7 +22,7 @@ In the next script, reuse the layout and address view from the same session.
 ```ts
 console.log($.someCustomVar.next.$read());
 for (const address of [0x1234n, 0x5678n]) {
-    const node = $.DList.at(address);
+    const node = m.DList.at(address);
     console.log(address, node.next.$read(), node.prev.$read());
 }
 ```

@@ -7,6 +7,13 @@ impl Target {
         Ok(info)
     }
 
+    pub(crate) fn lookup_btf(&self, name: &str) -> Result<Option<Graph>> {
+        match self.btf.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(btf) => btf.lookup_graph(name),
+            None => Ok(None),
+        }
+    }
+
     pub fn btf_type(&self, name: &str) -> Result<Graph> {
         self.btf
             .read()

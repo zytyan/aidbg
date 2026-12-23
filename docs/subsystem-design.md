@@ -20,7 +20,7 @@ Oxc 根据已知的 C 布局推导 `value.$toJS()`。结构体字段和数组元
 
 GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引擎分类步进中断，GDB 排版指令和混合源码。只有 Live 目标提供 `ExecControl`。服务端适配器维护选中线程、栈帧、路径映射和断点编号。
 
-非致命警告使用 `DiagnosticInfo`。工具失败通过 `ModelError` 保留错误种类、代码、提示和候选项。QuickJS 根据错误种类抛出 `NotSupport`。公开的 TypeSystem 契约保持不变。
+非致命警告使用 `DiagnosticInfo`。工具失败通过 `ModelError` 保留错误种类、代码、提示和候选项。QuickJS 根据错误种类抛出 `NotSupport`。
 
 ## 功能模块盘点
 
@@ -135,4 +135,4 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 
 通用 Bytes 转换复制视图内的字节。同步内存读写可在本次原生调用内借用 Uint8Array 的有效范围，返回后不保存指针。需要独立拥有数据或异步保存时使用副本。VAddr 在协议 JSON 中是十六进制字符串，在脚本中与 u64、i64 一样是 bigint。脚本的 JSON.stringify 在 toJSON 和 replacer 处理后将剩余 bigint 写成十进制字符串，首次成功转换时每个脚本提示一次。JsInt 的有效范围是 ±(2⁵³−1)。可选值缺失时编码为 undefined，声明允许且要求保留 null 的字段单独序列化。ELF 报告中声明为字符串的地址保持原格式。
 
-TypeSystem 的调用方式保持不变。编译器只为可稳定解析的静态查询补充类型。脚本出现 attachBtf 或 attachDwarf 的直接引用时，跳过相应来源的静态布局注入。运行时仍可捕获歧义错误。动态拼接属性名和经其他模块间接改变类型源不在检测范围内。
+检查线程用 Rust 解析顶层 `m.cdef` 并对 `m.Name`、`m["module!Name"]` 和显式来源查询生成类型图。通过检查后才发布声明。每个脚本持有自己的查询结果，回调访问类型时无需重新扫描 DWARF。动态名称用 `await m.resolve(name)`，查找候选用 `await m.findTypes(query)`。改变调试信息来源后在下一份脚本中使用静态类型。

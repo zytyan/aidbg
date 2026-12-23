@@ -11,7 +11,7 @@ Resume within 1 hour of inactivity with `connect({session:previousToken})`. To s
 
 ```ts
 const s = await dbg.requireSymbol("packet"); // or "libapp.so!packet" · findSymbol returns null on a miss
-const p = m.fromDwarf("Packet").at(s.address);
+const p = m.Packet.at(s.address);
 console.log(p.length.$read(), p.tail[1].$read());
 if (p.node.$read() !== 0n) console.log(p.node.$deref().value.$read());
 fmt.print(p.$format());
@@ -30,17 +30,22 @@ const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet; disas
 ## C → Type System · without DWARF
 
 ```ts
-const BufferT = m.struct({                 // struct Buffer {
-    length: m.u32(),                       //     uint32_t length;
-    flags: m.u16(),                        //     uint16_t flags;
-    tag: m.array(m.u8(), 8),               //     uint8_t tag[8];
-    next: m.pointer(m.self()),             //     struct Buffer *next;
-    data: m.pointer(m.u8(), b => b.length) //     uint8_t *data;  // length bytes
-});                                        // };
+m.cdef(`
+    struct Buffer {
+        uint32_t length;
+        uint16_t flags;
+        uint8_t tag[8];
+        struct Buffer *next;
+        uint8_t *data;
+    };
+`);
+const BufferT = m.Buffer;
 const b = BufferT.at((await dbg.requireSymbol("sample_buffer")).address);
 console.log(BufferT.$size, BufferT.offsetOf("data"), b.tag[0].$read());
 if (b.length.$read() && b.data.$read()) console.log(b.data[0].$read());
 ```
+
+Reuse `m.Buffer` across scripts and files in this session. For dynamic names use `const T = await m.resolve(name)`.
 
 ## tbreak · registers · caller's locals
 

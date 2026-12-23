@@ -35,6 +35,23 @@ fn initialize<'js>(ctx: &Ctx<'js>, api: &Object<'js>, operation: Function<'js>) 
         .unwrap()
         .call::<_, ()>((wrapped, crate::regs::ARCH, generation))
         .unwrap();
+    let mut ns = super::super::target::cdef::Namespace::default();
+    ns.define("
+        struct Single { int x; };
+        struct Record { unsigned a,b; };
+        struct Cycle { struct Cycle *next; unsigned value; };
+        struct Node { struct Node *next, *alias; unsigned data; };
+        struct Bad { struct Node *pointer; char *str; unsigned gap, tail; };
+        struct Edge { unsigned first,second; };
+        union U { struct {struct Node *p;} nested; uint64_t bytes; };
+        struct Anon { union { struct {struct Node *p;} nested; uint64_t bytes; }; };
+        struct Custom { unsigned custom, data; };
+        struct Known {struct Known *next; void *alias; uint64_t count;};
+    ",None).unwrap();
+    let rows = ["Single","Record","Cycle","Node","Bad","Edge","U","Anon","Custom","Known"]
+        .map(|name|("c",name,ns.get(name).unwrap(),()));
+    api.get::<_,Function>("prepareTypes").unwrap().call::<_,()>((1,super::super::serde_qjs::Js(rows))).unwrap();
+    ctx.eval::<(),_>("globalThis.C = __aidbgOutput(1,1)[2]").catch(ctx).unwrap();
     let binary_read: Function = ctx
         .eval(
             r#"
@@ -81,7 +98,7 @@ fn setup(ctx: &Ctx<'_>) {
         globalThis.addr = 0x100000000n;
         globalThis.v = t.at(addr, 13);
         globalThis.imm = t.value(7);
-        globalThis.obj = m.struct({x:t}).at(addr, 13);
+        globalThis.obj = C.Single.at(addr, 13);
         globalThis.arr = m.array(t,16).at(addr, 13);
         globalThis.read = v.$read;
         globalThis.readImm = imm.$read;
@@ -277,12 +294,12 @@ fn conversion_batches_reads_and_preserves_cycles() {
 
         eval(&ctx,r#"
             globalThis.large = m.array(m.u32(), 32768).at(0x1000n);
-            globalThis.records = m.array(m.struct({a:m.u32(), b:m.u32()}), 16384).at(0x1000n);
+            globalThis.records = m.array(C.Record, 16384).at(0x1000n);
             globalThis.pointers = m.array(m.pointer(m.void()), 16384).at(0x1000n);
             globalThis.text = m.cStr(65536).at(0x30ff0n);
             globalThis.formatted = Array.from({length:512},(_,i) => m.u32()
                 .withFormatter(value => "value=" + value.$read()).value(i));
-            const node = m.struct({next:m.pointer(m.self(),1), value:m.u32()}).at(0x1000n);
+            const node = C.Cycle.refine({next:m.pointer(C.Cycle,1)}).at(0x1000n);
             const data = node.$toJS();
             if (data.next[0] !== data || data.value !== 7) throw Error("cycle did not preserve identity");
             if (!dbg.stringify(data).includes("[Circular]")) throw Error("cycle serialization");
@@ -403,7 +420,7 @@ fn bounded_formatting_keeps_siblings_and_strict_conversion() {
 
         eval(&ctx, r#"
             const check = (condition, text) => { if (!condition) throw Error(text); };
-            const Node = m.struct({next:m.pointer(m.self()), alias:m.pointer(m.self()), data:m.u32()});
+            const Node = C.Node;
             const node = Node.at(0x1000n);
             const plain = node.$format({deref:0});
             check(!plain.includes("->"), plain);
@@ -420,8 +437,8 @@ fn bounded_formatting_keeps_siblings_and_strict_conversion() {
             check(fields.includes("2 more fields"), fields);
             const array = m.array(m.u32(),5).at(0x1000n).$format({maxFields:0,maxElements:1});
             check(array.includes("4 more elements"),array);
-            const Bad = m.struct({pointer:m.pointer(Node), str:m.cStr(64), gap:m.u32(), tail:m.u32()});
-            const edge = m.struct({first:m.u32(),second:m.u32()}).at(0x107cn);
+            const Bad = C.Bad.refine({str:m.cStr(64)});
+            const edge = C.Edge.at(0x107cn);
             const cropped = edge.$format();
             check(cropped.includes("first: ") && cropped.includes("second: <unreadable: EFAULT @ 0x1080>"),cropped);
             let rejected = false;
@@ -436,18 +453,18 @@ fn bounded_formatting_keeps_siblings_and_strict_conversion() {
             let strict = false;
             try { m.u32().at(0x1070n).$toJS(); } catch (error) { strict = error.message === "EFAULT"; }
             check(strict, "strict conversion");
-            const U = m.union({nested:m.struct({p:m.pointer(Node)}), bytes:m.u64()});
+            const U = C.U;
             const union = U.at(0x1060n).$format({deref:5});
             check(union.includes("union") && union.includes("p: 0xdeadbeef") && !union.includes("unreadable"),union);
-            const anonymous = m.struct({...m.anonymous(U)}).at(0x1060n).$format();
+            const anonymous = C.Anon.at(0x1060n).$format();
             check(anonymous.includes("<union member>") && anonymous.includes("p: 0xdeadbeef") &&
                 !anonymous.includes("unreadable"),anonymous);
             const overflow = m.pointer(m.u32()).value(0xffffffffffffffffn).$format();
             check(overflow.includes("0xffffffffffffffff <unreadable: address range overflow>"), overflow);
             const printer = m.u32().withFormatter(() => { throw Error("custom"); });
-            const formattedFields = m.struct({custom:printer,data:m.u32()}).at(0x100cn).$format();
+            const formattedFields = C.Custom.refine({custom:printer}).at(0x100cn).$format();
             check(formattedFields.includes("formatter error: custom") && formattedFields.includes("data: 1"),formattedFields);
-            const Known = m.struct({next:m.pointer(m.self(),1), alias:m.pointer(m.void()), count:m.u64()});
+            const Known = C.Known.refine({next:m.pointer(C.Known,1)});
             const normal = Known.at(0x1048n).$toJS();
             const strings = Known.at(0x1048n).$toJS({pointer:"string"});
             check(normal.alias === null && strings.alias === null && typeof strings.count === "bigint", "scalar types");

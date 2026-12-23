@@ -6,13 +6,19 @@ use crate::{
     snapshot_timing::{self, Report},
 };
 use aidbg_model::{TypeOrigin, TypeTsDef};
-use aidbg_oxc::compiler::Compiler;
+use aidbg_oxc::compiler::{Compiler, TypeQueryError};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
 use tokio::sync::oneshot;
 
 type Compilation = (Vec<Diagnostic>, Option<(String, String, String)>);
 
+use super::target::{api::Graph,cdef::Namespace};
+type Prepared = Vec<(&'static str,String,Option<Graph>,Option<String>)>;
+
 pub(super) struct Submission {
+    pub namespace: Arc<Namespace>,
+    pub type_revision:u64,
+    pub prepared: Prepared,
     pub id: u64,
     pub src: String,
     pub globals: String,
@@ -30,7 +36,7 @@ pub type CheckObserver = Box<dyn FnOnce(ScriptAudit) + Send>;
 
 fn compile(
     compiler: &mut Compiler,
-    script: &Submission,
+    script: &mut Submission,
     types: Option<TypeSource>,
     cancel: &AtomicBool,
 ) -> Result<Compilation> {
@@ -38,20 +44,40 @@ fn compile(
         if queries.len() > 1024 {
             return Err(error("too many type queries"));
         }
+        for (index,(origin,text,_)) in queries.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) { return Err(error("script cancelled")); }
+            if *origin==TypeOrigin::Cdef {
+                Arc::make_mut(&mut script.namespace).define(text,types.as_ref())
+                    .map_err(|e| TypeQueryError(index,e.to_string()))?;
+            }
+        }
         let mut answers = Vec::with_capacity(queries.len());
         let mut size = 0;
-        for (origin, name, prefix) in queries {
+        for (index,(origin, name, prefix)) in queries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(error("script cancelled"));
             }
-            let graph = types.as_ref().and_then(|t| match origin {
-                TypeOrigin::Btf => t.resolve_btf_type(name).ok(),
-                TypeOrigin::Dwarf => snapshot_timing::measure("dwarf_query", || {
-                    t.resolve_dwarf_type(name)
-                }).ok(),
-            });
-            // Unresolved types keep their dynamic runtime check.
-            let answer = graph.map(|g| {
+            let source=|| types.as_ref().ok_or_else(super::no_target);
+            let (key,result)=match origin {
+                TypeOrigin::Cdef=>{answers.push(None);continue},
+                TypeOrigin::Auto=>match script.namespace.get(name){
+                    Some(g) if script.namespace.imports_target()=>("auto",Ok(g)),
+                    Some(g)=>("c",Ok(g)),
+                    None=>("auto",source().and_then(|t|t.resolve_auto_type(name))),
+                },
+                TypeOrigin::Btf=>("btf",source().and_then(|t| t.resolve_btf_type(name))),
+                TypeOrigin::Dwarf=>("dwarf",snapshot_timing::measure("dwarf_query",||source()?.resolve_dwarf_type(name))),
+            };
+            // Preserve catchable errors for explicit queries without retrying
+            // a failed scan on the session thread.
+            let (graph,err)=match result{
+                Ok(g)=>(Some(g),None),
+                Err(e) if *origin == TypeOrigin::Auto => {
+                    return Err(TypeQueryError(index, format!("Cannot resolve m[{name:?}]. {e} Use m.cdef for a local C declaration.")).into())
+                }
+                Err(e)=>(None,Some(e.to_string()))
+            };
+            let answer = graph.as_ref().map(|g| {
                 let (ty, definitions) = g.typescript(prefix);
                 size += ty.len() + definitions.len();
                 TypeTsDef { ty, definitions }
@@ -59,6 +85,7 @@ fn compile(
             if size > 3 * 1024 * 1024 {
                 return Err(error("type answers too large"));
             }
+            script.prepared.push((key,name.clone(),graph,err));
             answers.push(answer);
         }
         Ok(answers)
@@ -120,7 +147,7 @@ impl Checker {
                         let compiler = compiler.get_or_insert_with(|| {
                             Compiler::new(&format!("{}\n{}", script_types::declarations(), script_types::NODE_DECLARATIONS))
                         }).as_mut().map_err(|e| error(e.to_string()))?;
-                        compile(compiler, &script, types, &cancel)
+                        compile(compiler, &mut script, types, &cancel)
                     });
                     if let Some(t) = &mut script.timing {
                         t.park();
@@ -284,6 +311,36 @@ mod tests {
         let output = next.script_output.iter().find(|row| !row.control).unwrap();
         let console: serde_json::Value = serde_json::from_slice(&output.json)?;
         assert_eq!(console["values"], serde_json::json!([43]));
+        let file = dir.path().join("types.ts");
+        std::fs::write(&file, "m.cdef('typedef struct { int code; } Header;');")?;
+        let reply = worker.request(Command::Script(RunScriptRequest {
+            source: Some(crate::rpc::run_script_request::Source::Server(file.to_string_lossy().into())),
+            result_wait_ms: 5000,
+            ..Default::default()
+        }, None))?.receive().await?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&reply.result_json)?["status"], "completed");
+        for (src,expected) in [
+            ("m.cdef('struct WithHeader { Header header; };'); if (m.WithHeader.$size !== 4) throw Error('layout');","completed"),
+            ("m.cdef('struct HeaderB { int id; };') && true","check_failed"),
+            ("console.log(m.HeaderB.$size)","check_failed"),
+            ("function f(name:string) { return m.fromDwarf(name); }","check_failed"),
+            ("m.cdef(`struct Node { int id; struct Node *next; };`); console.log(m.Node.$size)", "completed"),
+            ("m.cdef(`struct List { struct Node *head; int n; };`); const l=m.List.at(0n); function id(): number {return l.head.$deref().id.$read()} console.log(m.List.offsetOf('n'))", "completed"),
+            ("m.List.at(0n).head.$deref().typo.$read()", "check_failed"),
+            ("m.cdef('struct Invalid { int a; };'); dbg.unknown()", "check_failed"),
+            ("console.log(m.Invalid.$size)", "check_failed"),
+            ("m.cdef('struct Node {long id;};')", "check_failed"),
+            ("m.cdef('struct Node { int id; struct Node *next; };'); if (m['struct Node'].$size !== 16) throw Error('layout');", "completed"),
+            ("if (true) m.cdef('struct A {int x;};');", "check_failed"),
+            ("export const savedList = m.List; console.log(savedList.$size);", "completed"),
+            ("if ((await m.resolve('List')) !== m.List || $.savedList !== m['struct List']) throw Error('descriptor identity');", "completed"),
+            ("const decl = m.cdef; decl('struct B {int id;};');", "check_failed"),
+            ("m.struct({x:m.i32()})","check_failed"),
+        ]{
+            let reply=submit(src)?.receive().await?;
+            let json:serde_json::Value=serde_json::from_slice(&reply.result_json)?;
+            assert_eq!(json["status"],expected,"{src} {json} {:?}",reply.script_output);
+        }
         worker.shutdown();
         Ok(())
     }

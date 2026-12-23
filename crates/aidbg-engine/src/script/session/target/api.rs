@@ -372,7 +372,8 @@ pub struct TypeItem {
     pub name: String,
     pub module: std::path::PathBuf,
     pub size: Option<JsInt>,
-    pub graph: Graph,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Graph>,
 }
 #[derive(serde::Serialize)]
 pub struct Data {

@@ -8,6 +8,18 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Query = (TypeOrigin, String, String);
+
+/// The index identifies the original declaration or lookup in the batch.
+#[derive(Debug)]
+pub struct TypeQueryError(pub usize, pub String);
+
+impl std::fmt::Display for TypeQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for TypeQueryError {}
+
 type Module = (String, String, String);
 
 #[derive(Default)]
@@ -131,8 +143,9 @@ impl Compiler {
             }
         }
         let mentions=|method:&str|sem.nodes().iter().any(|node|match node.kind() {
-            AstKind::IdentifierName(n)=>n.name==method,
-            AstKind::StringLiteral(l)=>l.value==method,
+            AstKind::StaticMemberExpression(m) => m.property.name==method && matches!(&m.object,Expression::Identifier(i) if i.name=="dbg"),
+            AstKind::ComputedMemberExpression(m) => matches!(&m.object,Expression::Identifier(i) if i.name=="dbg")
+                && constant(&sem,&m.expression).as_deref()==Some(method),
             _=>false,
         });
         let dynamic_dwarf=mentions("attachDwarf");
@@ -153,6 +166,13 @@ impl Compiler {
             }
             None
         }
+        // Declarations are module directives. Only unconditional top-level
+        // statements can publish types to future submissions.
+        let top:std::collections::HashSet<_>=program.body.iter().filter_map(|stmt|match stmt{
+            Statement::ExpressionStatement(e)=>Some(e.expression.span()),_=>None
+        }).collect();
+        let mut sites=Vec::new();
+        let mut direct=std::collections::HashMap::new();
         for node in sem.nodes().iter() {
             let kind = node.kind();
             let span = kind.span();
@@ -217,6 +237,37 @@ impl Compiler {
                     out.error(src, span, "erase", "This declaration requires runtime transformation");
                     return Ok(out);
                 }
+                AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) => {
+                    let (obj,name)=match kind {
+                        AstKind::StaticMemberExpression(v)=>(&v.object,Some(v.property.name.to_string())),
+                        AstKind::ComputedMemberExpression(v)=>(&v.object,constant(&sem,&v.expression)),
+                        _=>unreachable!()
+                    };
+                    if !matches!(obj,Expression::Identifier(i) if i.name=="m" && !i.reference_id.get().is_some_and(|r|sem.scoping().get_reference(r).symbol_id().is_some())){continue}
+                    let Some(name)=name else{
+                        out.error(src,span,"TYPE_NAME","For a dynamic type name use const T = await m.resolve(name).");
+                        continue
+                    };
+                    let called = matches!(sem.nodes().parent_kind(node.id()), AstKind::CallExpression(c) if c.callee.span()==span);
+                    if name=="cdef" && (!called || !matches!(kind,AstKind::StaticMemberExpression(_))) {
+                        out.error(src,span,"CDEF","Use m.cdef directly at module top level.");
+                        continue
+                    }
+                    if self.api.member(&crate::types::Ty::name("TypeSystem"),&name,0).is_some(){continue}
+                    // A descriptor is accessed as m.Name or m.Name.at(...).
+                    // Keep method calls on the usual diagnostic path (e.g. m.sym).
+                    if called {
+                        if matches!(name.as_str(),"class"|"struct"|"union"|"template"|"self"|"lazy"|"anonymous"|"function"){
+                            out.error(src,span,"CDEF","Use a top-level C declaration, e.g. m.cdef(`struct Point { int x, y; };`); then m.Point.at(address).");
+                        }
+                        continue
+                    }
+                    let i=queries.iter().position(|(o,n,_)| *o==TypeOrigin::Auto && n==&name).unwrap_or_else(||{
+                        sites.push(span);
+                        let i=queries.len();queries.push((TypeOrigin::Auto,name,format!("__aidbg_oxc_{id}_{i}")));i
+                    });
+                    direct.insert(span.end,(i,span));
+                }
                 AstKind::CallExpression(call) => {
                     let Expression::StaticMemberExpression(m) = &call.callee else {
                         continue;
@@ -237,19 +288,36 @@ impl Compiler {
                     {
                         continue;
                     }
+                    if m.property.name=="cdef" {
+                        if !top.contains(&span) || call.optional || m.optional {
+                            out.error(src,span,"CDEF","Place m.cdef(\"...\") at module top level.");
+                        } else if let [arg]=&call.arguments[..] && let Some(text)=arg.as_expression().and_then(|e|constant(&sem,e)) {
+                            sites.push(span);
+                            queries.push((TypeOrigin::Cdef,text,String::new()));
+                            masks.push(span);
+                        } else {out.error(src,span,"CDEF","Use a literal string or a constant template without substitutions in m.cdef.");}
+                        continue
+                    }
                     let origin = match m.property.name.as_str() {
                         "fromDwarf" => TypeOrigin::Dwarf,
                         "fromBtf" => TypeOrigin::Btf,
                         _ => continue,
                     };
-                    if (origin==TypeOrigin::Dwarf && dynamic_dwarf)||(origin==TypeOrigin::Btf && dynamic_btf){continue}
+                    if (origin==TypeOrigin::Dwarf && dynamic_dwarf)||(origin==TypeOrigin::Btf && dynamic_btf) {
+                        out.error(src,span,"TYPE_NAME","After attaching debug information, use await m.resolve(name) or submit a new script for a fixed type.");
+                        continue
+                    }
                     let [arg]=&call.arguments[..] else{continue};
-                    let Some(name)=arg.as_expression().and_then(|e|constant(&sem,e)) else{continue};
+                    let Some(name)=arg.as_expression().and_then(|e|constant(&sem,e)) else {
+                        out.error(src,span,"TYPE_NAME","For a dynamic type name use const T = await m.resolve(name).");
+                        continue
+                    };
                     let index = queries
                         .iter()
                         .position(|(o, n, _)| *o == origin && n == &name)
                         .unwrap_or_else(|| {
                             let i = queries.len();
+                            sites.push(span);
                             queries.push((origin, name, format!("__aidbg_oxc_{id}_{i}")));
                             i
                         });
@@ -260,7 +328,16 @@ impl Compiler {
         }
         let mut targets = vec![];
         if !queries.is_empty() {
-            let answers = lookup(&queries)?;
+            let answers = match lookup(&queries) {
+                Ok(answers) => answers,
+                Err(e) => {
+                    let Some(TypeQueryError(i, message)) = e.downcast_ref::<TypeQueryError>() else { return Err(e) };
+                    let Some(&span) = sites.get(*i) else { return Err(e) };
+                    let code = if queries[*i].0 == TypeOrigin::Cdef { "CDEF" } else { "TYPE_NAME" };
+                    out.error(src, span, code, message);
+                    return Ok(out)
+                }
+            };
             if answers.len() != queries.len() {
                 return Err("incorrect type response count".into());
             }
@@ -278,6 +355,11 @@ impl Compiler {
             if !defs.is_empty() {
                 local.parse(&defs)?
             }
+        }
+        for (end,(i,span)) in direct {
+            if targets[i].is_none() {
+                out.error(src,span,"TYPE_NAME",format!("Cannot resolve type {:?}. Use await m.findTypes(name), m.fromDwarf(\"module!Type\") or m.cdef.",queries[i].1));
+            } else {calls.insert(end,i);}
         }
         let mut checker = Checker::new(src, &self.api, &mut local, sem.scoping(), sem.nodes(), &mut out);
         checker.script=id;

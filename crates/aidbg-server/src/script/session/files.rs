@@ -65,6 +65,9 @@ struct Files;
 pub(super) enum Output {
     Frames(Vec<aidbg_model::Frame>),
     Locals(Vec<aidbg_model::Variable>),
+    TypeGraph(Box<super::target::api::Graph>),
+    DwarfPage(super::target::api::Types),
+    Attachment(u64,Box<aidbg_engine::script::session::dwarf::AttachedDwarf>),
     VariableType(super::target::api::VariableType),
     Lookup(super::target::api::LookupReply),
     Snapshot(Box<super::target::api::Snapshot>),
@@ -82,6 +85,9 @@ impl<'js> IntoJs<'js> for Output {
             Self::Bytes(bytes) => TypedArray::<u8>::new(ctx.clone(), bytes)?.into_js(ctx),
             Self::Locals(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Frames(v) => super::serde_qjs::Js(v).into_js(ctx),
+            Self::TypeGraph(v) => super::serde_qjs::Js(*v).into_js(ctx),
+            Self::DwarfPage(v) => super::serde_qjs::Js(v).into_js(ctx),
+            Self::Attachment(..) => unreachable!("attachments are installed before resolving JS promises"),
             Self::VariableType(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Lookup(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Snapshot(v) => super::serde_qjs::Js(v).into_js(ctx),
@@ -170,7 +176,7 @@ unsafe impl<'js> JsLifetime<'js> for Jobs<'js> {
     type Changed<'to> = Jobs<'to>;
 }
 
-pub(super) fn poll(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+pub(super) fn poll(ctx: &Ctx<'_>,state:&RefCell<super::State>) -> rquickjs::Result<()> {
     let jobs = ctx.userdata::<Jobs>().expect("filesystem jobs installed");
     // Release the borrow before calling JS promise functions.
     let mut ready = Vec::new();
@@ -185,6 +191,14 @@ pub(super) fn poll(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
     });
     drop(jobs);
     for (result, resolve, reject) in ready {
+        let result=result.and_then(|value| {
+            let Output::Attachment(generation,file)=value else{return Ok(value)};
+            let mut s=state.borrow_mut();
+            if s.lookup_generation!=generation {return Err(io::Error::other("debugger target changed"))}
+            s.target_mut().and_then(|t|t.install_dwarf(*file)).map_err(|e|io::Error::other(e.to_string()))?;
+            s.debug_info_changed();
+            Ok(Output::Unit)
+        });
         match result {
             Ok(value) => resolve.call::<_, ()>((value,))?,
             Err(err) => {

@@ -1271,7 +1271,7 @@ impl Builder<'_, '_> {
         node_layout(&self.nodes, &[], id).map_or(1, |l| l.1)
     }
 }
-fn node_layout(nodes: &[Node], derived: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> {
+pub(crate) fn node_layout(nodes: &[Node], derived: &[Node], mut id: usize) -> Option<(Option<usize>, usize)> {
     let mut count = Some(1usize);
     for _ in 0..(nodes.len() + derived.len()).min(4096) {
         let node = if id < nodes.len() { &nodes[id] } else { derived.get(id - nodes.len())? };
@@ -1412,6 +1412,10 @@ impl Graph {
             let ty = match node {
                 Node::Void => format!("{api}.Type.Base<void>"),
                 // The checker needs the JS conversion as well as the raw $read type.
+                Node::Scalar { scalar: kind, enumerators, .. } if !enumerators.is_empty() => {
+                    let keys=enumerators.iter().map(|(n,_)|serde_json::to_string(n).unwrap()).collect::<Vec<_>>().join("|");
+                    format!("{api}.Type.Enum<{}, {keys}>",scalar(kind))
+                }
                 Node::Scalar { character: true, .. } => format!("{api}.Type.Char"),
                 Node::Scalar { boolean: true, scalar: kind, .. } => format!("{api}.Type.Scalar<{}, boolean>", scalar(kind)),
                 Node::Scalar { scalar: kind, .. } => format!("{api}.Type.Scalar<{}>", scalar(kind)),

@@ -649,26 +649,27 @@ function create_dbg() {
         attachBtf(file) { return host.attachBtf(file); },
         loadDwarfTypes(file) {
             const generation = jsState.addressGeneration();
-            const index = host.loadDwarfTypes(file);
+            if (typeof file !== "string" || !file) throw new TypeError("expected a DWARF file path");
             const cache = new Map();
-            return Object.freeze({fromDwarf(name) {
+            return Object.freeze({async fromDwarf(name) {
                 if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
                 if (!cache.has(name)) {
-                    const graph = host.fileDwarfType(index,name);
+                    const graph = await host.fileDwarfType(file,name);
+                    if (generation !== jsState.addressGeneration()) throw new Error("debugger target changed");
                     // Keep file layouts out of target refinements and the global type cache.
                     cache.set(name,dwarfType({graph:{...graph,identity:undefined,buildId:undefined}}));
                 }
                 return cache.get(name);
             }});
         },
-        attachDwarf(file, position) {
+        async attachDwarf(file, position) {
             if (position !== undefined && typeof position !== "bigint" &&
                 (!position || typeof position !== "object" || Array.isArray(position))) {
                 throw new TypeError("expected an ELF load bias or a section address map");
             }
             const encoded = position === undefined ? undefined : typeof position === "bigint" ? checkedWord(position) :
                 Object.fromEntries(Object.entries(position).map(([section,address]) => [section,checkedWord(address)]));
-            host.attachDwarf(file,encoded);
+            await host.attachDwarf(file,encoded);
         },
         catchSyscall(tid, phase, callback) {
             const key = scope(tid) ?? "all";
@@ -841,13 +842,13 @@ function create_dbg() {
         },
         async *iterDwarfTypes(pattern) {
             if (!(pattern instanceof RegExp)) throw new TypeError("expected a regular expression");
-            for (const row of dwarfRows("*")) {
+            for await (const row of dwarfRows("*")) {
                 pattern.lastIndex = 0;
                 if (pattern.test(row.name)) yield dwarfType(row);
             }
         },
         async *getDwarfTypes(name) {
-            for (const row of dwarfRows(name,true)) yield dwarfType(row);
+            for await (const row of dwarfRows(name,true)) yield dwarfType(row);
         },
     };
     return Object.freeze(api);

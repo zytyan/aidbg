@@ -121,7 +121,8 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 - `const regs = await t.readRegisters()` 读取一份快照，`await t.readFullRegisters()` 还包含向量寄存器。只有受控线程可以用 `await t.writeRegisters({...})` 写指定字段。步进后重新读取。
 - `await dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
-- `await m.typeOfVar(name)` 支持运行时字符串。`m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
+- 已知类型名直接用 `m.Packet.at(address).length.$read()`，动态类型名用 `const T = await m.resolve(name)`。缺少调试信息时用顶层 `m.cdef("struct Point { int x, y; };")`，同一会话的后续文件和脚本可直接用 `m.Point`。
+- `await m.typeOfVar(name)` 支持运行时字符串。`await m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
 
 AI 可直接调用 MCP 的 `docs` 工具获取 `script_run` 的完整 TypeScript 声明，包括 `aidbg` 模块、会话全局对象和内置文件及路径模块。调用 `docs` 无需先连接调试服务。编译时，目标的 DWARF 或 BTF 信息和本会话已导出的值可提供额外的类型信息。
 
@@ -146,11 +147,11 @@ console.log(frames);
 
 合成类型按目标 GCC 的布局规则计算，支持位域、枚举、匿名成员、字节序、对齐及 packing。`Type.offsetOf()` 查询静态偏移，`Type.layout()` 展示布局，`Type.$readBytes(addr)` 和 `Type.$writeBytes(addr, bytes)` 同步访问静态存储。终止指针用 `$deref()` 读取序列，用 `$writeContents()` 写入序列和终止元素。写入超过原序列范围时，结果包含 `warning`。
 
-`m.findTypes()` 查询 DWARF 类型及模块。同步 `dbg.attachDwarf(file, position?)` 可加载额外的 ELF 调试文件。`position` 支持 ELF 加载偏移或节起始地址映射，省略时要求唯一匹配模块。加载后可在下一次 `script_run` 中用 `m.fromDwarf()` 获取静态类型检查。省略位置且 Build ID 唯一匹配运行模块时，可从调试文件的符号表补充静态数据符号。仅借用另一构建的布局时，先核对布局，再用 `dbg.loadDwarfTypes(file).fromDwarf("Packet").at(address)`，地址仍从目标获取。调用栈提供 `missingDebugSections` 以标识缺少的符号和 DWARF 节。
+`await m.findTypes("Packet")` 查询 DWARF 类型及模块。异步 `await dbg.attachDwarf(file, position?)` 可加载额外的 ELF 调试文件。`position` 支持 ELF 加载偏移或节起始地址映射，省略时要求唯一匹配模块。加载后可在下一次 `script_run` 中用 `m.fromDwarf("Packet")` 获取静态类型检查。省略位置且 Build ID 唯一匹配运行模块时，可从调试文件的符号表补充静态数据符号。仅借用另一构建的布局时，先核对布局，再用 `(await dbg.loadDwarfTypes(file).fromDwarf("Packet")).at(address)`，地址仍从目标获取。调用栈提供 `missingDebugSections` 以标识缺少的符号和 DWARF 节。
 
 `await dbg.addrToLine(addr)` 在后台查询源码行，找不到行号时返回 `null`。`await dbg.requireSymbol(name)` 在后台查找符号，找不到时抛错。可选符号用 `await dbg.findSymbol(name)`，找不到时返回 `null`。两者遇到同名歧义都会抛错。
 
-在暂停作用域和回调外使用 `await dbg.coredump(path, "minimal")` 将压缩 core 写到服务端路径。采集结束即归还临时暂停，随后完成压缩和输出。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf(name)` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
+在暂停作用域和回调外使用 `await dbg.coredump(path, "minimal")` 将压缩 core 写到服务端路径。采集结束即归还临时暂停，随后完成压缩和输出。使用 `core_open` 可以重新打开它。Linux 内核 core 可在打开时提供 `btf`，或在打开后用 `dbg.attachBtf(file)` 加载类型，再用 `m.fromBtf("struct task_struct")` 查看布局。TypeScript 中地址与寄存器为 `bigint`，MCP 文本通常以十六进制显示地址与寄存器。
 
 观察点只使用硬件槽位，槽位不足时安装失败。原生函数调用支持整数、指针和浮点 ABI。动态链接的 ELF 目标文件需使用受支持的重定位，并放入调用者提供的可写映射。
 

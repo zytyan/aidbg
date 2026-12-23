@@ -124,7 +124,6 @@ impl Checker<'_>{
                     let content=if item.label()=="Type.Char" {String}else{Ty::of("Array",Self::scalar(&self.resolve(&item)).unwrap_or(Unknown))};
                     method(vec![Number],0,Named("Type.TerminatedPointer".into(),vec![item,content.clone(),content]))
                 },
-                "bitfield" if name.ends_with("Integer")=>Ty::function(vec![Number],Ty::of("Type.Bitfield",item)),
                 "$size"|"$align"=>Ty::union([Number,Undefined]),
                 _=>return None
             })
@@ -218,103 +217,19 @@ impl Checker<'_>{
             self.err(span,"2345","Expected a C type descriptor");
         }
     }
-    fn aggregate(&mut self,c:&CallExpression<'_>,binding:Option<SymbolId>,class:bool)->Ty{
-        let alias=format!("__Layout{}_{}",self.script,c.span.start);
-        let params=self.template_vars.clone();
-        let reference=Named(alias.clone(),params.iter().map(|p|Ty::name(p)).collect());
-        self.local.params.insert(alias.clone(),params);
-        if let Some(k)=binding {self.env.types.insert(k,reference.clone());}
-        self.layouts.push(reference.clone());
-        let mut members=Fields::new();
-        if let Argument::ObjectExpression(obj)=&c.arguments[0] {
-            // Index member names before checking length callbacks, including forward references.
-            for p in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(p)=p && let Some(k)=p.key.static_name() {
-                    // A later scalar can still supply the length of an earlier pointer.
-                    // Read the signature only. The expression is checked once, in source order.
-                    let descriptor=match &p.value {
-                        Expression::CallExpression(c) if c.arguments.is_empty()
-                            && let Expression::StaticMemberExpression(m)=&c.callee
-                            && let Expression::Identifier(id)=&m.object && id.name=="m" && self.symbol(id).is_none()
-                            && let Some(Ty::Fn(f))=self.api.member(&Ty::name("TypeSystem"),m.property.name.as_str(),0)
-                            && Self::scalar(&f.result).is_some()=>f.result,
-                        Expression::Identifier(id) if let Some(t)=self.symbol(id).and_then(|k|self.env.types.get(&k))=>t.clone(),
-                        _=>Ty::of("Type.Base",Unknown)
-                    };
-                    members.insert(k.display().to_string(),descriptor);
-                }
-            }
-            self.local.aliases.insert(alias.clone(),Ty::of("Type.Aggregate",Object(members)));
-            for p in &obj.properties {
-                let mut updates=Fields::new();
-                match p {
-                    ObjectPropertyKind::MethodProperty(_)=>self.out.skip(p.span(),"C field method"),
-                    ObjectPropertyKind::ObjectProperty(p)=>{
-                        let field=self.expr(&p.value);
-                        self.check_descriptor(&field,p.span);
-                        if let Some(key)=p.key.static_name(){
-                            updates.insert(key.display().to_string(),field);
-                        } else {self.out.skip(p.span,"computed C field");}
-                    }
-                    ObjectPropertyKind::SpreadProperty(p)=>match self.expr(&p.argument) {
-                        Object(fields)=>updates.extend(fields),
-                        _=>self.out.skip(p.span,"unresolved C field spread")
-                    }
-                }
-                if let Some(Named(_,args))=self.local.aliases.get_mut(&alias) && let Some(Object(fields))=args.first_mut() {
-                    fields.extend(updates);
-                }
-            }
-        } else {
-            let ty=self.expr(c.arguments[0].as_expression().unwrap());
-            if let Some(fields)=self.shape(&ty,0) {
-                for field in fields.values(){self.check_descriptor(field,c.span)}
-                self.local.aliases.insert(alias,Ty::of("Type.Aggregate",Object(fields)));
-            }
-            else {self.err(c.span,"2345","Expected a C field map");}
-        }
-        self.layouts.pop();
-        if let Some(opts)=c.arguments.get(1).and_then(Argument::as_expression){
-            let ty=self.expr(opts);
-            let mut expected=Ty::name("AggregateOptions");
-            if class {expected=Ty::Intersection(vec![expected,Object(Fields::from([("name".into(),Ty::union([String,Undefined]))]))])}
-            if ty!=Undefined && !self.fits_argument(&ty,&expected,opts){self.err(opts.span(),"2345","Invalid C aggregate options");}
-        }
-        reference
-    }
-
-    pub(super) fn native_call(&mut self,base:&Ty,key:&str,c:&CallExpression<'_>,binding:Option<SymbolId>)->Option<Ty>{
+    pub(super) fn native_call(&mut self,base:&Ty,key:&str,c:&CallExpression<'_>,_binding:Option<SymbolId>)->Option<Ty>{
         let Named(name,params)=self.resolve(base) else{return None};
         let args=&c.arguments;
         let arg=|i:usize|args.get(i).and_then(Argument::as_expression);
         if args.iter().any(|a|a.as_expression().is_none()){return None}
         if name=="TypeSystem" {
             match key {
-                "struct"|"class"|"union" if (1..=2).contains(&args.len())=>return Some(self.aggregate(c,binding,key=="class")),
-                "self" if args.is_empty()=>return Some(self.layouts.last().cloned().unwrap_or_else(||self.err(c.span,"RECURSIVE_TYPE","m.self() requires an enclosing aggregate"))),
-                "lazy" if args.len()==1=>{
-                    let getter=self.expr(arg(0)?);
-                    let Ty::Fn(f)=getter else{return Some(self.err(c.span,"2345","Expected a descriptor getter"))};
-                    self.check_descriptor(&f.result,c.span);
-                    return Some(f.result)
-                }
-                "template" if args.len()==1 && let Expression::ArrowFunctionExpression(f)=arg(0)?=>{
-                    let names=(0..f.params.items.len()).map(|i|format!("__Param{}_{}",c.span.start,i)).collect::<Vec<_>>();
-                    let hint=Signature{args:names.iter().map(|n|Ty::name(n)).collect(),required:names.len(),rest:None,result:Unknown};
-                    let old=std::mem::replace(&mut self.template_vars,names);
-                    let factory=self.arrow(f,Some(&hint));
-                    self.template_vars=old;
-                    return Some(Object(Fields::from([("of".into(),factory),("layout".into(),Ty::function(vec![],String))])))
-                }
                 "pointer"|"array" if (1..=2).contains(&args.len())=>{
                     let element=self.expr(arg(0)?);
                     self.check_descriptor(&element,args[0].span());
                     let mut bounded = false;
                     if let Some(e)=arg(1){
-                        let ctx=self.layouts.iter().map(|layout|self.value_of(layout)).reduce(|parent,current|{
-                            Ty::Intersection(vec![current,Object(Fields::from([("$parent".into(),parent)]))])
-                        }).unwrap_or(Any);
-                        let hint=Signature{args:vec![ctx],required:1,rest:None,result:Unknown};
+                        let hint=Signature{args:vec![Any],required:1,rest:None,result:Unknown};
                         let len=match e {
                             Expression::ArrowFunctionExpression(f)=>self.arrow(f,Some(&hint)),
                             Expression::FunctionExpression(f)=>self.regular_function(f,Some(&hint)),
@@ -330,49 +245,8 @@ impl Checker<'_>{
                     if key=="pointer" && bounded { return Some(Named("Type.Pointer".into(),vec![element,Number])); }
                     return Some(Ty::of(if key=="pointer"{"Type.Pointer"}else{"Type.Array"},element))
                 }
-                "function" if args.len()==1 && let Expression::ObjectExpression(sig)=arg(0)?=>{
-                    let mut types=None;
-                    let mut result=None;
-                    let mut variadic=Ty::Literal("false".into());
-                    for field in &sig.properties {
-                        if let ObjectPropertyKind::ObjectProperty(p)=field && let Some(k)=p.key.static_name(){
-                            match k.as_str(){
-                                Some("args") if let Expression::ArrayExpression(a)=&p.value=>{
-                                    let mut items=vec![];
-                                    for v in &a.elements {
-                                        if let Some(e)=v.as_expression(){let ty=self.expr(e);self.check_descriptor(&ty,e.span());items.push(ty);}
-                                        else {self.out.skip(v.span(),"C argument spread")}
-                                    }
-                                    types=Some(Named("Tuple".into(),items))
-                                }
-                                Some("returns")=>{let t=self.expr(&p.value);self.check_descriptor(&t,p.span);result=Some(t)}
-                                Some("variadic")=>variadic=self.expr(&p.value),
-                                _=>{self.err(p.span,"2345","Invalid function signature");}
-                            }
-                        } else {self.out.skip(field.span(),"C signature spread");}
-                    }
-                    return Some(match (types,result){
-                        (Some(a),Some(r)) if variadic.wide()==Bool=>Ty::of("Type.Base",Named("Value.Fn".into(),vec![a,r,variadic])),
-                        _=>self.err(c.span,"2345","Expected {args: [...], returns: type, variadic?: boolean}")
-                    })
-                }
-                "anonymous" if args.len()==1=>{
-                    let ty=self.expr(arg(0)?);
-                    return Some(match self.resolve(&ty) {
-                        Named(n,a) if n=="Type.Aggregate"=>a.first().cloned().unwrap_or(Unknown),
-                        Named(n,_) if n=="Type.Bitfield"=>Object(Fields::new()),
-                        _=>self.err(c.span,"2345","Expected an aggregate or bitfield")
-                    })
-                }
                 _=>{}
             }
-        }
-        if matches!(name.as_str(),"Type.Integer"|"Type.EndianInteger") && key=="enum" && args.len()==1 {
-            let value=self.expr(arg(0)?);
-            let Object(items)=value else{return Some(self.err(c.span,"2345","Expected an enum map"))};
-            let scalar=params.first()?.clone();
-            if items.values().any(|v|!self.accepts(v,&scalar,0)){self.err(c.span,"2345","Enum value does not match its scalar");}
-            return Some(Named(if name=="Type.EndianInteger"{"Type.EndianEnum"}else{"Type.Enum"}.into(),vec![scalar,Ty::union(items.keys().map(|k|Literal(format!("{k:?}"))))]))
         }
         if name=="Type.Aggregate" && key=="field" && args.len()==1 {
             let k=self.expr(arg(0)?);
