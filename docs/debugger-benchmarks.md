@@ -1,5 +1,9 @@
 # 调试呈现验证记录
 
+## QuickJS 暂停与内存分配
+
+[复跑方法和固定用例](../tests/qjs_bench/README.md)使用本地 memcached M02，测量暂停、脚本往返及会话线程的分配次数。[a1c6719 到 b050656 的对照结果](../tests/qjs_bench/b050656/report.md)包含原始计时样本和指标口径。
+
 ## 本机 release 性能基准
 
 在 Linux 上运行，要求可绑定本机 Unix socket、可用 ptrace 调试自己启动的进程，以及 Git、项目 Rust 工具链、GCC 和 Python 3。采样前先停掉编译和其他重负载任务。只运行信任的本地 commit 和测试二进制。

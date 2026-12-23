@@ -1,0 +1,29 @@
+--- a/crates/aidbg-server/src/script/session/runtime/format.js
++++ b/crates/aidbg-server/src/script/session/runtime/format.js
+@@ -53,3 +53,26 @@
+
++// Benchmark experiment only. Public methods become inherited properties.
++const formatStates = new WeakMap();
++let formatProto;
+ function makeFormat(id, generation) {
++    if (!formatProto) {
++        const proto = {};
++        for (const key of Object.keys(allMethods(id, generation))) {
++            Object.defineProperty(proto, key, {get() {
++                const state = formatStates.get(this);
++                if (key === "gdb") {
++                    const {id, generation} = state;
++                    return state.gdb ??= (command, vars) => batch({command,id,generation},vars);
++                }
++                return (state.all ??= allMethods(state.id, state.generation))[key];
++            }});
++        }
++        formatProto = Object.freeze(proto);
++    }
++    const fmt = Object.freeze(Object.create(formatProto));
++    formatStates.set(fmt, {id, generation, gdb:undefined, all:undefined});
++    return fmt;
++}
++
++function allMethods(id, generation) {
+     const write = text => {

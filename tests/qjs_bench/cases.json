@@ -1,0 +1,10 @@
+{
+  "empty": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $i=0\"); });",
+  "counter": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $i=0; while $i<256; set $i=$i+1; end\"); });",
+  "local": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $i=0; while $i<256; set $c=$i; if $c != 0; end; set $i=$i+1; end\"); });",
+  "ptr": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $p=conns; set $i=0; while $i<256; set $c=$p[$i]; if $c != 0; end; set $i=$i+1; end\"); });",
+  "globalvar": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $i=0; while $i<256; set $c=conns[$i]; if $c != 0; end; set $i=$i+1; end\"); });",
+  "fmt": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $i=0; while $i<256; set $c=conns[$i]; if $c != 0; printf \\\"fd=%d state=%d rbytes=%d rsize=%d rcurr=%p rbuf=%p resp_head=%p sfd=%d\\\\n\\\", $i, $c->state, $c->rbytes, $c->rsize, $c->rcurr, $c->rbuf, $c->resp_head, $c->sfd; end; set $i=$i+1; end\"); });",
+  "full": "await dbg.withPauseAll(async () => { await fmt.gdb(\"set $i=0; while $i<512; set $c=conns[$i]; if $c != 0; printf \\\"fd=%d state=%d rbytes=%d rsize=%d rcurr=%p rbuf=%p resp_head=%p sfd=%d\\\\n\\\", $i, $c->state, $c->rbytes, $c->rsize, $c->rcurr, $c->rbuf, $c->resp_head, $c->sfd; end; set $i=$i+1; end\"); await fmt.gdb(\"set $i=512; while $i<1024; set $c=conns[$i]; if $c != 0; printf \\\"fd=%d state=%d rbytes=%d rsize=%d rcurr=%p rbuf=%p resp_head=%p sfd=%d\\\\n\\\", $i, $c->state, $c->rbytes, $c->rsize, $c->rcurr, $c->rbuf, $c->resp_head, $c->sfd; end; set $i=$i+1; end\"); });",
+  "console": "await dbg.withPauseAll(() => { for(let i=0;i<32;i++) console.log({i, name:\"sample\", values:[i,i+1,i+2]}); });"
+}
