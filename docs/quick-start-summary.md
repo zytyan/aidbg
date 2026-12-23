@@ -2,32 +2,43 @@
 
 ## MCP · inspect a running service · leave it running
 
-`connect({})` → `shell({command:"ps -eo pid,comm,args"})` → `attach({pid})` → `status({})`
+Known PID · `connect({})` → `attach({pid})` → `script_run({src:"..."})`. The service keeps running.
+To find a PID first, use the MCP shell tool `shell({command:"ps -eo pid,comm,args"})`.
 
 TypeScript · top-level await · reuse one connection and attachment · `script_run({client:"probe.ts"})` → `script_run({src:"console.log(dbg.pid)"})`
 Resume within 1 hour of inactivity with `connect({session:previousToken})`. To skip scratch allocation use `attach({pid,scratchpad:false})`.
 
-## Symbols · DWARF · memory · no pause
+## Read a running service · no pause
+
+**First script** · use the type from the source directly. Assume debug types are available until a lookup fails. aidbg resolves DWARF or BTF and checks fields before execution.
+
+| C global | Read a field |
+| --- | --- |
+| `struct Header global_context;` | `m.Header.at((await dbg.requireSymbol("global_context")).address).length.$read()` |
+| `struct Packet packet;` | `m.Packet.at((await dbg.requireSymbol("packet")).address).length.$read()` |
 
 ```ts
-const s = await dbg.requireSymbol("packet"); // or "libapp.so!packet" · findSymbol returns null on a miss
+const s = await dbg.requireSymbol("packet");
 const p = m.Packet.at(s.address);
 console.log(p.length.$read(), p.tail[1].$read());
-if (p.node.$read() !== 0n) console.log(p.node.$deref().value.$read());
+let link = p.node;
+for (let i = 0; i < 16 && link.$read() !== 0n; ++i) {
+    const node = link.$deref();
+    console.log(node.value.$read());
+    link = node.next;
+}
 fmt.print(p.$format());
 console.log(dbg.stringify(p.$toJS()));
-console.log(dbg.memory.readUint64(s.address)); // bigint
-console.log(fmt.hexdump(dbg.memory.readBytes(s.address, 16)));
 ```
 
-## GDB · MCP gdb({command}) or inside scripts
+- `ptr.$read()` gives a bigint address. `ptr.$deref()` gives the pointed-to object.
+- To sample again outside a pause, use `await sleep(100)` then read the field again.
+- Unsure of the type? Run `console.log(await m.findTypes("Packet"))` in a separate script. Match the exact case. Select a module with `m["libapp.so!Packet"]`.
+- Runtime type name · `const T = await m.resolve(name)`.
 
-```ts
-// Prints directly. DO NOT console.log(text).
-const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet; disassemble fixture_stop");
-```
+## Only if the type is missing · declare it once
 
-## C → Type System · without DWARF
+If `m.Buffer` fails with a missing type, submit a new script with the original C declarations at the top. `m.cdef` computes padding and alignment. Copy fields exactly, omitting includes and macros.
 
 ```ts
 m.cdef(`
@@ -39,13 +50,26 @@ m.cdef(`
         uint8_t *data;
     };
 `);
-const BufferT = m.Buffer;
-const b = BufferT.at((await dbg.requireSymbol("sample_buffer")).address);
-console.log(BufferT.$size, BufferT.offsetOf("data"), b.tag[0].$read());
-if (b.length.$read() && b.data.$read()) console.log(b.data[0].$read());
+const s = await dbg.requireSymbol("sample_buffer");
+const b = m.Buffer.at(s.address);
+console.log(m.Buffer.$size, m.Buffer.offsetOf("data"), b.tag[0].$read());
+if (b.length.$read() && b.data.$read() !== 0n) console.log(b.data[0].$read());
 ```
 
-Reuse `m.Buffer` across scripts and files in this session. For dynamic names use `const T = await m.resolve(name)`.
+Next `script_run` or another file in the same session · reuse the type directly.
+
+```ts
+const address = (await dbg.requireSymbol("sample_buffer")).address;
+const buf = m.Buffer.at(address);
+console.log(buf.length.$read(), buf.flags.$read());
+```
+
+## GDB · MCP gdb({command}) or inside scripts
+
+```ts
+// Prints directly. Save the returned text only if you need to parse it.
+const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet; disassemble fixture_stop");
+```
 
 ## tbreak · registers · caller's locals
 

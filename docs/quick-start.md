@@ -5,7 +5,22 @@ aidbg debugs Linux processes and core dumps. Connect to aidbg-server with
 With `AIDBG_SERVER` configured, call `connect({})`. Use the address and
 returned `session` token after a client restart. The session expires after one hour without a request or heartbeat. A stale token returns a
 session error. Use `connect({new_session: true})` to start a fresh session.
-Find a PID with `shell({command:"ps -eo pid,ppid,comm,args"})`.
+Find a PID with `shell({command:"ps -eo pid,ppid,comm,args"})` and use
+`attach({pid})` to keep the service running. Submit this with `script_run`
+to read a global declared as `struct Packet packet`. Replace `Packet` with
+the type from your source and `packet` with the variable name.
+
+```ts
+const symbol = await dbg.requireSymbol("packet");
+const packet = m.Packet.at(symbol.address);
+console.log(packet.length.$read(), packet.tail[1].$read());
+```
+
+The checker resolves fixed type names before execution. If the type is
+missing, copy its C definition into `m.cdef` as shown in **C declarations
+and saved type rules**. If the symbol is missing, check its spelling and
+module with `await dbg.findSymbol("libapp.so!packet")`.
+
 Use `shell({command:"tail -n 40 error.log", cwd:"/srv/app", timeout_ms:3000})`
 for server files. Commands run as the server user via `/bin/sh -c` with no
 terminal or stdin. Each call starts a fresh shell. Check `timed_out`,
@@ -401,21 +416,24 @@ keeps that thread stopped while waiting for input. Avoid it on live services.
 
 ## Inspect typed memory
 
-The example looks up a global with this layout. Use a symbol and field layout
-from your target. `typeOfVar` checks the selected frame for locals first and searches loaded modules for globals. It reports ambiguous definitions and returns `undefined` when the type is unavailable.
+For a global `struct Header global_context`, read fields by name. The view
+reads current memory each time you call `$read()`. Capture the first value
+before waiting. Keep the wait outside pause and breakpoint callbacks.
 
 ```ts
-const Header = m.Header;
-fmt.pType(Header);
-const symbol = await dbg.findSymbol("global_context");
-if (symbol) {
-    const header = Header.at(symbol.address);
-    fmt.print(header.$format());
-    console.log(header.$toJS({pointer: "string"}));
-}
-const type = await m.typeOfVar("global_context");
-if (type !== undefined) fmt.pType(type);
+const s = await dbg.requireSymbol("global_context");
+const header = m.Header.at(s.address);
+const before = header.length.$read();
+await sleep(100);
+console.log(before, header.length.$read());
+fmt.pType(m.Header);
+fmt.print(header.$format());
 ```
+
+When you know only the variable name, use
+`const type = await m.typeOfVar("global_context")`. It checks the selected
+frame for locals first and searches loaded modules for globals. It reports
+ambiguous definitions and returns `undefined` when the type is unavailable.
 
 `console.log`, `fmt.print` and `dbg.stringify` show a live C view by address.
 Use `header.$format()` for its contents. Debugger output skips JS getters and proxy traps.
@@ -477,10 +495,20 @@ When debug information is missing, copy the C declarations into a top-level
 
 ```ts
 m.cdef(`
-    struct Node { int value; struct Node *next; };
+    struct Node { struct Node *next; int32_t value; };
     typedef struct { struct Node *head; uint32_t count; } List;
 `);
 console.log(m.List.layout(), m.Node.offsetOf("next"));
+```
+
+In a later file, read the first element of a global `struct Node nodes[]`
+with the same type. Once the loader has relocated pointers, use
+`node.next.$deref()` to follow a non-null link.
+
+```ts
+const s = await dbg.requireSymbol("nodes");
+const node = m.Node.at(s.address);
+console.log(node.value.$read());
 ```
 
 The declaration batch becomes visible when the script passes checks and is

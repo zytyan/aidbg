@@ -776,7 +776,8 @@ def validate_help_live(client, pid, request):
     src, _ = json.JSONDecoder().raw_decode(description.split("script_run({src: ", 1)[1])
     assert logs(client.script(src)) == [[3]]
     snippets = re.findall(r"```ts\n(.*?)```", client.instructions, re.S)
-    assert len(snippets) == 6 and "m.Packet.at" in snippets[0]
+    assert len(snippets) == 7 and "m.Packet.at" in snippets[0]
+    assert "m.cdef(" in snippets[1] and "m.Buffer.at(" in snippets[2] and "m.cdef(" not in snippets[2]
     for snippet in snippets:
         count = 1 if ".waitHit(" in snippet else 3 if "createCompletion()" in snippet else 0
         reply = client.script(snippet, result_wait_ms=0 if count else 5000)
@@ -789,7 +790,7 @@ def validate_help_live(client, pid, request):
         assert not any(row["value"]["kind"].endswith("_error") for row in reply["output"]), reply
         values = logs(reply)
         if "m.Packet.at" in snippet:
-            assert values[:2] == [[3, 9], [12]] and json.loads(values[2][0])["length"] == 3, reply
+            assert values[:3] == [[3, 9], [12], [29]] and json.loads(values[3][0])["length"] == 3, reply
         elif "fmt.gdb(" in snippet:
             rendered = [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
             assert not values and len(rendered) == 4, reply
@@ -798,6 +799,8 @@ def validate_help_live(client, pid, request):
             assert memory.splitlines()[0].endswith(": 0x3") and "ret" in instructions, reply
         elif "m.cdef(" in snippet:
             assert values == [[32, 24, 65], [123]], reply
+        elif "m.Buffer.at(" in snippet:
+            assert values == [[2, 1]], reply
         elif count == 1:
             address = logs(client.script('console.log(String((await dbg.requireSymbol("packet")).address));'))[0][0]
             assert values == [[address, "uint32_t", 17, "17"]], reply
