@@ -100,6 +100,10 @@ function hexdump(data, options = {}) {
 // Only register inert snapshots here. No status lookup, live getters or
 // callback ownership checks when a handle outlives the stop that created it.
 const handles = new WeakMap();
+const threadLists = new WeakMap();
+export function describeThreadList(list, tids) {
+    threadLists.set(list, tids);
+}
 export function describeHandle(handle, data) {
     const description = Object.freeze(data);
     handles.set(handle, description);
@@ -110,6 +114,8 @@ export function describeHandle(handle, data) {
 export function preview(value) {
     const handle = handles.get(value);
     if (handle) return handle;
+    const tids = threadLists.get(value);
+    if (tids) return tids.map(tid => ({tid}));
     const store = valueStore(value);
     const address = store?.[valueKeys.address];
     if (address !== undefined) return "Value at " + word(address);

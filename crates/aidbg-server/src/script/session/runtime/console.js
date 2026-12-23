@@ -1,5 +1,5 @@
 // @ts-check
-import { jsState, maxFormatBytes, parse, host, stringify, valueStore } from "aidbg:runtime/index";
+import { jsState, maxFormatBytes, host, stringify, valueStore } from "aidbg:runtime/index";
 import { jsonText, preview } from "aidbg:runtime/bridge";
 
 function boundedText(text) {
@@ -89,8 +89,7 @@ function makeConsole(id, generation) {
             check();
             const text = boundedText(consoleText(values));
             const raw = jsonText(values);
-            const value = raw.length > 240000 ? {kind:"console",text,values:[text],truncated:true} : {kind:"console",text,values:parse(raw)};
-            host.log(id,value);
+            host.logConsole(id, [text, raw.length > 240000 ? undefined : raw]);
         },
 
     });

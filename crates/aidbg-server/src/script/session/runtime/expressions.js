@@ -127,7 +127,7 @@ export async function batch(args,vars) {
             const result = await waitCall();
             action("call",row.called,undefined,undefined,args.stack);
             const text = result.text;
-            host.log(args.id, {kind:"fmt",text});
+            host.logFmt(args.id, text);
             return text;
         }
         let failure;

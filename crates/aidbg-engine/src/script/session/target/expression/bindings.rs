@@ -3,14 +3,19 @@ pub use aidbg_expr::register;
 #[derive(Default)]
 pub struct Bindings {
     pub(super) cache: Option<ReadCache>,
-    values: BTreeMap<String, usize>,
-    slots: Vec<(String, Val)>,
-    changed: BTreeSet<String>,
+    values: BTreeMap<Arc<str>, usize>,
+    slots: Vec<Slot>,
     // Keep snapshots bounded and separate from user variables and JS writeback.
     history: std::collections::VecDeque<Val>,
     last: u64,
     automatic: BTreeMap<String, Val>,
 }
+struct Slot {
+    name: Arc<str>,
+    value: Val,
+    changed: bool,
+}
+
 #[derive(serde::Deserialize)]
 pub struct Import {
     pub name: String,
@@ -31,12 +36,17 @@ impl Bindings {
         self.cache = enabled.then(ReadCache::default);
     }
 
-    fn store(&mut self, key: String, v: Val) {
-        if let Some(&slot) = self.values.get(&key) {
-            self.slots[slot].1 = v;
+    // A loop assignment only replaces the value. Keep the writeback flag
+    // with the slot so it follows swap_remove when GDB updates $_ or $__.
+    fn store(&mut self, key: &str, value: Val, changed: bool) {
+        if let Some(&index) = self.values.get(key) {
+            let slot = &mut self.slots[index];
+            slot.value = value;
+            slot.changed |= changed;
         } else {
-            self.values.insert(key.clone(), self.slots.len());
-            self.slots.push((key, v));
+            let name = Arc::<str>::from(key);
+            self.values.insert(name.clone(), self.slots.len());
+            self.slots.push(Slot { name, value, changed });
         }
     }
 
@@ -53,16 +63,16 @@ impl Bindings {
                 .ok_or_else(|| error("no such value in the last 64 print results"));
         }
         if let Some((sites, id)) = site {
-            if let Some(slot) = sites.slots.get(&id)
-                && let Some((name, v)) = self.slots.get(*slot) && name == k {
-                return Ok(v.clone());
+            if let Some(index) = sites.slots.get(&id)
+                && let Some(slot) = self.slots.get(*index) && &*slot.name == k {
+                return Ok(slot.value.clone());
             }
             if let Some(&slot) = self.values.get(k) {
                 sites.slots.insert(id, slot);
-                return Ok(self.slots[slot].1.clone());
+                return Ok(self.slots[slot].value.clone());
             }
         }
-        self.values.get(k).map(|&i| &self.slots[i].1).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 before reading it")))
+        self.values.get(k).map(|&i| &self.slots[i].value).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 before reading it")))
     }
     pub fn imports(target: &Target, rows: Vec<Import>) -> Result<Self> {
         let mut vars = Self::default();
@@ -102,15 +112,16 @@ impl Bindings {
                     }
                 }
             };
-            vars.store(row.name, v);
+            vars.store(&row.name, v, false);
         }
         Ok(vars)
     }
     pub fn exports(&self) -> Vec<Export> {
-        self.changed
-            .iter()
-            .map(|name| {
-                let v = &self.slots[self.values[name]].1;
+        self.values.values()
+            .map(|&index| &self.slots[index])
+            .filter(|slot| slot.changed)
+            .map(|slot| {
+                let v = &slot.value;
                 let value = match v.n.unwrap() {
                     N::I32(n) => V::Number(n.into()),
                     N::U32(n) => V::Number(n.into()),
@@ -122,7 +133,7 @@ impl Bindings {
                     N::F64(n) => V::Number(n),
                 };
                 Export {
-                    name: name.clone(),
+                    name: slot.name.to_string(),
                     value,
                     graph: v.is_ptr().then(|| v.g.clone()),
                 }
@@ -179,15 +190,18 @@ impl Bindings {
         };
         if let Some(i) = self.values.remove(key) {
             self.slots.swap_remove(i);
-            if let Some((moved, _)) = self.slots.get(i) {
-                *self.values.get_mut(moved).unwrap() = i;
+            if let Some(moved) = self.slots.get(i) {
+                *self.values.get_mut(&moved.name).unwrap() = i;
             }
         }
-        self.changed.remove(key);
-        self.automatic.insert(key.into(),v);
+        if let Some(slot) = self.automatic.get_mut(key) {
+            *slot = v;
+        } else {
+            self.automatic.insert(key.into(), v);
+        }
     }
     pub fn names(&self) -> impl Iterator<Item=&str> {
-        self.values.keys().chain(self.automatic.keys()).map(String::as_str)
+        self.values.keys().map(AsRef::as_ref).chain(self.automatic.keys().map(String::as_str))
     }
     pub fn assign(&mut self, t: &mut Target, a: &EvalArgs, key: &str, expr: &Prepared<'_>) -> Result<()> {
         if register(key) {
@@ -215,10 +229,27 @@ impl Bindings {
             Ok(Val::immediate(g, n))
         })?;
         self.automatic.remove(key);
-        self.store(key.into(), v);
-        self.changed.insert(key.into());
+        self.store(key, v, true);
         Ok(())
     }
+}
+
+#[test]
+fn only_final_writes_are_exported_even_after_slot_moves() {
+    let mut vars = Bindings::default();
+    vars.store("_", Val::number(N::I32(1)), true);
+    vars.store("input", Val::number(N::I32(2)), false);
+    vars.store("z", Val::number(N::I32(3)), true);
+    vars.store("count", Val::number(N::I32(4)), false);
+    let name = vars.slots[3].name.clone();
+    for i in 0..100 {
+        vars.store("count", Val::number(N::I32(i)), true);
+    }
+    vars.automatic("_", 1, 4);
+    assert!(Arc::ptr_eq(&name, &vars.slots[0].name));
+    let rows = vars.exports();
+    assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["count", "z"]);
+    assert!(matches!(rows[0].value, V::Number(99.0)));
 }
 
 type WireField = (String, u64, usize, Option<(u64, u64)>);

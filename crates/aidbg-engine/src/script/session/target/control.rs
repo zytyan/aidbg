@@ -9,6 +9,11 @@ pub struct ScopedPause {
     identities: Vec<u64>,
 }
 
+impl ScopedPause {
+    /// Identity at acquisition, in the same order as `tids`.
+    pub fn identities(&self) -> &[u64] { &self.identities }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ReadStop {
     tid: i32,

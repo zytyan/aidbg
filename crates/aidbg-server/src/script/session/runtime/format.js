@@ -52,9 +52,9 @@ function checkedFallback(mode) {
 }
 
 function makeFormat(id, generation) {
-    const write = (kind,text) => {
+    const write = text => {
         if (generation !== jsState.targetGeneration() && !host.ownsReleasedOutput({id,generation})) throw new Error("debugger target changed");
-        host.log(id, {kind,text:boundedText(text)});
+        host.logFmt(id, boundedText(text));
     };
     const print = (...items) => {
         const parts = [];
@@ -68,7 +68,7 @@ function makeFormat(id, generation) {
             parts.push(text);
             size += text.length + 1;
         }
-        write("fmt",parts.join(" "));
+        write(parts.join(" "));
     };
     const resolveAddress = at => typeof at === "string" ? host.address(at) : checkedWord(at);
     const checkTarget = () => {
@@ -122,7 +122,7 @@ function makeFormat(id, generation) {
     };
     const fmt = {
         print,
-        printf(format,...args) { write("fmt",sprintf(format,...args)); },
+        printf(format,...args) { write(sprintf(format,...args)); },
         sprintf, hexdump, bytesFromHex,
         pType(...items) { print(...items.map(item => (item?.$type ?? item).layout())); },
         status() { print(jsState.inspect.status()); },

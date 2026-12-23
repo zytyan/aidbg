@@ -207,44 +207,11 @@ impl State {
         if let Some(outcome) = outcome {
             self.record_script_outcome(script_id, outcome);
         }
-        Self::push_output(
-            &mut self.output,
-            &mut self.output_size,
-            &mut self.output_dropped,
+        self.enqueue(QueuedOutput::encoded(ScriptOutput {
             script_id,
-            value,
-        );
-    }
-
-    pub(super) fn push_output(
-        queue: &mut VecDeque<ScriptOutput>,
-        size: &mut usize,
-        dropped: &mut bool,
-        script_id: u64,
-        value: Value,
-    ) {
-        let json = value.to_string().into_bytes();
-        if json.len() > MAX_OUTPUT - 16 {
-            *dropped = true;
-            return;
-        }
-        while *size + json.len() + 16 > MAX_OUTPUT {
-            let Some(oldest) = queue.pop_front() else {
-                *dropped = true;
-                return;
-            };
-            *size -= oldest.json.len() + 16;
-            *dropped = true;
-        }
-        *size += json.len() + 16;
-        queue.push_back(ScriptOutput {
-            script_id,
-            json,
-            control: matches!(
-                value["kind"].as_str(),
-                Some("script_complete" | "stop_summary")
-            ),
-        });
+            json: serde_json::to_vec(&value).expect("JSON value"),
+            control: matches!(value["kind"].as_str(), Some("script_complete" | "stop_summary")),
+        }));
     }
 
     pub(super) fn complete_callback(

@@ -10,6 +10,7 @@ pub(super) struct Request {
 pub(super) struct Started {
     id: u64,
     tids: Vec<i32>,
+    identities: Vec<u64>,
 }
 
 pub(super) struct Pause {
@@ -108,9 +109,10 @@ impl State {
         })?;
         self.next_pause = id;
         let tids = threads.tids.clone();
+        let identities = threads.identities().to_vec();
         for &tid in &tids {crate::audit::record(||crate::audit::Event::Scope{scope:id,tid,state:"acquired"});}
         self.pause = Some(Pause { id, threads, eval_cache: Default::default(), single: request.single, deadline, input: None });
-        Ok(Started { id, tids })
+        Ok(Started { id, tids, identities })
     }
 
     pub(super) fn poll_steps(&mut self) -> Result<Option<Vec<target::StepCompletion>>> {

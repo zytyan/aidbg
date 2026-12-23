@@ -343,7 +343,7 @@ struct State {
     cancelled: Arc<AtomicBool>,
     waiting: BTreeMap<String, Waiting>,
     next_handler: u64,
-    output: VecDeque<ScriptOutput>,
+    output: VecDeque<QueuedOutput>,
     output_size: usize,
     output_dropped: bool,
     script_outcomes: BTreeMap<u64, &'static str>,
@@ -632,6 +632,8 @@ fn jobs_unwind_before_context() {
 }
 
 mod state;
+mod output;
+use output::QueuedOutput;
 
 mod host;
 

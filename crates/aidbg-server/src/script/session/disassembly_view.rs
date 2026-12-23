@@ -3,7 +3,6 @@ use super::{serde_qjs::Js, target::api::At};
 use crate::{Result, disassembly::SessionInstruction, error};
 use aidbg_model::{Bytes, VAddr};
 use rquickjs::{BigInt, Ctx, Exception, Function, Object};
-use serde_json::Value;
 use std::{cell::RefCell, rc::Rc};
 
 const CHUNK_BYTES: usize = 14 * 1024;
@@ -90,11 +89,11 @@ fn emit(state: &mut State, id: u64, generation: u64, text: &str) -> Result<()> {
     if state.generation != generation {
         return Err(error("debugger target changed"));
     }
-    emit_chunks(text, |row| state.log(id, row));
+    emit_chunks(text, |row| state.enqueue(super::QueuedOutput::fmt(id, row)));
     Ok(())
 }
 
-pub(super) fn emit_chunks(text: &str, mut write: impl FnMut(Value)) {
+pub(super) fn emit_chunks(text: &str, mut write: impl FnMut(String)) {
     let mut remaining = text.strip_suffix('\n').unwrap_or(text);
     while remaining.len() > CHUNK_BYTES {
         let boundary = remaining.floor_char_boundary(CHUNK_BYTES);
@@ -102,25 +101,10 @@ pub(super) fn emit_chunks(text: &str, mut write: impl FnMut(Value)) {
             .iter()
             .rposition(|&byte| byte == b'\n')
         {
-            write(
-                serde_json::to_value(TextLog {
-                    kind: "fmt",
-                    text: (&remaining[..line]),
-                })
-                .expect("serializable TextLog"),
-            );
+            write(remaining[..line].to_owned());
             remaining = &remaining[line + 1..];
         } else {
-            write(
-                serde_json::to_value(TextLog {
-                    kind: "fmt",
-                    text: &(format!(
-                        "{}\n* Output truncated for display.",
-                        &remaining[..boundary]
-                    )),
-                })
-                .expect("serializable TextLog"),
-            );
+            write(format!("{}\n* Output truncated for display.", &remaining[..boundary]));
             remaining = remaining
                 .find('\n')
                 .map_or("", |line| &remaining[line + 1..]);
@@ -129,13 +113,7 @@ pub(super) fn emit_chunks(text: &str, mut write: impl FnMut(Value)) {
             }
         }
     }
-    write(
-        serde_json::to_value(TextLog {
-            kind: "fmt",
-            text: remaining,
-        })
-        .expect("serializable TextLog"),
-    );
+    write(remaining.to_owned());
 }
 
 pub(super) fn install<'js>(
@@ -194,10 +172,4 @@ pub(super) fn install<'js>(
     )?;
     api.get::<_, Function>("installDisassembly")?
         .call::<_, ()>((native,))
-}
-
-#[derive(serde::Serialize)]
-struct TextLog<'a> {
-    kind: &'a str,
-    text: &'a str,
 }

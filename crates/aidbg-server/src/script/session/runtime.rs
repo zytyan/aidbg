@@ -55,3 +55,6 @@ fn install_failure_and_private_imports() {
 
 #[cfg(test)]
 mod symbol_tests;
+
+#[cfg(test)]
+mod thread_tests;

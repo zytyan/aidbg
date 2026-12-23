@@ -4,7 +4,7 @@ import { localValue } from "aidbg:runtime/value";
 import { batch, evaluate } from "aidbg:runtime/expressions";
 import { valueStore, waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
-import { describeHandle, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
+import { describeHandle, describeThreadList, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
 import { clearTimeout, createCompletion, reportError, setTimeout } from "aidbg:runtime/timers";
 
@@ -117,17 +117,18 @@ const boundThreads = new Map();
 function currentThread(tid = undefined) {
     const key = host.contextId();
     if (!key) return undefined;
-    const threads = boundThreads.get(key);
-    if (!threads) throw new Error("The callback no longer controls this stop");
-    if (!Array.isArray(threads)) return threads;
+    const binding = boundThreads.get(key);
+    if (!binding) throw new Error("The callback no longer controls this stop");
+    const {threads, tids} = binding;
+    if (!tids) return threads;
     const selected = tid ?? host.selectedInContext(null);
-    return threads.find(t => t.tid === selected);
+    const index = tids.indexOf(selected);
+    return index < 0 ? undefined : threads[index];
 }
-function enter(context, threads, owner) {
-    const first = Array.isArray(threads) ? threads[0] : threads;
-    const key = host.openContext({tid:first.tid, ...owner});
+function enter(context, threads, owner, tids = undefined) {
+    const key = host.openContext({tid:tids ? tids[0] : threads.tid, ...owner});
     context.binding = key;
-    boundThreads.set(key,threads);
+    boundThreads.set(key, {threads, tids});
     return key;
 }
 function leave(context) {
@@ -138,9 +139,11 @@ function leave(context) {
     host.closeContext(key);
 }
 
-const sourceSteps = new WeakMap();
+const threadStates = new WeakMap();
+// Never pass the private callback state to a script-supplied .bind().
+const bindMethod = Function.prototype.call.bind(Function.prototype.bind);
 export function untilLocations(thread, locations) {
-    return sourceSteps.get(thread)({mode:"untilLine",locations});
+    return threadStates.get(thread).step({mode:"untilLine",locations});
 }
 const pendingSteps = new Map();
 let nextStep = 0;
@@ -185,14 +188,17 @@ async function scopedPause(tids, single, callback) {
         tids.some(tid => !Number.isSafeInteger(tid) || tid <= 0 || tid > 0x7fffffff))) {
         throw new TypeError("expected a nonempty array of numeric thread IDs");
     }
-    const {id, tids:stopped} = host.beginPause({tids, single});
-    if (!single) action(tids ? "pauseSome" : "pauseAll", undefined, undefined, String(stopped.length));
+    const {id, tids:stopped, identities} = host.beginPause({tids, single});
     const context = {id, single, active:true};
     try {
+        if (!single) action(tids ? "pauseSome" : "pauseAll", undefined, undefined, String(stopped.length));
         const expired = lifetime(context);
-        const threads = Object.freeze(stopped.map(tid => makeThread(tid, true, context)));
-        const argument = single ? threads[0] : threads;
-        const value = host.runInContext(enter(context, argument, {pause:id}), () => callback(argument));
+        const generation = jsState.targetGeneration();
+        const argument = single
+            ? threadHandle(stopped[0], generation, identities[0], context)
+            : pausedThreads(stopped, identities, generation, context);
+        const key = enter(context, argument, {pause:id}, single ? undefined : stopped);
+        const value = host.runInContext(key, () => callback(argument));
         if (value == null || !["object","function"].includes(typeof value)) return value;
         return await Promise.race([value, expired]);
     } finally {
@@ -211,6 +217,250 @@ async function scopedPause(tids, single, callback) {
     }
 }
 
+// Capture identities at acquisition, even for indices first accessed after
+// resume. A recycled TID must never become a member of an old snapshot.
+function pausedThreads(tids, identities, generation, callback) {
+    const list = [];
+    for (let i = 0; i < tids.length; ++i) {
+        let thread;
+        Object.defineProperty(list, i, {enumerable:true, get() {
+            return thread ??= threadHandle(tids[i], generation, identities[i], callback);
+        }});
+    }
+    describeThreadList(list, tids);
+    return Object.freeze(list);
+}
+
+class ThreadState {
+    constructor(tid, generation, identity, callback) {
+        this.tid = tid;
+        this.generation = generation;
+        this.identity = identity;
+        this.callback = callback;
+    }
+    sameThread(lookup) {
+        if (this.generation !== jsState.targetGeneration() || this.identity === undefined) return false;
+        try { return lookup(this.tid) === this.identity; }
+        catch (_) { return false; }
+    }
+    status() {
+        return this.sameThread(host.identity) ? jsState.inspect.threadStatus(this.tid) : "Unexists";
+    }
+    checkControl() {
+        if (this.callback && !this.callback.active) throw new Error("the callback no longer controls this stop");
+    }
+    check() {
+        this.checkControl();
+        if (!this.sameThread(host.checkedIdentity)) throw new Error("thread no longer exists");
+    }
+    async stackRows(read, convert) {
+        const sample = () => { this.check(); return read(); };
+        // Don't wait behind unrelated offline symbol work during a stop.
+        const space = jsState.addressGeneration();
+        const rows = host.contextId() ? await sample() : await queueLookup(sample);
+        if (space !== jsState.addressGeneration()) throw new Error("debugger target changed");
+        this.check();
+        return rows.map(convert);
+    }
+    async backtrace(limit) {
+        const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;
+        return Object.freeze(await this.stackRows(() => jsState.inspect.frames(this.tid, count), frame));
+    }
+    access(fn, fields = {}) {
+        this.check();
+        return fn({...fields, tid:this.tid});
+    }
+    control(fn, fields) {
+        const result = this.access(fn, fields);
+        if (fn === host.allocate || fn === host.free || fn === host.protect)
+            action(fn === host.allocate ? "allocate" : fn === host.free ? "free" : "protect", this.tid);
+        return result;
+    }
+    checkBinding() {
+        this.check();
+        if (this.callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
+    }
+    step(fields) {
+        this.checkBinding();
+        return startStep(this.callback, this.tid, fields);
+    }
+}
+
+const threadMethods = {
+    existsNow() { return this.status() !== "Unexists"; },
+    async readRegisters() { await Promise.resolve(); this.check(); return Object.freeze(host.registers(this.tid, false)); },
+    async readFullRegisters() { await Promise.resolve(); this.check(); return Object.freeze(host.registers(this.tid, true)); },
+    async function(name) {
+        if (typeof name !== "string" || !name) throw new TypeError("expected a function name");
+        const revision = jsState.typeRevision();
+        const validate = () => {
+            this.check();
+            if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+        };
+        const submit = () => { validate(); return host.targetFunction(name); };
+        const result = host.contextId() ? await submit() : await queueLookup(submit);
+        validate();
+        const fn = dwarfType(result).at(result.address, this.tid);
+        valueStore(fn).validateThread = validate;
+        return fn;
+    },
+    async localVar(name, {frame = 0} = {}) {
+        if (typeof name !== "string" || !name) throw new TypeError("expected a local variable name");
+        if (!Number.isInteger(frame) || frame < 0 || frame >= 1024) throw new RangeError("localVar frame must be in 0..1023");
+        const revision = jsState.typeRevision();
+        const submit = () => {
+            this.check();
+            if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+            return host.localVar({tid:this.tid, name, frame});
+        };
+        const result = host.contextId() ? await submit() : await queueLookup(submit);
+        if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+        return localValue(dwarfType(result), result.bytes, this.tid);
+    },
+    async eval(expr, options) {
+        const stack = new Error().stack;
+        await Promise.resolve();
+        this.check();
+        return evaluate(this.tid, expr, options, false, stack);
+    },
+    async evalAllowTargetCalls(expr, options) {
+        const stack = new Error().stack;
+        await Promise.resolve();
+        this.check();
+        return evaluate(this.tid, expr, options, true, stack);
+    },
+    backtrace(limit) { return this.backtrace(limit); },
+    locals() { return this.stackRows(() => host.locals(this.tid), variable); },
+    async waitThreadExit(timeoutMs) {
+        this.checkControl();
+        return waitEvent({kind:"thread_exit",tid:this.tid,timeoutMs});
+    },
+    pendingSignal() {
+        this.check();
+        const pending = host.pendingSignal(this.tid);
+        if (pending == null) return undefined;
+        const [sequence, signalNumber, signalName] = pending;
+        // The engine validates the exact stop, including across independent handles.
+        const decide = decision => {
+            this.access(host.decideSignal, {generation:this.generation, sequence, decision});
+            action(decision, this.tid);
+        };
+        return Object.freeze({
+            signalNumber, signalName,
+            deliverAndResume() { decide("deliverAndResume"); },
+            discardAndStayPaused() { decide("discardAndStayPaused"); },
+            discardAndResume() { decide("discardAndResume"); },
+        });
+    },
+    deliverSignalAndResume() { this.access(host.decideSignal, {generation:this.generation, decision:"deliverAndResume"}); action("deliverAndResume",this.tid); },
+    discardSignalAndStayPaused() { this.access(host.decideSignal, {generation:this.generation, decision:"discardAndStayPaused"}); action("discardAndStayPaused",this.tid); },
+    discardSignalAndResume() { this.access(host.decideSignal, {generation:this.generation, decision:"discardAndResume"}); action("discardAndResume",this.tid); },
+    async injectSyscall(id, ...args) {
+        this.access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))});
+        const result = await waitCall();
+        action("syscall",this.tid,undefined,String(id));
+        return result;
+    },
+    async withPauseThis(fn) {
+        this.check();
+        return scopedPause([this.tid], true, fn);
+    },
+};
+
+// Share implementations but keep extracted methods (const {eval} = t)
+// bound to their original handle. Only methods actually read need a binding.
+// Keep bindings off ThreadState. A bound method holds its state alive and
+// storing it there would require cycle collection for each short-lived handle.
+const threadBindings = new WeakMap();
+function bindingsFor(thread) {
+    let cache = threadBindings.get(thread);
+    if (!cache) {
+        cache = Object.create(null);
+        threadBindings.set(thread, cache);
+    }
+    return cache;
+}
+
+function threadPrototype(parent, methods, properties = {}) {
+    const proto = Object.create(parent, properties);
+    for (const [name, method] of Object.entries(methods)) {
+        Object.defineProperty(proto, name, {get() {
+            const state = threadStates.get(this);
+            if (!state || !proto.isPrototypeOf(this)) throw new TypeError("invalid thread handle");
+            return bindingsFor(this)[name] ??= bindMethod(method, state);
+        }});
+    }
+    return Object.freeze(proto);
+}
+
+const threadProto = threadPrototype(Object.prototype, threadMethods, {
+    tid:{get() { const state = threadStates.get(this); state.check(); return state.tid; }},
+    status:{get() { return threadStates.get(this).status(); }},
+});
+
+async function threadGdb(command, vars) {
+    this.checkBinding();
+    return batch({command,tid:this.tid,generation:this.generation,id:0,stack:new Error().stack},vars);
+}
+const controlledProto = threadPrototype(threadProto, {
+    async writeRegisters(values) {
+        const encoded = Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]));
+        this.checkBinding();
+        host.writeRegisters(this.tid, encoded);
+        action("registers", this.tid);
+    },
+    async stepi(count) { return this.step({mode:"step", count}); },
+    async nexti(count, fallback = selection().fallback) {
+        return this.step({mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
+    },
+    async runToBranch(count) { return this.step({mode:"branch", count}); },
+    async runToCall(count) { return this.step({mode:"call", count, follow:false}); },
+    async runToAndEnterCall(count) { return this.step({mode:"call", count, follow:true}); },
+    async finish() { return this.step({mode:"finish"}); },
+    async step(count) { return this.step({mode:"stepLine",count}); },
+    async next(count) { return this.step({mode:"nextLine",count}); },
+    async until(site) {
+        this.check();
+        if (typeof site === "number") {
+            const file = (await this.backtrace(1))[0]?.file;
+            if (!file) throw new Error("No current source file. Use t.until(\"main.c:42\").");
+            if (!Number.isSafeInteger(site) || site < 1) throw new TypeError("Expected a positive source line.");
+            site = `${file}:${site}`;
+        }
+        if (typeof site === "bigint") throw new TypeError("Use t.runToAddress(address) for an instruction address.");
+        const locations = site === undefined ? [] : typeof site === "string" && host.lineLocations(site);
+        if (!locations) throw new TypeError('Use t.until(42) or t.until("main.c:42").');
+        return this.step({mode:"untilLine", locations});
+    },
+    async runToAddress(at) { return this.step({mode:"until", at:checkedWord(at)}); },
+    async allocate(size, prot = "rw") { return this.control(host.allocate, {size, prot:protection(prot)}); },
+    async free(address, size) { this.control(host.free, {address:checkedWord(address), size}); },
+    async protect(address, size, prot) { this.control(host.protect, {address:checkedWord(address), size, prot:protection(prot)}); },
+}, {
+    fmt:{get() {
+        const state = threadStates.get(this);
+        if (!state?.callback) throw new TypeError("expected a controlled thread");
+        return bindingsFor(this).fmt ??= Object.freeze({gdb:bindMethod(threadGdb, state)});
+    }},
+});
+
+const singleProto = threadPrototype(controlledProto, {
+    async dangerHoldThreadAndAsk(ack, payload, timeoutMs) {
+        this.check();
+        if (ack !== warning) throw new Error("dangerHoldThreadAndAsk requires the exact warning: " + warning);
+        const pending = ask(payload, timeoutMs, this.tid, this.callback);
+        action("holdAsk",this.tid);
+        return pending;
+    },
+});
+
+function threadHandle(tid, generation, identity, callback) {
+    const thread = Object.create(callback?.single ? singleProto : callback ? controlledProto : threadProto);
+    threadStates.set(thread, new ThreadState(tid, generation, identity, callback));
+    describeHandle(thread, {tid});
+    return Object.freeze(thread);
+}
+
 /** @overload
  * @param {number} tid
  * @returns {Thread}
@@ -222,185 +472,9 @@ async function scopedPause(tids, single, callback) {
  * @returns {ControlledThread}
  */
 function makeThread(tid, controlled = false, callback) {
-    const generation = jsState.targetGeneration();
     let identity;
     try { identity = host.identity(tid); } catch (_) {}
-    const sameThread = (lookup) => {
-        if (generation !== jsState.targetGeneration() || identity === undefined) return false;
-        try { return lookup(tid) === identity; }
-        catch (_) { return false; }
-    };
-    const status = () => sameThread(host.identity) ? jsState.inspect.threadStatus(tid) : "Unexists";
-    const check = () => {
-        if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
-        if (!sameThread(host.checkedIdentity)) throw new Error("thread no longer exists");
-    };
-    const stackRows = async (read, convert) => {
-        const sample = () => { check(); return read(); };
-        // A controlled stop is already held. Don't wait behind unrelated
-        // offline symbol work while the thread is paused.
-        const space = jsState.addressGeneration();
-        const rows = host.contextId() ? await sample() : await queueLookup(sample);
-        if (space !== jsState.addressGeneration()) throw new Error("debugger target changed");
-        check();
-        return rows.map(convert);
-    };
-    const access = (fn, fields = {}) => { check(); return fn({...fields, tid}); };
-    const checkControl = () => {
-        if (callback && !callback.active) throw new Error("the callback no longer controls this stop");
-    };
-    const control = (fn, fields = {}) => {
-        checkControl();
-        const result = access(fn, fields);
-        if (fn === host.allocate || fn === host.free || fn === host.protect)
-            action(fn === host.allocate ? "allocate" : fn === host.free ? "free" : "protect", tid);
-        return result;
-    };
-    const step = fields => {
-        check();
-        if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
-        return startStep(callback, tid, fields);
-    };
-    const thread = {
-        get tid() { check(); return tid; },
-        existsNow: () => status() !== "Unexists",
-        get status() { return status(); },
-        async readRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, false)); },
-        async readFullRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, true)); },
-        async function(name) {
-            if (typeof name !== "string" || !name) throw new TypeError("expected a function name");
-            const revision = jsState.typeRevision();
-            const validate = () => {
-                check();
-                if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
-            };
-            const submit = () => { validate(); return host.targetFunction(name); };
-            const result = host.contextId() ? await submit() : await queueLookup(submit);
-            validate();
-            const fn = dwarfType(result).at(result.address, tid);
-            valueStore(fn).validateThread = validate;
-            return fn;
-        },
-        async localVar(name, {frame = 0} = {}) {
-            if (typeof name !== "string" || !name) throw new TypeError("expected a local variable name");
-            if (!Number.isInteger(frame) || frame < 0 || frame >= 1024) throw new RangeError("localVar frame must be in 0..1023");
-            const revision = jsState.typeRevision();
-            const submit = () => {
-                check();
-                if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
-                return host.localVar({tid, name, frame});
-            };
-            const result = host.contextId() ? await submit() : await queueLookup(submit);
-            if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
-            return localValue(dwarfType(result), result.bytes, tid);
-        },
-        async eval(expr, options) {
-            const stack = new Error().stack;
-            await Promise.resolve();
-            check();
-            return evaluate(tid, expr, options, false, stack);
-        },
-        async evalAllowTargetCalls(expr, options) {
-            const stack = new Error().stack;
-            await Promise.resolve();
-            check();
-            return evaluate(tid, expr, options, true, stack);
-        },
-        async backtrace(limit) {
-            const count = Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, 1024) : 64;
-            return Object.freeze(await stackRows(() => jsState.inspect.frames(tid, count), frame));
-        },
-        locals() { return stackRows(() => host.locals(tid), variable); },
-        async waitThreadExit(timeoutMs) {
-            checkControl();
-            return waitEvent({kind:"thread_exit",tid,timeoutMs});
-        },
-        pendingSignal() {
-            check();
-            const pending = host.pendingSignal(tid);
-            if (pending == null) return undefined;
-            const [sequence, signalNumber, signalName] = pending;
-            // The engine validates the exact stop, including across independent handles.
-            const decide = decision => {
-                access(host.decideSignal, {generation, sequence, decision});
-                action(decision, tid);
-            };
-            return Object.freeze({
-                signalNumber, signalName,
-                deliverAndResume() { decide("deliverAndResume"); },
-                discardAndStayPaused() { decide("discardAndStayPaused"); },
-                discardAndResume() { decide("discardAndResume"); },
-            });
-        },
-        deliverSignalAndResume() { access(host.decideSignal, {generation, decision:"deliverAndResume"}); action("deliverAndResume",tid); },
-        discardSignalAndStayPaused() { access(host.decideSignal, {generation, decision:"discardAndStayPaused"}); action("discardAndStayPaused",tid); },
-        discardSignalAndResume() { access(host.decideSignal, {generation, decision:"discardAndResume"}); action("discardAndResume",tid); },
-        async injectSyscall(id, ...args) {
-            access(host.syscall, {number:checkedWord(id), args:args.map(v=>BigInt.asUintN(64,BigInt(v)))});
-            const result = await waitCall();
-            action("syscall",tid,undefined,String(id));
-            return result;
-        },
-        async withPauseThis(fn) {
-            check();
-            return scopedPause([tid], true, fn);
-        },
-    };
-    describeHandle(thread, {tid});
-    if (!controlled) return Object.freeze(thread);
-    /** @type {ControlledThread} */
-    const active = Object.assign(thread, {
-        fmt:Object.freeze({
-            async gdb(command, vars) {
-                check();
-                if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
-                return batch({command,tid,generation,id:0,stack:new Error().stack},vars);
-            },
-        }),
-        ...(callback?.single ? {async dangerHoldThreadAndAsk(ack, payload, timeoutMs) {
-            check();
-            if (ack !== warning) throw new Error("dangerHoldThreadAndAsk requires the exact warning: " + warning);
-            const pending = ask(payload, timeoutMs, tid, callback);
-            action("holdAsk",tid);
-            return pending;
-        }} : {}),
-        async writeRegisters(values) {
-            const encoded = Object.fromEntries(Object.entries(values).map(([k,v]) => [k,encodeRegister(v)]));
-            check();
-            if (callback.binding !== host.contextId()) throw new Error("Thread belongs to another callback");
-            host.writeRegisters(tid, encoded);
-            action("registers", tid);
-        },
-        async stepi(count) { return step({mode:"step", count}); },
-        async nexti(count, fallback = selection().fallback) {
-            return step({mode:"next", count, scratchpad:checkedFallback(fallback) === "scratchpad"});
-        },
-        async runToBranch(count) { return step({mode:"branch", count}); },
-        async runToCall(count) { return step({mode:"call", count, follow:false}); },
-        async runToAndEnterCall(count) { return step({mode:"call", count, follow:true}); },
-        async finish() { return step({mode:"finish"}); },
-        async step(count) { return step({mode:"stepLine",count}); },
-        async next(count) { return step({mode:"nextLine",count}); },
-        async until(site) {
-            check();
-            if (typeof site === "number") {
-                const file = (await thread.backtrace(1))[0]?.file;
-                if (!file) throw new Error("No current source file. Use t.until(\"main.c:42\").");
-                if (!Number.isSafeInteger(site) || site < 1) throw new TypeError("Expected a positive source line.");
-                site = `${file}:${site}`;
-            }
-            if (typeof site === "bigint") throw new TypeError("Use t.runToAddress(address) for an instruction address.");
-            const locations = site === undefined ? [] : typeof site === "string" && host.lineLocations(site);
-            if (!locations) throw new TypeError('Use t.until(42) or t.until("main.c:42").');
-            return step({mode:"untilLine", locations});
-        },
-        async runToAddress(at) { return step({mode:"until", at:checkedWord(at)}); },
-        async allocate(size, prot = "rw") { return control(host.allocate, {size, prot:protection(prot)}); },
-        async free(address, size) { control(host.free, {address:checkedWord(address), size}); },
-        async protect(address, size, prot) { control(host.protect, {address:checkedWord(address), size, prot:protection(prot)}); },
-    });
-    sourceSteps.set(active,step);
-    return Object.freeze(active);
+    return threadHandle(tid, jsState.targetGeneration(), identity, controlled ? callback : undefined);
 }
 
 /** @param {Iterable<number>} [ids] */

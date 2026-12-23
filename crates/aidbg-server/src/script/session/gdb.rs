@@ -60,7 +60,7 @@ struct SessionGdbAdapter<'a> {
     target: &'a mut Option<Target>,
     vars: &'a mut Bindings,
     shared: &'a mut SharedDebugState,
-    output: &'a mut dyn FnMut(Value),
+    output: &'a mut dyn FnMut(String),
     capture: Option<&'a mut String>,
     partial: String,
     detached: bool,
@@ -190,8 +190,7 @@ impl State {
                     &mut self.output,
                     &mut self.output_size,
                     &mut self.output_dropped,
-                    id,
-                    row,
+                    super::QueuedOutput::fmt(id, row),
                 )
             },
             partial: String::new(),
@@ -270,8 +269,8 @@ mod tests {
         adapter.emit("first\n");
         adapter.emit(&"中".repeat(super::super::MAX_OUTPUT / 3));
         adapter.emit("last");
-        assert_eq!(rows[0]["text"], "first");
-        assert_eq!(rows.last().unwrap()["text"], "last");
+        assert_eq!(rows[0], "first");
+        assert_eq!(rows.last().unwrap(), "last");
         assert!(text.starts_with("first\n中"));
         assert!(text.ends_with("\n* GDB return text truncated at 1 MiB."));
         assert!(!text.contains("truncated for display"));

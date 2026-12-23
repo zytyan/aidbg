@@ -3,12 +3,13 @@ use super::api::*;
 use super::*;
 use aidbg_model::{Bytes, VAddr};
 impl Target {
-    pub fn inspect_identity(&mut self, tid: i32) -> Result<String> {
+    pub fn inspect_identity(&self, tid: i32) -> Result<u64> {
         match self {
-            Self::Live(live) => Ok(live.identity(tid)?.to_string()),
+            Self::Live(live) => live.identity(tid),
             Self::Core(core) => {
                 if core.has_thread(tid) {
-                    Ok("core".into())
+                    // Core threads are immutable within a target generation.
+                    Ok(tid as u64)
                 } else {
                     Err(error("thread no longer exists"))
                 }
@@ -17,7 +18,7 @@ impl Target {
     }
     // A ptrace-stopped callback owns this particular thread instance. Ordinary
     // running handles still check /proc for exits not yet observed by waitpid.
-    pub fn inspect_checked_identity(&mut self,tid:i32)->Result<String> {
+    pub fn inspect_checked_identity(&mut self,tid:i32)->Result<u64> {
         let id=self.inspect_identity(tid)?;
         if let Self::Live(live)=self && live.thread_running(tid)
             && self.thread_status(tid)=="Unexists" {return Err(error("thread no longer exists"))}

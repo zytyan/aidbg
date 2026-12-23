@@ -75,7 +75,7 @@ impl State {
                         .map(|row| row.json.len() + 16)
                         .sum::<usize>();
                     for (position, row) in collected.into_iter().zip(message.script_output) {
-                        self.output.insert(position, row);
+                        self.output.insert(position, QueuedOutput::encoded(row));
                     }
                     self.output_dropped |= message.output_dropped;
                     self.reported_signals =
@@ -190,7 +190,7 @@ impl State {
 }
 
 fn take_page(
-    output: &mut VecDeque<ScriptOutput>,
+    output: &mut VecDeque<QueuedOutput>,
     output_size: &mut usize,
     waiting: &BTreeSet<u64>,
     collect_output: bool,
@@ -201,7 +201,7 @@ fn take_page(
     let mut more = false;
     for position in 0..if collect_output { output.len() } else { 0 } {
         let row = output.pop_front().unwrap();
-        let size = row.json.len() + 16;
+        let size = row.size;
         let reserved = waiting.contains(&row.script_id);
         // Keep a single preformatted entry intact, even if it exceeds the batch budget.
         if !reserved && (bytes == 0 || row.control || bytes + size <= TEXT_OUTPUT_BATCH) && !more {
@@ -210,7 +210,7 @@ fn take_page(
                 bytes += size;
             }
             collected.push(position);
-            script_output.push(row);
+            script_output.push(row.into_wire());
         } else {
             more |= !reserved;
             output.push_back(row);
@@ -229,8 +229,7 @@ fn reserved_and_oversized_rows() {
             &mut rows,
             &mut size,
             &mut dropped,
-            id,
-            serde_json::Value::from("x".repeat(n)),
+            QueuedOutput::fmt(id, "x".repeat(n)),
         );
     }
     assert!(dropped);

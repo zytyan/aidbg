@@ -467,7 +467,14 @@ pub(super) fn bindings<'js>(
         Ok(s.target_mut()?.live()?.pending_signal_snapshot(tid))
     })?;
     bind(&api, state, "decideSignal", State::host_decide_signal)?;
-    bind2(&api, state, "log", State::host_log)?;
+    bind2(&api, state, "logFmt", |s, id, text| {
+        s.enqueue(QueuedOutput::fmt(id, text));
+        Ok(())
+    })?;
+    bind2(&api, state, "logConsole", |s, id, (text, values)| {
+        s.enqueue(QueuedOutput::console(id, text, values)?);
+        Ok(())
+    })?;
     bind(&api, state, "setForkPolicy", |s, mode: String| s.host_set_fork_policy(&mode))?;
     bind(&api, state, "kill", State::host_kill)?;
     Ok(api)
@@ -688,10 +695,6 @@ impl State {
             .ok_or_else(no_target)?
             .live()?
             .decide_signal(args.tid, args.sequence, args.decision)
-    }
-    pub(super) fn host_log(&mut self, id: u64, value: serde_json::Value) -> Result<()> {
-        self.log(id, value);
-        Ok(())
     }
     pub(super) fn host_set_fork_policy(&mut self, mode: &str) -> Result<()> {
         self.require_idle_call()?;

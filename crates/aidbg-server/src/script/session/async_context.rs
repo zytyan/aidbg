@@ -14,7 +14,7 @@ pub(super) struct Scope {
     pub selected: Option<i32>,
     // Pinned batches and unqualified GDB commands share a frame per member.
     pub frames: BTreeMap<i32, usize>,
-    pub members: BTreeMap<i32, String>,
+    pub members: BTreeMap<i32, u64>,
     pub signal_pending: bool,
     // Unqualified batches share this callback's selection. Explicit handles
     // can independently await one batch per thread.
@@ -54,15 +54,22 @@ impl State {
 
     pub(super) fn open_context(&mut self, owner:Enter) -> Result<u64> {
         if !self.owns(&owner) { return Err(error("No matching controlled callback")); }
-        let (tids, selected) = if let Some(p) = self.pause.as_ref().filter(|_|owner.pause.is_some()) {
-            (p.threads.tids.clone(), p.single.then_some(owner.tid))
+        let target = self.target.as_ref().ok_or_else(no_target)?;
+        let mut members = BTreeMap::new();
+        let selected = if let Some(p) = self.pause.as_ref().filter(|_|owner.pause.is_some()) {
+            for (&tid, &identity) in p.threads.tids.iter().zip(p.threads.identities()) {
+                if target.inspect_identity(tid)? != identity {
+                    return Err(error("Callback thread changed"));
+                }
+                members.insert(tid, identity);
+            }
+            p.single.then_some(owner.tid)
         } else {
-            (vec![owner.tid], Some(owner.tid))
+            members.insert(owner.tid, target.inspect_identity(owner.tid)?);
+            Some(owner.tid)
         };
         let signal_pending = owner.sequence.and_then(|seq|self.events.row(seq))
             .is_some_and(|e| e.signal_number.is_some());
-        let mut members = BTreeMap::new();
-        for tid in tids { members.insert(tid, self.target_mut()?.inspect_identity(tid)?); }
         // Timer closures can outlive a scope. Never recycle an ID.
         if self.contexts.next == u64::MAX { return Err(error("Callback IDs exhausted")); }
         self.contexts.next += 1;
