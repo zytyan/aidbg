@@ -2,7 +2,8 @@
 //! it to a flat program. Back edges only revisit prepared operands.
 use crate::*;
 use std::time::{Duration, Instant};
-use aidbg_expr::bytecode::{Code, Instruction, Op as Opcode};
+use aidbg_expr::bytecode::{ArrayScan, Code, Instruction, Op as Opcode};
+mod scan;
 
 struct Invocation<'a> {
     entry: &'static CommandEntry,
@@ -143,9 +144,14 @@ impl Invocation<'_> {
     fn print_field(&self) -> Option<(&str, &Prepared<'_>)> {
         let Op::Print(fmt, expr) = &self.op else { return None };
         if fmt.0.is_some() { return None; }
-        let aidbg_expr::Kind::Member(obj,false,_) = &expr.0.unambiguous()?.root.kind else { return None };
+        let aidbg_expr::Kind::Member(obj,arrow,_) = &expr.0.unambiguous()?.root.kind else { return None };
         let aidbg_expr::Kind::Name(root) = &obj.kind else { return None };
-        (!root.starts_with('$')).then_some((root,&expr.0))
+        if let Some(key) = root.strip_prefix('$') {
+            // Earlier p commands update history. It cannot be a shared base.
+            if key.is_empty() || key.starts_with('$') || key.as_bytes()[0].is_ascii_digit()
+                || aidbg_expr::register(key) { return None; }
+        } else if *arrow { return None; }
+        Some((root,&expr.0))
     }
 
     fn batch_read(&self) -> bool {
@@ -292,6 +298,8 @@ impl<'a> Lowering<'a> {
         let mut commands=Vec::new();
         let mut tests=Vec::new();
         let too_long=|| syntax("GDB program exceeds bytecode range");
+        let scans = scan::plans(&self.steps);
+        let mut scans = scans.into_iter().peekable();
         for (i,step) in self.steps.into_iter().enumerate() {
             let delta=|to:usize| i32::try_from(offsets[to] as i64-offsets[i+1] as i64).map_err(|_|too_long());
             let apply=matches!(step,Step::ThreadApply(_));
@@ -306,6 +314,9 @@ impl<'a> Lowering<'a> {
                 Step::Command(mut cmd) | Step::ThreadApply(mut cmd) => {
                     if self.looping && let Op::Set(assignment)=&mut cmd.op {
                         assignment.value.compile();
+                        if let Some(plan) = scans.next_if(|plan| plan.site == i) {
+                            assignment.value.plan_scan(plan);
+                        }
                     }
                     let operand=u16::try_from(commands.len()).map_err(|_|too_long())?;
                     commands.push(cmd);

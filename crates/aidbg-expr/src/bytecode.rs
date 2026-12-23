@@ -111,7 +111,16 @@ impl Slot {
     pub fn remember(&self, i: u16) { self.index.store(i,Ordering::Relaxed); }
 }
 
+/// Static bounds for a forward unit-stride loop. No target state lives here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayScan {
+    pub site: usize,
+    pub start: i32,
+    pub end: i32,
+}
+
 pub struct Location {
+    pub scan: Option<ArrayScan>,
     pub base: String,
     pub field: Option<String>,
 }
@@ -183,7 +192,7 @@ impl Compiler {
     }
 }
 
-fn decimal(s: &str) -> Option<i32> {
+pub fn decimal(s: &str) -> Option<i32> {
     // Preserve C octal, suffixes and the full literal parser for other forms.
     if s.len()>1 && s.starts_with('0') || !s.bytes().all(|c| c.is_ascii_digit()) { return None; }
     s.parse().ok()
@@ -212,7 +221,7 @@ impl Expression {
             // carry both layout site IDs, never an address or target bytes.
             compiler.ir.push(Instruction { extra:base.id.into(),
                 ..Instruction::abc(op,0,0,root.id) });
-            Some(Box::new(Location {base:name.clone(),field}))
+            Some(Box::new(Location {base:name.clone(),field,scan:None}))
         } else {None};
         Some(Self { code:Code::encode(&compiler.ir), slots:compiler.slots.into_boxed_slice(),
             registers:compiler.registers, location })

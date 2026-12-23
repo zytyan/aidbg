@@ -43,6 +43,7 @@ if [[ $# == 0 || ${1:-} == --lease ]]; then
   python3 tests/source_step.py "$binaries"
   python3 tests/async_timing.py "$binaries" "$fixtures/gcc-fixture"
   python3 tests/audit.py "$binaries" "$fixtures/gcc-fixture"
+  python3 tests/qjs_bench/check_plans.py "$binaries"
   AIDBG_TEST_BIN_DIR="$binaries" python3 tests/web.py
 fi
 python3 tests/session.py "$binaries/aidbg" "$binaries/aidbg-server" \

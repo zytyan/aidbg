@@ -229,6 +229,15 @@ impl Bindings {
         if self.values.len() >= 256 && !self.values.contains_key(key) {
             return Err(error("limit of 256 convenience variables reached"));
         }
+        let scan = expr.program().and_then(|p| Some((p.location.as_ref()?.scan?, p.slots.first()?)));
+        if let Some((plan,index)) = scan && let Some(cache) = &self.cache
+            && let Some(snapshot) = &cache.scan && snapshot.plan == plan
+            && let Some(N::I32(i)) = self.immediate(index) && i > plan.start
+            && let Some(v) = snapshot.load(i, a, t)? {
+            self.automatic.remove(key);
+            self.store(key,v,true);
+            return Ok(());
+        }
         let result = vm::operand(expr,self,budget)?;
         if let Some(vm::Output::Scalar(n)) = result {
             self.automatic.remove(key);
@@ -238,8 +247,12 @@ impl Bindings {
         let mut types = Types { export: true, ..Default::default() };
         let e = bind_read(t, expr, &mut types)?;
         types.prepare(t, a.tid, &e.root);
-        let (v, _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
-            let v = r.read_operand(&e.root,result)?;
+        let ((v, snapshot), _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
+            let v = r.read_operand(&e.root,result.as_ref())?;
+            if let Some((plan,_)) = scan && let Some(snapshot) = r.snapshot(plan,result.as_ref(),&v)
+                && let Some(first) = snapshot.load(plan.start,a,r.target)? {
+                return Ok((first, Some(snapshot)));
+            }
             if v.aggregate() || v.text.is_some() {
                 return Err(error(
                     "set requires a scalar or pointer; use set $p = &object",
@@ -251,8 +264,9 @@ impl Bindings {
             } else {
                 v.g
             };
-            Ok(Val::immediate(g, n))
+            Ok((Val::immediate(g, n),None))
         })?;
+        if scan.is_some() && let Some(cache) = &mut self.cache { cache.scan = snapshot; }
         self.automatic.remove(key);
         self.store(key, v, true);
         Ok(())

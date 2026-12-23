@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare two local aidbg builds on the M02 memcached fixture."""
 import argparse
+from collections import Counter
 import csv
 import hashlib
 import json
@@ -51,7 +52,24 @@ def validate(case, reply):
         assert values == [[dict(i=i, name="sample", values=[i, i+1, i+2])] for i in range(32)]
 
 
-def audited(records, requests):
+# Counts in archived results track the scalar reader. A split scan uses
+# two independent command batches. The original DS command uses one.
+PLANS = {
+    "ptr": ({8:1, 2048:1}, []),
+    "fmt": ({4:40, 8:31, 2048:1}, [7]*10),
+    "full": ({4:40, 8:32, 4096:2}, [7]*10),
+    "single": ({4:40, 8:31, 8192:1}, [7]*10),
+}
+
+
+def planned(binary):
+    version = sp.check_output([binary, "--version"], text=True)
+    match = re.search(r"(\d+)\.(\d+)\.", version)
+    assert match, version
+    return tuple(map(int, match.groups())) >= (0, 29)
+
+
+def audited(records, requests, plans=False):
     calls, observations = {}, {}
     for record in records:
         kind, data = record["kind"], record["data"]
@@ -60,12 +78,14 @@ def audited(records, requests):
         if kind == "dispatch" and data["rpc_id"] in requests:
             rpc = data["rpc_id"]
             calls[data["call"]] = rpc
-            observations[rpc] = [0, {}, {}]
+            observations[rpc] = [Counter(), {}, {}, []]
         if kind != "engine" or data["call"] not in calls:
             continue
         obs = observations[calls[data["call"]]]
         if data["event"] == "memory":
-            obs[0] += 1
+            obs[0][data["length"]] += 1
+        if data["event"] == "read_vector":
+            obs[3].append(data["ranges"])
         if data["event"] == "thread":
             tid, start, stop = data["tid"], obs[1], obs[2]
             if data["state"] == "stopped":
@@ -74,9 +94,14 @@ def audited(records, requests):
             elif data["state"] == "resumed":
                 stop[tid] = (data["us"] - start.pop(tid)) / 1000
     for rpc, (case, n, wall) in requests.items():
-        reads, active, stops = observations[rpc]
+        sizes, active, stops, vectors = observations[rpc]
+        reads = sum(sizes.values())
         assert not active and len(stops) == 14 and min(stops.values()) >= 0, (case, n, stops)
-        assert reads == READS[case], (case, n, reads)
+        if plans and case in PLANS:
+            assert (sizes, vectors) == PLANS[case], (case, n, sizes, vectors)
+        else:
+            expected = READS["full" if case == "single" else case]
+            assert reads == expected and not vectors, (case, n, sizes, vectors)
         yield [case, n, reads, len(stops), max(stops.values()), wall]
 
 
@@ -211,7 +236,7 @@ def run(args, build, label, cases, heap=False):
                 result[case] = allocations(binary, raw, rounds)
             return result
         with audit.open() as stream:
-            return list(audited(map(json.loads, stream), requests)), cpu
+            return list(audited(map(json.loads, stream), requests, planned(binary))), cpu
 
 
 def timing(rows, cpu, rounds):

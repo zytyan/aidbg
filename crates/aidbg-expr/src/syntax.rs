@@ -111,6 +111,13 @@ impl<'a> Prepared<'a> {
             .map(Box::new);
     }
 
+    pub fn plan_scan(&mut self, scan: bytecode::ArrayScan) {
+        if let Some(location) = self.program.as_mut().and_then(|p| p.location.as_mut())
+            && location.field.is_none() {
+            location.scan = Some(scan);
+        }
+    }
+
     pub fn program(&self) -> Option<&bytecode::Expression> { self.program.as_deref() }
 
     pub fn source(&self) -> &str { &self.source }

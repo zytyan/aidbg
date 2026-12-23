@@ -82,9 +82,8 @@ fn binary(op: Op, x:N, y:N) -> Option<N> {
             _ => {}
         }
     }
-    if matches!(x,N::Pointer(_)) || matches!(y,N::Pointer(_)) {
-        if !matches!(op,Eq|Ne|Lt|Le|Gt|Ge) { return None; }
-    }
+    if (matches!(x,N::Pointer(_)) || matches!(y,N::Pointer(_)))
+        && !matches!(op,Eq|Ne|Lt|Le|Gt|Ge) { return None; }
     let operator = match op {
         Add | AddSmall => "+", Sub => "-", Mul => "*", Div => "/", Rem => "%",
         Lt => "<", Le => "<=", Gt => ">", Ge => ">=", Eq => "==", Ne => "!=",
@@ -98,8 +97,9 @@ fn binary(op: Op, x:N, y:N) -> Option<N> {
 }
 
 impl Reader<'_> {
-    pub(super) fn read_operand(&mut self, e:&Expr, result:Option<Output<'_>>) -> Result<Val> {
+    pub(super) fn read_operand(&mut self, e:&Expr, result:Option<&Output<'_>>) -> Result<Val> {
         let Some(Output::Load { site, base, name, access }) = result else { return self.read(e); };
+        let (site,base)=(*site,*base);
         // Check possible operator[] or operator-> before reading any operand.
         // Direct dot access to an aggregate is allowed.
         if Instant::now() >= self.deadline { return Err(error("expression read budget exceeded")); }
@@ -111,10 +111,10 @@ impl Reader<'_> {
         match access {
             AccessPath::Index(offset) => {
                 if value.aggregate() { return Err(error(format!("{DENIED}: overloaded operator[]"))); }
-                self.deref(site,value,offset,false)
+                self.deref(site,value,*offset,false)
             }
             AccessPath::Member { arrow,key } => {
-                let obj = if arrow {
+                let obj = if *arrow {
                     if value.aggregate() { return Err(error(format!("{DENIED}: overloaded operator->"))); }
                     self.deref(site,value,0,false)?
                 } else { value };

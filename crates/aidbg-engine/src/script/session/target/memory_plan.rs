@@ -31,15 +31,28 @@ impl ReadPlan {
     }
 
     pub fn read(mut self, target: &Target) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.read_into(target,&mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+        self.bytes = 0;
+    }
+
+    // gather consumes ranges, including on partial transfers. Reset the plan
+    // before rebuilding addresses for another observation.
+    pub fn read_into(&mut self, target: &Target, buf:&mut Vec<u8>) -> Result<()> {
+        buf.resize(self.bytes,0);
         if let [range] = self.ranges.as_slice() {
-            return target.read(range.base as u64, range.len);
+            return target.read_into(range.base as u64,buf);
         }
-        let mut buf = vec![0; self.bytes];
-        if buf.is_empty() { return Ok(buf); }
+        if buf.is_empty() { return Ok(()); }
         match target {
             Target::Core(core) => {
                 let mut start = 0;
-                for range in self.ranges {
+                for range in &self.ranges {
                     let bytes = &mut buf[start..start + range.len];
                     core.read_at(range.base as u64, bytes)?;
                     crate::audit::memory(false, range.base as u64, bytes);
@@ -48,12 +61,12 @@ impl ReadPlan {
             }
             Target::Live(live) => {
                 live.require_traced()?;
-                gather(&mut self.ranges, &mut buf, || live.trace.verify_identity(), |ranges, output| {
+                gather(&mut self.ranges, buf, || live.trace.verify_identity(), |ranges, output| {
                     process_vm_readv(Pid::from_raw(live.pid), &mut [IoSliceMut::new(output)], ranges)
                 })?;
             }
         }
-        Ok(buf)
+        Ok(())
     }
 }
 

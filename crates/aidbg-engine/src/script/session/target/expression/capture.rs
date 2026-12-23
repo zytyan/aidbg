@@ -147,6 +147,7 @@ impl Reader<'_> {
     // page is inaccessible, let the ordinary commands report their errors
     // and commit successful history entries in order under the same pause.
     pub(super) fn capture_fields(&mut self, trees:&[Arc<Syntax>]) -> Option<Vec<Sample>> {
+        if let Some(result) = self.field_batch(trees,true) { return result.ok(); }
         let mut paths = Vec::new();
         let mut page = None;
         for tree in trees {
@@ -166,6 +167,7 @@ impl Reader<'_> {
     // Calls, dynamic indices, short circuits and ambiguous C++ expressions
     // stay on the ordinary evaluator. Never replay after a failed gather.
     pub(super) fn capture_list(&mut self, trees:&[Arc<Syntax>]) -> Result<Vec<Sample>> {
+        if let Some(result) = self.field_batch(trees,false) { return result; }
         if (2..=256).contains(&trees.len()) && trees.iter().all(|e| plain(&e.root)) {
             let paths = trees.iter().map(|e| Path::bind(self,&e.root)).collect::<Result<Vec<_>>>();
             if let Ok(paths) = paths { return gather_paths(self.target,paths); }
@@ -182,5 +184,101 @@ impl Reader<'_> {
         }
         let samples = gather_paths(self.target,vec![left,right])?;
         Ok(Some((samples[0].scalar()?, samples[1].scalar()?)))
+    }
+}
+
+// One layout, bound lazily to the pointer's actual type. A loop may change
+// both the pointer and its type. Retain offsets and scratch space only.
+pub(super) struct FieldBatch {
+    args: Vec<Arc<Syntax>>,
+    owner: Graph,
+    fields: Vec<Option<(Val,usize)>>,
+    plan: ReadPlan,
+    bytes: Vec<u8>,
+}
+
+fn slot(e:&Expr) -> Option<&str> {
+    let Kind::Name(name) = &e.kind else {return None};
+    let key = name.strip_prefix('$')?;
+    if key.is_empty() || key.starts_with('$') || key.as_bytes()[0].is_ascii_digit()
+        || aidbg_expr::register(key) {return None;}
+    Some(key)
+}
+
+impl Reader<'_> {
+    // Only immediate convenience variables may accompany a group of direct
+    // fields. No speculative target read, pointer dereference or C++ operator
+    // occurs while preparing a plan. Fallback before transfer is safe.
+    fn field_batch(&mut self, trees:&[Arc<Syntax>], same_page:bool) -> Option<Result<Vec<Sample>>> {
+        if !(2..=256).contains(&trees.len()) { return None; }
+        let (name,arrow) = trees.iter().find_map(|t| match &t.root.kind {
+            Kind::Member(obj,arrow,_) => Some((slot(obj)?, *arrow)),
+            _ => None,
+        })?;
+        let base = self.vars.get(name,None).ok()?;
+        let address = match (arrow,node(&base.g),base.n) {
+            (true, Node::Pointer{..}, Some(N::Pointer(p))) => p,
+            (false, Node::Aggregate{..}, None) => base.addr?,
+            _ => return None,
+        };
+        let mut batch = match self.sites.as_mut().and_then(|s| s.batch.take()) {
+            Some(batch) if batch.owner.same_view(&base.g) && batch.args.len()==trees.len()
+                && batch.args.iter().zip(trees).all(|(a,b)|Arc::ptr_eq(a,b)) => batch,
+            _ => {
+                let ty = if arrow { element(base.g.clone()).ok()?.expand(self.deadline).ok()? }
+                         else { base.g.clone() };
+                let mut fields = Vec::with_capacity(trees.len());
+                let mut count=0;
+                for t in trees {
+                    let expr=&t.root;
+                    if slot(expr).is_some() { fields.push(None); continue; }
+                    let Kind::Member(obj,indirect,key)=&expr.kind else {return None};
+                    if *indirect!=arrow || slot(obj)?!=name {return None;}
+                    let v=self.member(expr.id,Val::address(ty.clone(),0),key).ok()?;
+                    if !matches!(node(&v.g),Node::Scalar{..}|Node::Pointer{..}) {return None;}
+                    let (_,len)=storage(&v,true).ok()??;
+                    fields.push(Some((v,len)));
+                    count+=1;
+                }
+                if count<2 {return None;}
+                Box::new(FieldBatch { args:trees.to_vec(), owner:base.g, fields,
+                    plan:ReadPlan::default(), bytes:Vec::new() })
+            }
+        };
+        let mut samples = Vec::with_capacity(trees.len());
+        let mut page=None;
+        batch.plan.clear();
+        for (tree,field) in trees.iter().zip(&batch.fields) {
+            let value=if let Some((field,len))=field {
+                let addr=address.checked_add(field.addr?)?;
+                if same_page {
+                    let last=addr.checked_add(*len as u64 - 1)?;
+                    if addr/4096!=last/4096 || page.is_some_and(|p| p!=addr/4096) { return None; }
+                    page=Some(addr/4096);
+                }
+                batch.plan.push(addr,*len).ok()?;
+                field.clone()
+            } else {
+                let v=self.vars.get(slot(&tree.root)?,None).ok()?;
+                v.n?;
+                v
+            };
+            samples.push(Sample {value,bytes:None,repeat:false});
+        }
+        let result = batch.plan.read_into(self.target,&mut batch.bytes).and_then(|()| {
+            let mut raw=batch.bytes.as_slice();
+            for (sample,field) in samples.iter_mut().zip(&batch.fields) {
+                if let Some((_,len))=field {
+                    let v=&mut sample.value;
+                    let (shift,bits)=v.bit.unwrap_or((0,*len as u64*8));
+                    v.n=Some(v.decode(&raw[..*len],shift,bits)?);
+                    v.addr=None;
+                    raw=&raw[*len..];
+                }
+            }
+            Ok(samples)
+        });
+        if let Some(sites)=&mut self.sites { sites.batch=Some(batch); }
+        Some(result)
     }
 }

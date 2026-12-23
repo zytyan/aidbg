@@ -42,7 +42,7 @@ def check(args):
             start = time.perf_counter_ns()
             reply = c.tool("script_run", src=INFINITE if timeout else SCAN, result_wait_ms=5000)
             wall = (time.perf_counter_ns() - start) / 1e6
-            requests[c.counter] = ("empty" if timeout else "full", n, wall)
+            requests[c.counter] = ("empty" if timeout else "single", n, wall)
             assert not reply["paused_threads"] and watch.poll() is None, reply
             if timeout:
                 errors = [r["value"]["message"] for r in reply["output"] if r["value"]["kind"] == "script_error"]
@@ -58,7 +58,7 @@ def check(args):
         progress = (root/"loop.watch").read_text()
         assert watch.returncode == 0 and "PASS max response gaps" in progress, progress
         with audit.open() as f:
-            rows = list(bench.audited(map(json.loads, f), requests))
+            rows = list(bench.audited(map(json.loads, f), requests, bench.planned(args.server)))
         assert rows[0][4] >= 250, rows[0]
         pauses = sorted(r[4] for r in rows[2:])
         print(f"Timeout {rows[0][4]:.3f} ms, 21/21 scans complete, first {rows[1][4]:.3f} ms, "

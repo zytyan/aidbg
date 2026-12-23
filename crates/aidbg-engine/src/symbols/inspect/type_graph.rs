@@ -318,6 +318,9 @@ impl Graph {
         if self != other || !self.info.deferred.keys().eq(other.info.deferred.keys()) {
             return false;
         }
+        if self.info.snapshot_root != other.info.snapshot_root {
+            self.info_mut().snapshot_root = None;
+        }
         if !other.info.deferred.is_empty() {
             let info = self.info_mut();
             for (id, locations) in &other.info.deferred {
@@ -421,6 +424,7 @@ impl offline::DwarfImage {
         let _phase = crate::snapshot_timing::phase("dwarf_graph");
         let defer = lazy && cache::c_unit(unit)?;
         let mut builder = Builder {
+            snapshot: true,
             defer,
             pointees: BTreeMap::new(),
             info: ExprInfo::default(),
@@ -432,6 +436,7 @@ impl offline::DwarfImage {
             deadline,
         };
         let root = builder.entry(offset, 0)?;
+        if builder.snapshot { builder.info.snapshot_root = Some(root); }
         Ok(Graph {
             source: (!builder.info.deferred.is_empty()).then(|| self.data.clone()),
             root,
@@ -825,6 +830,9 @@ type MethodSignature = (Vec<String>, usize, bool);
 
 #[derive(Clone, Default)]
 pub(crate) struct ExprInfo {
+    // Positive evidence for a DWARF array/pointer and its immediate element.
+    // Untyped imports and declarations without qualifier metadata stay scalar.
+    pub snapshot_root: Option<usize>,
     deferred: BTreeMap<usize, Vec<LocationId>>,
     pub aliases: BTreeMap<usize,String>,
     pub fields: BTreeMap<(usize,String),Arc<str>>,
@@ -842,6 +850,7 @@ impl ExprInfo {
     }
 }
 struct Builder<'a, 'b> {
+    snapshot: bool,
     defer: bool,
     pointees: BTreeMap<Offset, usize>,
     info: ExprInfo,
@@ -904,6 +913,9 @@ impl Builder<'_, '_> {
         let mut wide_alias = None;
         let mut alias=None;
         for hops in 0..16 {
+            if depth <= 1 && matches!(entry.tag(), gimli::DW_TAG_volatile_type | gimli::DW_TAG_atomic_type) {
+                self.snapshot = false;
+            }
             if !matches!(
                 entry.tag(),
                 gimli::DW_TAG_const_type

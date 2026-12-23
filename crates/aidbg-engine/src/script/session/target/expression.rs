@@ -14,6 +14,7 @@ use value::*;
 mod bindings;
 mod evaluate;
 mod vm;
+mod scan;
 mod lookup;
 pub use bindings::{Bindings, Export, Import, register};
 
@@ -95,8 +96,8 @@ impl Types {
 struct Root {
     graph: Graph,
     binding: Option<symbols::inspect::VariableBinding>,
-    // Reuse only stable locations within a controlled stop. Each value
-    // read, including a volatile pointer load, still reaches the target.
+    // Stable location only. Bounded array snapshots have separate guards
+    // and never apply to volatile pointer loads.
     address: Option<u64>,
 }
 
@@ -156,7 +157,7 @@ impl Target {
         let tree = bind_read(self, expr, &mut types)?;
         types.prepare(self, tid, &tree.root);
         self.read_scope(tid, frame, vars, types, tree.needs_frame, |r| {
-            let value = r.read_operand(&tree.root,result)?;
+            let value = r.read_operand(&tree.root,result.as_ref())?;
             r.truth(&value)
         }).map(|(value, _)| value)
     }

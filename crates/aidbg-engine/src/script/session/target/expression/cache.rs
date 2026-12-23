@@ -5,6 +5,7 @@ use std::cell::Cell;
 
 #[derive(Default)]
 pub struct ReadCache {
+    pub(super) scan: Option<Box<scan::Snapshot>>,
     pause: Option<u64>,
     saved: Cell<Option<Box<Frame>>>,
     sites: Cell<Option<Box<Sites>>>,
@@ -93,6 +94,7 @@ impl Roots {
 // names for slots, graph identity and field spelling for layout operations.
 #[derive(Default)]
 pub(super) struct Sites {
+    pub batch: Option<Box<capture::FieldBatch>>,
     pub slots: BTreeMap<u8, usize>,
     pub fields: BTreeMap<u8, Field>,
     pub elements: BTreeMap<u8, Element>,
