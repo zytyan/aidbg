@@ -235,30 +235,8 @@ impl Target {
         if matches!(self, Self::Core(_)) {
             return Err(crate::unsupported("inferior calls require a live target"));
         }
-        let rows = self.symbols(name, SymbolMatch::Exact, 2)?;
-        let [symbol] = rows.as_slice() else {
-            return Err(error("inferior call requires a unique function symbol"));
-        };
-        // Only the defining module can verify this symbol's ABI. An
-        // explicitly attached debug image may have a different filename.
-        let module = match self {
-            Self::Live(live) if live.dwarf.is_empty() => symbol.module.as_deref(),
-            _ => None,
-        };
-        let mut graphs = self.type_source().type_graphs(
-            name,
-            symbols::inspect::type_graph::TypeNameMatch::Exact,
-            true,
-            0,
-            2,
-            module,
-        )?;
-        if graphs.len() != 1 {
-            return Err(error(
-                "inferior call requires a unique DWARF function declaration",
-            ));
-        }
-        let graph = graphs.pop().unwrap().1;
+        let api::GlobalVariable { graph, address } = self.type_source()
+            .resolve_symbol(&self.c_types(), name, aidbg_model::TypeOrigin::Function)?;
         let (signature, returns, variadic) = graph.signature().ok_or_else(|| {
             crate::unsupported("inferior call requires scalar or pointer arguments")
         })?;
@@ -286,7 +264,7 @@ impl Target {
             tid,
             &api::CallArgs {
                 tid,
-                address: symbol.address,
+                address,
                 args: arguments,
                 returns: returns.into(),
                 fixed: Some(signature.len() as u32),
@@ -300,6 +278,8 @@ impl Target {
         match self {
             Self::Core(core) => TypeSource::Core(core.clone()),
             Self::Live(live) => TypeSource::Live {
+                pid: live.pid,
+                extra: live.extra_symbols(),
                 root: live.root.clone(),
                 start: live.start,
                 dwarf: live.dwarf.clone(),

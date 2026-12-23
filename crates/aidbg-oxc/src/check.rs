@@ -415,6 +415,7 @@ impl<'s> Checker<'s> {
         let mut usage = "";
         let mut promise_method = None;
         let mut debugger_method = false;
+        let mut use_target = true;
         let mut plain_descriptor = None;
         let mut pointer_format = Ty::BigInt;
         if self.controlled_depth == Some(self.depth)
@@ -469,6 +470,9 @@ impl<'s> Checker<'s> {
                 }
             }
             if let Some(result)=self.native_call(&base,key,c,binding) {return result}
+            if key == "function" {
+                use_target = matches!(self.resolve(&base), Ty::Named(owner,_) if matches!(owner.as_str(),"Thread"|"ControlledThread"|"PausedThread"));
+            }
             if key == "$toJS" { plain_descriptor = self.descriptor(&base); }
             if let Ty::Named(name,_) = &base {usage = hints::usage(name,key);}
             let argument = match c.arguments.first() {
@@ -629,7 +633,7 @@ impl<'s> Checker<'s> {
         }
         self.track_array_promises(c);
         self.check_decision(c);
-        if let Some(t) = self.targets.get(&c.span.end) {
+        if use_target && let Some(t) = self.targets.get(&c.span.end) {
             return t.clone();
         }
         if let Expression::StaticMemberExpression(m) = &c.callee

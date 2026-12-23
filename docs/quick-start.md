@@ -14,11 +14,11 @@ const packet = await m.globalVar("packet");
 console.log(packet.length.$read(), packet.tail[1].$read());
 ```
 
-`m.globalVar` needs a fixed-address DWARF global and returns a live Value.
+`m.globalVar` returns a live Value for an `extern` declaration or a fixed-address DWARF global.
 Qualify ambiguous names with `await m.globalVar("libapp.so!packet")`.
-The checker infers fields for a fixed name when DWARF is available.
-Dynamic names resolve at runtime. With only a layout and a symbol, use
-`m.Packet.at((await dbg.requireSymbol("packet")).address)`.
+The checker infers fields and function signatures for fixed names.
+Dynamic names resolve at runtime. If only the layout has DWARF, use
+`m.cdef("extern struct Packet packet;");` before the same read.
 Declare missing layouts with `m.cdef` as shown in **C declarations and saved type rules**.
 
 Use `shell({command:"tail -n 40 error.log", cwd:"/srv/app", timeout_ms:3000})`
@@ -255,9 +255,12 @@ To hold peers for one step, use `await dbg.withPauseAll(async ts => { await ts.f
 `show scheduler-locking` reports `off`. Only `off` and `replay` are accepted.
 Finish each step before asking for input. Prefer `await dbg.ask(payload)` after leaving the callback.
 
-`t.eval` and GDB expressions cannot run target code. Use `whatis counted()`
-to inspect its return type. `await t.evalAllowTargetCalls("counted()")` (live
-frame 0) and typed C functions execute code on the chosen thread. Use one
+`t.eval`, GDB `p` and `whatis` are read-only. Use `whatis counted()` to inspect
+the return type. To intentionally execute a function at live frame 0, use
+`await t.evalAllowTargetCalls("counted()")` or the typed API below.
+In GDB, select `thread TID` first if multiple threads are live. Send
+`call counted()` as a standalone MCP command or use `await fmt.gdb("call counted()")`.
+Only read-only arguments are accepted. Use one
 call at a time with no other threads held by the callback. A call can change
 the process, deadlock or exit. The debugger waits for its return without a
 deadline. Native call time counts toward elapsed time only. The debugger stays
@@ -505,8 +508,10 @@ When debug information is missing, copy the C declarations into a top-level
 
 ```ts
 m.cdef(`
-    struct Node { struct Node *next; int32_t value; };
-    typedef struct { struct Node *head; uint32_t count; } List;
+	struct Node { struct Node *next; int32_t value; };
+	typedef struct { struct Node *head; uint32_t count; } List;
+	extern struct Node nodes[2];
+	int fixture_sum(int a, int b);
 `);
 console.log(m.List.layout(), m.Node.offsetOf("next"));
 ```
@@ -516,14 +521,30 @@ with the same type. Once the loader has relocated pointers, use
 `node.next.$deref()` to follow a non-null link.
 
 ```ts
-const s = await dbg.requireSymbol("nodes");
-const node = m.Node.at(s.address);
+const node = (await m.globalVar("nodes"))[0];
 console.log(node.value.$read());
+```
+
+The same session declarations drive field checks, runtime reads, casts, GDB
+`ptype`, `p nodes[0].value` and `whatis fixture_sum(7,12)`. Automatic lookup
+uses handwritten declarations first, then debug information. A unique DWARF
+definition with a conflicting layout or signature triggers a warning when
+the declaration is accepted. Check the discrepancy before calling or writing.
+Use `m.fromDwarf` to request the original type explicitly. Symbols must resolve
+uniquely on the current target. A declaration neither allocates storage nor
+creates a function. Frame locals still shadow globals in expressions.
+
+To intentionally call a verified function on the main thread, bind it first.
+Only the second line runs target code.
+
+```ts
+const sum = await dbg.thread(dbg.pid).function("fixture_sum");
+console.log((await sum(7, 12)).$read());
 ```
 
 The declaration batch becomes visible when the script passes checks and is
 accepted. Reuse `m.List` and `m.Node` in later scripts or files for this target.
-An identical declaration is safe to repeat. Conflicts reject the whole batch.
+An identical declaration is safe to repeat. Conflicting handwritten declarations reject the whole batch.
 An execution error after acceptance leaves declarations available.
 Pure C declarations persist for the session. If any declaration imports a
 target type, changing the address space or attaching new debug information

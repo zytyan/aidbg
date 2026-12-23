@@ -101,6 +101,9 @@ fn observed_entries_have_explicit_policy() {
         let result = batch(&cmd);
         if cmd.starts_with("set *") || cmd.starts_with("set {") {
             assert!(assignment(&cmd[4..]).is_err());
+        } else if cmd.starts_with("call (void*)malloc(") {
+            // An outer return cast cannot stand in for a verified prototype.
+            assert_eq!(result.err().as_deref(), Some(CALL_FORM), "{line}");
         } else if let Err(reason) = result {
             assert!(
                 reason.contains(DENIED) || reason.contains(WRITE),

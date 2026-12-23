@@ -6,6 +6,8 @@ use super::serde_qjs::Js;
 use target::expression::{Import,Bindings,Export};
 #[derive(serde::Serialize)]
 pub(super) struct Batch {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub called:Option<i32>,
     pub text:String,
     pub changes:Vec<Export>,
     pub error:Option<String>,
@@ -260,14 +262,17 @@ pub(super) fn bindings<'js>(
             }
         })?;
     }
+    for (method,origin) in [("globalVar",aidbg_model::TypeOrigin::Global),("targetFunction",aidbg_model::TypeOrigin::Function)] {
     let owner = state.clone();
-    api.set("globalVar", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, name: String| {
+    api.set(method, Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, name: String| {
         let source=owner.borrow().target.as_ref().map(|t|t.type_source());
+        let types = owner.borrow().c_types.clone();
         files::submit_lookup_job(&ctx,move || {
-            let global=source.ok_or_else(no_target)?.resolve_global(&name)?;
+            let global=source.ok_or_else(no_target)?.resolve_symbol(&types, &name, origin)?;
             Ok(files::Output::GlobalVar(Box::new(global)))
         })
     })?)?;
+    }
     let owner = state.clone();
     api.set("localVar", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<target::api::LocalVarArgs>| {
         files::check_capacity(&ctx)?;
@@ -394,10 +399,7 @@ pub(super) fn bindings<'js>(
         let c=s.c_types.clone();
         let source=s.target.as_ref().map(|t|t.type_source());
         files::submit_lookup_job(&ctx,move ||{
-            let graph=match c.get(&name){
-                Some(graph)=>graph,
-                None=>source.ok_or_else(no_target)?.resolve_auto_type(&name)?,
-            };
+            let graph=c.resolve(source.as_ref(), aidbg_model::TypeOrigin::Auto, &name)?;
             Ok(files::Output::TypeGraph(Box::new(graph)))
         })
     })?)?;

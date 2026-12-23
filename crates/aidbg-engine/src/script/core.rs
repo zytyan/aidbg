@@ -96,6 +96,7 @@ pub struct Target {
     image: Option<OfflineImage>,
     dwarf: Option<OnceLock<std::result::Result<Option<DwarfImage>, String>>>,
     btf: std::sync::RwLock<Option<Btf>>,
+    pub(crate) c_types: std::sync::RwLock<std::sync::Arc<super::session::target::cdef::Namespace>>,
     pub attached_dwarf: std::sync::RwLock<Vec<AttachedDwarf>>,
     architecture: &'static str,
     executable: Option<ExecutableMetadata>,

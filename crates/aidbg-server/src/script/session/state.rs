@@ -122,6 +122,11 @@ impl State {
         .expect("serializable LaunchStatus"))
     }
 
+    pub(super) fn publish_types(&mut self, types: std::sync::Arc<target::cdef::Namespace>) {
+        if let Some(target) = &mut self.target { target.set_c_types(types.clone()); }
+        self.c_types = types;
+    }
+
     pub(super) fn debug_info_changed(&mut self) {
         self.type_revision += 1;
         // Imported layouts can be nested, including through pointers.
@@ -129,6 +134,7 @@ impl State {
         if self.c_types.imports_target() {
             self.c_types = Default::default();
         }
+        self.publish_types(self.c_types.clone());
     }
 
     // A script can survive fork/exec. Its callback grants, frame selections

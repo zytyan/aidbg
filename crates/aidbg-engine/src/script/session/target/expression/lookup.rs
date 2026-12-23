@@ -3,6 +3,16 @@ impl Reader<'_> {
     fn bind(&mut self, name: &str) -> Result<Root> {
         if name.is_empty() || name.len() > 1024 { return Err(error("expected a variable name")) }
         let lazy = !self.types.export;
+        let global = name.strip_prefix("::").unwrap_or(name);
+        let namespace = self.target.c_types();
+        let manual = namespace.contains(aidbg_model::TypeOrigin::Global, global);
+        let declared = |target: &Target| -> Result<Root> {
+            let value = target.type_source().resolve_symbol(&namespace, global, aidbg_model::TypeOrigin::Global)?;
+            Ok(Root { graph:value.graph, address:Some(value.address.0), binding:None })
+        };
+        if manual && (global != name || qualified_name(global).0.is_some()) {
+            return declared(self.target);
+        }
         let binding = match &*self.target {
             Target::Core(core) if core.attached_dwarf.read().unwrap_or_else(|e| e.into_inner()).is_empty() =>
                 core.expression_variable(self.tid, self.frame as usize, name, self.deadline, lazy)?,
@@ -21,16 +31,21 @@ impl Reader<'_> {
             }
             _ => {
                 let row = self.target.inspect_type_of_var(TypeOfVarArgs {
-                    name: name.into(), tid: Some(self.tid), frame: Some(self.frame), local_only: false,
+                    name: name.into(), tid: Some(self.tid), frame: Some(self.frame), local_only: manual,
                 })?;
                 if let Some(msg) = row.diagnostic { return Err(error(msg)); }
+                if manual && row.graph.is_none() { return declared(self.target); }
                 return Ok(Root {
                     graph: row.graph.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?,
                     binding: None, address: None,
                 });
             }
-        }.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?;
-        Ok(Root { graph: binding.graph.clone(), binding: Some(binding), address: None })
+        };
+        if manual && !binding.as_ref().is_some_and(|b| b.local()) {
+            return declared(self.target);
+        }
+        let binding = binding.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?;
+        Ok(Root { graph: namespace.prefer(binding.graph.clone()), binding: Some(binding), address: None })
     }
 
     fn leaf(&mut self, s: &str) -> Result<Evaluation> {

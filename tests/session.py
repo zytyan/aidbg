@@ -56,7 +56,7 @@ class Client:
         assert 'declare const createCompletion: typeof import("aidbg").createCompletion;' in docs["declarations"]
         assert node_types == docs["modules"]
         text = self.rpc("tools/call", name="docs", arguments={})["content"][0]["text"]
-        assert "Quick Start" in text and len(text.encode()) <= 6 * 1024 and "guide" in text, text
+        assert "Quick Start" in text and len(text.encode()) <= 8 * 1024 and "guide" in text, text
         self.basic_help = text
         assert self.instructions == text
         self.quick_start = self.rpc("tools/call", name="docs",
@@ -793,7 +793,7 @@ def validate_help_live(client, pid, request):
     request(b"V")
     snippets = re.findall(r"```ts\n(.*?)```", client.instructions, re.S)
     assert len(snippets) == 7 and "m.globalVar(" in snippets[0]
-    assert "m.cdef(" in snippets[1] and "m.Buffer.at(" in snippets[2] and "m.cdef(" not in snippets[2]
+    assert "m.cdef(" in snippets[1] and 'm.globalVar("sample_buffer")' in snippets[2] and "m.cdef(" not in snippets[2]
     for snippet in snippets:
         count = 1 if ".waitHit(" in snippet else 3 if "createCompletion()" in snippet else 0
         reply = client.script(snippet, result_wait_ms=0 if count else 5000)
@@ -805,7 +805,7 @@ def validate_help_live(client, pid, request):
         assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
         assert not any(row["value"]["kind"].endswith("_error") for row in reply["output"]), reply
         values = logs(reply)
-        if "m.globalVar(" in snippet:
+        if snippet == snippets[0]:
             assert values[:3] == [[3, 9], [12], [29]] and json.loads(values[3][0])["length"] == 3, reply
         elif "fmt.gdb(" in snippet:
             rendered = [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
@@ -815,7 +815,8 @@ def validate_help_live(client, pid, request):
             assert memory.splitlines()[0].endswith(": 0x3") and "ret" in instructions, reply
         elif "m.cdef(" in snippet:
             assert values == [[32, 24, 65], [123]], reply
-        elif "m.Buffer.at(" in snippet:
+            assert not any(r["value"].get("code") == "CDEF_MISMATCH" for r in reply["output"]), reply
+        elif snippet == snippets[2]:
             assert values == [[2, 1]], reply
         elif count == 1:
             address = logs(client.script('console.log(String((await dbg.requireSymbol("packet")).address));'))[0][0]
@@ -906,6 +907,61 @@ def validate_once(client, fixture, owned):
         assert len(errors)==1 and "intentional one-shot failure" in str(errors),reply
         assert logs(reply)==[[0,0],[1,0]] and not reply["paused_threads"],reply
         owned.remove(pid)
+
+
+def validate_c_declarations(client, fixture, directory, owned):
+    stripped = directory / "cdef-no-debug"
+    subprocess.run(["objcopy", "--strip-debug", fixture, stripped], check=True)
+
+    def output(reply):
+        return [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
+
+    declaration = 'm.cdef("struct Packet { int count; }; extern struct Packet packet; int fixture_sum(int,int);");'
+    for path in (fixture, str(stripped)):
+        pid = client.tool("run", pause=True, path=path, arg=["child"])["result"]["pid"]
+        owned.add(pid)
+        try:
+            client.script(RUN_TO + 'await runTo("fixture_stop");')
+            if path == fixture:
+                assert logs(client.script("""
+                    const sum = await dbg.thread(dbg.pid).function("fixture_sum");
+                    console.log((await sum(4, 5)).$read());
+                """)) == [[9]]
+                client.script(declaration + "dbg.unknown();", invalid=True)
+                assert logs(client.script('console.log((await m.globalVar("packet")).length.$read());')) == [[3]]
+                # A type alone must override a DWARF variable's referenced layout.
+                override = client.script('m.cdef("struct Header { int first; };");')
+                assert "CDEF_MISMATCH" in str(override["output"]), override
+                assert logs(client.script('console.log((await m.globalVar("global_context")).first.$read());')) == [[42]]
+                assert output(client.tool("gdb", command="p global_context.first")) == ["42"]
+                submitted = client.script(declaration)
+                warnings = [r["value"]["text"] for r in submitted["output"] if r["value"].get("code") == "CDEF_MISMATCH"]
+                assert len(warnings) == 2 and all("Warning" in w and "DWARF" in w for w in warnings), submitted
+                assert logs(client.script('console.log(m.Packet.$size, m.fromDwarf("Packet").$size > 4);')) == [[4, True]]
+            repeat = client.script(declaration)
+            assert not any(r["value"].get("code") == "CDEF_MISMATCH" for r in repeat["output"]), repeat
+            reply = client.script("""
+                const t = dbg.thread(dbg.pid);
+                const sum = await t.function("fixture_sum");
+                const p = await m.globalVar("packet");
+                const n: number = (await sum(7,12)).$read();
+                console.log(p.count.$read(), n, (await t.evalAllowTargetCalls("fixture_sum(30,-1)")).value);
+                console.log(await fmt.gdb("call fixture_sum($a,9)", {a: 6}));
+            """, result_wait_ms=5000)
+            assert logs(reply) == [[3, 19, 29], ["15"]] and reply["paused_threads"] == [pid], reply
+            client.script('console.log((await m.globalVar("packet")).length.$read());', invalid=True)
+            client.script('const f = await dbg.thread(dbg.pid).function("fixture_sum"); await f("bad",1);', invalid=True)
+            client.script('await fmt.gdb("p fixture_sum(7,12)");', invalid=True)
+            client.script('await fmt.gdb("call fixture_sum(7,12); p 42");', invalid=True)
+            client.script('m.cdef("extern long packet;");', invalid=True)
+            layout, field, returns = output(client.tool("gdb", command="ptype Packet; p packet.count; whatis fixture_sum(1,2)"))
+            assert "int count" in layout and field == "3" and returns == "int"
+            assert "m.cdef" in str(output(client.tool("gdb", command="help call")))
+            called = client.tool("gdb", command="call fixture_sum(7,9)")
+            assert output(called) == ["16"] and called["paused_threads"] == [pid], called
+        finally:
+            client.script("await dbg.kill();")
+            owned.remove(pid)
 
 
 def validate_native_gdb(client, fixture, owned):
@@ -4444,6 +4500,11 @@ def main():
                     validate_sparse_elf(sparse_client, directory)
                 finally:
                     sparse_client.close()
+                symbols_client = Client(client_exe, socket, token + "-declarations")
+                try:
+                    validate_c_declarations(symbols_client, fixtures[0], directory, owned)
+                finally:
+                    symbols_client.close()
                 validate_simultaneous_stops(client_exe, socket, fixtures[0], server.pid, directory, owned)
                 validate_text_output(client, fixtures[0], owned)
                 validate_tool_diagnostics(client, fixtures[0], owned)

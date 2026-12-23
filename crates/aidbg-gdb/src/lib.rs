@@ -146,7 +146,7 @@ impl Effect {
 
 #[derive(Clone, Copy)]
 enum Parser {
-    Group, Leaf(ParseFn), If, While, Else, End, LoopBreak, LoopContinue, ThreadApply,
+    Group, Leaf(ParseFn), Call, If, While, Else, End, LoopBreak, LoopContinue, ThreadApply,
 }
 
 #[derive(Clone, Copy)]

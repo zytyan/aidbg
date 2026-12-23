@@ -38,6 +38,7 @@ impl Live {
             watch_values: BTreeMap::new(),
 
             linked: Vec::new(),
+            c_types: Default::default(),
             dwarf: Vec::new(),
             auto_scratch: true,
             scratch: None,

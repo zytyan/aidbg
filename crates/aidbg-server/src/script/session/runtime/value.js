@@ -405,6 +405,7 @@ function invoke(info, store, args) {
     const ret = typeInfo(resolve(info.returns));
     const stack = new Error().stack;
     return Promise.resolve().then(async () => {
+        store.validateThread?.();
         host.call({tid,address:checkedWord(store[valueKeys.address]),args:encoded,returns:ret.scalar ?? ret.kind,fixed:info.args.length,variadic:info.variadic});
         const bytes = await waitCall();
         action("call",tid,undefined,undefined,stack);

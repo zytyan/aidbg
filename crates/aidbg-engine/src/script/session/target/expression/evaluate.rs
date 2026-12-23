@@ -192,7 +192,7 @@ impl Reader<'_> {
                 }
                 match &f.kind {
                     Name(n) => {
-                        let g = self.target.type_source().resolve_dwarf_type(n)?;
+                        let g = self.target.c_types().resolve(Some(&self.target.type_source()), aidbg_model::TypeOrigin::Function, n)?;
                         if let Node::Function {
                             args: params,
                             variadic,

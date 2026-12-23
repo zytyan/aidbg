@@ -211,6 +211,18 @@ pub(super) fn run(
                 continue;
             }
             execution.begin(false, "callback");
+            // Share the async suspension, return and timeout path with fmt.gdb.
+            // Encode the complete command as data, never interpolate expression source.
+            if let Command::Gdb(request) = &command
+                && aidbg_expr::standalone_call(&request.command).is_some()
+            {
+                let command_json = serde_json::to_string(&request.command).expect("string");
+                command = Command::Script(crate::rpc::RunScriptRequest {
+                    source: Some(run_script_request::Source::Src(format!("await fmt.gdb({command_json});"))),
+                    result_wait_ms: 5000,
+                    ..Default::default()
+                }, None);
+            }
             let result_wait_ms = match &command {
                 Command::Script(request, _) => request.result_wait_ms,
                 Command::ScriptWait(_,ms) => *ms,
@@ -265,7 +277,7 @@ pub(super) fn run(
                     let current = state.borrow();
                     checker.submit(check::Submission {
                         id, src, generation, lookup_generation:current.lookup_generation,
-                        type_revision:current.type_revision,namespace:current.c_types.clone(),prepared:Vec::new(),
+                        type_revision:current.type_revision,namespace:current.c_types.clone(),warnings:vec![],prepared:Vec::new(),
                         globals:exports.declarations(), timing:_timing.take(),
                     }, &current, cancel.clone(), observer.take())
                 })();
@@ -321,7 +333,7 @@ pub(super) fn run(
                     }
                     Command::Script(..) => {
                         let checked = checked.expect("script check completed");
-                        let check::Submission {id, src, generation, lookup_generation, globals, namespace, prepared, type_revision, ..} = checked.script;
+                        let check::Submission {id, src, generation, lookup_generation, globals, namespace, warnings, prepared, type_revision, ..} = checked.script;
                         if generation != current_generation || lookup_generation != state.borrow().lookup_generation {
                             return Err(error("target changed while checking script"));
                         }
@@ -355,7 +367,13 @@ pub(super) fn run(
                         drop(current);
                         let prepare:Function=api.get("prepareTypes")?;
                         prepare.call::<_,()>((id,serde_qjs::Js(prepared))).catch(&ctx).map_err(|e|error(e.to_string()))?;
-                        state.borrow_mut().c_types=namespace;
+                        {
+                            let mut current = state.borrow_mut();
+                            current.publish_types(namespace);
+                            for text in warnings {
+                                current.log(id,serde_json::json!({"kind":"diagnostic","code":"CDEF_MISMATCH","text":text}));
+                            }
+                        }
                         let js = format!("const [console, fmt, m] = globalThis.__aidbgOutput({id}, {generation});\n{js}");
                         response["status"] = serde_json::Value::from("accepted");
                         let core = {

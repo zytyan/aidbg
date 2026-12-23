@@ -19,6 +19,7 @@ pub(super) struct Submission {
     pub namespace: Arc<Namespace>,
     pub type_revision:u64,
     pub prepared: Prepared,
+    pub warnings: Vec<String>,
     pub id: u64,
     pub src: String,
     pub globals: String,
@@ -44,6 +45,7 @@ fn compile(
         if queries.len() > 1024 {
             return Err(error("too many type queries"));
         }
+        let previous = script.namespace.clone();
         for (index,(origin,text,_)) in queries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) { return Err(error("script cancelled")); }
             if *origin==TypeOrigin::Cdef {
@@ -51,24 +53,28 @@ fn compile(
                     .map_err(|e| TypeQueryError(index,e.to_string()))?;
             }
         }
+        if !Arc::ptr_eq(&previous, &script.namespace) && let Some(source) = &types {
+            script.warnings = script.namespace.warnings_since(&previous, source);
+        }
         let mut answers = Vec::with_capacity(queries.len());
         let mut size = 0;
         for (index,(origin, name, prefix)) in queries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(error("script cancelled"));
             }
-            let source=|| types.as_ref().ok_or_else(super::no_target);
-            let (key,result)=match origin {
-                TypeOrigin::Cdef=>{answers.push(None);continue},
-                TypeOrigin::Global=>("global",source().and_then(|t|t.resolve_global(name).map(|v|v.graph))),
-                TypeOrigin::Auto=>match script.namespace.get(name){
-                    Some(g) if script.namespace.imports_target()=>("auto",Ok(g)),
-                    Some(g)=>("c",Ok(g)),
-                    None=>("auto",source().and_then(|t|t.resolve_auto_type(name))),
-                },
-                TypeOrigin::Btf=>("btf",source().and_then(|t| t.resolve_btf_type(name))),
-                TypeOrigin::Dwarf=>("dwarf",snapshot_timing::measure("dwarf_query",||source()?.resolve_dwarf_type(name))),
+            let key = match origin {
+                TypeOrigin::Cdef => { answers.push(None); continue },
+                TypeOrigin::Global | TypeOrigin::Function => "symbol",
+                TypeOrigin::Auto => "auto",
+                TypeOrigin::Btf => "btf",
+                TypeOrigin::Dwarf => "dwarf",
             };
+            let result = snapshot_timing::measure("dwarf_query", ||
+                script.namespace.resolve(types.as_ref(), *origin, name));
+            let key = if key == "auto" && !script.namespace.imports_target()
+                && script.namespace.contains(*origin, name) {
+                "c"
+            } else { key };
             // Preserve catchable errors for explicit queries without retrying
             // a failed scan on the session thread.
             let (graph,err)=match result{
@@ -87,7 +93,7 @@ fn compile(
                 return Err(error("type answers too large"));
             }
             // Global addresses depend on current module mappings. Resolve them at the call site.
-            if *origin != TypeOrigin::Global { script.prepared.push((key,name.clone(),graph,err)); }
+            if key != "symbol" { script.prepared.push((key,name.clone(),graph,err)); }
             answers.push(answer);
         }
         Ok(answers)

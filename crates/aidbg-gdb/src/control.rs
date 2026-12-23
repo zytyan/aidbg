@@ -118,6 +118,9 @@ fn body<'a>(backend: &dyn GdbHost, lines: &mut std::slice::Iter<'_, &'a str>,
                 }
                 Statement::Command(Invocation::parse(backend, entry, path, &mut cursor)?)
             }
+            // The session handles standalone calls asynchronously. No batch,
+            // abbreviation, loop or thread-apply command can start one here.
+            Parser::Call => return Err(syntax("send call function(args) as a standalone command")),
             Parser::Group => return Err(syntax("expected a subcommand")),
         };
         statements.push(node);

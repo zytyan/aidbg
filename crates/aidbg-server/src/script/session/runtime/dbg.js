@@ -2,7 +2,7 @@
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
 import { localValue } from "aidbg:runtime/value";
 import { batch, evaluate } from "aidbg:runtime/expressions";
-import { waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
+import { valueStore, waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
 import { describeHandle, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
@@ -267,6 +267,20 @@ function makeThread(tid, controlled = false, callback) {
         get status() { return status(); },
         async readRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, false)); },
         async readFullRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, true)); },
+        async function(name) {
+            if (typeof name !== "string" || !name) throw new TypeError("expected a function name");
+            const revision = jsState.typeRevision();
+            const validate = () => {
+                check();
+                if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+            };
+            const submit = () => { validate(); return host.targetFunction(name); };
+            const result = host.contextId() ? await submit() : await queueLookup(submit);
+            validate();
+            const fn = dwarfType(result).at(result.address, tid);
+            valueStore(fn).validateThread = validate;
+            return fn;
+        },
         async localVar(name, {frame = 0} = {}) {
             if (typeof name !== "string" || !name) throw new TypeError("expected a local variable name");
             if (!Number.isInteger(frame) || frame < 0 || frame >= 1024) throw new RangeError("localVar frame must be in 0..1023");

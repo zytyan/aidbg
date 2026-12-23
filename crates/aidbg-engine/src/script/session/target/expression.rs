@@ -66,6 +66,8 @@ impl Types {
     }
 
     fn lookup(&mut self, t: &Target, s: &str, suggest: bool) -> Result<Graph> {
+        let namespace = t.c_types();
+        if let Some(graph) = namespace.get(s) { return Ok(graph); }
         use symbols::inspect::type_graph::TypeNameMatch;
         if !self.export && qualified_name(s).0.is_none() {
             let _phase = crate::snapshot_timing::phase("expression_type");
@@ -77,13 +79,13 @@ impl Types {
                 _ => t.type_source().type_graphs(s, TypeNameMatch::Expression, true, 0, 5, None)?,
             };
             if matches.len() == 1 {
-                return Ok(matches.pop().unwrap().1);
+                return Ok(namespace.prefer(matches.pop().unwrap().1));
             }
             if !suggest && crate::cpp_names::standard_type_alias(s).is_none() {
                 return Err(error("no unique DWARF type"));
             }
         }
-        t.type_source().lookup_dwarf_type(s, suggest)
+        t.type_source().lookup_dwarf_type(s, suggest).map(|g|namespace.prefer(g))
     }
 }
 
@@ -221,7 +223,7 @@ impl Target {
             let name = match &f.kind {
                 Kind::Name(n) if !n.starts_with('$') => n,
                 Kind::Cast(_, ty, x) if let Kind::Name(n) = &x.kind => {
-                    let signature = self.type_source().resolve_dwarf_type(n)?;
+                    let signature = self.c_types().resolve(Some(&self.type_source()), aidbg_model::TypeOrigin::Function, n)?;
                     let (params, ret, var) = signature.signature().ok_or("unsupported call ABI")?;
                     let spelled = ty.split_whitespace().collect::<String>();
                     let mut canonical = typename(&return_type(signature.clone())?);
@@ -241,7 +243,7 @@ impl Target {
                     canonical.push(')');
                     if var || ret.is_empty() || spelled != canonical.replace(' ', "") {
                         return Err(error(
-                            "function pointer cast does not match DWARF signature",
+                            "function pointer cast does not match declared signature",
                         ));
                     }
                     n

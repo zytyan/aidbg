@@ -74,6 +74,6 @@ pub(crate) fn confirm(ctx: &mut GdbContext<'_>) -> Result<()> {
     Ok(())
 }
 pub(crate) fn calls(ctx: &mut GdbContext<'_>) -> Result<()> {
-    ctx.backend.emit("Permission to call functions in the program is off.");
+    ctx.backend.emit("Implicit target calls are off. Only standalone call function(args) explicitly executes target code.");
     Ok(())
 }

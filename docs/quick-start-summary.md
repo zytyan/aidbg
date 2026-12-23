@@ -10,7 +10,7 @@ Resume within 1 hour of inactivity with `connect({session:previousToken})`. To s
 
 ## Read a running service · no pause
 
-**First script** · pass the global variable name from the source. With DWARF, aidbg checks fields of fixed names before execution.
+**First script** · pass the global variable name from the source. Fixed names enable field checks before execution. Use a module prefix for duplicates, e.g. `await m.globalVar("libapp.so!packet")`.
 
 | C global | Read a field |
 | --- | --- |
@@ -22,9 +22,9 @@ const p = await m.globalVar("packet");
 console.log(p.length.$read(), p.tail[1].$read());
 let link = p.node;
 for (let i = 0; i < 16 && link.$read() !== 0n; ++i) {
-    const node = link.$deref();
-    console.log(node.value.$read());
-    link = node.next;
+	const node = link.$deref();
+	console.log(node.value.$read());
+	link = node.next;
 }
 fmt.print(p.$format());
 console.log(dbg.stringify(p.$toJS()));
@@ -32,26 +32,27 @@ console.log(dbg.stringify(p.$toJS()));
 
 - `ptr.$read()` gives a bigint address. `ptr.$deref()` gives the pointed-to object.
 - To sample again outside a pause, use `await sleep(100)` then read the field again.
-- For a known layout and address, use `m.Packet.at(address)` with DWARF, BTF or a C declaration. For a symbol without variable DWARF use `m.Packet.at((await dbg.requireSymbol("packet")).address)`.
+- For a known layout and address, use `m.Packet.at(address)` with DWARF, BTF or a C declaration. For a named global use `extern` below.
 - Unsure of the type? Run `console.log(await m.findTypes("Packet"))` in a separate script. Match the exact case. Select a module with `m["libapp.so!Packet"]`.
 - Runtime type name · `const T = await m.resolve(name)`.
 
-## Only if the type is missing · declare it once
+## Missing debug info · declare types and symbols once
 
-If `m.Buffer` fails with a missing type, submit a new script with the original C declarations at the top. `m.cdef` computes padding and alignment. Copy fields exactly, including `_Alignas` and any `#pragma pack(push, 1)` / `#pragma pack(pop)` lines. Omit includes and macros.
+If a symbol has no DWARF, put its original declaration at the top of a script. `m.cdef` computes padding and alignment. Copy fields exactly, including `_Alignas` and any `#pragma pack(push, 1)` / `#pragma pack(pop)` lines. Omit includes and macros.
 
 ```ts
 m.cdef(`
-    struct Buffer {
-        uint32_t length;
-        uint16_t flags;
-        uint8_t tag[8];
-        struct Buffer *next;
-        uint8_t *data;
-    };
+	struct Buffer {
+		uint32_t length;
+		uint16_t flags;
+		uint8_t tag[8];
+		struct Buffer *next;
+		uint8_t *data;
+	};
+	extern struct Buffer sample_buffer;
+	int fixture_sum(int a, int b);
 `);
-const s = await dbg.requireSymbol("sample_buffer");
-const b = m.Buffer.at(s.address);
+const b = await m.globalVar("sample_buffer");
 console.log(m.Buffer.$size, m.Buffer.offsetOf("data"), b.tag[0].$read());
 if (b.length.$read() && b.data.$read() !== 0n) console.log(b.data[0].$read());
 ```
@@ -59,10 +60,11 @@ if (b.length.$read() && b.data.$read() !== 0n) console.log(b.data[0].$read());
 Next `script_run` or another file in the same session · reuse the type directly.
 
 ```ts
-const address = (await dbg.requireSymbol("sample_buffer")).address;
-const buf = m.Buffer.at(address);
+const buf = await m.globalVar("sample_buffer");
 console.log(buf.length.$read(), buf.flags.$read());
 ```
+
+Scripts and GDB use the same declarations. Handwritten types take priority over DWARF. A mismatch warns at declaration time. Check the layout or ABI before using it. Inspect the original with `m.fromDwarf("Buffer")`.
 
 ## GDB · MCP gdb({command}) or inside scripts
 
@@ -71,13 +73,23 @@ console.log(buf.length.$read(), buf.flags.$read());
 const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet; disassemble fixture_stop");
 ```
 
+Try `p sample_buffer.length`, `ptype struct Buffer` or `whatis fixture_sum(7, 12)`. These only inspect.
+
+## Intentional target calls · live process only
+
+Calls can change the process or block. Verify the prototype and choose the calling thread. Use one of these forms once.
+
+- TypeScript on the main thread · `const sum = await dbg.thread(dbg.pid).function("fixture_sum"); console.log((await sum(7, 12)).$read());`
+- GDB · select `thread TID` at frame 0, then send `call fixture_sum(7, 12)` alone via MCP gdb or `await fmt.gdb("call fixture_sum(7, 12)")`.
+- On `wait_timeout`, use `script_wait` with the returned script ID. Never repeat a call with an unknown result.
+
 ## tbreak · registers · caller's locals
 
 ```ts
 const hit = await dbg.hardwareBreakpointOnce("fixture_stop", async ({thread: t}) => {
-    const arg = await t.eval(dbg.arch === "x86_64" ? "$rdi" : "$x0");
-    const local = await t.localVar("local", {frame: 1});
-    console.log(arg.value, local.length.$read());
+	const arg = await t.eval(dbg.arch === "x86_64" ? "$rdi" : "$x0");
+	const local = await t.localVar("local", {frame: 1});
+	console.log(arg.value, local.length.$read());
 }).waitHit(1000);
 if (!hit) console.log("timeout");
 ```
@@ -96,12 +108,12 @@ if (!hit) console.log("timeout");
 const done = createCompletion();
 let n = 0;
 const bp = dbg.hardwareBreakpoint("fixture_stop", hit => {
-    if (++n !== 3) return;
-    console.log(hit.thread.tid);
-    done.complete();
+	if (++n !== 3) return;
+	console.log(hit.thread.tid);
+	done.complete();
 });
 try {
-    if (!await done.wait(2000)) console.log("timeout", n);
+	if (!await done.wait(2000)) console.log("timeout", n);
 } finally { bp.remove(); }
 ```
 
@@ -112,7 +124,7 @@ const sample = await dbg.snapshot();
 console.log(sample.threads.map(t => t.tid));
 const t = dbg.thread(dbg.pid);
 const state = await t.withPauseThis(async t => ({
-    regs: await t.readRegisters(), stack: await t.backtrace(8)
+	regs: await t.readRegisters(), stack: await t.backtrace(8)
 }));
 console.log(state);
 ```

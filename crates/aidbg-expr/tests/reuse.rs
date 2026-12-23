@@ -2,6 +2,16 @@ use aidbg_expr::{Access, Kind, batch, syntax, syntax_with_types};
 use std::sync::Arc;
 
 #[test]
+fn only_standalone_call_can_dispatch() {
+    assert_eq!(batch("call fn($i)").unwrap().reads, ["i"]);
+    for command in ["p fn(1)", "call fn(other())", "thread apply all call fn(1)",
+                    "p 1; call fn(1)", "call fn(1)\np 2"] {
+        assert!(batch(command).is_err(), "{command}");
+    }
+    assert!(batch("whatis fn(1)").is_ok());
+}
+
+#[test]
 fn shares_syntax_without_sharing_context_or_call_permission() {
     let tree = syntax("conns[$i]->rbytes").unwrap();
     let plan = batch("p conns[$i]->rbytes").unwrap();

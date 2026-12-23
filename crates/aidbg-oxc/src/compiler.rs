@@ -277,14 +277,10 @@ impl Compiler {
                         && let Some(value)=constant(&sem,arg){
                         expressions.insert(arg.span(),value);
                     }
-                    let Expression::Identifier(receiver) = &m.object else {
-                        continue;
-                    };
-                    if receiver.name != "m"
-                        || receiver
-                            .reference_id
-                            .get()
-                            .is_some_and(|r| sem.scoping().get_reference(r).symbol_id().is_some())
+                    let type_system = matches!(&m.object, Expression::Identifier(receiver)
+                        if receiver.name == "m" && !receiver.reference_id.get()
+                            .is_some_and(|r| sem.scoping().get_reference(r).symbol_id().is_some()));
+                    if !type_system && m.property.name != "function"
                     {
                         continue;
                     }
@@ -299,6 +295,7 @@ impl Compiler {
                         continue
                     }
                     let origin = match m.property.name.as_str() {
+                        "function" if !dynamic_dwarf => TypeOrigin::Function,
                         "globalVar" if !dynamic_dwarf => TypeOrigin::Global,
                         "fromDwarf" => TypeOrigin::Dwarf,
                         "fromBtf" => TypeOrigin::Btf,
@@ -310,7 +307,7 @@ impl Compiler {
                     }
                     let [arg]=&call.arguments[..] else{continue};
                     let Some(name)=arg.as_expression().and_then(|e|constant(&sem,e)) else {
-                        if origin==TypeOrigin::Global { continue }
+                        if matches!(origin, TypeOrigin::Global | TypeOrigin::Function) { continue }
                         out.error(src,span,"TYPE_NAME","For a dynamic type name use const T = await m.resolve(name).");
                         continue
                     };
@@ -368,9 +365,9 @@ impl Compiler {
         checker.expressions=expressions;
         for (end, i) in calls {
             if let Some(t) = &targets[i] {
-                let result = if queries[i].0 == TypeOrigin::Global {
+                let result = if matches!(queries[i].0, TypeOrigin::Global | TypeOrigin::Function) {
                     use crate::types::Ty;
-                    Ty::of("Promise", Ty::of("Value.At", t.clone()))
+                    Ty::of("Promise", checker.value_of(t))
                 } else { t.clone() };
                 checker.targets.insert(end, result);
             }

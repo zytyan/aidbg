@@ -533,6 +533,9 @@ export interface Thread {
     /** Read-only DWARF snapshot of a local or argument in frame 0 by default.
      * A running thread stops briefly for capture. Pointer $deref() reads live memory. */
     localVar(name: string, options?: { frame?: number }): Promise<any>;
+    /** Bind a unique function symbol to this thread using m.cdef first, then DWARF.
+     * Only invoking the result executes target code. const sum = await t.function("sum"); */
+    function(name: string): Promise<any>;
     /** Read only. (await t.eval("conns[$i]->rbytes", { locals: { i: 1 } })).value
      * Uses frame 0 by default. Frame reads can temporarily stop this thread. */
     eval(expr: string, options?: { frame?: number; locals?: object }): Promise<EvalResult>;
@@ -1447,12 +1450,13 @@ export declare namespace Type {
 
 export interface TypeSystem {
     /** Top level only. m.cdef(`struct Node { int id; struct Node *next; };`); use m.Node.at(address) in this or later scripts.
+     * Bind symbols with extern declarations and function prototypes. Handwritten declarations override DWARF and warn on conflicts.
      * Fields support _Alignas(n) and _Alignas(type). Put #pragma pack(push, n) and #pragma pack(pop)
      * on separate lines in the same call. Packing state is local to the call. */
     cdef(declarations: string): void;
     /** Resolve a dynamic type name off the session thread. For a fixed name use m.Packet.at(address). */
     resolve(name: string): Promise<Type.Base<any>>;
-    /** Live DWARF global, no thread stop. A fixed name enables field checking.
+    /** Live global, no thread stop. Looks up an extern in m.cdef first, then DWARF. A fixed name enables field checking.
      * const packet = await m.globalVar("packet"); console.log(packet.length.$read()); */
     globalVar(name: string): Promise<any>;
     dwarfIdentity(type: Type.Base<unknown>): DwarfIdentity | undefined;

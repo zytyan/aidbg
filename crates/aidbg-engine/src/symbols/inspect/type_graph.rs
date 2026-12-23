@@ -1114,8 +1114,11 @@ impl Builder<'_, '_> {
                     if fields.len() >= 1024 {
                         return Err(error("DWARF aggregate has too many members"));
                     }
-                    natural = natural.max(self.align(ty));
-                    if bit.is_none() {
+                    let field_align = self.align(ty);
+                    natural = natural.max(field_align);
+                    // Only misaligned members constrain packing. A byte array
+                    // at offset 6 says nothing about a later pointer's alignment.
+                    if bit.is_none() && !offset.is_multiple_of(field_align as u64) {
                         offsets |= offset;
                     }
                     fields.push(Member {
@@ -1318,11 +1321,23 @@ impl Graph {
         {
             return false;
         }
+        self.compare_layout(partial, true)
+    }
+
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.compare_layout(other, false)
+    }
+
+    fn compare_layout(&self, partial: &Self, completion: bool) -> bool {
         let mut mapped = vec![None; partial.nodes.len()];
+        let mut visited = std::collections::BTreeSet::new();
         let mut work = vec![(self.root, partial.root)];
         let mut completed = false;
         while let Some((full, old)) = work.pop() {
-            if let Some(previous) = mapped[old] {
+            if !completion {
+                // C interns repeated nodes. DWARF may encode a distinct DIE for each use.
+                if !visited.insert((full, old)) { continue; }
+            } else if let Some(previous) = mapped[old] {
                 if previous != full { return false; }
                 continue;
             }
@@ -1344,7 +1359,7 @@ impl Graph {
                 }
                 (Node::Aggregate { name, union, size, align, fields, bases, related },
                  Node::Aggregate { name: n, union: u, size: s, align: a, fields: f, bases: b, related: r }) => {
-                    if (name, union, size, align) != (n, u, s, a)
+                    if (completion && name != n) || (union, size, align) != (u, s, a)
                         || fields.len() != f.len() || bases.len() != b.len() || related.len() != r.len()
                     {
                         return false;
@@ -1366,7 +1381,7 @@ impl Graph {
                 _ => return false,
             }
         }
-        completed
+        !completion || completed
     }
 
     pub(crate) fn size(&self) -> Option<usize> {

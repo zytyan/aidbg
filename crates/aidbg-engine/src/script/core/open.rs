@@ -40,6 +40,7 @@ impl Target {
             image: None,
             dwarf: None,
             btf: Default::default(),
+            c_types: Default::default(),
             attached_dwarf: Default::default(),
             expression_views: Default::default(),
             expression_images: OnceLock::new(),

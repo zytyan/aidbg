@@ -277,6 +277,7 @@ pub struct Live {
     watch_values: BTreeMap<u32, u64>,
 
     linked: Vec<LinkedSymbols>,
+    c_types: Arc<cdef::Namespace>,
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub auto_scratch: bool,
     pub scratch: Option<super::inferior::Scratch>,
@@ -671,6 +672,8 @@ pub enum TypeSource {
     File(super::dwarf::AttachedDwarf),
     Core(Arc<Core>),
     Live {
+        pid: i32,
+        extra: Vec<Arc<[api::SymbolInfo]>>,
         root: PathBuf,
         start: u64,
         dwarf: Vec<super::dwarf::AttachedDwarf>,
@@ -719,7 +722,7 @@ impl TypeSource {
                 deadline,
                 module,
             ),
-            Self::Live { root, start, dwarf } => {
+            Self::Live { root, start, dwarf, .. } => {
                 if procfs::start_ticks(root).ok() != Some(*start) {
                     return Err(error("target process no longer exists"));
                 }

@@ -86,6 +86,7 @@ impl TryFrom<i64> for JsInt {
 pub enum TypeOrigin {
     Auto,
     Global,
+    Function,
     Cdef,
     Dwarf,
     Btf,

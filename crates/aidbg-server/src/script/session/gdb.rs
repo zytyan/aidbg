@@ -108,6 +108,29 @@ impl State {
             else if args.locals.is_empty() { Some(Bindings::default()) }
             else { Some(Bindings::imports(self.target_mut()?,args.locals)?) };
         if key == 0 && args.tid.is_some() { return Err(error("No active callback for this thread")); }
+        if let Some(expr) = aidbg_expr::standalone_call(&args.command) {
+            self.check_call()?;
+            let (tid, frame) = if key != 0 {
+                let tid = self.check_context(key, args.tid)?.ok_or("select a callback thread before call")?;
+                let scope = self.contexts.get(key)?;
+                if scope.pending.contains_key(&args.tid) { return Err(error("await the pending GDB step first")); }
+                (tid, scope.frames.get(&tid).copied().unwrap_or(0) as u32)
+            } else {
+                let Some(Target::Live(live)) = &self.target else { return Err(error("call requires a live target")); };
+                let tid = match (self.shared.tid, live.tids().as_slice()) {
+                    (Some(tid), _) => tid,
+                    (None, [tid]) => *tid,
+                    _ => return Err(error("select a thread with thread TID before call")),
+                };
+                (tid, self.shared.frame as u32)
+            };
+            let vars = explicit.as_ref().unwrap_or(&self.shared.bindings);
+            let outcome = self.target.as_mut().ok_or_else(no_target)?
+                .eval_bound(&EvalArgs { tid, frame, expr:expr.into() }, vars, true)?;
+            if !outcome.called { return Err(error("expected call function(args)")); }
+            self.suspend_call(tid);
+            return Ok(Batch {called:Some(tid),text:String::new(),changes:vec![],error:None,step:None});
+        }
         let id = args.stack.as_deref().and_then(|stack| super::source_map::site(stack,&self.source_maps))
             .map_or(args.id, |(script,_)| script);
         let batch = PendingBatch { id, command:args.command, pinned:args.tid, plan:None, explicit, text:Some(String::new()) };
@@ -129,7 +152,7 @@ impl State {
         let result=if abort {Ok(None)} else { self.execute_batch(&mut batch,key,false) };
         if let Ok(Some(request)) = result {
             self.contexts.get(key)?.pending.insert(batch.pinned,batch);
-            return Ok(Batch {text:String::new(),changes:vec![],error:None,step:Some((request.method,request.count,request.locations))});
+            return Ok(Batch {called:None,text:String::new(),changes:vec![],error:None,step:Some((request.method,request.count,request.locations))});
         }
         let changes=batch.explicit.map(|b|b.exports()).unwrap_or_default();
         let issue=match result {
@@ -137,7 +160,7 @@ impl State {
             Err(e) => Some(e.to_string()),
             _ => None,
         };
-        Ok(Batch {text:batch.text.unwrap_or_default(),changes,error:issue,step:None})
+        Ok(Batch {called:None,text:batch.text.unwrap_or_default(),changes,error:issue,step:None})
     }
 
     fn execute_batch(&mut self, batch:&mut PendingBatch, key:u64,

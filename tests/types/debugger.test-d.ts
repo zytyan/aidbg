@@ -4,6 +4,8 @@ import type { Completion, ControlledThread, DebugSnapshot, Instruction, PendingS
 
 expectType<Promise<any>>(m.globalVar("packet"));
 expectType<Promise<any>>(dbg.thread(1).localVar("local", {frame: 1}));
+expectType<Promise<any>>(dbg.thread(1).function("fixture_sum"));
+expectError(dbg.thread(1).function(1));
 expectError(m.globalVar(1));
 expectError(dbg.thread(1).localVar("local", {frame: "1"}));
 expectType<Promise<SymbolInfo>>(dbg.requireSymbol("main"));

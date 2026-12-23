@@ -79,6 +79,7 @@ ROOT {
     "apropos" Apropos(query: SearchHelp as borrow) => cmd_apropos, "[-v] REGEXP";
     "help" Help(topic: Option<Expr<'a>>) => cmd_help, "Show command help";
     "ptype" [Query] Ptype(arg: Expr<'a>) => inspect::cmd_ptype, "NAME_OR_EXPR";
+    "call" [Control] @Call, "FUNCTION(ARGS) Execute on the selected live thread at frame 0. Send alone. Uses m.cdef then DWARF";
     "whatis" [Query] Whatis(arg: Expr<'a>) => inspect::cmd_whatis, "NAME_OR_EXPR";
     "disassemble" | "disas" [Query] Disassemble(mode: Slash<DisasMode>, range: disasm::Range<'a>) => disasm::cmd_disassemble, "[/r|/b|/m|/s] [START[,END|,+LEN]]";
     "list" | "l" [Query] List(arg: Option<Location<'a>>) => inspect::cmd_list, "[LOCATION|+|-|.]";

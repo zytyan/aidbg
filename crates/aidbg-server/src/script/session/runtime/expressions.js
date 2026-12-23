@@ -123,6 +123,13 @@ export async function batch(args,vars) {
     if(vars!==undefined) active.add(vars);
     try {
         let row=host.gdb(args);
+        if (row.called !== undefined) {
+            const result = await waitCall();
+            action("call",row.called,undefined,undefined,args.stack);
+            const text = result.text;
+            host.log(args.id, {kind:"fmt",text});
+            return text;
+        }
         let failure;
         while(row.step) {
             const [method,count,locations] = row.step;

@@ -56,7 +56,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | 工具 | 参数和用法 |
 | --- | --- |
 | `connect` | 连接服务端。填写 `socket` 或 `endpoint`，也可使用当前地址或 `AIDBG_SERVER`。用 `session` 恢复已有会话，用 `new_session: true` 新建。 |
-| `docs` | MCP 初始化的 `instructions` 和 `docs({})` 共用一份 [Quick Start 示例](docs/quick-start-summary.md)，不超过 6 KiB。工具参数 `section` 列出可选主题。`docs({section: "guide"})` 返回更多示例和主题索引，`docs({section: "all"})` 返回完整 TypeScript 声明。可在连接前调用。 |
+| `docs` | MCP 初始化的 `instructions` 和 `docs({})` 共用一份 [Quick Start 示例](docs/quick-start-summary.md)，不超过 8 KiB。工具参数 `section` 列出可选主题。`docs({section: "guide"})` 返回更多示例和主题索引，`docs({section: "all"})` 返回完整 TypeScript 声明。可在连接前调用。 |
 | `shell` | 在服务端执行命令，例如 `shell({command:"ps -eo pid,ppid,comm,args"})`。可指定工作目录 `cwd` 和超时 `timeout_ms`，默认 10000 ms。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。默认停在 exec 后首条用户态指令前，布置断点后用 `continue` 放行。传 `pause:false` 立即运行。 |
 | `attach` | 用 `attach({pid})` 检查运行中的服务。只归还附加取得的暂停，保留独立停点。短暂采样用 `withPauseThis`。 |
@@ -121,6 +121,7 @@ GDB 兼容指令与脚本共享目标和断点。MCP `gdb` 与未传变量对象
 - `const regs = await t.readRegisters()` 读取一份快照，`await t.readFullRegisters()` 还包含向量寄存器。只有受控线程可以用 `await t.writeRegisters({...})` 写指定字段。步进后重新读取。
 - `await dbg.backtraceAll()` 从一次全线程快照读取调用栈。快照可在 live 目标运行时采集，`incomplete` 报告未完成的阶段。
 - `dbg.list(frame, 5, [{from: "/build/project", to: "/srv/src/project"}])` 按第一条匹配规则替换 DWARF 路径前缀。路径在调试服务端解析。`frame.inlineFrames` 显示 DWARF 为当前指令记录的逻辑内联调用。
+- 全局变量用 `const p = await m.globalVar("packet")`。缺少 DWARF 时可以在顶层声明 `m.cdef("struct Packet { int length; }; extern struct Packet packet; int sum(int,int);")`。脚本和 GDB 优先使用手写声明，与 DWARF 不一致时在声明时警告。显式调用目标函数用 `const sum = await t.function("sum")` 后执行 `await sum(1,2)`，或在选定线程上单独发送 `call sum(1,2)`。调用可能改变目标状态。
 - 已知类型名直接用 `m.Packet.at(address).length.$read()`，动态类型名用 `const T = await m.resolve(name)`。缺少调试信息时用顶层 `m.cdef("struct Point { int x, y; };")`，同一会话的后续文件和脚本可直接用 `m.Point`。
 - `await m.typeOfVar(name)` 支持运行时字符串。`await m.findTypes("Node", {exact: true, module: "app"})` 可限定类型名及模块。可在断点回调里用 `if (hit.thread.tid !== dbg.pid) return` 筛选命中，`m.setPrettyPrinter(type, fn)` 可格式化同一类型描述符的调试值。
 

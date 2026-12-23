@@ -50,6 +50,7 @@ pub enum Access {
     Type,
 }
 pub const DENIED: &str = "target calls are disabled in read-only expressions";
+pub const CALL_FORM: &str = "use standalone call function(args) with a prototype from m.cdef or DWARF and read-only arguments";
 pub const WRITE: &str = "direct target writes are disabled in expressions";
 impl Kind {
     fn children(&self) -> Vec<&Expr> {
@@ -162,7 +163,11 @@ pub fn batch(text: &str) -> Result<Batch, String> {
                 assignment_rhs.as_ref()
             }
             "set" if args.starts_with(['*', '{']) => return Err(WRITE.into()),
-            "call" => return Err(DENIED.into()),
+            "call" if standalone_call(text).is_some() => {
+                access = Access::AllowCalls;
+                args
+            }
+            "call" => return Err("use call function(args) as a standalone command".into()),
             "whatis" | "ptype" => {
                 access = Access::Type;
                 args.strip_prefix("/o ").unwrap_or(args)
@@ -199,6 +204,9 @@ pub fn batch(text: &str) -> Result<Batch, String> {
             _ if rhs.is_empty() => continue,
             _ => match syntax(rhs) {
                 Ok(tree) => {
+                    if access == Access::AllowCalls && !matches!(tree.root.kind, Kind::Call(..)) {
+                        return Err(CALL_FORM.into());
+                    }
                     tree.check(access)?;
                     collect(&tree.root, &mut out, structured);
                 }
@@ -212,6 +220,15 @@ pub fn batch(text: &str) -> Result<Batch, String> {
     }
     Ok(out)
 }
+/// Only an explicit standalone command may execute target code.
+pub fn standalone_call(text: &str) -> Option<&str> {
+    let (verb, _) = text.trim().split_once(char::is_whitespace)?;
+    if verb != "call" { return None; }
+    let commands = split_commands(text).ok()?;
+    let [cmd] = commands.as_slice() else { return None };
+    Some(cmd.strip_prefix("call")?.trim())
+}
+
 /// Split a multi-command line by `;` or `\n` without breaking quoted strings.
 pub fn split_commands(line: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();

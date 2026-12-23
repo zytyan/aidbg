@@ -6,6 +6,7 @@ use lang_c::{ast as c, driver, span::Node as Ast};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod layout;
+mod resolve;
 
 const LIMIT: usize = 8192;
 const PRELUDE: &str = "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t; typedef unsigned int uint32_t; typedef long int64_t, intptr_t, ssize_t, ptrdiff_t; typedef unsigned long uint64_t, uintptr_t, size_t; typedef _Bool bool;";
@@ -13,6 +14,10 @@ const PRELUDE: &str = "typedef signed char int8_t; typedef unsigned char uint8_t
 #[derive(Default, Clone)]
 pub struct Namespace {
     names: BTreeMap<String, usize>,
+    globals: BTreeMap<String, usize>,
+    functions: BTreeSet<String>,
+    builtins: BTreeSet<String>,
+    imported: BTreeSet<usize>,
     nodes: Vec<Node>,
     seen: BTreeSet<String>,
     bytes: usize,
@@ -56,32 +61,47 @@ impl Namespace {
     }
 
     pub fn get(&self, name: &str) -> Option<Graph> {
-        let root = *self.names.get(name)?;
+        self.declared(aidbg_model::TypeOrigin::Auto, name)
+    }
+
+    fn graph(&self, root: usize) -> Graph {
         let mut graph = Graph::simple(Node::Void);
-        // Only transfer the reachable component. Preserve cycles and sharing.
-        let mut ids = BTreeMap::from([(root, 0)]);
-        let mut pending = vec![root];
-        let mut nodes = vec![];
-        while let Some(&id) = pending.get(nodes.len()) {
-            nodes.push(remap(self.nodes[id].clone(), |n| {
-                *ids.entry(n).or_insert_with(|| {
-                    pending.push(n);
-                    pending.len() - 1
+        self.install(&mut graph, vec![(0, root)]);
+        graph
+    }
+
+    // Import each reachable C node once, even for recursive structures and
+    // repeated occurrences of a declaration within a DWARF graph.
+    fn install(&self, graph: &mut Graph, mut pending: Vec<(usize,usize)>) {
+        let mut nodes = graph.nodes.iter().cloned().collect::<Vec<_>>();
+        let mut ids = BTreeMap::new();
+        for &(index,id) in &pending { ids.insert(id,index); }
+        while let Some((index,id)) = pending.pop() {
+            let node = remap(self.nodes[id].clone(), |child| {
+                *ids.entry(child).or_insert_with(|| {
+                    let next = nodes.len();
+                    nodes.push(Node::Void);
+                    pending.push((next,child));
+                    next
                 })
-            }));
+            });
+            nodes[index] = node;
         }
         graph.nodes = nodes.into();
+        Self::identify(graph);
+    }
+
+    fn identify(graph: &mut Graph) {
         // Intern identical descriptors across submissions and aliases. Include
         // reachable definitions so completing a forward tag changes the key.
         use sha2::{Digest, Sha256};
-        if let Ok(bytes) = serde_json::to_vec(&graph.nodes) {
+        if let Ok(bytes) = serde_json::to_vec(&(graph.root, &graph.nodes)) {
             let key: String = Sha256::digest(bytes)
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
             graph.identity = Some(format!("cdef:{key}"));
         }
-        Some(graph)
     }
 
     pub fn define(&mut self, text: &str, source: Option<&TypeSource>) -> Result<()> {
@@ -98,7 +118,7 @@ impl Namespace {
         if next.nodes.is_empty() {
             prelude.push_str(PRELUDE)
         } else {
-            for name in next.names.keys().filter(|s| !s.contains(' ')) {
+            for name in next.names.keys().filter(|s| !s.contains(' ') && !next.functions.contains(*s)) {
                 prelude.push_str(&format!("typedef int {name};"));
             }
         }
@@ -107,6 +127,7 @@ impl Namespace {
         } else {
             prelude.len()
         };
+        let user_start = prelude.len();
         let (input, packing) = layout::Packing::prepare(&clean, prelude)?;
         let program =
             driver::parse_preprocessed(&driver::Config::with_gcc(), input)
@@ -148,15 +169,35 @@ impl Namespace {
                 return Err(error("expected a C type or function prototype"));
             };
             let (base, alias) = parser.spec(&d.node.specifiers)?;
+            let external = d.node.specifiers.iter().any(|s| matches!(&s.node,
+                c::DeclarationSpecifier::StorageClass(k) if k.node == c::StorageClassSpecifier::Extern));
             for init in d.node.declarators {
                 if init.node.initializer.is_some() {
                     return Err(error("C initializers are not supported"));
                 }
                 let (name, id) = parser.declarator(base, &init.node.declarator.node)?;
-                if !alias && !matches!(parser.ns.nodes[id], Node::Function { .. }) {
-                    return Err(error("use typedef for a named C type"));
+                let name = name.ok_or("missing C name")?;
+                let function = !alias && matches!(parser.ns.nodes[id], Node::Function { .. });
+                if !alias && !function {
+                    if !external || matches!(parser.ns.nodes[id], Node::Void) {
+                        return Err(error("use typedef for a named C type or extern for a target variable"));
+                    }
+                    if parser.ns.functions.contains(&name)
+                        || parser.ns.globals.insert(name.clone(), id).is_some_and(|old| old != id)
+                        || (parser.ns.names.contains_key(&name) && !["struct","union","enum"].iter()
+                            .any(|tag|parser.ns.names.contains_key(&format!("{tag} {name}"))))
+                    {
+                        return Err(error(format!("conflicting C declaration for {name}")));
+                    }
+                    continue;
                 }
-                parser.bind(name.ok_or("missing C name")?, id)?;
+                if parser.ns.globals.contains_key(&name)
+                    || (parser.ns.names.contains_key(&name) && parser.ns.functions.contains(&name) != function) {
+                    return Err(error(format!("conflicting C declaration for {name}")));
+                }
+                if item.span.start < user_start { parser.ns.builtins.insert(name.clone()); }
+                if function { parser.ns.functions.insert(name.clone()); }
+                parser.bind(name, id)?;
             }
         }
         next.seen.insert(text.into());
@@ -536,6 +577,7 @@ impl Builder<'_> {
                             .cloned()
                             .map(|node| remap(node, |v| v + offset)),
                     );
+                    self.ns.imported.insert(offset + graph.root);
                     offset + graph.root
                 } else {
                     self.push(Node::Incomplete {
@@ -687,7 +729,7 @@ impl Builder<'_> {
             related: Default::default(),
         };
         if let Some(id) = slot {
-            if !matches!(self.ns.nodes[id], Node::Incomplete { .. }) && self.ns.nodes[id] != node {
+            if !self.ns.imported.remove(&id) && !matches!(self.ns.nodes[id], Node::Incomplete { .. }) && self.ns.nodes[id] != node {
                 return Err(error(format!(
                     "conflicting definition of {tag} {}",
                     name.unwrap()
@@ -708,6 +750,31 @@ mod tests {
         let graph = ns.get(name).unwrap();
         let Node::Aggregate { size, align, fields, .. } = &graph.nodes[graph.root] else { panic!() };
         (*size, *align, fields.iter().map(|f| f.offset).collect())
+    }
+
+    #[test]
+    fn symbol_declarations_share_recursive_layouts() -> Result<()> {
+        use aidbg_model::TypeOrigin::{Auto, Function, Global};
+        let mut ns = Namespace::default();
+        ns.define("struct Link { int n; struct Link *next; }; extern struct Link head; typedef int F(int); int sum(int,int);", None)?;
+        let link = ns.resolve(None, Auto, "Link")?;
+        assert!(ns.resolve(None, Global, "lib.so!head")? == link);
+        assert!(ns.resolve(None, Auto, "head").is_err());
+        assert!(ns.resolve(None, Function, "F").is_err());
+        assert_eq!(ns.resolve(None, Function, "sum")?.signature().unwrap().0, ["i32","i32"]);
+        for invalid in ["extern int head;", "int head(void);", "extern int sum;", "extern int foo=1;", "int foo;"] {
+            assert!(ns.define(invalid, None).is_err(), "{invalid}");
+        }
+        let mut other = Namespace::default();
+        other.define("struct Link { long different; }; extern struct Link *first;", None)?;
+        let old = other.resolve(None, Global, "first")?;
+        let new = ns.prefer(old.clone());
+        assert!(!old.same_layout(&new));
+        let Node::Pointer { element } = new.nodes[new.root] else { panic!() };
+        let mut item = new;
+        item.root = element;
+        assert!(link.same_layout(&item));
+        Ok(())
     }
 
     #[test]

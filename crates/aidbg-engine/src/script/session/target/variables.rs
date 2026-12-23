@@ -89,6 +89,7 @@ impl TypeSource {
 }
 
 fn snapshot(
+    types: &cdef::Namespace,
     binding: VariableBinding,
     place: Place,
     memory: &dyn UnwindMemory,
@@ -102,6 +103,7 @@ fn snapshot(
         graph.root = element;
         graph.identity = None;
     }
+    graph = types.prefer(graph);
     let size = graph
         .size()
         .filter(|s| (1..=65536).contains(s))
@@ -139,6 +141,7 @@ impl Target {
     ) -> Result<Query<api::LocalVariable>> {
         let api::LocalVarArgs { tid, name, frame } = args;
         validate_name(&name)?;
+        let types = self.c_types();
         let index = frame as usize;
         if index >= 1024 {
             return Err(error("localVar frame must be in 0..1023"));
@@ -155,7 +158,7 @@ impl Target {
                         .filter(VariableBinding::local)
                         .ok_or_else(|| error(missing))?;
                     let place = core.expression_place(tid, index, &binding)?;
-                    snapshot(binding, place, core.as_ref())
+                    snapshot(&types, binding, place, core.as_ref())
                 }))
             }
             Self::Live(live) => {
@@ -208,7 +211,7 @@ impl Target {
                             return Ok(None);
                         };
                         let place = binding.place(&captured, regs, || cfa)?;
-                        snapshot(binding, place, &captured).map(Some)
+                        snapshot(&types, binding, place, &captured).map(Some)
                     };
                     for file in symbols.dwarf.iter().rev() {
                         if let Some(link) = file.link_address(pc)

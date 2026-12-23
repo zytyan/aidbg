@@ -261,7 +261,11 @@ impl Target {
         if name.is_empty() || name.len() > 1024 { return Err(error("expected a variable name")); }
         let tid = args.tid.unwrap_or_else(|| self.pid());
         let index = args.frame.unwrap_or_default() as usize;
-        let local_only = args.local_only;
+        let types = self.c_types();
+        let declared = if args.local_only { None } else {
+            types.declared(aidbg_model::TypeOrigin::Global, &name)
+        };
+        let local_only = args.local_only || declared.is_some();
         match self {
             Self::Live(live) => {
                 let pc = live.with_stopped(tid, |live| {
@@ -273,14 +277,14 @@ impl Target {
                         Some(pc) => symbols.variable_type(pc, &name, local_only),
                         None => Ok(None),
                     };
-                    Self::variable_result(&name, graph)
+                    Self::variable_result(&name, graph.map(|local|local.map(|g|types.prefer(g)).or(declared)))
                 }))
             }
             Self::Core(core) => {
                 let core = Arc::clone(core);
                 Ok(Box::new(move || Self::variable_result(&name, core.session_variable_type(
                     tid, index, &name, local_only, Instant::now() + DEADLINE, false,
-                ))))
+                ).map(|local|local.map(|g|types.prefer(g)).or(declared)))))
             }
         }
     }

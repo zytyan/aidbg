@@ -8,7 +8,7 @@ pub(super) fn method(args:Vec<Ty>,required:usize,result:Ty)->Ty{
 }
 
 impl Checker<'_>{
-    pub(super) fn value_of(&self,descriptor:&Ty)->Ty{
+    pub(crate) fn value_of(&self,descriptor:&Ty)->Ty{
         match self.resolve(descriptor) {
             Named(n,args) if n=="Type.Base" && args.first().is_some_and(|t|!matches!(t,Unknown|Gap))=>args[0].clone(),
             Any=>Unknown,
