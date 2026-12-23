@@ -1,6 +1,8 @@
 # QuickJS 暂停和分配基准
 
-[历史报告](b050656/report.md)比较 `a1c6719` 和 `b050656`，保留了 [1200 条计时样本](b050656/samples.csv)、[会话线程 CPU](b050656/cpu.json)、[计时和分配汇总](b050656/summary.json)、[分配探针](b050656/probes.json)和[构建信息](b050656/manifest.json)。数组中前一个值属于旧版，后一个值属于新版。历史样本里的 `pairbase` 和 `lazy` 分别是两版的运行标签。保留的数据不含进程内存、逐次分配地址或会话日志。
+[原生句柄和按需绑定](eef095c/report.md)比较 `0dc8ce6` 和 `eef095c`，使用同一套脚本、采样口径和校验。保留了[原始计时](eef095c/samples.csv)、[会话线程 CPU](eef095c/cpu.json)、[汇总](eef095c/summary.json)、[分配探针](eef095c/probes.json)和[构建信息](eef095c/manifest.json)。[交换顺序复测](eef095c/reverse/summary.json)的数组是新版在前。另存了[发现控制台分配回退的首轮结果](e1b7ba8/report.md)。
+
+[历史报告](b050656/report.md)比较 `a1c6719` 和 `b050656`，保留了 [1200 条计时样本](b050656/samples.csv)、[会话线程 CPU](b050656/cpu.json)、[计时和分配汇总](b050656/summary.json)、[分配探针](b050656/probes.json)和[构建信息](b050656/manifest.json)。该历史报告的数组中前一个值属于旧版，后一个值属于新版。历史样本里的 `pairbase` 和 `lazy` 分别是两版的运行标签。保留的数据不含进程内存、逐次分配地址或会话日志。
 
 ## 复跑
 

@@ -7,8 +7,21 @@ import bench
 
 class Replay(unittest.TestCase):
     def test_reference(self):
-        root = bench.HERE/"b050656"
+        for name in ("b050656", "e1b7ba8", "eef095c"):
+            with self.subTest(candidate=name):
+                self.check_reference(bench.HERE/name)
+        self.check_reference(bench.HERE/"eef095c"/"reverse", reverse=True)
+
+    def check_reference(self, root, reverse=False):
         manifest = json.loads((root/"manifest.json").read_text())
+        if reverse:
+            original = json.loads((root.parent/"manifest.json").read_text())
+            self.assertEqual(manifest["commits"], original["commits"][::-1])
+            self.assertEqual(manifest["client"], original["client"])
+            for current, previous in zip(manifest["binaries"], reversed(original["binaries"])):
+                self.assertEqual(current["aidbg-server"], previous["aidbg-server"])
+        else:
+            self.assertTrue(manifest["commits"][1].startswith(root.name))
         self.assertEqual(manifest["cases"], bench.sha(bench.HERE/"cases.json"))
         cpu = json.loads((root/"cpu.json").read_text())
         summary = json.loads((root/"summary.json").read_text())

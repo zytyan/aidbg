@@ -1,0 +1,22 @@
+{
+  "commits": [
+    "0dc8ce6ec54f953b483ec7340da568439b6e19d3",
+    "e1b7ba8ac6c88b898ef2a1fe172f7a5fa6c63a0e"
+  ],
+  "platform": "Linux-6.18.33.1-microsoft-standard-WSL2-x86_64-with-glibc2.41",
+  "mode": "both",
+  "rounds": 50,
+  "heap_rounds": 18,
+  "client": "8c606036bc5e4bc350743e580fd2add467679b93094ed626819dfbbd2ff68a12",
+  "cases": "61afefa7807354d6dee65a157da1199655f36278383bc0db5ac110d8891f2a3d",
+  "binaries": [
+    {
+      "aidbg-server-alloc": "9ae5eff9d690c659439ef2506806eff5f3e34d074799f9ded0117c36864e45ad",
+      "aidbg-server": "6f0c8b1d7ea15aaa8214b6f227bf8d20e7f9bdb9c6ba9c9da479646d6c2ac2ed"
+    },
+    {
+      "aidbg-server-alloc": "00fd0311e358bedcda8ba480e31492fd3786cc629cfefab904108a6752595366",
+      "aidbg-server": "f4fb15b0d74f19a48182fc1a93f788cfa74bf136931ecb6eb148fc7995c3c4bd"
+    }
+  ]
+}
