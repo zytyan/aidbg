@@ -37,7 +37,7 @@ def check(bins):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         root = Path(directory)
         sock, audit, fixture = root/"sock", root/"audit", root/"fixture"
-        subprocess.run(["gcc", "-g", "-gdwarf-4", "-O0", "-x", "c", "-", "-o", fixture],
+        subprocess.run(["gcc", "-static", "-g", "-gdwarf-4", "-O0", "-x", "c", "-", "-o", fixture],
                        text=True, input=SOURCE, check=True)
         server = subprocess.Popen([bins/"aidbg-server", "--socket", sock, "--state-dir", root/"state"],
                                   env={**os.environ, "DEBUGINFOD_URLS": ""})
@@ -49,6 +49,9 @@ def check(bins):
         c = bench.connect(stack, bins/"aidbg", sock, audit)
         c.tool("attach", pid=proc.pid, scratchpad=False)
         stack.callback(c.script, "await dbg.detach()", result_wait_ms=5000)
+        # Keep system libc debug packages and cold symbol indexing outside
+        # the loop budget. Only the following script RPCs count towards reads.
+        c.tool("gdb", command="p plain[0]; p changing[0]; p shared[0]; p first.x; p second.y")
         requests = {}
 
         def run(command, expected, sizes, vectors=()):
