@@ -13,6 +13,7 @@ mod value;
 use value::*;
 mod bindings;
 mod evaluate;
+mod vm;
 mod lookup;
 pub use bindings::{Bindings, Export, Import, register};
 
@@ -149,11 +150,13 @@ fn bind_read(t: &Target, expr: &Prepared<'_>, types: &mut Types) -> Result<Arc<S
 
 impl Target {
     pub fn eval_condition(&mut self, tid: i32, frame: u32, vars: &Bindings, expr: &Prepared<'_>) -> Result<bool> {
+        let result = vm::run(expr,vars);
+        if let Some(vm::Output::Scalar(n)) = result { return Ok(n.truth()); }
         let mut types = Types::default();
         let tree = bind_read(self, expr, &mut types)?;
         types.prepare(self, tid, &tree.root);
         self.read_scope(tid, frame, vars, types, tree.needs_frame, |r| {
-            let value = r.read(&tree.root)?;
+            let value = r.read_operand(&tree.root,result)?;
             r.truth(&value)
         }).map(|(value, _)| value)
     }

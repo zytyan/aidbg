@@ -1,6 +1,7 @@
 //! Build the structured command tree before touching the target, then lower
 //! it to a flat program. Back edges only revisit prepared operands.
 use crate::*;
+use aidbg_expr::bytecode::{Code, Instruction, Op as Opcode};
 
 struct Invocation<'a> {
     entry: &'static CommandEntry,
@@ -136,10 +137,9 @@ enum Step<'a> {
     Jump(usize),
 }
 
-impl Step<'_> {
+impl Invocation<'_> {
     fn print_field(&self) -> Option<(&str, &Prepared<'_>)> {
-        let Step::Command(cmd) = self else { return None };
-        let Op::Print(fmt, expr) = &cmd.op else { return None };
+        let Op::Print(fmt, expr) = &self.op else { return None };
         if fmt.0.is_some() { return None; }
         let aidbg_expr::Kind::Member(obj,false,_) = &expr.0.unambiguous()?.root.kind else { return None };
         let aidbg_expr::Kind::Name(root) = &obj.kind else { return None };
@@ -147,16 +147,16 @@ impl Step<'_> {
     }
 
     fn batch_read(&self) -> bool {
-        matches!(self, Step::Command(cmd) if matches!(cmd.op,
+        matches!(self.op,
             Op::Print(..) | Op::Printf(..) | Op::InfoRegisters(..) | Op::Backtrace(..)
             | Op::InfoFrame() | Op::InfoArgs(..) | Op::InfoLocals(..) | Op::InfoLine(..)
             | Op::Frame(..) | Op::Up(..) | Op::Down(..) | Op::Whatis(..) | Op::Ptype(..)
-            | Op::X(_, Some(crate::inspect::ExamineAddress::Value(_)))))
+            | Op::X(_, Some(crate::inspect::ExamineAddress::Value(_))))
     }
 }
 
 #[derive(Default)]
-pub(super) struct Program<'a> {
+struct Lowering<'a> {
     steps: Vec<Step<'a>>,
     looping: bool,
 }
@@ -172,15 +172,15 @@ pub(super) fn compile<'a>(backend: &dyn GdbHost, input: &'a str) -> Result<Progr
         if cmd.entry.effect == Effect::Resume && !(backend.script_steps() && cmd.script_step().is_some()))) {
         return Err(syntax("Execution control must be last. Wait for a stop before inspecting the target."));
     }
-    let mut program = Program::default();
+    let mut program = Lowering::default();
     program.lower(tree, 0, &mut Vec::new());
     if backend.script_steps() {
         program.preflight_steps(backend)?;
     }
-    Ok(program)
+    program.encode()
 }
 
-impl<'a> Program<'a> {
+impl<'a> Lowering<'a> {
     fn patch(&mut self, index: usize) {
         let end = self.steps.len();
         match &mut self.steps[index] {
@@ -267,6 +267,72 @@ impl<'a> Program<'a> {
         Ok(())
     }
 
+    fn encode(self) -> Result<Program<'a>> {
+        let reusable = self.steps.len() > 1 && !self.steps.iter().any(|step| {
+            matches!(step, Step::Command(cmd) | Step::ThreadApply(cmd)
+                if matches!(cmd.entry.effect, Effect::Probe | Effect::Control | Effect::Resume))
+        });
+        // Resolve symbolic step labels after choosing instruction sizes. Include
+        // the end label, which is a legal target for a loop exit or a break.
+        let mut offsets = Vec::with_capacity(self.steps.len()+1);
+        let mut end=0;
+        for step in &self.steps {
+            offsets.push(end);
+            end+=match step {
+                Step::Test(..) => Opcode::Test,
+                Step::Command(_) => Opcode::Command,
+                Step::ThreadApply(_) => Opcode::Apply,
+                Step::Jump(_) => Opcode::Jump,
+            }.words();
+        }
+        offsets.push(end);
+        let mut ir=Vec::with_capacity(self.steps.len());
+        let mut commands=Vec::new();
+        let mut tests=Vec::new();
+        let too_long=|| syntax("GDB program exceeds bytecode range");
+        for (i,step) in self.steps.into_iter().enumerate() {
+            let delta=|to:usize| i32::try_from(offsets[to] as i64-offsets[i+1] as i64).map_err(|_|too_long());
+            let apply=matches!(step,Step::ThreadApply(_));
+            let inst=match step {
+                Step::Jump(to) => Instruction::jump(delta(to)?).ok_or_else(too_long)?,
+                Step::Test(mut test,to) => {
+                    if self.looping { test.compile(); }
+                    let operand=u16::try_from(tests.len()).map_err(|_|too_long())?;
+                    tests.push(test);
+                    Instruction { extra:delta(to)? as u32, ..Instruction::abx(Opcode::Test,0,operand) }
+                }
+                Step::Command(mut cmd) | Step::ThreadApply(mut cmd) => {
+                    if self.looping && let Op::Set(assignment)=&mut cmd.op {
+                        assignment.value.compile();
+                    }
+                    let operand=u16::try_from(commands.len()).map_err(|_|too_long())?;
+                    commands.push(cmd);
+                    Instruction::abx(if apply {Opcode::Apply} else {Opcode::Command},0,operand)
+                }
+            };
+            ir.push(inst);
+        }
+        let code=Code::encode(&ir);
+        debug_assert_eq!(code.words(),end);
+        Ok(Program { code, commands, tests, looping:self.looping, reusable })
+    }
+}
+
+pub(super) struct Program<'a> {
+    code: Code,
+    commands: Vec<Invocation<'a>>,
+    tests: Vec<Prepared<'a>>,
+    looping: bool,
+    reusable: bool,
+}
+
+impl Program<'_> {
+    // The lookahead for grouped reads must never cross a branch or thread apply.
+    fn command(&self, mut pc:usize) -> Option<&Invocation<'_>> {
+        let ins=self.code.next(&mut pc)?;
+        (ins.op==Opcode::Command).then(|| &self.commands[ins.bx() as usize])
+    }
+
     pub(super) fn run(self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost) -> Result<()> {
         self.advance(frontend, backend, &mut Position::default(), false)?;
         Ok(())
@@ -274,11 +340,7 @@ impl<'a> Program<'a> {
 
     fn advance(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
                pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
-        let reusable = self.steps.len() > 1 && !self.steps.iter().any(|step| {
-            matches!(step, Step::Command(cmd) | Step::ThreadApply(cmd)
-                if matches!(cmd.entry.effect, Effect::Probe | Effect::Control | Effect::Resume))
-        });
-        backend.cache_expressions(reusable);
+        backend.cache_expressions(self.reusable);
         let result = self.run_steps(frontend, backend, pos, script);
         backend.cache_expressions(false);
         // Also release on a failed command, budget exhaustion or async yield.
@@ -290,39 +352,45 @@ impl<'a> Program<'a> {
                  pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
         let mut ctx = GdbContext { page: &mut frontend.page, examine: &mut frontend.examine, backend };
         let mut sharing = false;
-        while let Some(step) = self.steps.get(pos.pc) {
+        while let Some(inst) = self.code.next(&mut pos.pc) {
             if self.looping && (pos.executed >= 4096 || pos.started.elapsed() >= std::time::Duration::from_millis(250)) {
                 return Err(syntax("GDB loop budget exceeded (4096 steps or 250 ms). Narrow the range or use script_run."));
             }
-            if !self.looping && !sharing && let Some((root,first)) = step.print_field()
-                && self.steps.get(pos.pc+1).and_then(Step::print_field).is_some_and(|(r,_)| r == root)
+            let cmd=(inst.op==Opcode::Command).then(|| &self.commands[inst.bx() as usize]);
+            if !self.looping && !sharing && let Some((root,first)) = cmd.and_then(Invocation::print_field)
+                && self.command(pos.pc).and_then(Invocation::print_field).is_some_and(|(r,_)| r == root)
             {
                 let mut fields = vec![first];
-                for next in self.steps[pos.pc+1..].iter().take(63) {
-                    let Some((r,e)) = next.print_field() else { break };
+                let stride=Opcode::Command.words();
+                for i in 0..63 {
+                    let Some((r,e))=self.command(pos.pc+i*stride).and_then(Invocation::print_field) else { break; };
                     if r != root { break; }
                     fields.push(e);
                 }
                 ctx.backend.read_batch(true)?;
                 if let Some(rows) = ctx.backend.print_fields(&fields)? {
                     for row in rows { ctx.backend.emit(&row); }
-                    pos.pc += fields.len();
+                    pos.pc += (fields.len()-1)*stride;
                     pos.executed += fields.len();
                     continue;
                 }
             }
-            // Standalone queries release before formatting. "info line" can
-            // need both the current frame and its PC within one command.
-            sharing = step.batch_read() && (sharing
-                || self.steps.get(pos.pc + 1).is_some_and(Step::batch_read)
-                || matches!(step, Step::Command(cmd) if matches!(cmd.op, Op::InfoLine(..))));
+            sharing = cmd.is_some_and(Invocation::batch_read) && (sharing
+                || self.command(pos.pc).is_some_and(Invocation::batch_read)
+                || cmd.is_some_and(|cmd| matches!(cmd.op, Op::InfoLine(..))));
             ctx.backend.read_batch(sharing)?;
+            // Charge the original GDB step once. The PC is already past all
+            // extension words when stepping suspends the command stream.
             pos.executed += 1;
-            pos.pc += 1;
-            match step {
-                Step::Jump(to) => pos.pc = *to,
-                Step::Test(expr, to) => if !ctx.backend.condition(expr)? { pos.pc = *to; },
-                Step::Command(cmd) => {
+            match inst.op {
+                Opcode::Jump | Opcode::Test => {
+                    if inst.op==Opcode::Jump || !ctx.backend.condition(&self.tests[inst.bx() as usize])? {
+                        pos.pc=pos.pc.checked_add_signed(inst.displacement() as isize)
+                            .expect("linked GDB branch");
+                    }
+                }
+                Opcode::Command => {
+                    let cmd=cmd.unwrap();
                     if script && let Some(mut request) = cmd.script_step() {
                         if !ctx.backend.script_steps() || ctx.backend.selected_frame() != 0
                             || ctx.backend.script_tid().is_none() || ctx.backend.script_tid() != ctx.backend.selected_tid() {
@@ -336,7 +404,8 @@ impl<'a> Program<'a> {
                     cmd.execute(&mut ctx)?;
                     if script && let Op::Thread(Some(tid)) = cmd.op { ctx.backend.bind_thread(tid); }
                 }
-                Step::ThreadApply(cmd) => cmd.apply(&mut ctx)?,
+                Opcode::Apply => self.commands[inst.bx() as usize].apply(&mut ctx)?,
+                _ => unreachable!("expression opcode in command stream"),
             }
         }
         Ok(None)

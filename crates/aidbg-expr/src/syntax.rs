@@ -78,6 +78,7 @@ pub fn needs_frame(e: &Expr) -> bool { e.plan.value_frame }
 pub struct Prepared<'a> {
     source: std::borrow::Cow<'a, str>,
     pub(super) tree: Arc<Syntax>,
+    program: Option<Box<bytecode::Expression>>,
 }
 
 impl<'a> Prepared<'a> {
@@ -85,7 +86,7 @@ impl<'a> Prepared<'a> {
         let source = source.into();
         let tree = syntax(&source)?;
         tree.check(Access::Read)?;
-        Ok(Self { source, tree })
+        Ok(Self { source, tree, program:None })
     }
 
     /// Reuse the argument parser's trees, including their execution plans.
@@ -98,9 +99,19 @@ impl<'a> Prepared<'a> {
             if ambiguous.get() { return Self::read(text); }
             root.check(Access::Read)?;
             let tree = Arc::new(Syntax { needs_frame: needs_frame(&root), root, probes: vec![] });
-            Ok(Self { source: text.into(), tree })
+            Ok(Self { source: text.into(), tree, program:None })
         }).collect()
     }
+
+    /// Compile once for a command that can be revisited on a back edge.
+    /// A typedef-dependent parse must still bind in the selected frame.
+    pub fn compile(&mut self) {
+        self.program = self.unambiguous()
+            .and_then(|tree| bytecode::Expression::compile(&tree.root))
+            .map(Box::new);
+    }
+
+    pub fn program(&self) -> Option<&bytecode::Expression> { self.program.as_deref() }
 
     pub fn source(&self) -> &str { &self.source }
 

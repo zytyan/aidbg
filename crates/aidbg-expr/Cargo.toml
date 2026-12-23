@@ -6,3 +6,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[features]
+# Benchmark the same instruction set with a fixed two-word stride.
+wide-bytecode = []

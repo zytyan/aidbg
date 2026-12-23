@@ -66,7 +66,7 @@ impl Reader<'_> {
             N::I32(i32::from(b))
         })
     }
-    fn deref(&mut self, id: u8, v: Val, i: i128, types: bool) -> Result<Val> {
+    pub(super) fn deref(&mut self, id: u8, v: Val, i: i128, types: bool) -> Result<Val> {
         let base = if types { None } else { Some(integer(v.read(self.target)?)? as u64) };
         let (g, stride) = if let Some(sites) = &mut self.sites {
             use std::collections::btree_map::Entry;

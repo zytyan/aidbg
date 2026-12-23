@@ -186,7 +186,7 @@ pub(crate) fn cmd_examine(
 
 pub(super) struct Assignment<'a> {
     pub key: &'a str,
-    value: Prepared<'a>,
+    pub(super) value: Prepared<'a>,
 }
 impl<'a> ParseArg<'a> for Assignment<'a> {
     fn parse(cursor: &mut Cursor<'a>) -> Result<Self> {

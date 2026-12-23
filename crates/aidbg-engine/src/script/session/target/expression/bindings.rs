@@ -50,6 +50,25 @@ impl Bindings {
         }
     }
 
+    pub(super) fn immediate(&self, operand: &aidbg_expr::bytecode::Slot) -> Option<N> {
+        let name = &*operand.name;
+        let slot = match self.slots.get(operand.hint()) {
+            Some(slot) if &*slot.name == name => slot,
+            _ => {
+                let index = *self.values.get(name)?;
+                operand.remember(u16::try_from(index).ok()?);
+                &self.slots[index]
+            }
+        };
+        // Recheck on every load, even when the name and slot still match.
+        // Imports can be lvalues or aggregates and assignments can change type.
+        match (node(&slot.value.g),slot.value.n) {
+            (Node::Scalar { .. }, Some(n)) => Some(n),
+            (Node::Pointer { .. }, Some(n @ N::Pointer(_))) => Some(n),
+            _ => None,
+        }
+    }
+
     pub(super) fn get(&self, k: &str, site: Option<(&mut cache::Sites, u8)>) -> Result<Val> {
         let offset = match k {
             "" => Some(0),
@@ -210,11 +229,17 @@ impl Bindings {
         if self.values.len() >= 256 && !self.values.contains_key(key) {
             return Err(error("limit of 256 convenience variables reached"));
         }
+        let result = vm::run(expr,self);
+        if let Some(vm::Output::Scalar(n)) = result {
+            self.automatic.remove(key);
+            self.store(key, Val::number(n), true);
+            return Ok(());
+        }
         let mut types = Types { export: true, ..Default::default() };
         let e = bind_read(t, expr, &mut types)?;
         types.prepare(t, a.tid, &e.root);
         let (v, _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
-            let v = r.read(&e.root)?;
+            let v = r.read_operand(&e.root,result)?;
             if v.aggregate() || v.text.is_some() {
                 return Err(error(
                     "set requires a scalar or pointer; use set $p = &object",

@@ -3,6 +3,7 @@ use std::ops::Range;
 mod parser;
 mod syntax;
 mod plan;
+pub mod bytecode;
 pub use plan::Plan;
 pub use syntax::{Prepared, Syntax, syntax, syntax_with_types, needs_frame};
 pub use parser::{arguments, parse, parse_with_types, unquote};
