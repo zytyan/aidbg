@@ -2,7 +2,7 @@
 
 ## QuickJS 暂停与内存分配
 
-[复跑方法和固定用例](../tests/qjs_bench/README.md)使用本地 memcached M02，测量暂停、脚本往返及会话线程的分配次数。[a1c6719 到 b050656 的对照结果](../tests/qjs_bench/b050656/report.md)包含原始计时样本和指标口径。[0dc8ce6 到 eef095c 的原生句柄对照](../tests/qjs_bench/eef095c/report.md)复用同一组脚本，另列出按需绑定和线程数组的分配探针。
+[复跑方法和固定用例](../tests/qjs_bench/README.md)使用本地 memcached M02，测量暂停、脚本往返及会话线程的分配次数。[a1c6719 到 b050656 的对照结果](../tests/qjs_bench/b050656/report.md)包含原始计时样本和指标口径。[0dc8ce6 到 eef095c 的原生句柄对照](../tests/qjs_bench/eef095c/report.md)复用同一组脚本，另列出按需绑定和线程数组的分配探针。[GDB 寄存器字节码的对照结果](../tests/qjs_bench/2deefa0/report.md)比较原执行器、4 字节基本指令加扩展字和定长 8 字节指令。
 
 ## 本机 release 性能基准
 

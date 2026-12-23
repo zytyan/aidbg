@@ -7,10 +7,20 @@ import bench
 
 class Replay(unittest.TestCase):
     def test_reference(self):
-        for name in ("b050656", "e1b7ba8", "eef095c"):
+        for name in ("b050656", "e1b7ba8", "eef095c", "2deefa0"):
             with self.subTest(candidate=name):
                 self.check_reference(bench.HERE/name)
-        self.check_reference(bench.HERE/"eef095c"/"reverse", reverse=True)
+        for name in ("eef095c", "2deefa0"):
+            self.check_reference(bench.HERE/name/"reverse", reverse=True)
+
+    def test_encoding_comparison(self):
+        root = bench.HERE/"2deefa0"/"width"
+        meta = json.loads((root/"manifest.json").read_text())
+        self.assertEqual(meta["commits"][0], meta["commits"][1])
+        self.assertEqual(meta["encoding"], ["wide","compact"])
+        self.assertNotEqual(meta["binaries"][0], meta["binaries"][1])
+        self.check_reference(root)
+        self.check_reference(root/"reverse", reverse=True)
 
     def check_reference(self, root, reverse=False):
         manifest = json.loads((root/"manifest.json").read_text())
@@ -18,10 +28,12 @@ class Replay(unittest.TestCase):
             original = json.loads((root.parent/"manifest.json").read_text())
             self.assertEqual(manifest["commits"], original["commits"][::-1])
             self.assertEqual(manifest["client"], original["client"])
+            if "encoding" in original:
+                self.assertEqual(manifest["encoding"], original["encoding"][::-1])
             for current, previous in zip(manifest["binaries"], reversed(original["binaries"])):
                 self.assertEqual(current["aidbg-server"], previous["aidbg-server"])
         else:
-            self.assertTrue(manifest["commits"][1].startswith(root.name))
+            self.assertTrue(manifest["commits"][1].startswith(root.parent.name if root.name == "width" else root.name))
         self.assertEqual(manifest["cases"], bench.sha(bench.HERE/"cases.json"))
         cpu = json.loads((root/"cpu.json").read_text())
         summary = json.loads((root/"summary.json").read_text())
@@ -35,6 +47,8 @@ class Replay(unittest.TestCase):
             seen = set()
             for row in samples:
                 if not rev.startswith(row["commit"]):
+                    continue
+                if manifest["commits"][0]==manifest["commits"][1] and not row["run"].startswith(("before","after")[i]):
                     continue
                 case = row["case"]
                 key = row["run"], case, int(row["sample"])

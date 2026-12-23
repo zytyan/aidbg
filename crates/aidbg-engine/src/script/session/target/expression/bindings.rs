@@ -346,3 +346,57 @@ fn import_shape(nodes: Vec<Shape>) -> Result<Graph> {
     *graph.nodes_mut() = imported.into();
     Ok(graph)
 }
+
+#[cfg(test)]
+mod bytecode_tests {
+    use super::*;
+
+    fn compile(text:&str) -> Prepared<'_> {
+        let mut expr=Prepared::read(text).unwrap();
+        expr.compile();
+        assert!(expr.program().is_some(),"{text}");
+        expr
+    }
+
+    #[test]
+    fn guard_slot_reuse_types_and_unavailable_operands() {
+        let expr=compile("$i+1");
+        let mut vars=Bindings::default();
+        assert!(vm::run(&expr,&vars).is_none());
+        vars.store("_",Val::number(N::I32(5)),false);
+        vars.store("i",Val::number(N::I32(41)),false);
+        assert!(matches!(vm::run(&expr,&vars),Some(vm::Output::Scalar(N::I32(42)))));
+        vars.automatic("_",0,8); // swap_remove moves i
+        vars.store("other",Val::number(N::I32(99)),false);
+        assert!(matches!(vm::run(&expr,&vars),Some(vm::Output::Scalar(N::I32(42)))));
+        vars.store("i",Val::number(N::I32(i32::MAX)),true);
+        assert!(vm::run(&expr,&vars).is_none());
+        vars.store("i",Val::number(N::U32(u32::MAX)),true);
+        assert!(matches!(vm::run(&expr,&vars),Some(vm::Output::Scalar(N::U32(0)))));
+        vars.store("i",Val::number(N::Pointer(4096)),true);
+        assert!(vm::run(&expr,&vars).is_none(), "pointer arithmetic needs its element type");
+        assert!(matches!(vm::run(&compile("$i != 0"),&vars),Some(vm::Output::Scalar(N::I32(1)))));
+        vars.store("i",Val::address(scalar("i32"),1234),false);
+        assert!(vm::run(&expr,&vars).is_none(), "target memory needs a read scope");
+    }
+
+    #[test]
+    fn scalar_registers_and_typed_memory_instructions() {
+        let mut vars=Bindings::default();
+        vars.store("i",Val::number(N::I32(2)),true);
+        for (s,expected) in [
+            ("$i+1",3), ("($i*4-2)/2",3), ("!$i",0), ("~$i",-3),
+            ("($i << 3) | 1",17), ("65536 + $i",65538),
+            ("$i+($i+($i+($i+($i+$i))))",12), ("-$i < 0",1),
+        ] {
+            assert!(matches!(vm::run(&compile(s),&vars),Some(vm::Output::Scalar(N::I32(n))) if n==expected),"{s}");
+        }
+        for s in ["1/0","2147483647 + 1","$i << 40"] {
+            assert!(vm::run(&compile(s),&vars).is_none(),"fallback for {s}");
+        }
+        assert!(matches!(vm::run(&compile("conns[$i]"),&vars),Some(vm::Output::Load {
+            name:"conns", access:vm::AccessPath::Index(2), .. })));
+        assert!(matches!(vm::run(&compile("$c->fd"),&vars),Some(vm::Output::Load {
+            name:"$c", access:vm::AccessPath::Member{arrow:true,key},.. }) if key=="fd"));
+    }
+}

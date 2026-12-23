@@ -38,3 +38,21 @@ python3 tests/qjs_bench/bench.py "$cache" "$dir/base" "$dir/candidate" "$dir/pro
 - 缺少线程停止或恢复事件、审计缺口、读取次数变化、字段输出条数变化、控制台快照不符或业务监测失败都会让该轮失败。检查日志后重测，不能把缺失的暂停时间填零。若更改了目标读取策略，应单独记录口径变化。
 - 计数版复用计时版的 Release LTO 对象和 QuickJS 原生库，重定向分配符号后重新链接。关闭审计，每项预热一次再采集 18 次，只计会话线程的完整请求和请求间活动。`alloc` 为平均 malloc + calloc 次数，`quickjs` 为其中 addr2line 定位到 quickjs.c 的部分，`one_byte` 为其中单字节申请，`KiB` 为申请量。realloc 和非空 free 分列。释放可能跨请求，计数无法直接推出存活内存或暂停阶段的耗时占比。
 - `probes` 独立测量空脚本、仅访问暂停数组长度、读取第一个 tid、读取全部 tid、提取全部 readRegisters 方法。各场景是独立请求，差值也包含脚本编译、循环和身份检查的变化。
+
+## 寄存器字节码对照
+
+[2deefa0 的结果](2deefa0/report.md)比较旧执行器、紧凑编码和定长 8 字节编码。两个候选共用同一提交。区分两种编码时，使用 manifest 中的 `encoding` 和 CSV 中的 `run`。直接对比宽度时，首轮 before 是定长版，after 是紧凑版。两组对照均交换顺序再计时一次。
+
+从带有此版基准脚本的仓库根目录执行。沿用前面的缓存和工具链。下例用基线客户端贯穿三版。本次实测统一使用从 0dc8ce6 构建的客户端，具体哈希见 manifest。真实单步对照另需安装 GCC 并允许调试自己启动的进程。
+
+```bash
+dir=$(mktemp -d /tmp/aidbg-vm.XXXXXXXX)
+tests/qjs_bench/build.sh eef095c "$dir/base"
+tests/qjs_bench/build.sh 2deefa0 "$dir/compact" compact
+tests/qjs_bench/build.sh 2deefa0 "$dir/wide" wide
+python3 tests/qjs_bench/check_vm.py "$dir/base/aidbg" "$dir/base/aidbg-server" "$dir/compact/aidbg-server" "$dir/wide/aidbg-server"
+python3 tests/qjs_bench/bench.py "$cache" "$dir/base" "$dir/compact" "$dir/results" --client "$dir/base/aidbg"
+python3 tests/qjs_bench/bench.py "$cache" "$dir/compact" "$dir/base" "$dir/results/reverse" --mode timing --client "$dir/base/aidbg"
+python3 tests/qjs_bench/bench.py "$cache" "$dir/wide" "$dir/compact" "$dir/width" --client "$dir/base/aidbg"
+python3 tests/qjs_bench/bench.py "$cache" "$dir/compact" "$dir/wide" "$dir/width/reverse" --mode timing --client "$dir/base/aidbg"
+```

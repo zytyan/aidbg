@@ -201,3 +201,47 @@ impl Expression {
             registers:compiler.registers, location })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Prepared;
+
+    #[test]
+    fn jump_boundaries_and_extension_words() {
+        assert!(Instruction::jump(1<<23).is_none());
+        assert!(Instruction::jump(-(1<<23)-1).is_none());
+        for delta in [-(1<<23),-1,0,1,(1<<23)-1] {
+            let src = [
+                Instruction::abc(Op::Add,255,254,253),
+                Instruction { extra:u32::MAX, ..Instruction::abx(Op::Test,255,65535) },
+                Instruction::jump(delta).unwrap(),
+            ];
+            let code=Code::encode(&src);
+            assert_eq!(code.words(), if cfg!(feature="wide-bytecode") {6} else {4});
+            let mut pc=0;
+            let add=code.next(&mut pc).unwrap();
+            assert_eq!((add.op,add.a,add.b,add.c),(Op::Add,255,254,253));
+            let test=code.next(&mut pc).unwrap();
+            assert_eq!((test.op,test.bx(),test.displacement()),(Op::Test,65535,-1));
+            assert_eq!(code.next(&mut pc).unwrap().displacement(),delta);
+            assert_eq!(pc,code.words());
+            assert!(code.next(&mut pc).is_none());
+        }
+    }
+
+    #[test]
+    fn scalar_lowering_reuses_registers_and_keeps_lazy_paths_lazy() {
+        let mut e=Prepared::read("$i+1+2+3+4").unwrap();
+        e.compile();
+        let program=e.program().unwrap();
+        assert_eq!(program.registers,1);
+        assert_eq!(program.slots.len(),1);
+        assert_eq!(program.code.words(),5*Op::AddSmall.words());
+        for text in ["0 && missing","1 ? 2 : missing","$pc+1","$1+1","010","$x + foo","sizeof(int)","($x + 1) * $p->field"] {
+            let mut e=Prepared::read(text).unwrap();
+            e.compile();
+            assert!(e.program().is_none(),"{text}");
+        }
+    }
+}

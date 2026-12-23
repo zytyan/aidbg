@@ -264,7 +264,8 @@ def main():
     binaries = ["aidbg-server"] if args.mode == "timing" else ["aidbg-server-alloc"]
     if args.mode == "both":
         binaries.append("aidbg-server")
-    meta = dict(commits=commits, platform=platform.platform(), mode=args.mode, rounds=args.rounds,
+    encoding = [(b/"encoding").read_text().strip() if (b/"encoding").exists() else "default" for b in builds]
+    meta = dict(commits=commits, encoding=encoding, platform=platform.platform(), mode=args.mode, rounds=args.rounds,
                 heap_rounds=args.heap_rounds, client=sha(args.client), cases=sha(HERE/"cases.json"),
                 binaries=[{name:sha(b/name) for name in binaries} for b in builds])
     args.out.mkdir(parents=True, exist_ok=False)

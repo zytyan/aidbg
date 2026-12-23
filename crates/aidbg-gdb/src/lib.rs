@@ -409,6 +409,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBackend {
+        script: bool,
         paths: Vec<(String, String)>,
         steps: u64,
         selected: Option<(i32, usize)>,
@@ -715,6 +716,8 @@ mod tests {
         assert_eq!(b.steps, 1);
     }
     impl GdbHost for FakeBackend {
+        fn script_steps(&self) -> bool { self.script }
+        fn script_tid(&self) -> Option<i32> { self.script.then_some(1001) }
         fn condition(&mut self, expr: &Prepared<'_>) -> Result<bool> {
             match expr.source() {
                 "1" => Ok(true),
@@ -1053,6 +1056,35 @@ mod tests {
         g.execute(&mut b, "help pr").unwrap();
         assert!(b.output.last().unwrap().contains("printf"));
     }
+    #[test]
+    fn bytecode_size_for_m02_scan() {
+        let b = FakeBackend::default();
+        let program = control::compile(&b, r#"set $i=0; while $i<256; set $c=conns[$i]; if $c!=0; printf "%d", $i; end; set $i=$i+1; end"#).unwrap();
+        // Seven control instructions and eleven expression instructions.
+        // Only the two tests and the indexed load need extension words.
+        let wide = aidbg_expr::bytecode::Op::Command.words() == 2;
+        assert_eq!(program.instruction_bytes(), if wide {144} else {84});
+    }
+
+    #[test]
+    fn bytecode_pc_survives_script_yields_and_counts_original_steps() {
+        let mut g = GdbFrontend::default();
+        let mut b = FakeBackend { script:true, selected:Some((1001,0)), ..Default::default() };
+        let mut plan = ScriptPlan::new(&b,
+            "if 0; echo skipped; end; si; if 0; echo no; else; echo yes; end; ni; echo done".into()).unwrap();
+        assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method,"stepi");
+        assert!(b.output.is_empty());
+        assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method,"nexti");
+        assert_eq!(b.output,["yes"]);
+        assert!(plan.advance(&mut g,&mut b).unwrap().is_none());
+        assert_eq!(b.output,["yes","done"]);
+        b.output.clear();
+        b.script=false;
+        let err=g.execute(&mut b,"while 1; echo x; end").unwrap_err();
+        assert!(err.to_string().contains("budget"),"{err}");
+        assert_eq!(b.output.len(),4096/3);
+    }
+
     #[test]
     fn block_preflight_and_nearest_loop() {
         let mut g = GdbFrontend::default();

@@ -327,6 +327,17 @@ pub(super) struct Program<'a> {
 }
 
 impl Program<'_> {
+    #[cfg(test)]
+    pub(super) fn instruction_bytes(&self) -> usize {
+        let assignments = self.commands.iter().filter_map(|cmd| match &cmd.op {
+            Op::Set(assignment) => Some(&assignment.value),
+            _ => None,
+        });
+        let operands = self.tests.iter().chain(assignments)
+            .filter_map(Prepared::program).map(|p| p.code.words()).sum::<usize>();
+        (self.code.words() + operands) * size_of::<u32>()
+    }
+
     // The lookahead for grouped reads must never cross a branch or thread apply.
     fn command(&self, mut pc:usize) -> Option<&Invocation<'_>> {
         let ins=self.code.next(&mut pc)?;
