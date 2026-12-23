@@ -463,6 +463,8 @@ def validate_types_and_input(client):
     client.script('$.triple("wrong")', invalid=True)
     client.script("function f() { let $ = 1; return $; }", invalid=True)
     client.script("m.cdef('struct Broken { int x; int x; };');", invalid=True)
+    client.script("m.cdef('#pragma pack(pop)');", invalid=True)
+    client.script("m.cdef('struct BadAlign { _Alignas(3) int v; };');", invalid=True)
     client.script("m.Chain.at(0n).next = 3;", invalid=True)
     result = client.script("""
         m.cdef(`
@@ -1306,10 +1308,16 @@ def validate_spec03(client, fixture, owned):
                 uint8_t unused[3];
                 union { uint32_t ipv4; uint8_t ipv6[16]; };
                 enum { OK=1, ERR=2 } type;
-                void *ptr __attribute__((aligned(16)));
+                _Alignas(16) void *ptr;
             };
-            struct Packed {uint8_t kind; uint32_t length;} __attribute__((packed));
-            struct Zero {char a; unsigned field:30, :0; char b;} __attribute__((packed));
+            #pragma pack(push, 1)
+            struct Packed {uint8_t kind; _Alignas(16) uint32_t length;};
+            struct Zero {char a; unsigned field:30, :0; char b;};
+            #pragma pack(push, 2)
+            struct Pair2 {char a; _Alignas(uint64_t) uint32_t b;};
+            #pragma pack(pop)
+            struct Restored {char a; uint64_t b;};
+            #pragma pack(pop)
             struct Unnamed {char a; unsigned :31; char b;};
             union ZeroUnion {unsigned :0; char a;};
             enum Reply {ANSWER=42};
@@ -1318,7 +1326,9 @@ def validate_spec03(client, fixture, owned):
         const actual = [Type.$size, Type.$align, Type.offsetOf("unused"), Type.offsetOf("ipv4"),
             Type.offsetOf("type"), Type.offsetOf("ptr"), packed.$size, packed.$align, packed.offsetOf("length"),
             zero.$size, zero.$align, zero.offsetOf("b"), unnamed.$size, unnamed.$align, unnamed.offsetOf("b"),
-            union.$size, union.$align];
+            union.$size, union.$align,
+            m.Pair2.$size, m.Pair2.$align, m.Pair2.offsetOf("b"),
+            m.Restored.$size, m.Restored.$align, m.Restored.offsetOf("b")];
         const abi = m.array(m.u32(), actual.length).at((await dbg.requireSymbol("spec03_layout")).address);
         for (let i = 0; i < actual.length; i++) if (abi[i].$read() !== actual[i]) throw new Error("layout mismatch at " + i + ": " + actual[i] + " vs " + abi[i].$read());
         if (Type.offsetOf("ipv6[3]") !== 7 || Type.layout().includes("$anonymous")) throw new Error("layout");

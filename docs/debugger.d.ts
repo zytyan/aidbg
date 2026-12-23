@@ -1446,7 +1446,9 @@ export declare namespace Type {
 // TypeSystem 会话类型与运行时查询
 
 export interface TypeSystem {
-    /** Top level only. m.cdef(`struct Node { int id; struct Node *next; };`); use m.Node.at(address) in this or later scripts. */
+    /** Top level only. m.cdef(`struct Node { int id; struct Node *next; };`); use m.Node.at(address) in this or later scripts.
+     * Fields support _Alignas(n) and _Alignas(type). Put #pragma pack(push, n) and #pragma pack(pop)
+     * on separate lines in the same call. Packing state is local to the call. */
     cdef(declarations: string): void;
     /** Resolve a dynamic type name off the session thread. For a fixed name use m.Packet.at(address). */
     resolve(name: string): Promise<Type.Base<any>>;

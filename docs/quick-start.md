@@ -536,6 +536,24 @@ a target type. Local declarations take priority. Use `m["struct Name"]`
 when a tag collides with a debugger method. Omit includes and macros.
 Check sizes and offsets against the target before using a hand-written layout.
 
+Keep packing directives on their own lines inside the same `m.cdef` call.
+
+```ts
+m.cdef(`
+    #pragma pack(push, 2)
+    struct WireHeader { uint8_t kind; uint32_t length; };
+    #pragma pack(pop)
+    struct CacheEntry { uint8_t kind; _Alignas(16) uint32_t length; };
+`);
+console.log(m.WireHeader.offsetOf("length"), m.WireHeader.$size); // 2 6
+console.log(m.CacheEntry.offsetOf("length"), m.CacheEntry.$size); // 16 32
+```
+
+- `#pragma pack(n)` caps member alignment at 1, 2, 4, 8 or 16 bytes, including explicit field alignment. `pack()` and `pack(0)` reset the cap.
+- `pack(push)` saves the cap. `pack(push, n)` also sets it. Nest pairs as needed. `pack(pop)` restores the last saved cap. Named pairs such as `pack(push, wire, 1)` and `pack(pop, wire)` are supported. Each call starts with natural alignment and an empty stack.
+- On a field, `_Alignas(uint64_t)` uses the type’s alignment. A numeric alignment must be a power of two up to 4096 and at least the natural alignment. `_Alignas(0)` has no effect. Bitfields cannot use `_Alignas`.
+- GCC `__attribute__((packed))` and `__attribute__((aligned(16)))` are also supported. A packed record can still give an individual field stronger alignment.
+
 To prepare an address rule, use `m.storageLocation(address)` on a verified ELF
 mapping. Save its build ID and offset in a TypeScript file, or use the build ID
 and exact symbol name with an optional byte offset. For example, a rule file

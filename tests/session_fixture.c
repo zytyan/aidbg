@@ -99,6 +99,10 @@ struct Spec03ZeroWidth {
     unsigned : 0;
     char b;
 };
+#pragma pack(push, 2)
+struct Spec03Pair { char a; _Alignas(uint64_t) uint32_t b; };
+#pragma pack(pop)
+struct Spec03Restored { char a; uint64_t b; };
 #pragma pack(pop)
 
 struct Spec03Unnamed {
@@ -127,6 +131,8 @@ const uint32_t spec03_layout[] = {
     sizeof(struct Spec03ZeroWidth), _Alignof(struct Spec03ZeroWidth), offsetof(struct Spec03ZeroWidth, b),
     sizeof(struct Spec03Unnamed), _Alignof(struct Spec03Unnamed), offsetof(struct Spec03Unnamed, b),
     sizeof(union Spec03ZeroWidthUnion), _Alignof(union Spec03ZeroWidthUnion),
+    sizeof(struct Spec03Pair), _Alignof(struct Spec03Pair), offsetof(struct Spec03Pair, b),
+    sizeof(struct Spec03Restored), _Alignof(struct Spec03Restored), offsetof(struct Spec03Restored, b),
 };
 static char spec03_text[32] = "old";
 enum Spec03Status { SPEC03_NEGATIVE = -3, SPEC03_READY = 9 };

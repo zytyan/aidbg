@@ -38,7 +38,7 @@ console.log(dbg.stringify(p.$toJS()));
 
 ## Only if the type is missing · declare it once
 
-If `m.Buffer` fails with a missing type, submit a new script with the original C declarations at the top. `m.cdef` computes padding and alignment. Copy fields exactly, omitting includes and macros.
+If `m.Buffer` fails with a missing type, submit a new script with the original C declarations at the top. `m.cdef` computes padding and alignment. Copy fields exactly, including `_Alignas` and any `#pragma pack(push, 1)` / `#pragma pack(pop)` lines. Omit includes and macros.
 
 ```ts
 m.cdef(`

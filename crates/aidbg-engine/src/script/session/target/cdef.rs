@@ -5,6 +5,8 @@ use crate::symbols::inspect::type_graph::{Graph, Member, Node, node_layout};
 use lang_c::{ast as c, driver, span::Node as Ast};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod layout;
+
 const LIMIT: usize = 8192;
 const PRELUDE: &str = "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t; typedef unsigned int uint32_t; typedef long int64_t, intptr_t, ssize_t, ptrdiff_t; typedef unsigned long uint64_t, uintptr_t, size_t; typedef _Bool bool;";
 
@@ -105,8 +107,9 @@ impl Namespace {
         } else {
             prelude.len()
         };
+        let (input, packing) = layout::Packing::prepare(&clean, prelude)?;
         let program =
-            driver::parse_preprocessed(&driver::Config::with_gcc(), format!("{prelude}\n{clean}"))
+            driver::parse_preprocessed(&driver::Config::with_gcc(), input)
                 .map_err(|e| {
                     error(format!(
                         "C syntax at {}:{} (use self-contained declarations with named types)",
@@ -135,6 +138,7 @@ impl Namespace {
             ns: &mut next,
             source,
             local_tags,
+            packing,
         };
         for item in program.unit.0 {
             if item.span.start < skip {
@@ -190,7 +194,6 @@ fn clean(text: &str) -> Result<String> {
         match bytes[i] {
             b'{' | b'(' | b'[' => depth += 1,
             b'}' | b')' | b']' => depth -= 1,
-            b'#' => return Err(error("preprocessor directives are not supported in m.cdef")),
             b';' | b',' => run = 0,
             b'*' | b'+' | b'-' | b'~' | b'!' | b'&' | b'=' | b'/' | b'%' | b'^' | b'|' | b'?'
             | b'<' | b'>' => run += 1,
@@ -205,6 +208,7 @@ fn clean(text: &str) -> Result<String> {
 }
 
 struct Builder<'a> {
+    packing: layout::Packing,
     ns: &'a mut Namespace,
     local_tags: BTreeSet<String>,
     source: Option<&'a TypeSource>,
@@ -227,7 +231,7 @@ impl Attr {
                     if !align.is_power_of_two() || align > 4096 {
                         return Err(error("invalid C alignment"));
                     }
-                    self.align = align;
+                    self.align = self.align.max(align);
                 }
                 name => return Err(error(format!("unsupported attribute {name}"))),
             }
@@ -291,7 +295,7 @@ impl Builder<'_> {
     fn base(&mut self, s: Vec<&c::TypeSpecifier>, attr: Attr) -> Result<usize> {
         use c::TypeSpecifier::*;
         if let [Struct(st)] = s.as_slice() {
-            return self.record(&st.node, attr);
+            return self.record(st, attr);
         }
         if attr.packed || attr.align != 0 {
             return Err(error("layout attributes require a record definition"));
@@ -498,7 +502,9 @@ impl Builder<'_> {
         })
     }
 
-    fn record(&mut self, st: &c::StructType, attr: Attr) -> Result<usize> {
+    fn record(&mut self, record: &Ast<c::StructType>, attr: Attr) -> Result<usize> {
+        let st = &record.node;
+        let pack = self.packing.at(record.span.end);
         let union = st.kind.node == c::StructKind::Union;
         let name = st.identifier.as_ref().map(|n| n.node.name.clone());
         let tag = if union { "union" } else { "struct" };
@@ -556,11 +562,25 @@ impl Builder<'_> {
             };
             let mut specs = vec![];
             let mut a = Attr::default();
+            let mut alignas = None;
             for s in &f.node.specifiers {
                 match &s.node {
                     c::SpecifierQualifier::TypeSpecifier(t) => specs.push(&t.node),
                     c::SpecifierQualifier::TypeQualifier(_) => (),
-                    c::SpecifierQualifier::Extension(ext) => a.read(ext)?,
+                    c::SpecifierQualifier::Extension(ext) => {
+                        for e in ext {
+                            if let c::Extension::Attribute(attr) = &e.node
+                                && attr.name.node == "_Alignas"
+                            {
+                                let [arg] = &attr.arguments[..] else {
+                                    return Err(error("expected _Alignas(n) or _Alignas(type)"));
+                                };
+                                alignas = Some(alignas.unwrap_or(0).max(self.alignment(&arg.node)?));
+                            } else {
+                                a.read(std::slice::from_ref(e))?;
+                            }
+                        }
+                    }
                 }
             }
             let element = self.base(specs, a)?;
@@ -585,11 +605,17 @@ impl Builder<'_> {
                 let (size, natural) =
                     node_layout(&self.ns.nodes, &[], ty).ok_or("incomplete C field")?;
                 let packed = attr.packed || member_attr.packed;
-                let boundary = member_attr.align.max(if packed { 1 } else { natural });
+                let requested = alignas.unwrap_or(0);
+                if requested != 0 && requested < natural {
+                    return Err(error("_Alignas cannot weaken natural alignment; use #pragma pack instead"));
+                }
+                // A pragma caps even explicit alignment. GCC packed alone only
+                // lowers the default, so a member can still raise its alignment.
+                let boundary = member_attr.align.max(requested).max(if packed { 1 } else { natural }).min(pack);
                 let mut start = if union { 0 } else { bits };
                 let mut bit = None;
                 let end = if let Some(width) = d.and_then(|v| v.bit_width.as_ref()) {
-                    if member_attr.align > 0 {
+                    if member_attr.align > 0 || alignas.is_some() {
                         return Err(error("unsupported bitfield alignment"));
                     }
                     let width = integer(&width.node)?;
@@ -613,7 +639,9 @@ impl Builder<'_> {
                     if contributes {
                         align = align.max(boundary)
                     }
-                    if !packed && start % unit + width > unit {
+                    // Any active pragma lets bitfields cross storage units,
+                    // even if its cap is at least the natural alignment.
+                    if !packed && pack == layout::DEFAULT && start % unit + width > unit {
                         start = start.next_multiple_of(unit)
                     }
                     bit = Some(((start % 8) as u64, width as u64));
@@ -676,6 +704,95 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn layout(ns: &Namespace, name: &str) -> (usize, usize, Vec<u64>) {
+        let graph = ns.get(name).unwrap();
+        let Node::Aggregate { size, align, fields, .. } = &graph.nodes[graph.root] else { panic!() };
+        (*size, *align, fields.iter().map(|f| f.offset).collect())
+    }
+
+    #[test]
+    fn pack_stack_and_scope() -> Result<()> {
+        let mut ns = Namespace::default();
+        ns.define(r#"
+            #pragma pack(4)
+            struct Four { char a; long x; };
+            # pragma pack ( push, 2 ) // inner
+            typedef struct { char a; long x; } Two;
+            #pragma pack(push)
+            #pragma pack(1)
+            struct One { char a; struct Four x; };
+            #pragma pack(pop)
+            struct BackTwo { char a; long x; };
+            #pragma pack(pop)
+            struct BackFour { char a; long x; };
+            #pragma pack()
+            struct Natural { char a; long x; };
+            #pragma pack(push, wire, 1)
+            #pragma pack(push, 8)
+            #pragma pack(pop, wire)
+            struct BackNatural { char a; long x; };
+            #pragma pack(1)
+        "#, None)?;
+        ns.define("struct Separate { char a; long x; };", None)?;
+        for name in ["Four", "BackFour"] {
+            assert_eq!(layout(&ns, name), (12, 4, vec![0, 4]));
+        }
+        for name in ["Two", "BackTwo"] {
+            assert_eq!(layout(&ns, name), (10, 2, vec![0, 2]));
+        }
+        assert_eq!(layout(&ns, "One"), (13, 1, vec![0, 1]));
+        for name in ["Natural", "BackNatural", "Separate"] {
+            assert_eq!(layout(&ns, name), (16, 8, vec![0, 8]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn member_alignas_and_pack() -> Result<()> {
+        let mut ns = Namespace::default();
+        ns.define(r#"
+            typedef long Word;
+            struct A { char a; _Alignas(16) unsigned b; _Alignas(0) char c; };
+            struct B { char a; _Alignas(Word) char x, y; };
+            struct C { char a; _Alignas(const void *) int x; };
+            union D { char a; _Alignas(32) char b; };
+            struct E { char a; _Alignas(4) _Alignas(8) int x; } __attribute__((packed));
+            #pragma pack(push, /* cap */ 2)
+            struct F { char a; _Alignas(16) int b; long c __attribute__((aligned(8))); };
+            struct G { char a; unsigned b:30; char c; };
+            #pragma pack(8)
+            struct WideCap { char a; unsigned b:30; char c; };
+            #pragma pack(pop)
+            struct H { char a; _Alignas(struct A) int b; };
+        "#, None)?;
+        assert_eq!(layout(&ns, "A"), (32, 16, vec![0, 16, 20]));
+        assert_eq!(layout(&ns, "B"), (24, 8, vec![0, 8, 16]));
+        assert_eq!(layout(&ns, "C"), (16, 8, vec![0, 8]));
+        assert_eq!(layout(&ns, "D"), (32, 32, vec![0, 0]));
+        assert_eq!(layout(&ns, "E"), (16, 8, vec![0, 8]));
+        assert_eq!(layout(&ns, "F"), (14, 2, vec![0, 2, 6]));
+        assert_eq!(layout(&ns, "G"), (6, 2, vec![0, 1, 5]));
+        assert_eq!(layout(&ns, "WideCap"), (8, 4, vec![0, 1, 5]));
+        assert_eq!(layout(&ns, "H"), (32, 16, vec![0, 16]));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_layouts_atomically() {
+        let mut ns = Namespace::default();
+        for bad in [
+            "#include <stdint.h>", "#pragma pack(3)", "#pragma pack(push, 32)",
+            "#pragma pack(pop)", "#pragma pack(push, 1)\n#pragma pack(pop, missing)",
+            "#pragma pack(1) struct B { char x; };", "struct B { _Alignas(3) char x; };",
+            "struct B { _Alignas(2) int x; };", "struct B { _Alignas(8) unsigned x:2; };",
+            "struct B { _Alignas(8192) char x; };", "struct B { _Alignas(void) char x; };",
+        ] {
+            let text = format!("struct Before {{ int x; }};\n{bad}");
+            assert!(ns.define(&text, None).is_err(), "{bad}");
+            assert!(ns.get("Before").is_none());
+        }
+    }
+
     #[test]
     fn packed_zero_width_bitfield() -> Result<()> {
         let mut ns = Namespace::default();
