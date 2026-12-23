@@ -1,5 +1,4 @@
 // @ts-check
-import { previewThread } from "aidbg:runtime/api";
 import { host, hostErrors, integer, jsState, maxInstructions, stringify, valueKeys, valueStore, word } from "aidbg:runtime/index";
 import { summarize, valueJsonBudget } from "aidbg:runtime/value";
 
@@ -101,6 +100,9 @@ function hexdump(data, options = {}) {
 // Only register inert snapshots here. No status lookup, live getters or
 // callback ownership checks when a handle outlives the stop that created it.
 const handles = new WeakMap();
+// Reuse the preview index for inert TIDs. Probing native classes here would
+// cross the JS/Rust boundary for every object in both console snapshots.
+export const describeThread = handles.set.bind(handles);
 const threadLists = new WeakMap();
 export const describeThreadList = threadLists.set.bind(threadLists);
 export const threadList = threadLists.get.bind(threadLists);
@@ -112,7 +114,8 @@ export function describeHandle(handle, data) {
 }
 
 export function preview(value) {
-    const handle = handles.get(value) ?? (value && typeof value === "object" && previewThread(value));
+    const handle = handles.get(value);
+    if (typeof handle === "number") return {tid:handle};
     if (handle) return handle;
     const tids = threadList(value)?.tids;
     if (tids) return tids.map(tid => ({tid}));

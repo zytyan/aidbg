@@ -37,7 +37,7 @@ export function methodGetter(proto, method) {
 }
 
 export function threadInstance(proto, state) {
-    return seal(native.handle(proto, state, true));
+    return seal(native.handle(proto, state));
 }
 
 // Keep own enumerable keys for Object.keys, destructuring and spread. The
@@ -50,10 +50,5 @@ export function outputFactory(methods, shared = {}) {
             ? {__proto__:null, enumerable:true, value:Object.freeze(method)}
             : {__proto__:null, enumerable:true, get:methodGetter(proto, method)};
     }
-    return state => seal(define(native.handle(proto, state, false), properties));
-}
-
-export function previewThread(value) {
-    const tid = native.threadId(value);
-    if (tid !== undefined) return {tid};
+    return state => seal(define(native.handle(proto, state), properties));
 }

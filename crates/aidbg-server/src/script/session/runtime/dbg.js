@@ -5,7 +5,7 @@ import { localValue } from "aidbg:runtime/value";
 import { batch, evaluate } from "aidbg:runtime/expressions";
 import { valueStore, waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
-import { describeHandle, describeThreadList, threadList, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
+import { describeHandle, describeThread, describeThreadList, threadList, fromUtf8, jsonText, nativeDisassembly } from "aidbg:runtime/bridge";
 import { checkedFallback } from "aidbg:runtime/format";
 import { clearTimeout, createCompletion, reportError, setTimeout } from "aidbg:runtime/timers";
 
@@ -446,7 +446,9 @@ const singleProto = threadPrototype(controlledProto, {
 function threadHandle(tid, generation, identity, callback) {
     const proto = callback?.single ? singleProto : callback ? controlledProto : threadProto;
     const state = threadState(threadStatePrototype, tid, generation, identity, callback);
-    return threadInstance(proto, state);
+    const thread = threadInstance(proto, state);
+    describeThread(thread, tid);
+    return thread;
 }
 
 /** @overload

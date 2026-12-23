@@ -43,7 +43,6 @@ type StateRef<'js> = Class<'js, State<'js>>;
 type Binding<'js> = (Function<'js>, Value<'js>);
 
 struct Handle<'js> {
-    thread: bool,
     state: StateRef<'js>,
     // Most requests read zero or one method (typically fmt.gdb).
     first: Option<Binding<'js>>,
@@ -113,17 +112,8 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, api: &Object<'js>) -> Result<()> {
         THREAD_COUNT.set(THREAD_COUNT.get() + 1);
         Class::instance_proto(State { id, generation, thread: Some((identity, callback)) }, proto)
     })?)?;
-    native.set("handle", Function::new(ctx.clone(), |proto, state, thread| {
-        Class::instance_proto(Handle { state, thread, first: None, rest: Vec::new() }, proto)
-    })?)?;
-    native.set("threadId", Function::new(ctx.clone(), |value: Object<'js>| {
-        if let Some(handle) = value.as_class::<Handle>() {
-            let data = handle.borrow();
-            if data.thread {
-                return data.state.borrow().id.clone();
-            }
-        }
-        Value::new_undefined(value.ctx().clone())
+    native.set("handle", Function::new(ctx.clone(), |proto, state| {
+        Class::instance_proto(Handle { state, first: None, rest: Vec::new() }, proto)
     })?)?;
     native.set("state", Function::new(ctx.clone(), |handle: Class<'js, Handle<'js>>| {
         handle.borrow().state.clone()
