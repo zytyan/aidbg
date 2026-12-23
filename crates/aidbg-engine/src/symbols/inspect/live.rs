@@ -603,6 +603,11 @@ impl ExpressionImages {
         Ok(Self(images, maps))
     }
 
+    pub(crate) fn global_images(&self) -> impl Iterator<Item = (&offline::DwarfImage, i128)> {
+        self.0.iter().flat_map(|item| item.layout.instances.iter()
+            .map(|instance| (&item.dwarf, instance.bias)))
+    }
+
     pub(crate) fn still_mapped(&self, root: &Path) -> Result<bool> {
         Ok(fs::read(root.join("maps"))? == self.1)
     }

@@ -21,6 +21,7 @@ function create_valueKeys() {
         writeBytesMethod: Symbol(),
         readMethod: Symbol(),
         inline: Symbol(),
+        snapshot: Symbol(),
     };
 }
 
@@ -425,6 +426,13 @@ function create_m() {
             const typed = host.dataAt(checkedWord(address));
             const symbol = dbg.symbolAt(address);
             if (typed && symbol?.address === address) return dwarfType(typed).at(address);
+        },
+        async globalVar(name) {
+            if (typeof name !== "string" || !name) throw new TypeError("expected a global variable name");
+            const revision = jsState.typeRevision();
+            const result = await host.globalVar(name);
+            if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+            return dwarfType(result).at(result.address);
         },
         async typeOfVar(name) {
             const generation = jsState.addressGeneration();

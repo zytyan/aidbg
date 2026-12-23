@@ -158,9 +158,6 @@ impl Target {
     }
 
     pub(crate) fn debug_images(&self, module_filter: Option<&str>) -> Result<Vec<crate::symbols::inspect::offline::DwarfImage>> {
-        let main = self
-            .entry
-            .and_then(|entry| self.mapped_file(entry).map(|(module, _)| module));
         let mut images = self
             .attached_dwarf
             .read()
@@ -169,6 +166,13 @@ impl Target {
             .rev()
             .map(|dwarf| dwarf.image.clone())
             .collect::<Vec<_>>();
+        images.extend(self.mapped_debug_images(module_filter)?);
+        Ok(images)
+    }
+
+    pub(crate) fn mapped_debug_images(&self, module_filter: Option<&str>) -> Result<Vec<crate::symbols::inspect::offline::DwarfImage>> {
+        let main = self.entry.and_then(|entry| self.mapped_file(entry).map(|(module, _)| module));
+        let mut images = Vec::new();
         images.extend(self.main_dwarf()?.cloned());
         for module in &self.file_modules {
             if module_filter.is_some_and(|filter| !crate::symbols::path_matches(module, filter)) {

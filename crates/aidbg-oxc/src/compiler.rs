@@ -299,6 +299,7 @@ impl Compiler {
                         continue
                     }
                     let origin = match m.property.name.as_str() {
+                        "globalVar" if !dynamic_dwarf => TypeOrigin::Global,
                         "fromDwarf" => TypeOrigin::Dwarf,
                         "fromBtf" => TypeOrigin::Btf,
                         _ => continue,
@@ -309,6 +310,7 @@ impl Compiler {
                     }
                     let [arg]=&call.arguments[..] else{continue};
                     let Some(name)=arg.as_expression().and_then(|e|constant(&sem,e)) else {
+                        if origin==TypeOrigin::Global { continue }
                         out.error(src,span,"TYPE_NAME","For a dynamic type name use const T = await m.resolve(name).");
                         continue
                     };
@@ -366,7 +368,11 @@ impl Compiler {
         checker.expressions=expressions;
         for (end, i) in calls {
             if let Some(t) = &targets[i] {
-                checker.targets.insert(end, t.clone());
+                let result = if queries[i].0 == TypeOrigin::Global {
+                    use crate::types::Ty;
+                    Ty::of("Promise", Ty::of("Value.At", t.clone()))
+                } else { t.clone() };
+                checker.targets.insert(end, result);
             }
         }
         checker.program(&program);

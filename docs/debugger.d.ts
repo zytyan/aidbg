@@ -530,6 +530,9 @@ export interface Thread {
     /** 在回调外丢弃信号并恢复。同步故障可能在原指令重现。 */
     discardSignalAndResume(): void;
 
+    /** Read-only DWARF snapshot of a local or argument in frame 0 by default.
+     * A running thread stops briefly for capture. Pointer $deref() reads live memory. */
+    localVar(name: string, options?: { frame?: number }): Promise<any>;
     /** Read only. (await t.eval("conns[$i]->rbytes", { locals: { i: 1 } })).value
      * Uses frame 0 by default. Frame reads can temporarily stop this thread. */
     eval(expr: string, options?: { frame?: number; locals?: object }): Promise<EvalResult>;
@@ -1447,6 +1450,9 @@ export interface TypeSystem {
     cdef(declarations: string): void;
     /** Resolve a dynamic type name off the session thread. For a fixed name use m.Packet.at(address). */
     resolve(name: string): Promise<Type.Base<any>>;
+    /** Live DWARF global, no thread stop. A fixed name enables field checking.
+     * const packet = await m.globalVar("packet"); console.log(packet.length.$read()); */
+    globalVar(name: string): Promise<any>;
     dwarfIdentity(type: Type.Base<unknown>): DwarfIdentity | undefined;
     refineType<F extends Fields, const P extends Fields>(original:Type.Aggregate<F>, expected:DwarfIdentity,
         fields:P & Record<Exclude<keyof P,keyof F>,never>): Type.Aggregate<RefinedFields<F,P>>;

@@ -130,7 +130,7 @@ function formatValue(store, requestedOptions) {
             if (length === 0) return '""';
             const count = Math.min(length, options.maxStringLength);
             if (count === 0) return '"" … (truncated)';
-            const data = presentationRead(host.readPrefix, base, count);
+            const data = base === undefined ? item[valueKeys.bytes].subarray(0,count) : presentationRead(host.readPrefix, base, count);
             const end = data.indexOf(0);
             const text = JSON.stringify(fromUtf8(end < 0 ? data : data.slice(0, end)));
             if (end >= 0) return text;
@@ -147,7 +147,7 @@ function formatValue(store, requestedOptions) {
         };
         try {
             if (info.fields) {
-                const preview = standardPreviews.get(type)?.(base, options, (element, start, count) =>
+                const preview = base === undefined ? undefined : standardPreviews.get(type)?.(base, options, (element, start, count) =>
                     descend(() => m.array(element, count).at(start)), (start, length) => {
                         const count = Math.min(length, options.maxElements, remaining);
                         const data = count ? presentationRead(host.read, start, Math.ceil(count / 8)) : [];
@@ -188,7 +188,7 @@ function formatValue(store, requestedOptions) {
             const max = Math.min(length ?? info.terminated ?? 0, options.maxElements);
             const count = Math.min(max,remaining);
             if (count < max) exhausted = true;
-            if (length !== undefined && scalar?.kind === "scalar" && !scalar.formatter && !jsState.prettyPrinters.has(element)) {
+            if (base !== undefined && length !== undefined && scalar?.kind === "scalar" && !scalar.formatter && !jsState.prettyPrinters.has(element)) {
                 try {
                     for (const n of scalarRange(scalar,base,count)) output.push(formatScalar(scalar.boolean ? Boolean(n) : n,scalar,options));
                     remaining -= count;
@@ -207,8 +207,9 @@ function formatValue(store, requestedOptions) {
             for (let i = output.length; i < count && !noBudget(); i++) {
                 if (kind === "opaque" || length === undefined) {
                     try {
-                        const at = valueOffset(base,i * (scalar?.size ?? 1));
-                        const bytes = readBytes(at,scalar?.size ?? 1);
+                        const width = scalar?.size ?? 1;
+                        const bytes = base === undefined ? item[valueKeys.bytes].subarray(i*width,(i+1)*width)
+                            : readBytes(valueOffset(base,i*width),width);
                         if (length === undefined && bytes.every(byte => byte === 0)) {
                             terminated = true;
                             break;
@@ -400,8 +401,8 @@ function presentValue(store, options) {
         const views = conversionViews(type,self);
         const key = base === undefined ? value : String(base) + ":" + length;
         if (views.has(key)) return views.get(key);
-        const plan = scalar?.fields ? recordPlan(element) : undefined;
-        const ownPlan = info.fields ? recordPlan(type) : undefined;
+        const plan = base !== undefined && scalar?.fields ? recordPlan(element) : undefined;
+        const ownPlan = base !== undefined && info.fields ? recordPlan(type) : undefined;
         if (ownPlan && ownPlan.size <= 16384) {
             return record(ownPlan,view(plannedBytes(base,[[0,ownPlan.size]],false)),0,base);
         }
@@ -424,10 +425,12 @@ function presentValue(store, options) {
             if (length > budget) throw new RangeError("Value conversion element limit reached");
             if (kind === "opaque") {
                 for (let i = 0; i < length; i += 16384) {
-                    output.push(...readBytes(addr(base,i),Math.min(16384,length-i)));
+                    const bytes = base === undefined ? item[valueKeys.bytes].subarray(i,i+16384)
+                        : readBytes(addr(base,i),Math.min(16384,length-i));
+                    output.push(...bytes);
                 }
                 budget -= length;
-            } else if (scalar && (scalar.kind === "scalar" || plainPointer(scalar,item[valueKeys.self]))) {
+            } else if (base !== undefined && scalar && (scalar.kind === "scalar" || plainPointer(scalar,item[valueKeys.self]))) {
                 for (const n of scalarRange(scalar,base,length)) output.push(convert(n,scalar));
                 budget -= length;
             } else if (plan && plan.size <= 16384) {

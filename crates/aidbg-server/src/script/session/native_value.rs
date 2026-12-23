@@ -22,9 +22,10 @@ enum Slot {
     WriteBytes,
     Read,
     Inline,
+    Snapshot,
 }
 
-const PRIVATE_SLOTS: [(Slot, &str); 15] = [
+const PRIVATE_SLOTS: [(Slot, &str); 16] = [
     (Slot::Address, "address"),
     (Slot::Bytes, "bytes"),
     (Slot::Root, "root"),
@@ -40,6 +41,7 @@ const PRIVATE_SLOTS: [(Slot, &str); 15] = [
     (Slot::WriteBytes, "writeBytesMethod"),
     (Slot::Read, "readMethod"),
     (Slot::Inline, "inline"),
+    (Slot::Snapshot, "snapshot"),
 ];
 
 enum Backing {
@@ -166,6 +168,7 @@ impl<'js> CompactValue<'js> {
             Slot::Type => Some(self.type_descriptor.clone()),
             Slot::Info => Some(self.info.clone()),
             Slot::Value => Some(receiver),
+            Slot::Snapshot => Some(Value::new_bool(ctx.clone(), false)),
             Slot::Inline => Some(Value::new_bool(
                 ctx.clone(),
                 matches!(self.backing, Backing::Inline { .. }),

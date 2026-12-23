@@ -10,16 +10,15 @@ Resume within 1 hour of inactivity with `connect({session:previousToken})`. To s
 
 ## Read a running service · no pause
 
-**First script** · use the type from the source directly. Assume debug types are available until a lookup fails. aidbg resolves DWARF or BTF and checks fields before execution.
+**First script** · pass the global variable name from the source. With DWARF, aidbg checks fields of fixed names before execution.
 
 | C global | Read a field |
 | --- | --- |
-| `struct Header global_context;` | `m.Header.at((await dbg.requireSymbol("global_context")).address).length.$read()` |
-| `struct Packet packet;` | `m.Packet.at((await dbg.requireSymbol("packet")).address).length.$read()` |
+| `struct Header global_context;` | `(await m.globalVar("global_context")).length.$read()` |
+| `struct Packet packet;` | `(await m.globalVar("packet")).length.$read()` |
 
 ```ts
-const s = await dbg.requireSymbol("packet");
-const p = m.Packet.at(s.address);
+const p = await m.globalVar("packet");
 console.log(p.length.$read(), p.tail[1].$read());
 let link = p.node;
 for (let i = 0; i < 16 && link.$read() !== 0n; ++i) {
@@ -33,6 +32,7 @@ console.log(dbg.stringify(p.$toJS()));
 
 - `ptr.$read()` gives a bigint address. `ptr.$deref()` gives the pointed-to object.
 - To sample again outside a pause, use `await sleep(100)` then read the field again.
+- For a known layout and address, use `m.Packet.at(address)` with DWARF, BTF or a C declaration. For a symbol without variable DWARF use `m.Packet.at((await dbg.requireSymbol("packet")).address)`.
 - Unsure of the type? Run `console.log(await m.findTypes("Packet"))` in a separate script. Match the exact case. Select a module with `m["libapp.so!Packet"]`.
 - Runtime type name · `const T = await m.resolve(name)`.
 
@@ -76,11 +76,13 @@ const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet; disas
 ```ts
 const hit = await dbg.hardwareBreakpointOnce("fixture_stop", async ({thread: t}) => {
     const arg = await t.eval(dbg.arch === "x86_64" ? "$rdi" : "$x0");
-    const local = await t.eval("local.length", {frame: 1});
-    console.log(arg.value, local.type, local.value, local.text);
+    const local = await t.localVar("local", {frame: 1});
+    console.log(arg.value, local.length.$read());
 }).waitHit(1000);
 if (!hit) console.log("timeout");
 ```
+
+`await t.localVar("name")` snapshots a local or argument in frame 0. On a running thread it briefly pauses for capture. The snapshot is read-only. Pointer `$deref()` reads current target memory.
 
 `waitHit(ms)` waits for callback completion, removes an unhit probe on timeout and rethrows callback errors.
 

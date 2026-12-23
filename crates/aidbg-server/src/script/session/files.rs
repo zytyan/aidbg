@@ -65,6 +65,8 @@ struct Files;
 pub(super) enum Output {
     Frames(Vec<aidbg_model::Frame>),
     Locals(Vec<aidbg_model::Variable>),
+    GlobalVar(Box<super::target::api::GlobalVariable>),
+    LocalVar(Box<super::target::api::LocalVariable>),
     TypeGraph(Box<super::target::api::Graph>),
     DwarfPage(super::target::api::Types),
     Attachment(u64,Box<aidbg_engine::script::session::dwarf::AttachedDwarf>),
@@ -85,6 +87,8 @@ impl<'js> IntoJs<'js> for Output {
             Self::Bytes(bytes) => TypedArray::<u8>::new(ctx.clone(), bytes)?.into_js(ctx),
             Self::Locals(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Frames(v) => super::serde_qjs::Js(v).into_js(ctx),
+            Self::GlobalVar(v) => super::serde_qjs::Js(*v).into_js(ctx),
+            Self::LocalVar(v) => super::serde_qjs::Js(*v).into_js(ctx),
             Self::TypeGraph(v) => super::serde_qjs::Js(*v).into_js(ctx),
             Self::DwarfPage(v) => super::serde_qjs::Js(v).into_js(ctx),
             Self::Attachment(..) => unreachable!("attachments are installed before resolving JS promises"),

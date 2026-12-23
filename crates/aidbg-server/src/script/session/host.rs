@@ -261,6 +261,23 @@ pub(super) fn bindings<'js>(
         })?;
     }
     let owner = state.clone();
+    api.set("globalVar", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, name: String| {
+        let source=owner.borrow().target.as_ref().map(|t|t.type_source());
+        files::submit_lookup_job(&ctx,move || {
+            let global=source.ok_or_else(no_target)?.resolve_global(&name)?;
+            Ok(files::Output::GlobalVar(Box::new(global)))
+        })
+    })?)?;
+    let owner = state.clone();
+    api.set("localVar", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<target::api::LocalVarArgs>| {
+        files::check_capacity(&ctx)?;
+        let job = owner.borrow_mut().target_mut().and_then(|t| t.prepare_local_var(args));
+        match job {
+            Ok(job) => files::submit_lookup_job(&ctx, move || Ok(files::Output::LocalVar(Box::new(job()?)))),
+            Err(e) => throw(&ctx, e),
+        }
+    })?)?;
+    let owner = state.clone();
     api.set("typeOfVar", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<TypeOfVarArgs>| {
         files::check_capacity(&ctx)?;
         let job = owner.borrow_mut().target_mut().and_then(|t| t.prepare_variable_type(args));

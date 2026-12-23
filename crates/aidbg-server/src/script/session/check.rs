@@ -60,6 +60,7 @@ fn compile(
             let source=|| types.as_ref().ok_or_else(super::no_target);
             let (key,result)=match origin {
                 TypeOrigin::Cdef=>{answers.push(None);continue},
+                TypeOrigin::Global=>("global",source().and_then(|t|t.resolve_global(name).map(|v|v.graph))),
                 TypeOrigin::Auto=>match script.namespace.get(name){
                     Some(g) if script.namespace.imports_target()=>("auto",Ok(g)),
                     Some(g)=>("c",Ok(g)),
@@ -85,7 +86,8 @@ fn compile(
             if size > 3 * 1024 * 1024 {
                 return Err(error("type answers too large"));
             }
-            script.prepared.push((key,name.clone(),graph,err));
+            // Global addresses depend on current module mappings. Resolve them at the call site.
+            if *origin != TypeOrigin::Global { script.prepared.push((key,name.clone(),graph,err)); }
             answers.push(answer);
         }
         Ok(answers)

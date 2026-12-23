@@ -18,8 +18,9 @@ fn compiler() -> Compiler {
 // Compiler fixture for the Rust layout provider, including a recursive edge.
 fn layouts(q:&[(TypeOrigin,String,String)])->Result<Vec<Option<TypeTsDef>>,Box<dyn std::error::Error+Send+Sync>>{
     Ok(q.iter().map(|(origin,name,k)|{
-        if *origin!=TypeOrigin::Auto{return None}
+        if !matches!(origin,TypeOrigin::Auto|TypeOrigin::Global){return None}
         let fields=match name.as_str(){
+            "packet" if *origin==TypeOrigin::Global=>"length:Type.Integer<number>, next:Type.Pointer<SELF>",
             "Record"=>"fd:Type.Integer<number>, next:Type.Pointer<Type.Integer<bigint>>",
             "Header"=>"type:Type.Integer<number>, length:Type.Integer<number>, data:Type.Pointer<Type.Base<void>>",
             "Display"=>"name:Type.Pointer<Type.Char>, buf:Type.Pointer<Type.Integer<bigint>,number>, tag:Type.Bitfield<number>, next:Type.Pointer<SELF>",
@@ -53,6 +54,14 @@ fn reject(src: &str, code: &str) {
         r.diagnostics,
         r.skipped
     );
+}
+
+#[test]
+fn global_variable_inference() {
+    pass(r#"const p=await m.globalVar("packet"); const n:number=p.next.$deref().length.$read();"#);
+    reject(r#"const p=await m.globalVar("packet"); console.log(p.lenght.$read());"#,"2339");
+    reject(r#"const p=await m.globalVar("packet"); const n:bigint=p.length.$read();"#,"2322");
+    reject(r#"const p=m.globalVar("packet"); console.log(p.length.$read());"#,"2339");
 }
 
 #[test]

@@ -716,3 +716,20 @@ pub struct XrefLine {
     #[serde(serialize_with = "aidbg_model::nullable")]
     pub source: Option<String>,
 }
+
+#[derive(serde::Serialize)]
+pub struct GlobalVariable {
+    pub graph: Graph,
+    pub address: VAddr,
+}
+#[derive(serde::Deserialize)]
+pub struct LocalVarArgs {
+    pub tid: i32,
+    pub name: String,
+    pub frame: u32,
+}
+#[derive(serde::Serialize)]
+pub struct LocalVariable {
+    pub graph: Graph,
+    pub bytes: Bytes,
+}

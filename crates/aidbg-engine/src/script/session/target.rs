@@ -161,8 +161,12 @@ impl crate::unwind::UnwindMemory for CapturedThread {
 
 impl CapturedThread {
     fn capture(live: &Live, registers: regs::Registers, budget: usize, deadline: Instant) -> Self {
+        Self::capture_stack(live, registers, budget, deadline, 0)
+    }
+
+    fn capture_stack(live: &Live, registers: regs::Registers, budget: usize, deadline: Instant, below_sp: u64) -> Self {
         let pid = live.pid;
-        let stack_start = registers.get(regs::SP).unwrap_or(0);
+        let stack_start = registers.get(regs::SP).unwrap_or(0).saturating_sub(below_sp);
         let mut stack = vec![0; budget];
         let count = if budget == 0 || Instant::now() >= deadline {
             0
@@ -1018,6 +1022,7 @@ mod view;
 mod lifecycle;
 
 mod snapshot;
+mod variables;
 
 mod breakpoints;
 mod control;

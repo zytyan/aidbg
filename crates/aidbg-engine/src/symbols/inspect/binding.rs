@@ -36,6 +36,15 @@ pub(crate) struct VariableBinding {
 impl VariableBinding {
     pub fn local(&self) -> bool { self.recipe.local }
 
+    pub(crate) fn global_link(&self) -> Result<u64> {
+        if !self.local() && !self.graph.info.refs.contains(&self.graph.root)
+            && let Some(Direct::LinkAddress(address)) = self.recipe.direct
+        {
+            return Ok(address);
+        }
+        Err(error("globalVar requires a global with a fixed DWARF address"))
+    }
+
     pub fn place(&self, memory: &dyn crate::unwind::UnwindMemory, regs: Registers,
                  cfa: impl FnOnce() -> Option<u64>) -> Result<Place> {
         let _phase = crate::snapshot_timing::phase("expression_location");
@@ -71,7 +80,7 @@ impl VariableBinding {
 
 // Decode only complete, single-operation expressions here. Location lists,
 // complex frame bases, TLS, pieces and references still use the evaluator.
-fn direct_location(unit: &Unit<Reader<'_>>, entry: &Die<'_>, base: Option<Attr<'_>>) -> Option<Direct> {
+fn direct_location(dwarf: &Dwarf<Reader<'_>>, unit: &Unit<Reader<'_>>, entry: &Die<'_>, base: Option<Attr<'_>>) -> Option<Direct> {
     use gimli::Operation;
     let AttributeValue::Exprloc(expr) = entry.attr_value(gimli::DW_AT_location)? else { return None };
     let mut ops = expr.operations(unit.encoding());
@@ -79,6 +88,7 @@ fn direct_location(unit: &Unit<Reader<'_>>, entry: &Die<'_>, base: Option<Attr<'
     if ops.next().ok()?.is_some() { return None }
     match op {
         Operation::Address { address } => Some(Direct::LinkAddress(address)),
+        Operation::AddressIndex { index } => Some(Direct::LinkAddress(dwarf.address(unit, index).ok()?)),
         Operation::FrameOffset { offset } if unit.encoding().address_size == 8 => {
             let AttributeValue::Exprloc(expr) = base? else { return None };
             let mut ops = expr.operations(unit.encoding());
@@ -114,7 +124,7 @@ impl offline::DwarfImage {
                         die: candidate.offset, ty, type_id: absolute(ty)?,
                         local: candidate.priority > 0, prologue: candidate.prologue,
                         frame_base_owner: candidate.frame_base_owner,
-                        direct: direct_location(unit, &entry, candidate.frame_base),
+                        direct: direct_location(&dwarf, unit, &entry, candidate.frame_base),
                     })
                 })?.map(|(_, recipe)| recipe).transpose()?;
                 if name.len() <= 1024 {

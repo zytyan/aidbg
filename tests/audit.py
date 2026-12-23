@@ -157,6 +157,23 @@ def check_live_queries(c, fixture, root):
                 assert logs(result) == [[True]] and not result["paused_threads"], result
                 counts[c.counter] = (label, 1)
                 assert_progress()
+            global_read = c.script("""
+                let fired = false;
+                setTimeout(() => { fired = true; }, 0);
+                const p = await m.globalVar("packet");
+                console.log(fired, p.length.$read());
+            """)
+            assert logs(global_read) == [[True,3]] and not global_read["paused_threads"], global_read
+            counts[c.counter] = ("globalVar", 0)
+            local_read = c.script("""
+                let fired = false;
+                setTimeout(() => { fired = true; }, 0);
+                try { await dbg.thread(dbg.pid).localVar("packet"); }
+                catch { console.log(fired); }
+            """)
+            assert logs(local_read) == [[True]] and not local_read["paused_threads"], local_read
+            counts[c.counter] = ("failed localVar", 1)
+            assert_progress()
             for method in ("readRegisters", "readFullRegisters"):
                 c.script(f"""
                     const r = await dbg.thread(dbg.pid).{method}();

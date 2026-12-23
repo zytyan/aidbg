@@ -151,7 +151,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "TypeScript · p packet.length · script_run({src: \"const s = await dbg.requireSymbol('packet'); console.log(m.Packet.at(s.address).length.$read());\"}). One of src, client or server. Use m.cdef for missing layouts. Session exports: $.name. More examples: docs({})."
+        description = "TypeScript · p packet.length · script_run({src: \"const p = await m.globalVar('packet'); console.log(p.length.$read());\"}). One of src, client or server. DWARF globals need no pause. Use await t.localVar(name) for a read-only frame snapshot. Use m.cdef for missing layouts. Session exports: $.name. More examples: docs({})."
     )]
     async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
         let client_file=args.client.as_ref().map(|p|p.to_string_lossy().into_owned());

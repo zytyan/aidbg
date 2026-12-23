@@ -2,6 +2,10 @@ import { expectError, expectType } from "tsd";
 import { createCompletion, dbg, fmt, m } from "../../docs/debugger";
 import type { Completion, ControlledThread, DebugSnapshot, Instruction, PendingSignal, SymbolInfo, Thread, Type, Value } from "../../docs/debugger";
 
+expectType<Promise<any>>(m.globalVar("packet"));
+expectType<Promise<any>>(dbg.thread(1).localVar("local", {frame: 1}));
+expectError(m.globalVar(1));
+expectError(dbg.thread(1).localVar("local", {frame: "1"}));
 expectType<Promise<SymbolInfo>>(dbg.requireSymbol("main"));
 expectType<Promise<SymbolInfo | null>>(dbg.findSymbol("main"));
 expectError(dbg.getSymbol("main"));

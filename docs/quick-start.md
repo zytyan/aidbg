@@ -7,19 +7,19 @@ returned `session` token after a client restart. The session expires after one h
 session error. Use `connect({new_session: true})` to start a fresh session.
 Find a PID with `shell({command:"ps -eo pid,ppid,comm,args"})` and use
 `attach({pid})` to keep the service running. Submit this with `script_run`
-to read a global declared as `struct Packet packet`. Replace `Packet` with
-the type from your source and `packet` with the variable name.
+to read a global declared as `struct Packet packet`. Replace `packet` with the variable name from your source.
 
 ```ts
-const symbol = await dbg.requireSymbol("packet");
-const packet = m.Packet.at(symbol.address);
+const packet = await m.globalVar("packet");
 console.log(packet.length.$read(), packet.tail[1].$read());
 ```
 
-The checker resolves fixed type names before execution. If the type is
-missing, copy its C definition into `m.cdef` as shown in **C declarations
-and saved type rules**. If the symbol is missing, check its spelling and
-module with `await dbg.findSymbol("libapp.so!packet")`.
+`m.globalVar` needs a fixed-address DWARF global and returns a live Value.
+Qualify ambiguous names with `await m.globalVar("libapp.so!packet")`.
+The checker infers fields for a fixed name when DWARF is available.
+Dynamic names resolve at runtime. With only a layout and a symbol, use
+`m.Packet.at((await dbg.requireSymbol("packet")).address)`.
+Declare missing layouts with `m.cdef` as shown in **C declarations and saved type rules**.
 
 Use `shell({command:"tail -n 40 error.log", cwd:"/srv/app", timeout_ms:3000})`
 for server files. Commands run as the server user via `/bin/sh -c` with no
@@ -174,6 +174,7 @@ the following results.
 |---|---|---|
 | `p/x $rdi` on x86-64 | `(await t.readRegisters() as X86Registers).rdi` | `bigint` |
 | `p/x $x0` on AArch64 | `(await t.readRegisters() as ARM64Registers).x0` | `bigint` |
+| Caller’s local | `const local = await t.localVar("local", {frame: 1})` | Read-only snapshot, e.g. `local.length.$read()` |
 | `frame 1; p local.length` | `const r = await t.eval("local.length", {frame: 1})` | `EvalResult` |
 | C type, when available | `r.type` | `"uint32_t"` |
 | Scalar value | `r.value` | `17` (`number`) |
@@ -181,6 +182,15 @@ the following results.
 | Address in the caller | `(await t.eval("&local", {frame: 1})).value` | `bigint` |
 
 Import register types with `import type { X86Registers, ARM64Registers } from "aidbg"`.
+`await t.localVar("name")` looks up only locals and arguments in frame 0 by default.
+The thread and program counter determine the type at runtime. For a running thread,
+aidbg copies registers and a bounded stack window during a temporary stop, then
+resumes it before unwinding and reading DWARF. A stop you already hold remains yours.
+Missing, optimized-out or uncaptured values reject the promise. The snapshot holds
+up to 64 KiB, has no target address and remains readable after resume.
+For a pointer, `$read()` returns the captured address. Use `$deref()` inside the
+stop callback if you need to read the pointee before resume.
+
 `await t.eval("local.length")` uses frame 0. Use `(await t.eval("$rdi")).value` on x86-64 or
 `(await t.eval("$x0")).value` on AArch64 for a single register.
 `const regs = await t.readRegisters()` captures one immutable register set.
@@ -430,7 +440,7 @@ fmt.pType(m.Header);
 fmt.print(header.$format());
 ```
 
-When you know only the variable name, use
+When you need just the type, use
 `const type = await m.typeOfVar("global_context")`. It checks the selected
 frame for locals first and searches loaded modules for globals. It reports
 ambiguous definitions and returns `undefined` when the type is unavailable.

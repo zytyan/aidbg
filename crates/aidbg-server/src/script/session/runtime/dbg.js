@@ -1,5 +1,6 @@
 // @ts-check
 /** @import { AddressSymbol, BreakpointOptions, ControlledThread, Debugger, ModuleAddressMatch, SymbolMatch, Thread } from "aidbg:contract" */
+import { localValue } from "aidbg:runtime/value";
 import { batch, evaluate } from "aidbg:runtime/expressions";
 import { waitCall, waitingInCall, action, checkedWord, lookupSymbol, annotations, checkedAddress, dbg, encodeRegister, eventWaiters, hostErrors, inputs, instructionCount, integer, jsState, memory, outputWaiters, parse, pointCallbacks, processIo, protection, host, selection, signals, stringify, word, symbol, syscallCatches, timers } from "aidbg:runtime/index";
 import { dwarfRows, dwarfType, immediateWatch } from "aidbg:runtime/dwarf_types";
@@ -266,6 +267,19 @@ function makeThread(tid, controlled = false, callback) {
         get status() { return status(); },
         async readRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, false)); },
         async readFullRegisters() { await Promise.resolve(); check(); return Object.freeze(host.registers(tid, true)); },
+        async localVar(name, {frame = 0} = {}) {
+            if (typeof name !== "string" || !name) throw new TypeError("expected a local variable name");
+            if (!Number.isInteger(frame) || frame < 0 || frame >= 1024) throw new RangeError("localVar frame must be in 0..1023");
+            const revision = jsState.typeRevision();
+            const submit = () => {
+                check();
+                if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+                return host.localVar({tid, name, frame});
+            };
+            const result = host.contextId() ? await submit() : await queueLookup(submit);
+            if (revision !== jsState.typeRevision()) throw new Error("target or debug information changed");
+            return localValue(dwarfType(result), result.bytes, tid);
+        },
         async eval(expr, options) {
             const stack = new Error().stack;
             await Promise.resolve();

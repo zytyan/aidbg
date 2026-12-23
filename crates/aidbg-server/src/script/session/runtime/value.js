@@ -50,7 +50,8 @@ function writeScalar(store, value) {
 
 function readBitWord(store, bytes) {
     bound(store);
-    return readBytes(store[valueKeys.address],bytes).reduceRight((value, byte) => (value << 8n) | BigInt(byte), 0n);
+    const data = store[valueKeys.snapshot] ? getValueBytes(store) : readBytes(store[valueKeys.address],bytes);
+    return data.reduceRight((value, byte) => (value << 8n) | BigInt(byte), 0n);
 }
 
 function readBitfield(store) {
@@ -90,11 +91,27 @@ function valueOffset(base, offset) {
     return addr(base,offset);
 }
 
+// Keep the backing buffer private. Only pointer dereferences switch back to target memory.
+function localValue(type, bytes, tid) {
+    return makeValue(type, {[valueKeys.snapshot]:true, [valueKeys.bytes]:bytes,
+        [valueKeys.tid]:tid, [valueKeys.root]:jsState.addressGeneration()});
+}
+
+function snapshotChild(store, type, offset, self) {
+    const data = store[valueKeys.bytes], info = typeInfo(resolve(type,self));
+    const size = info.kind === "bitfield" ? Math.ceil((info.bit[0] + info.bit[1]) / 8) : info.size;
+    if (size === undefined || offset < 0 || offset + size > data.length) throw new RangeError("outside localVar snapshot");
+    return makeValue(type, {[valueKeys.snapshot]:true, [valueKeys.bytes]:data.subarray(offset,offset+size),
+        [valueKeys.parent]:store[valueKeys.value], [valueKeys.inheritTid]:true,
+        [valueKeys.self]:self, [valueKeys.root]:store[valueKeys.root]});
+}
+
 function valueField(store, name) {
     const info = store[valueKeys.info];
     bound(store);
     const field = info.fields[name];
     const type = info.members[field + memberType], offset = info.members[field + memberOffset];
+    if (store[valueKeys.snapshot]) return snapshotChild(store,type,offset,store[valueKeys.type]);
     return makeValue(type,{[valueKeys.address]:valueOffset(store[valueKeys.address],offset), [valueKeys.parent]:store[valueKeys.value],
         [valueKeys.inheritTid]:true, [valueKeys.self]:store[valueKeys.type], [valueKeys.root]:store[valueKeys.root]});
 }
@@ -115,6 +132,8 @@ function valueAtIndex(store, index, checked) {
 function elementAt(store, element, base, index) {
     const size = element.$size;
     if (size === undefined && index !== 0) throw new TypeError("element size is unknown");
+    if (store[valueKeys.snapshot] && store[valueKeys.info].kind === "array")
+        return snapshotChild(store,element,index * size,store[valueKeys.self]);
     return makeValue(element,{[valueKeys.address]:valueOffset(base,BigInt(index) * BigInt(size ?? 0)), [valueKeys.parent]:store[valueKeys.value],
         [valueKeys.inheritTid]:true, [valueKeys.self]:store[valueKeys.self], [valueKeys.root]:store[valueKeys.root] ?? jsState.addressGeneration()});
 }
@@ -168,7 +187,13 @@ function valueFormatOptions(options) {
     })), enums, wchar};
 }
 
+function readOnlySnapshot() {
+    throw new TypeError("localVar snapshot is read-only");
+}
+
 function getValueProperty(store,key) {
+    if (store[valueKeys.snapshot] && (key === "$write" || key === "$writeBytes" || key === "$writeContents"))
+        return readOnlySnapshot;
     const info = store[valueKeys.info];
     const {kind} = info;
     switch (key) {
@@ -192,6 +217,7 @@ function getValueProperty(store,key) {
         break;
     case "$readBytes":
         if (kind !== "fn" && kind !== "bitfield") {
+            if (store[valueKeys.snapshot]) return () => getValueBytes(store).slice();
             return store[valueKeys.readBytesMethod] ??= getValueBytes.bind(undefined,store);
         }
         break;
@@ -231,6 +257,7 @@ function getValueProperty(store,key) {
 }
 
 function setValueProperty(store,key,value) {
+    if (store[valueKeys.snapshot]) readOnlySnapshot();
     const info = store[valueKeys.info];
     if (key === "$tid") {
         if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) throw new RangeError("invalid TID");
@@ -274,13 +301,13 @@ function makeValue(original, store) {
     if (info.kind === "void") return undefined;
     const terminatedElement = info.kind === "ptr" && info.terminated !== undefined
         ? typeInfo(resolve(info.element)) : undefined;
-    if (info.kind !== "fn") {
+    if (info.kind !== "fn" && !store[valueKeys.snapshot]) {
         return jsState.createCompactValue(store,type,info,terminatedElement,jsState.compactValueKeys);
     }
     if (terminatedElement !== undefined) store[valueKeys.terminatedElement] = terminatedElement;
     store[valueKeys.type] = type;
     store[valueKeys.info] = info;
-    const object = (...args) => invoke(info,store,args);
+    const object = store[valueKeys.snapshot] ? Object.freeze(Object.create(null)) : (...args) => invoke(info,store,args);
     const proxy = new Proxy(object,valueHandler);
     store[valueKeys.value] = proxy;
     valueTargets.set(object,store);
@@ -385,4 +412,4 @@ function invoke(info, store, args) {
     });
 }
 
-export { create_nativeValueHooks, create_valueHandler, elementAt, makeValue, readBitfield, readScalar, summarize, valueAddress, valueAtIndex, valueFormatOptions, valueJsonBudget, valueOffset };
+export { localValue, create_nativeValueHooks, create_valueHandler, elementAt, makeValue, readBitfield, readScalar, summarize, valueAddress, valueAtIndex, valueFormatOptions, valueJsonBudget, valueOffset };

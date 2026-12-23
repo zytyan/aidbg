@@ -775,8 +775,22 @@ def validate_help_live(client, pid, request):
     description = next(t["description"] for t in tools if t["name"] == "script_run")
     src, _ = json.JSONDecoder().raw_decode(description.split("script_run({src: ", 1)[1])
     assert logs(client.script(src)) == [[3]]
+    # The service is blocked in read(). Locate its caller by symbol, then check
+    # that both successful and failed frame reads leave it able to reply.
+    captured = client.script("""
+        const t = dbg.thread(dbg.pid);
+        const frame = (await t.backtrace(8)).findIndex(f => f.symbol === "progress_fixture");
+        if (frame < 0) throw Error("missing service frame");
+        const local = await t.localVar("local", {frame});
+        const saved = await t.withPauseThis(paused => paused.localVar("local", {frame}));
+        console.log(local.length.$read(), saved.length.$read(), ["R","S","D"].includes(t.status));
+        try { await t.localVar("packet", {frame}); }
+        catch (e) { console.log(String(e).includes("globalVar")); }
+    """)
+    assert logs(captured) == [[17, 17, True], [True]] and not captured["paused_threads"], captured
+    request(b"V")
     snippets = re.findall(r"```ts\n(.*?)```", client.instructions, re.S)
-    assert len(snippets) == 7 and "m.Packet.at" in snippets[0]
+    assert len(snippets) == 7 and "m.globalVar(" in snippets[0]
     assert "m.cdef(" in snippets[1] and "m.Buffer.at(" in snippets[2] and "m.cdef(" not in snippets[2]
     for snippet in snippets:
         count = 1 if ".waitHit(" in snippet else 3 if "createCompletion()" in snippet else 0
@@ -789,7 +803,7 @@ def validate_help_live(client, pid, request):
         assert reply["result"]["status"] == "completed" and not reply["paused_threads"], (snippet, reply)
         assert not any(row["value"]["kind"].endswith("_error") for row in reply["output"]), reply
         values = logs(reply)
-        if "m.Packet.at" in snippet:
+        if "m.globalVar(" in snippet:
             assert values[:3] == [[3, 9], [12], [29]] and json.loads(values[3][0])["length"] == 3, reply
         elif "fmt.gdb(" in snippet:
             rendered = [r["value"]["text"] for r in reply["output"] if r["value"]["kind"] == "fmt"]
@@ -803,7 +817,7 @@ def validate_help_live(client, pid, request):
             assert values == [[2, 1]], reply
         elif count == 1:
             address = logs(client.script('console.log(String((await dbg.requireSymbol("packet")).address));'))[0][0]
-            assert values == [[address, "uint32_t", 17, "17"]], reply
+            assert values == [[address, 17]], reply
             assert not any(row["value"].get("action") == "evalRunning" for row in reply["output"]), reply
         elif count == 3:
             assert values == [[pid]], reply
@@ -958,6 +972,22 @@ def validate_native_gdb(client, fixture, owned):
     stopped = client.script('console.log((await dbg.thread(dbg.pid).eval("local.length", {frame: 1})).value);')
     assert logs(stopped) == [[17]], stopped
     assert not any(row["value"].get("action") == "evalRunning" for row in stopped["output"]), stopped
+    variables = client.script("""
+        const t = dbg.thread(dbg.pid);
+        const x = await t.localVar("local", {frame:1});
+        const y = await t.localVar("local", {frame:2});
+        x.$readBytes().fill(0);
+        console.log(x.length.$read(), y.$toJS().length, x.tail[1].$read(), x.flag.$read(),
+                    x.$format().includes("17"));
+        try { x.length.$write(8); } catch (e) { console.log(String(e).includes("read-only")); }
+        try { x.length = 8; } catch (e) { console.log(String(e).includes("read-only")); }
+        try { await m.globalVar("local"); } catch (e) { console.log(String(e).includes("localVar")); }
+        const lookup = async (name:string) => (await m.globalVar(name)).length.$read();
+        console.log(await lookup("packet"), (await m.globalVar("packet")).node.$deref().value.$read());
+    """)
+    assert logs(variables) == [[17,42,0,0,True],[True],[True],[True],[3,12]], variables
+    assert variables["paused_threads"] == [pid], variables
+    client.script('const p=await m.globalVar("packet"); console.log(p.lenght.$read());', invalid=True)
     # A script can parse exactly the register text printed by this call.
     reply = client.script(r'''
         const reg = dbg.arch === "x86_64" ? "$rdi" : "$x0";
@@ -1883,6 +1913,8 @@ def validate_debugging(client, fixture, directory, object_file, owned):
                     line?.file.endsWith("session_fixture.c"));
     """)
     assert logs(capture) == [["resolved","resolved",True,True]], capture
+    core_global = client.script('console.log((await m.globalVar("packet")).length.$read());')
+    assert logs(core_global) == [[8]], core_global
     core_frames = logs(client.script(frame_probe))
     assert [f[:3] for f in core_frames] == [f[:3] for f in live_frames], (core_frames, live_frames)
     assert core_frames[0][3] == "registers" and core_frames[1][3], core_frames
