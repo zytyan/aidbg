@@ -302,6 +302,15 @@ impl Graph {
         true
     }
 
+    // A hot expression may receive a different type through a convenience
+    // variable or conditional. Structural equality alone ignores DWARF metadata.
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.root == other.root && Arc::ptr_eq(&self.info, &other.info)
+            && Arc::ptr_eq(&self.nodes.base, &other.nodes.base)
+            && self.nodes.derived == other.nodes.derived
+            && self.display_alias == other.display_alias
+    }
+
     pub(crate) fn expand(self, deadline: Instant) -> Result<Self> {
         let Some(locations) = self.info.deferred.get(&self.root) else { return Ok(self) };
         let image = offline::DwarfImage {

@@ -59,11 +59,14 @@ impl Reader<'_> {
             ),
         }
     }
-    pub(super) fn root(&mut self, s: &str, types: bool) -> Result<Val> {
+    pub(super) fn root(&mut self, id: u8, s: &str, types: bool) -> Result<Val> {
         if let Some(key) = s.strip_prefix('$') {
             if register(key) {
                 if types {
                     return Ok(Val::number(N::U64(0)));
+                }
+                if let Some(v) = self.register_values.as_ref().and_then(|values| values.get(key)) {
+                    return Ok(v.clone());
                 }
                 if self.frame > 0 {
                     let row = self
@@ -99,13 +102,15 @@ impl Reader<'_> {
                     Some(api::Register::Number(n)) => *n as u64,
                     _ => return Err(error(format!("register {s} unavailable"))),
                 };
-                return Ok(Val::number(if wide.is_some() {
+                let value = Val::number(if wide.is_some() {
                     N::U32(n as u32)
                 } else {
                     N::U64(n)
-                }));
+                });
+                if let Some(values) = &mut self.register_values { values.insert(key.into(), value.clone()); }
+                return Ok(value);
             }
-            return self.vars.get(key);
+            return self.vars.get(key, self.sites.as_deref_mut().map(|sites| (sites, id)));
         }
         self.cpp |= s.contains("::") || s == "this";
         let name = s.trim_start_matches("::");
@@ -117,7 +122,7 @@ impl Reader<'_> {
             let n = convert(&g, N::I64(v.parse()?))?;
             return Ok(Val::immediate(g, n));
         }
-        if !self.roots.contains_key(s) {
+        let slot = if let Some(slot) = self.roots.slot(id, s) { slot } else {
             let mut root = self.bind(s)?;
             let g = &mut root.graph;
             if let Some((namespace, _)) = name.rsplit_once("::")
@@ -130,9 +135,9 @@ impl Reader<'_> {
             if g.info.refs.contains(&g.root) {
                 root.graph = element(root.graph)?;
             }
-            self.roots.insert(s.to_owned(), root);
-        }
-        let root = self.roots.get_mut(s).unwrap();
+            self.roots.bind(id, s, root)
+        };
+        let root = &mut self.roots.loads[slot].1;
         let g = root.graph.clone();
         if types { return Ok(Val::typed(g)); }
         if let Some(addr) = root.address { return Ok(Val::address(g, addr)); }
@@ -144,7 +149,9 @@ impl Reader<'_> {
             };
             return match place {
                 symbols::inspect::Place::Address(addr) => {
-                    root.address = Some(addr);
+                    // A dynamic location (including a reference) can depend on
+                    // memory. Only direct locations survive an expression.
+                    if self.sites.is_none() || binding.fixed_location() { root.address = Some(addr); }
                     Ok(Val::address(g, addr))
                 }
                 symbols::inspect::Place::Bytes(bytes) => Val::from_storage(g, &bytes),
@@ -225,7 +232,7 @@ impl Reader<'_> {
     }
 }
 // Byte displacement, type node and optional bit-field range.
-type FieldLocation = (u64, usize, Option<(u64, u64)>);
+pub(super) type FieldLocation = (u64, usize, Option<(u64, u64)>);
 
 pub(super) fn field(
     g: &Graph,

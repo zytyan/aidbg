@@ -125,12 +125,7 @@ pub(super) fn install<'js>(
                 {
                     return Err(error("memory write exceeds the maximum range"));
                 }
-                writer
-                    .borrow_mut()
-                    .target
-                    .as_mut()
-                    .ok_or_else(no_target)?
-                    .write(address, bytes)
+                writer.borrow_mut().changing_target()?.write(address, bytes)
             })();
             result.map_err(|e| Exception::throw_message(&ctx, &e.to_string()))
         },

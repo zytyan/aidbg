@@ -34,6 +34,16 @@ pub(crate) struct VariableBinding {
 }
 
 impl VariableBinding {
+    fn direct(&self) -> Option<Direct> {
+        if self.graph.info.refs.contains(&self.graph.root) { return None; }
+        match self.recipe.direct {
+            Some(Direct::FrameOffset(_)) if self.link_pc.is_none() || self.recipe.prologue => None,
+            direct => direct,
+        }
+    }
+
+    pub(crate) fn fixed_location(&self) -> bool { self.direct().is_some() }
+
     pub fn local(&self) -> bool { self.recipe.local }
 
     pub(crate) fn global_link(&self) -> Result<u64> {
@@ -49,16 +59,14 @@ impl VariableBinding {
                  cfa: impl FnOnce() -> Option<u64>) -> Result<Place> {
         let _phase = crate::snapshot_timing::phase("expression_location");
         let recipe = self.recipe;
-        if !self.graph.info.refs.contains(&self.graph.root) {
-            match recipe.direct {
-                Some(Direct::LinkAddress(link)) =>
-                    return Ok(Place::Address(u64::try_from(i128::from(link) + self.bias)?)),
-                Some(Direct::FrameOffset(offset)) if self.link_pc.is_some() && !recipe.prologue => {
-                    let base = cfa().ok_or_else(|| failure("unavailable_at_pc", "DWARF frame base unavailable"))?;
-                    return Ok(Place::Address(base.wrapping_add_signed(offset)));
-                }
-                _ => {}
+        match self.direct() {
+            Some(Direct::LinkAddress(link)) =>
+                return Ok(Place::Address(u64::try_from(i128::from(link) + self.bias)?)),
+            Some(Direct::FrameOffset(offset)) => {
+                let base = cfa().ok_or_else(|| failure("unavailable_at_pc", "DWARF frame base unavailable"))?;
+                return Ok(Place::Address(base.wrapping_add_signed(offset)));
             }
+            None => {}
         }
         let dwarf = self.data.borrow();
         let unit = dwarf.unit(dwarf.unit_header(recipe.unit)?)?;

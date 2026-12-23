@@ -29,6 +29,59 @@ def entry_pc(pid):
     raise AssertionError("missing ELF interpreter mapping")
 
 
+def check_expression_cache(client):
+    # The loop must keep reading the live slot and array at each
+    # iteration, but bind packet just once. Rebinding a pointer at
+    # the same AST node must also change the field offset/stride.
+    cached = client.script("""
+        await dbg.withPauseAll(async () => {
+            await fmt.gdb("set $i=0; while $i<3; p packet.tail[$i]; set $i=$i+1; end");
+            await fmt.gdb("set $i=0; set $p=&packet; set $a=&packet.tail[0]; " +
+                "while $i<2; p $p->length; p $a[1]; set $p=&global_context; " +
+                "set $a=&context_data[0]; set $i=$i+1; end");
+        });
+    """, result_wait_ms=5000)
+    printed = [r["value"]["text"] for r in cached["output"] if r["value"]["kind"] == "fmt"]
+    assert printed == ["4", "9", "15", "3", "9", "2", "2"], cached
+    # The repeated JS expression receives new imports, then a
+    # separate pause. There must be two bindings, not one or six.
+    repeated = client.script("""
+        const t = dbg.thread(dbg.pid);
+        for (let n=0; n<2; n++) {
+            await t.withPauseThis(async () => {
+                for (let i=2; i>=0; i--)
+                    console.log((await t.eval("packet.tail[$i]", {locals:{i}})).value);
+            });
+        }
+    """, result_wait_ms=5000)
+    assert logs(repeated) == [[15], [9], [4]] * 2, repeated
+    refreshed = client.script("""
+        const addr = (await dbg.requireSymbol("packet")).address;
+        await dbg.thread(dbg.pid).withPauseThis(async t => {
+            const length = async () => Number((await t.eval("packet.length")).value);
+            const original = await length();
+            try {
+                dbg.memory.writeUint32(addr, 72);
+                console.log(original, await length());
+            } finally { dbg.memory.writeUint32(addr, original); }
+            const key = dbg.arch === "x86_64" ? "rax" : "x0";
+            const saved = Reflect.get(await t.readRegisters(), key);
+            const read = async () => (await t.eval("$"+key+" == 42")).value;
+            try {
+                await t.writeRegisters({[key]:41n});
+                const first = await read();
+                await t.writeRegisters({[key]:42n});
+                console.log(first, await read());
+            } finally { await t.writeRegisters({[key]:saved}); }
+            const pc = (await t.eval("$pc")).text;
+            await t.stepi();
+            console.log(pc !== (await t.eval("$pc")).text);
+        });
+    """, result_wait_ms=5000)
+    assert logs(refreshed) == [[3, 72], [0, 1], [True]], refreshed
+    return cached, repeated
+
+
 def check(bin_dir, fixture):
     with tempfile.TemporaryDirectory() as tmp:
         socket = Path(tmp) / "timing.sock"
@@ -62,6 +115,7 @@ def check(bin_dir, fixture):
                 """, result_wait_ms=5000)
                 assert logs(layout) == [[True, 4]], layout
                 print("Verified session timer progress during a DWARF file lookup")
+                cached, repeated = check_expression_cache(client)
                 reply = client.tool(
                     "script_run",
                     src='await dbg.waitExit(60); await dbg.ask({kind:"test"},3000);',
@@ -77,6 +131,26 @@ def check(bin_dir, fixture):
                 client.tool("reply_to_ask", handler=inputs[0]["handler"], data="ok")
                 client.tool("script_wait", script_id=script_id, result_wait_ms=1000)
                 client.script("await dbg.kill();")
+                client.tool("run", path=str(fixture.resolve()), arg=["attach-threads"], pause=False)
+                try:
+                    partial = client.script("""
+                        const end = Date.now() + 2000;
+                        while (dbg.threads().length < 2 && Date.now() < end) await sleep(5);
+                        if (dbg.threads().length !== 2) throw Error("worker missing");
+                        await dbg.thread(dbg.pid).withPauseThis(async t => {
+                            for (let i=0; i<3; i++) console.log((await t.eval("packet.length")).value);
+                        });
+                        await dbg.withPauseAll(async threads => {
+                            const [a,b] = threads;
+                            const x = (await a.eval("$sp")).text;
+                            const y = (await b.eval("$sp")).text;
+                            console.log(x !== y, x === (await a.eval("$sp")).text);
+                        });
+                    """, result_wait_ms=5000)
+                    assert logs(partial) == [[3], [3], [3], [True, True]], partial
+                    assert not partial["paused_threads"], partial
+                finally:
+                    client.script("await dbg.kill();")
             finally:
                 try:
                     if client:
@@ -96,6 +170,16 @@ def check(bin_dir, fixture):
             assert not launch["counts"].get("scratchpad_retry"), launch
             assert sum(launch["phases_ns"].values()) == launch["worker_ns"], launch
             print("Verified first-attempt scratchpad setup at the initial entry PC")
+            def counts(reply):
+                return next(r["counts"] for r in rows if r["operation"] == "script_run"
+                            and r["script_id"] == reply["result"]["script_id"])
+            assert counts(cached).get("expression_bind") == 4, counts(cached)
+            assert counts(cached).get("expression_load_hit", 0) >= 2, counts(cached)
+            assert counts(repeated).get("expression_bind") == 2, counts(repeated)
+            assert counts(repeated).get("expression_load_hit", 0) >= 4, counts(repeated)
+            # A running peer can unload or remap an image. Bypass cached addresses.
+            assert counts(partial).get("expression_bind") == 3, counts(partial)
+            print("Verified GDB and eval location reuse, changed imports, thread and pause invalidation")
             run = next(
                 row
                 for row in rows

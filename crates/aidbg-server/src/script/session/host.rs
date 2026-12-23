@@ -229,7 +229,7 @@ pub(super) fn bindings<'js>(
         Ok(result)
     })?;
     bind2(&api, state, "registers", |s, tid, full| s.target_mut()?.inspect_registers(tid, full))?;
-    bind2(&api, state, "writeRegisters", |s, tid, values| s.target_mut()?.inspect_write_registers(tid, values))?;
+    bind2(&api, state, "writeRegisters", |s, tid, values| s.changing_target()?.inspect_write_registers(tid, values))?;
     let owner = state.clone();
     api.set("locals", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, tid: i32| {
         use rquickjs::IntoJs;
@@ -253,9 +253,14 @@ pub(super) fn bindings<'js>(
     for (name,allow) in [("eval",false),("evalAllowTargetCalls",true)]{
         bind2(&api,state,name,move |s,a:EvalArgs,imports:Vec<Import>|{
             if allow { s.check_call()?; }
-            let target=s.target_mut()?;
+            let target=s.target.as_mut().ok_or_else(no_target)?;
             let vars=Bindings::imports(target,imports)?;
-            match target.eval_bound(&a,&vars,allow){
+            let result = if let Some(p) = &mut s.pause && !allow {
+                p.eval_cache.eval(p.id, target, &a, vars)
+            } else {
+                target.eval_bound(&a,&vars,allow)
+            };
+            match result {
                 Ok(v)=>{ if v.called { s.suspend_call(a.tid); } Ok((Some(v),None)) },
                 Err(err) if err.is::<target::expression::PausedError>()=>Ok((None,Some(err.to_string()))),
                 Err(err)=>Err(err),
@@ -316,10 +321,10 @@ pub(super) fn bindings<'js>(
         Ok(())
     })?;
     bind(&api, state, "stdio", |s, a| s.target_mut()?.inspect_stdio(a))?;
-    bind0(&api, state, "prepareScratchPad", |s| s.target_mut()?.inspect_prepare_scratch_pad())?;
-    bind(&api, state, "allocate", |s, a| s.target_mut()?.inspect_allocate(a))?;
-    bind(&api, state, "free", |s, a| s.target_mut()?.inspect_free(a))?;
-    bind(&api, state, "protect", |s, a| s.target_mut()?.inspect_protect(a))?;
+    bind0(&api, state, "prepareScratchPad", |s| s.changing_target()?.inspect_prepare_scratch_pad())?;
+    bind(&api, state, "allocate", |s, a| s.changing_target()?.inspect_allocate(a))?;
+    bind(&api, state, "free", |s, a| s.changing_target()?.inspect_free(a))?;
+    bind(&api, state, "protect", |s, a| s.changing_target()?.inspect_protect(a))?;
     bind(&api, state, "call", |s, a:target::api::CallArgs| {
         let tid = a.tid;
         s.check_call()?;
@@ -365,12 +370,12 @@ pub(super) fn bindings<'js>(
         let deliver = a.mode == "deliver";
         if deliver && !s.contexts.get(key)?.signal_pending { return Err(error("Signal already consumed")); }
         a.deadline = s.execution.pause_deadline.get();
-        s.target_mut()?.live()?.start_step(id, a)?;
+        s.changing_target()?.live()?.start_step(id, a)?;
         if deliver { s.contexts.get(key)?.signal_pending = false; }
         Ok(())
     })?;
     bind(&api, state, "preventOtherStops", |s, tid| s.target_mut()?.inspect_prevent_other_stops(tid))?;
-    bind2(&api, state, "linkObjAt", |s, path: String, address| s.target_mut()?.inspect_link_obj_at(&path, address))?;
+    bind2(&api, state, "linkObjAt", |s, path: String, address| s.changing_target()?.inspect_link_obj_at(&path, address))?;
     let owner = state.clone();
     api.set("coredump", Function::new(api.ctx().clone(), move |ctx: Ctx<'js>, Js(args): Js<CoredumpArgs>| {
         files::check_capacity(&ctx)?;
@@ -469,6 +474,13 @@ pub(super) fn bindings<'js>(
 }
 
 impl State {
+    // Invalidate before attempting an operation: even a failed write can
+    // have modified registers, unwind data or the address space.
+    pub(super) fn changing_target(&mut self) -> Result<&mut Target> {
+        self.clear_eval_cache();
+        self.target_mut()
+    }
+
     pub(super) fn target_mut(&mut self) -> Result<&mut Target> {
         self.target.as_mut().ok_or_else(no_target)
     }

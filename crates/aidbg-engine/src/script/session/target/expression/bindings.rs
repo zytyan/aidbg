@@ -2,7 +2,9 @@ use super::*;
 pub use aidbg_expr::register;
 #[derive(Default)]
 pub struct Bindings {
-    values: BTreeMap<String, Val>,
+    pub(super) cache: Option<ReadCache>,
+    values: BTreeMap<String, usize>,
+    slots: Vec<(String, Val)>,
     changed: BTreeSet<String>,
     // Keep snapshots bounded and separate from user variables and JS writeback.
     history: std::collections::VecDeque<Val>,
@@ -25,7 +27,20 @@ pub struct Export {
     pub graph: Option<Graph>,
 }
 impl Bindings {
-    pub(super) fn get(&self, k: &str) -> Result<Val> {
+    pub fn cache_expressions(&mut self, enabled: bool) {
+        self.cache = enabled.then(ReadCache::default);
+    }
+
+    fn store(&mut self, key: String, v: Val) {
+        if let Some(&slot) = self.values.get(&key) {
+            self.slots[slot].1 = v;
+        } else {
+            self.values.insert(key.clone(), self.slots.len());
+            self.slots.push((key, v));
+        }
+    }
+
+    pub(super) fn get(&self, k: &str, site: Option<(&mut cache::Sites, u8)>) -> Result<Val> {
         let offset = match k {
             "" => Some(0),
             "$" => Some(1),
@@ -37,7 +52,17 @@ impl Bindings {
             return self.history.iter().rev().nth(usize::try_from(offset)?).cloned()
                 .ok_or_else(|| error("no such value in the last 64 print results"));
         }
-        self.values.get(k).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 before reading it")))
+        if let Some((sites, id)) = site {
+            if let Some(slot) = sites.slots.get(&id)
+                && let Some((name, v)) = self.slots.get(*slot) && name == k {
+                return Ok(v.clone());
+            }
+            if let Some(&slot) = self.values.get(k) {
+                sites.slots.insert(id, slot);
+                return Ok(self.slots[slot].1.clone());
+            }
+        }
+        self.values.get(k).map(|&i| &self.slots[i].1).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 before reading it")))
     }
     pub fn imports(target: &Target, rows: Vec<Import>) -> Result<Self> {
         let mut vars = Self::default();
@@ -77,7 +102,7 @@ impl Bindings {
                     }
                 }
             };
-            vars.values.insert(row.name, v);
+            vars.store(row.name, v);
         }
         Ok(vars)
     }
@@ -85,7 +110,7 @@ impl Bindings {
         self.changed
             .iter()
             .map(|name| {
-                let v = &self.values[name];
+                let v = &self.slots[self.values[name]].1;
                 let value = match v.n.unwrap() {
                     N::I32(n) => V::Number(n.into()),
                     N::U32(n) => V::Number(n.into()),
@@ -152,7 +177,12 @@ impl Bindings {
             "__" => Val::immediate(scalar(ty), if width == 8 { N::U64(value) } else { N::U32(value as u32) }),
             _ => Val::number(N::U64(value)),
         };
-        self.values.remove(key);
+        if let Some(i) = self.values.remove(key) {
+            self.slots.swap_remove(i);
+            if let Some((moved, _)) = self.slots.get(i) {
+                *self.values.get_mut(moved).unwrap() = i;
+            }
+        }
         self.changed.remove(key);
         self.automatic.insert(key.into(),v);
     }
@@ -185,7 +215,7 @@ impl Bindings {
             Ok(Val::immediate(g, n))
         })?;
         self.automatic.remove(key);
-        self.values.insert(key.into(), v);
+        self.store(key.into(), v);
         self.changed.insert(key.into());
         Ok(())
     }

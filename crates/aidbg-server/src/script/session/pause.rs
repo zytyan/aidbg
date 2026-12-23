@@ -15,6 +15,7 @@ pub(super) struct Started {
 pub(super) struct Pause {
     pub id: u64,
     pub threads: target::ScopedPause,
+    pub eval_cache: target::expression::ReadCache,
     pub single: bool,
     pub input: Option<(String, Instant)>,
     deadline: Instant,
@@ -32,12 +33,17 @@ pub(super) struct Suspended {
 }
 
 impl State {
+    pub(super) fn clear_eval_cache(&mut self) {
+        if let Some(p) = &mut self.pause { p.eval_cache.clear(); }
+    }
+
     pub(super) fn require_idle_call(&self) -> Result<()> {
         if let Some(Target::Live(live)) = &self.target { live.require_idle_call()?; }
         Ok(())
     }
 
-    pub(super) fn check_call(&self) -> Result<()> {
+    pub(super) fn check_call(&mut self) -> Result<()> {
+        self.clear_eval_cache();
         self.require_idle_call()?;
         if self.pause.as_ref().is_some_and(|p|p.input.is_some()) {
             return Err(error("Cannot call a target function while waiting for input."));
@@ -103,7 +109,7 @@ impl State {
         self.next_pause = id;
         let tids = threads.tids.clone();
         for &tid in &tids {crate::audit::record(||crate::audit::Event::Scope{scope:id,tid,state:"acquired"});}
-        self.pause = Some(Pause { id, threads, single: request.single, deadline, input: None });
+        self.pause = Some(Pause { id, threads, eval_cache: Default::default(), single: request.single, deadline, input: None });
         Ok(Started { id, tids })
     }
 

@@ -71,7 +71,7 @@ impl Path {
     fn bind(reader:&mut Reader<'_>, expr:&Expr) -> Result<Self> {
         match &expr.kind {
             Kind::Name(name) => {
-                let value = reader.root(name,false)?;
+                let value = reader.root(expr.id,name,false)?;
                 if value.addr.is_none() { return Err(error("not an addressable field")); }
                 Ok(Self { value, offsets: Default::default(), slot:0..0, bytes:None })
             }
@@ -86,7 +86,7 @@ impl Path {
                 }
                 let base = path.value.addr;
                 path.value.addr = Some(0);
-                path.value = evaluate::member(path.value,key)?;
+                path.value = reader.member(expr.id,path.value,key)?;
                 let delta = path.value.addr.unwrap();
                 if let Some(off) = path.offsets.back_mut() {
                     *off = off.checked_add(delta).ok_or("member address overflow")?;

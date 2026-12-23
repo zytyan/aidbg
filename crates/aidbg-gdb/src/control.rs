@@ -274,7 +274,13 @@ impl<'a> Program<'a> {
 
     fn advance(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
                pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
+        let reusable = self.steps.len() > 1 && !self.steps.iter().any(|step| {
+            matches!(step, Step::Command(cmd) | Step::ThreadApply(cmd)
+                if matches!(cmd.entry.effect, Effect::Probe | Effect::Control | Effect::Resume))
+        });
+        backend.cache_expressions(reusable);
         let result = self.run_steps(frontend, backend, pos, script);
+        backend.cache_expressions(false);
         // Also release on a failed command, budget exhaustion or async yield.
         backend.read_batch(false)?;
         result

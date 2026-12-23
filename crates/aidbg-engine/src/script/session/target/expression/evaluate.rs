@@ -66,17 +66,26 @@ impl Reader<'_> {
             N::I32(i32::from(b))
         })
     }
-    fn deref(&self, v: Val, i: i128, types: bool) -> Result<Val> {
-        if types {
-            return Ok(Val::typed(element(v.g)?.expand(self.deadline)?));
-        }
-        let base = integer(v.read(self.target)?)? as u64;
-        let g = element(v.g)?.expand(self.deadline)?;
-        let a = if i == 0 {
-            base
+    fn deref(&mut self, id: u8, v: Val, i: i128, types: bool) -> Result<Val> {
+        let base = if types { None } else { Some(integer(v.read(self.target)?)? as u64) };
+        let (g, stride) = if let Some(sites) = &mut self.sites {
+            use std::collections::btree_map::Entry;
+            let entry = match sites.elements.entry(id) {
+                Entry::Occupied(entry) if entry.get().owner.same_view(&v.g) => entry.into_mut(),
+                entry => {
+                    let ty = element(v.g.clone())?.expand(self.deadline)?;
+                    entry.insert_entry(cache::Element { owner: v.g, ty, stride: None }).into_mut()
+                }
+            };
+            if i != 0 && entry.stride.is_none() { entry.stride = Some(size(&entry.ty)?); }
+            (entry.ty.clone(), entry.stride)
         } else {
-            offset(base, i, size(&g)?)?
+            let ty = element(v.g)?.expand(self.deadline)?;
+            let stride = if i == 0 { None } else { Some(size(&ty)?) };
+            (ty, stride)
         };
+        let Some(base) = base else { return Ok(Val::typed(g)); };
+        let a = if i == 0 { base } else { offset(base, i, stride.unwrap())? };
         Ok(Val::address(g, a))
     }
     fn cast(&mut self, mode: &str, ty: &str, v: Val, types: bool) -> Result<Val> {
@@ -173,7 +182,7 @@ impl Reader<'_> {
                     "unsupported literal or implicit target allocation",
                 )?))
             }
-            Name(s) => self.root(s, types),
+            Name(s) => self.root(e.id, s, types),
             SizeType(t) => Ok(Val::number(N::U64(size(&self.type_named(t)?)?))),
             Size(x) => {
                 let v = self.eval(x, true)?;
@@ -208,7 +217,7 @@ impl Reader<'_> {
                     Member(x, arrow, name) => {
                         let mut obj = self.eval(x, true)?;
                         if *arrow {
-                            obj = self.deref(obj, 0, true)?
+                            obj = self.deref(e.id, obj, 0, true)?
                         }
                         self.method(obj, name, args)
                     }
@@ -224,9 +233,9 @@ impl Reader<'_> {
                         }
                         v = self.method(v, "operator->", &[])?;
                     }
-                    v = self.deref(v, 0, types)?;
+                    v = self.deref(e.id, v, 0, types)?;
                 }
-                member(v,key)
+                self.member(e.id,v,key)
             }
             Index(x, i) => {
                 let v = self.eval(x, types)?;
@@ -241,12 +250,12 @@ impl Reader<'_> {
                 } else {
                     integer(self.eval(i, false)?.read(self.target)?)?
                 };
-                self.deref(v, ix, types)
+                self.deref(e.id, v, ix, types)
             }
             Unary(op, x) => {
                 let v = self.eval(x, types)?;
                 match op.as_str() {
-                    "*" => self.deref(v, 0, types),
+                    "*" => self.deref(e.id, v, 0, types),
                     "&" => {
                         if v.bit.is_some() {
                             return Err(error("cannot take address of a bitfield"));
@@ -304,7 +313,7 @@ impl Reader<'_> {
                 };
                 if matches!(op.as_str(), "->*" | ".*") {
                     let obj = if op == "->*" {
-                        self.deref(left, 0, types)?
+                        self.deref(e.id, left, 0, types)?
                     } else {
                         left
                     };
@@ -429,23 +438,32 @@ impl Reader<'_> {
             }
         }
     }
-}
 
-pub(super) fn member(v:Val, key:&String) -> Result<Val> {
-    let (delta, id, bit) = field(&v.g, v.g.root, key, 0)?
-        .ok_or_else(|| error(format!("no member named {key} in {}", typename(&v.g))))?;
-    let addr = v
-        .addr
-        .map(|a| a.checked_add(delta).ok_or("member address overflow"))
-        .transpose()?;
-    let alias = if v.g.info.fields.is_empty() { None } else {
-        v.g.info.fields.get(&(v.g.root, key.clone())).cloned()
-    };
-    let mut g = at(v.g, id);
-    g.display_alias = alias.map(|name| (id, name));
-    Ok(Val {
-        addr,
-        bit,
-        ..Val::typed(g)
-    })
+    pub(super) fn member(&mut self, site:u8, v:Val, key:&String) -> Result<Val> {
+        let (delta, id, bit) = if let Some(hit) = self.sites.as_ref().and_then(|s| s.fields.get(&site))
+            && hit.key == *key && hit.owner.same_view(&v.g) {
+            hit.location
+        } else {
+            let location = field(&v.g, v.g.root, key, 0)?
+                .ok_or_else(|| error(format!("no member named {key} in {}", typename(&v.g))))?;
+            if let Some(sites) = &mut self.sites {
+                sites.fields.insert(site, cache::Field { owner:v.g.clone(), key:key.clone(), location });
+            }
+            location
+        };
+        let addr = v
+            .addr
+            .map(|a| a.checked_add(delta).ok_or("member address overflow"))
+            .transpose()?;
+        let alias = if v.g.info.fields.is_empty() { None } else {
+            v.g.info.fields.get(&(v.g.root, key.clone())).cloned()
+        };
+        let mut g = at(v.g, id);
+        g.display_alias = alias.map(|name| (id, name));
+        Ok(Val {
+            addr,
+            bit,
+            ..Val::typed(g)
+        })
+    }
 }

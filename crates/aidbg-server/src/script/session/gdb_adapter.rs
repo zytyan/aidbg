@@ -32,6 +32,9 @@ if (!await bp.waitHit(1000)) console.log("timeout");"#);
 }
 
 impl GdbHost for SessionGdbAdapter<'_> {
+    fn cache_expressions(&mut self, enabled: bool) {
+        self.vars.cache_expressions(enabled);
+    }
     fn read_batch(&mut self, enabled: bool) -> g::Result<()> {
         let tid = if enabled { self.selected_tid() } else { None };
         if let Some(Target::Live(live)) = self.target {

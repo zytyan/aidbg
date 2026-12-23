@@ -573,8 +573,8 @@ struct Children {
     warnings: Vec<aidbg_model::DiagnosticInfo>,
 }
 
-// A synchronous expression can inspect many names. Verify the backing files
-// once for this operation, never across script calls, waits or target calls.
+// Verify the backing files once per read. A command or pause can share
+// this view only while all threads stay stopped and mappings cannot change.
 pub(crate) struct ExpressionImages(Vec<ExpressionModule>, Vec<u8>);
 struct ExpressionModule {
     module: Module,

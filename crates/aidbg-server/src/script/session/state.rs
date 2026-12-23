@@ -123,6 +123,7 @@ impl State {
     }
 
     pub(super) fn publish_types(&mut self, types: std::sync::Arc<target::cdef::Namespace>) {
+        self.clear_eval_cache();
         if let Some(target) = &mut self.target { target.set_c_types(types.clone()); }
         self.c_types = types;
     }

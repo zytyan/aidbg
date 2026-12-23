@@ -14,6 +14,8 @@ impl From<m::ModelError> for Error {
 }
 
 pub trait GdbHost {
+    /// Cache bindings only within one synchronous, read-only execution.
+    fn cache_expressions(&mut self, _enabled: bool) {}
     fn read_batch(&mut self, _enabled: bool) -> Result<()> { Ok(()) }
     /// A script must own a live stop and select a member before stepping.
     fn script_steps(&self) -> bool { false }

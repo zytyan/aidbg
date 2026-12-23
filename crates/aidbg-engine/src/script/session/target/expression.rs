@@ -6,6 +6,8 @@ use std::sync::Arc;
 use aidbg_expr::{Prepared, Access, DENIED, Expr, Kind, Syntax, needs_frame};
 use aidbg_model::{VAddr, VarValue as V};
 use symbols::inspect::expression::{Number as N, arithmetic, literal};
+mod cache;
+pub use cache::ReadCache;
 mod capture;
 mod value;
 use value::*;
@@ -92,8 +94,8 @@ impl Types {
 struct Root {
     graph: Graph,
     binding: Option<symbols::inspect::VariableBinding>,
-    // Only valid in the current synchronous read scope. Keep the lvalue,
-    // not its contents, so repeated volatile reads still reach the target.
+    // Reuse only stable locations within a controlled stop. Each value
+    // read, including a volatile pointer load, still reaches the target.
     address: Option<u64>,
 }
 
@@ -102,7 +104,9 @@ struct Reader<'a> {
     tid: i32,
     frame: u32,
     vars: &'a Bindings,
-    roots: BTreeMap<String, Root>,
+    roots: cache::Roots,
+    sites: Option<Box<cache::Sites>>,
+    register_values: Option<BTreeMap<String, Val>>,
     inferred: BTreeMap<u8, Val>,
     types: Types,
     registers: Option<regs::Registers>,
@@ -185,13 +189,15 @@ impl Target {
             frame,
             vars,
             roots: Default::default(),
+            sites: None,
+            register_values: None,
             inferred: Default::default(),
             registers: None,
             types,
             deadline: Instant::now() + DEADLINE,
             cpp: false,
         };
-        let result = run(&mut reader);
+        let result = reader.with_cache(need, run);
         if let Some(start) = held {
             let counter = if pause.is_some() { "expression_owned_ns" } else { "expression_already_stopped_ns" };
             crate::snapshot_timing::count_by(counter, start.elapsed().as_nanos() as usize);
