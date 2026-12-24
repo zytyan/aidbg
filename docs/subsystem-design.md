@@ -103,7 +103,7 @@ GDB 通过 `DebugTarget` 查询线程、内存、源码和反汇编窗口。引�
 
 [读取计划](../crates/aidbg-engine/src/script/session/target/memory_plan.rs)只在一次观察内有效。按请求顺序拼接相邻区间，离散区间用一次 `process_vm_readv` 读取，core 按区间读取。保留重复地址，不填补空隙。指针链逐层取得地址，向量短读只重试未完成部分。多区间读取没有原子快照保证。
 
-- [GDB 表达式](../crates/aidbg-engine/src/script/session/target/expression/capture.rs)在临时暂停前准备可用的模块与 DWARF 信息。停住后复查映射，按当前 PC 和帧确定同名变量的作用域，采集需要的字节。临时暂停结束后展开结构体和顶层 `@N` 数组、生成文本并记录历史值。显式暂停、回调和外层仍持有的读取批次继续由各自的持有者释放。
+- [GDB 表达式](../crates/aidbg-engine/src/script/session/target/expression.rs)在执行时按所选线程的暂停归属决定普通变量名的作用域。运行态复用 `m.globalVar` 的声明和 DWARF 全局解析路径，查询失败不会暂停线程搜索局部变量。受控暂停、已有用户停点和 core 使用所选帧，局部变量优先。表达式计划单独记录寄存器依赖，读寄存器产生的临时暂停不会引入局部作用域。显式 `t.eval` 仍按指定线程和栈帧查询。
 - 同一对象连续的普通 `p obj.field` 支持页内标量合并。`printf` 的简单参数和二元运算两侧的字段可以按指针依赖分轮读取。短路运算保留分支选择，不能提前读取另一支。
 - [TypeSystem](../crates/aidbg-server/src/script/session/runtime/value_format.js)按当前操作的可见字段、元素数和预算生成区间。普通记录及其数组共用读取计划。自定义格式化与动态字段保留逐项求值。格式化遇到不可读区域时退回逐字段标注，严格转换仍报错。独立的 `$read()` 不共享样本。
 - [对照脚本](../tests/memory_plan_bench.py)交错运行两个构建，每轮重新 attach 双线程夹具。分别统计首次表达式与后续查询，按审计的 `stopped` 到 `resumed` 计时。

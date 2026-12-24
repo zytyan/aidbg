@@ -34,6 +34,7 @@ impl std::fmt::Display for PausedError {
 impl std::error::Error for PausedError {}
 #[derive(Default)]
 struct Types {
+    globals_only: bool,
     named: BTreeMap<String, Graph>,
     images: Option<symbols::inspect::ExpressionImages>,
     prepared: bool,
@@ -42,10 +43,22 @@ struct Types {
 }
 
 impl Types {
+    // Choose at execution, before acquiring any read stop. Register reads
+    // in the same batch must never introduce a lexical scope. Thread.eval
+    // and explicit target calls keep their own frame-aware entry points.
+    fn gdb(target: &Target, tid:i32) -> Self {
+        let globals_only = matches!(target, Target::Live(live) if !live.held(tid) || live.thread_running(tid));
+        Self { globals_only, ..Self::default() }
+    }
+
+    fn needs_stop(&self, tree:&Syntax) -> bool {
+        if self.globals_only { tree.root.plan.reads_register } else { tree.needs_frame }
+    }
+
     // Collect image metadata while the thread is still running. Never bind
     // a lexical name before the selected PC is known (including shadowing).
     fn prepare(&mut self, target: &Target, tid: i32, expr: &Expr) {
-        if self.prepared || !expr.plan.type_frame { return; }
+        if self.globals_only || self.prepared || !expr.plan.type_frame { return; }
         if let Target::Live(live) = target && live.dwarf.is_empty() && live.thread_running(tid) {
             // Being unable to speculate must not break a short-circuited branch.
             self.prepared = self.images(live, Instant::now() + DEADLINE).is_ok();
@@ -153,10 +166,11 @@ impl Target {
     pub fn eval_condition(&mut self, tid: i32, frame: u32, vars: &Bindings, expr: &Prepared<'_>, budget: LoopBudget) -> Result<bool> {
         let result = vm::operand(expr,vars,budget)?;
         if let Some(vm::Output::Scalar(n)) = result { return Ok(n.truth()); }
-        let mut types = Types::default();
+        let mut types = Types::gdb(self,tid);
         let tree = bind_read(self, expr, &mut types)?;
         types.prepare(self, tid, &tree.root);
-        self.read_scope(tid, frame, vars, types, tree.needs_frame, |r| {
+        let need = types.needs_stop(&tree);
+        self.read_scope(tid, frame, vars, types, need, |r| {
             let value = r.read_operand(&tree.root,result.as_ref())?;
             r.truth(&value)
         }).map(|(value, _)| value)
@@ -299,7 +313,7 @@ impl Target {
         let s = a.expr.trim();
         let explicit = ["struct ", "class ", "union ", "enum "]
             .iter().any(|p| s.starts_with(p));
-        let mut types = Types::default();
+        let mut types = Types::gdb(self,a.tid);
         match lookup_type(self, s, explicit, &mut types) {
             Ok(g) => return Ok(layout(&g, full)),
             Err(err) if explicit => return Err(err),
@@ -307,8 +321,9 @@ impl Target {
         }
         let e = parse(self, s, &mut types)?;
         types.prepare(self, a.tid, &e.root);
+        let need = !types.globals_only && e.root.plan.type_frame;
         let (v, _) =
-            self.read_scope(a.tid, a.frame, vars, types, e.root.plan.type_frame, |r| r.eval(&e.root, true))?;
+            self.read_scope(a.tid, a.frame, vars, types, need, |r| r.eval(&e.root, true))?;
         Ok(layout(&v.g, full))
     }
     pub fn eval_many(
@@ -318,13 +333,14 @@ impl Target {
         vars: &Bindings,
         src: &[Prepared<'_>],
     ) -> Result<Vec<Evaluation>> {
-        let mut types = Types::default();
+        let mut types = Types::gdb(self,tid);
         let trees = src
             .iter()
             .map(|expr| bind_read(self, expr, &mut types))
             .collect::<Result<Vec<_>>>()?;
         for e in &trees { types.prepare(self, tid, &e.root); }
-        let (samples, _) = self.read_scope(tid, frame, vars, types, trees.iter().any(|e| e.needs_frame),
+        let need = trees.iter().any(|e| types.needs_stop(e));
+        let (samples, _) = self.read_scope(tid, frame, vars, types, need,
             |r| r.capture_list(&trees))?;
         samples.into_iter().map(|sample| sample.render(self,true)).collect()
     }

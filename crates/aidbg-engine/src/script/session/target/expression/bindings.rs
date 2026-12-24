@@ -162,9 +162,10 @@ impl Bindings {
     pub fn print_fields(&mut self, t:&mut Target, args:&EvalArgs, fields:&[&Prepared<'_>]) -> Result<Option<Vec<String>>> {
         let Some(trees) = fields.iter().map(|f| f.unambiguous().cloned()).collect::<Option<Vec<_>>>() else { return Ok(None) };
         let Some(first) = trees.first() else { return Ok(None) };
-        let mut types = Types::default();
+        let mut types = Types::gdb(t,args.tid);
         types.prepare(t,args.tid,&first.root);
-        let (samples, _) = t.read_scope(args.tid,args.frame,self,types,true,|r| Ok(r.capture_fields(&trees)))?;
+        let need = trees.iter().any(|e| types.needs_stop(e));
+        let (samples, _) = t.read_scope(args.tid,args.frame,self,types,need,|r| Ok(r.capture_fields(&trees)))?;
         let Some(samples) = samples else { return Ok(None) };
         // Only release a temporary command batch. A caller-owned stop stays held.
         if let Target::Live(live) = t { live.read_batch(None)?; }
@@ -174,10 +175,11 @@ impl Bindings {
     }
 
     pub fn print_value(&mut self, t: &mut Target, a: &EvalArgs, expr: &Prepared<'_>) -> Result<Evaluation> {
-        let mut types = Types::default();
+        let mut types = Types::gdb(t,a.tid);
         let tree = bind_read(t, expr, &mut types)?;
         types.prepare(t, a.tid, &tree.root);
-        let (sample, _) = t.read_scope(a.tid, a.frame, self, types, tree.needs_frame, |r| {
+        let need = types.needs_stop(&tree);
+        let (sample, _) = t.read_scope(a.tid, a.frame, self, types, need, |r| {
             r.capture(&tree.root,true)
         })?;
         self.remember(t, sample)
@@ -244,10 +246,11 @@ impl Bindings {
             self.store(key, Val::number(n), true);
             return Ok(());
         }
-        let mut types = Types { export: true, ..Default::default() };
+        let mut types = Types { export: true, ..Types::gdb(t,a.tid) };
         let e = bind_read(t, expr, &mut types)?;
         types.prepare(t, a.tid, &e.root);
-        let ((v, snapshot), _) = t.read_scope(a.tid, a.frame, self, types, e.needs_frame, |r| {
+        let need = types.needs_stop(&e);
+        let ((v, snapshot), _) = t.read_scope(a.tid, a.frame, self, types, need, |r| {
             let v = r.read_operand(&e.root,result.as_ref())?;
             if let Some((plan,_)) = scan && let Some(snapshot) = r.snapshot(plan,result.as_ref(),&v)
                 && let Some(first) = snapshot.load(plan.start,a,r.target)? {

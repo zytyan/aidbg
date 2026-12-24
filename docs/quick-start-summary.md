@@ -73,6 +73,8 @@ Scripts and GDB use the same declarations. Handwritten types take priority over 
 const text = await fmt.gdb("ptype Packet; p packet.length; x/16xb &packet; disassemble fixture_stop");
 ```
 
+While running, `p packet.length` reads a global without pausing. For a local, use `await t.localVar("name")` or print it inside a stop callback. Register reads can briefly pause the selected thread.
+
 Try `p sample_buffer.length`, `ptype struct Buffer` or `whatis fixture_sum(7, 12)`. These only inspect.
 
 ## Intentional target calls · live process only

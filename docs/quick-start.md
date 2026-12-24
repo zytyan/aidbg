@@ -207,6 +207,14 @@ with newlines. A silent command returns `""`. A failed query can produce an
 `Error:` line alongside successful results. The return value marks truncation
 after 1 MiB.
 
+While the selected thread is running, GDB expressions look up ordinary variable names
+as globals. Use `p packet.length`, `set $p = &packet` or `printf "%u", packet.length`
+without pausing. Values can change between reads. For a local, use
+`await t.localVar("name")` or `await t.eval("local.length")` on the intended thread.
+At a held stop or in a core, the selected frame's locals and arguments take precedence.
+Reading a register such as `$pc` can briefly stop a running thread. That temporary
+stop keeps global lookup for ordinary names in the same command batch.
+
 `info proc cmdline; info proc cwd; info proc exe` · live target
 `info proc status; info proc files; info proc mappings` · process and resources
 `show args` · arguments supplied to `run`

@@ -232,12 +232,17 @@ def check_live_queries(c, fixture, root):
                 if (await once.waitHit(10)) throw Error("unexpected watchpoint");
             """)
             assert_progress()
-            def planned(command, memory, vectors=(), pauses=1):
+            def planned(command, memory, vectors=(), pauses=0):
                 result = c.tool("gdb", command=command)
                 assert not result["paused_threads"], result
                 counts[c.counter] = (command, pauses, memory, list(vectors))
                 return [r["value"]["text"] for r in result["output"] if r["value"]["kind"] == "fmt"]
 
+            assert planned("p sizeof($pc); p 0 && $pc", []) == ["8", "0"]
+            assert planned("whatis global_context.length; ptype global_context.length", [])
+            missing = c.tool("gdb", command="p missing_local", error=True)
+            assert "localVar" in str(missing) and not missing["paused_threads"], missing
+            counts[c.counter] = ("missing global", 0, [], [])
             fields = planned("p global_context.type; p global_context.length; p global_context.data", [16])
             assert len(fields) == 3 and fields[:2] == ["42", "2"], fields
             assert planned("p $$2; p $$2", [], pauses=0) == ["42", "2"]
@@ -258,7 +263,7 @@ def check_live_queries(c, fixture, root):
             counts[c.counter] = ("caller-owned stop", 1, [8], [])
             failed = c.tool("gdb", command="p global_context.type; p global_context.missing", error=True)
             assert not failed["paused_threads"] and "missing" in str(failed), failed
-            counts[c.counter] = ("failed field lookup", 1, [4], [])
+            counts[c.counter] = ("failed field lookup", 0, [4], [])
             assert planned("p $", [], pauses=0) == ["42"]
             for expr, memory in (("h.$format()", [16]), ("h.$format({maxFields:2})", [8]),
                                  ("h.$toJS()", [16]), ("h.$toJS().type", [16]), ("h.$toJson()", [16]),

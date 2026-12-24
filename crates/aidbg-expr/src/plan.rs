@@ -10,6 +10,9 @@ enum Flow {
 #[derive(Debug, Clone, Copy)]
 pub struct Plan {
     pub value_frame: bool,
+    // A running GDB command has no lexical frame. Only evaluated register
+    // operands can require a temporary thread stop in that context.
+    pub reads_register: bool,
     pub type_frame: bool,
     pub explicit: Reach,
     flow: Flow,
@@ -66,23 +69,29 @@ impl Plan {
         });
         // An unevaluated register has a known type. A lexical variable still
         // needs the selected PC to choose its declaration, even inside sizeof.
-        let (value_frame, type_frame) = match kind {
-            Name(n) => (n.strip_prefix('$').is_none_or(register), !n.starts_with('$')),
-            Size(x) => (x.plan.type_frame, x.plan.type_frame),
+        let (value_frame, type_frame, reads_register) = match kind {
+            Name(n) => {
+                let reg = n.strip_prefix('$').is_some_and(register);
+                let lexical = !n.starts_with('$');
+                (lexical || reg, lexical, reg)
+            }
+            Size(x) => (x.plan.type_frame, x.plan.type_frame, false),
             Call(f, args) => (!matches!(f.kind, Name(_)) || args.iter().any(|a| a.plan.value_frame),
-                              !matches!(f.kind, Name(_)) && (f.plan.type_frame || args.iter().any(|a| a.plan.type_frame))),
+                              !matches!(f.kind, Name(_)) && (f.plan.type_frame || args.iter().any(|a| a.plan.type_frame)),
+                              args.iter().any(|a| a.plan.reads_register)),
             _ => {
                 let children = kind.children();
-                let value = match (flow, kind) {
-                    (Flow::Left, Binary(_, x, _)) => x.plan.value_frame,
-                    (Flow::Then, Conditional(_, yes, _)) => yes.plan.value_frame,
-                    (Flow::Else, Conditional(_, _, no)) => no.plan.value_frame,
-                    _ => children.iter().any(|x| x.plan.value_frame),
+                let evaluated = |test: fn(&Plan) -> bool| match (flow, kind) {
+                    (Flow::Left, Binary(_, x, _)) => test(&x.plan),
+                    (Flow::Then, Conditional(_, yes, _)) => test(&yes.plan),
+                    (Flow::Else, Conditional(_, _, no)) => test(&no.plan),
+                    _ => children.iter().any(|x| test(&x.plan)),
                 };
-                (value, children.iter().any(|x| x.plan.type_frame))
+                (evaluated(|p| p.value_frame), children.iter().any(|x| x.plan.type_frame),
+                 evaluated(|p| p.reads_register))
             }
         };
-        Self { value_frame, type_frame, explicit, flow, check_first, check_second, dynamic }
+        Self { value_frame, type_frame, reads_register, explicit, flow, check_first, check_second, dynamic }
     }
 }
 
@@ -129,5 +138,23 @@ impl Expr {
             return Always;
         }
         self.plan.flow.combine(&self.kind, |x| x.calls(implicit))
+    }
+}
+
+#[test]
+fn running_register_dependencies_are_separate_from_lexical_lookup() {
+    for (expr, lexical_or_register, register) in [
+        ("conns[$i]->state", true, false),
+        ("$c->state", false, false),
+        ("sizeof(conns)", true, false),
+        ("sizeof($pc)", false, false),
+        ("0 && $pc", false, false),
+        ("1 ? conns : $pc", true, false),
+        ("$i ? $pc : conns", true, true),
+        ("conns[$pc]", true, true),
+    ] {
+        let syntax = crate::syntax(expr).unwrap();
+        assert_eq!((syntax.needs_frame, syntax.root.plan.reads_register),
+                   (lexical_or_register, register), "{expr}");
     }
 }

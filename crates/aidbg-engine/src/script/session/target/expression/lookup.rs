@@ -6,12 +6,12 @@ impl Reader<'_> {
         let global = name.strip_prefix("::").unwrap_or(name);
         let namespace = self.target.c_types();
         let manual = namespace.contains(aidbg_model::TypeOrigin::Global, global);
-        let declared = |target: &Target| -> Result<Root> {
+        let resolve_global = |target: &Target| -> Result<Root> {
             let value = target.type_source().resolve_symbol(&namespace, global, aidbg_model::TypeOrigin::Global)?;
             Ok(Root { graph:value.graph, address:Some(value.address.0), binding:None })
         };
-        if manual && (global != name || qualified_name(global).0.is_some()) {
-            return declared(self.target);
+        if self.types.globals_only || (manual && (global != name || qualified_name(global).0.is_some())) {
+            return resolve_global(self.target);
         }
         let binding = match &*self.target {
             Target::Core(core) if core.attached_dwarf.read().unwrap_or_else(|e| e.into_inner()).is_empty() =>
@@ -34,7 +34,7 @@ impl Reader<'_> {
                     name: name.into(), tid: Some(self.tid), frame: Some(self.frame), local_only: manual,
                 })?;
                 if let Some(msg) = row.diagnostic { return Err(error(msg)); }
-                if manual && row.graph.is_none() { return declared(self.target); }
+                if manual && row.graph.is_none() { return resolve_global(self.target); }
                 return Ok(Root {
                     graph: row.graph.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?,
                     binding: None, address: None,
@@ -42,7 +42,7 @@ impl Reader<'_> {
             }
         };
         if manual && !binding.as_ref().is_some_and(|b| b.local()) {
-            return declared(self.target);
+            return resolve_global(self.target);
         }
         let binding = binding.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?;
         Ok(Root { graph: namespace.prefer(binding.graph.clone()), binding: Some(binding), address: None })

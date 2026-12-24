@@ -1171,6 +1171,7 @@ export interface Format {
     symbols(options?: { pattern?: string | RegExp; limit?: number; functionsOnly?: boolean; all?: false }): Promise<void>;
     diff(before: unknown, after: unknown): void;
     /** 执行一次，打印并返回本次 GDB 输出。多段文本用换行连接，无输出时返回空字符串。
+     * 线程运行时普通变量名只查全局，读全局无需暂停。暂停回调中先查当前帧局部变量。读取寄存器可能临时暂停。
      * 返回文本超过 1 MiB 时附加截断提示。查询缺失数据时输出含 Error 行，继续执行后续命令。
      * await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb("ni; x/i $pc"); });
      * 第 0 帧的 s/step、n/next、until、si/stepi、ni/nexti 和 finish 允许在 withPauseThis、断点、观察点、系统调用回调及立即处置信号后逐次 await。
