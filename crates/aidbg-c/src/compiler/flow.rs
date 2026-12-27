@@ -160,10 +160,9 @@ impl Lower<'_, '_> {
         let n=&unit.tree[id];
         self.expanded+=1;
         if self.expanded>65_536 {return Err(Error::limit("C program too large"));}
-        if matches!(n.tag(),"if_then_stmt"|"if_then_else_stmt"|"while_stmt") && self.control_scope(n)? {
-            return Ok(());
-        }
         match n.tag() {
+            "bp_group"|"bp_single"=>self.observe_stmt(n)?,
+            "bp_site"=>return Err(Error::new("C_CONTROL",n.pos,"Use aidbg_breakpoint(\"work\",1500) { ... } for a standalone entry.")),
             "pause_one"|"pause_some"|"pause_all"|"member"=>self.pause_stmt(n)?,
             "target_local"=>self.local(n)?,
             "block"=>{

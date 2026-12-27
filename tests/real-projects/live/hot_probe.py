@@ -22,15 +22,12 @@ def check(client, lab):
     # Keep the one-shot and bounded sampling paths independent. The active
     # service can hit the site while the observer is being resumed.
     for n in (1, 3):
-        condition="if" if n==1 else "while"
         src=f'''#include <aidbg.h>
             int main(void){{
                 int seen=0;
-                {condition} (aidbg_wait(3000)) {{
-                    if (aidbg_hit("process_command_ascii")) {{
-                        printf("worker=%d\\n",aidbg_tid());
-                        if (++seen == {n}) return 0;
-                    }}
+                aidbg_breakpoint("process_command_ascii", 3000) {{
+                    printf("worker=%d\\n",aidbg_tid());
+                    if (++seen == {n}) return 0;
                 }}
                 return 1;
             }}'''

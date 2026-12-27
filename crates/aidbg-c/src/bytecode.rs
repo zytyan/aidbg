@@ -48,7 +48,7 @@ pub(crate) enum Action {
 /// lexical owner. Next releases an iteration but keeps the same deadline.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Control {
-    Wait{symbols:Vec<String>,repeat:bool},
+    Wait{symbols:Vec<String>},
     Hit(String),
     Pause(PauseScope),
     Select,

@@ -914,6 +914,13 @@ mod debugger {
         fn frame_local(&mut self,name:&str,site:Option<&str>,siblings:&[&str])->Result<(u32,u64)> {
             if name=="tag" {assert_eq!(site,Some("B"));}
             if name=="samples" {assert_eq!(siblings,["a"]);}
+            if name=="payload" {
+                return Ok(match site {
+                    Some("A")=>(2,201), // int[3]
+                    Some("B")=>(1,202), // int
+                    _=>panic!("payload has no type outside its entry block"),
+                });
+            }
             let id=if name=="samples"{2}else{1};
             Ok((id,100+id as u64))
         }
@@ -978,25 +985,177 @@ mod debugger {
         assert_eq!(exercise(src,ops).unwrap(),36);
     }
     #[test]
-    fn wait_set_includes_helpers_and_dead_branches() {
-        let src=r#"int relevant(void){return aidbg_hit("A");}
+    fn group_distributes_one_hit_and_preserves_state() {
+        let src=r#"int sample(int n){return n+1;}
             int main(void){
                 int n=0;
-                while(aidbg_wait(123)) {
-                    if(relevant()){n++;continue;}
-                    if(aidbg_hit("B")){target_local tag;return tag+n;}
-                    if(0 && aidbg_hit("C")) n++;
-                    if(aidbg_hit("A")) break;
+                aidbg_wait(123) {
+                    aidbg_breakpoint("A"){n=sample(n);continue;}
+                    aidbg_breakpoint("B"){target_local tag;return tag+n;}
                 }
                 return -1;
             }"#;
         assert_eq!(exercise(src,vec![
-            (Wait{symbols:vec!["A".into(),"B".into(),"C".into()],repeat:true},vec![123],1),
+            (Wait{symbols:vec!["A".into(),"B".into()]},vec![123],1),
             (Hit("A".into()),vec![],1),(Next,vec![],1),(Hit("A".into()),vec![],0),
-            (Hit("B".into()),vec![],1),(Capture{name:"tag".into(),size:4,key:101},vec![],41),
+            (Capture{name:"tag".into(),size:4,key:101},vec![],41),
         ]).unwrap(),42);
-        let once="int main(){if(aidbg_wait(1)){if(aidbg_hit(\"A\"))return 9;}else return 3;return 2;}";
-        assert_eq!(exercise(once,vec![(Wait{symbols:vec!["A".into()],repeat:false},vec![1],0)]).unwrap(),3);
+    }
+
+    #[test]
+    fn entry_names_expand_before_binding_each_frame_and_timeout_runs_once() {
+        let src=r#"
+            #define PRODUCE "A"
+            #define CONSUME "B"
+            int main(void){
+                int ms=50, sum=0;
+                aidbg_wait(ms++) {
+                    aidbg_breakpoint(PRODUCE) {target_local payload; sum=payload[1];}
+                    aidbg_breakpoint(CONSUME) {target_local payload; sum+=payload; break;}
+                }
+                return ms==51 ? sum : -1;
+            }"#;
+        let a=Hit("A".into());
+        assert_eq!(exercise(src,vec![
+            (Wait{symbols:vec!["A".into(),"B".into()]},vec![50],1),
+            (a.clone(),vec![],1),(Capture{name:"payload".into(),size:12,key:201},vec![],20),
+            (Next,vec![],1),(a,vec![],0),(Capture{name:"payload".into(),size:4,key:202},vec![],21),
+            (Leave,vec![],0),
+        ]).unwrap(),42);
+    }
+
+    #[test]
+    fn group_dispatch_and_break_follow_c_nesting() {
+        let src=r#"int main(void) {
+            int n=0;
+            aidbg_wait(100) {
+                aidbg_breakpoint("A") { return -1; }
+                aidbg_breakpoint("B") {
+                    target_local tag;
+                    for(int i=0;i<3;i++){ if(i==1) break; n+=tag; }
+                    switch(n){case 21:continue; default:break;}
+                    break;
+                }
+                aidbg_breakpoint("C") { n+=21; }
+            }
+            return n;
+        }"#;
+        let a=Hit("A".into());
+        let b=Hit("B".into());
+        let tag=Capture{name:"tag".into(),size:4,key:101};
+        assert_eq!(exercise(src,vec![
+            (Wait{symbols:vec!["A".into(),"B".into(),"C".into()]},vec![100],1),
+            (a.clone(),vec![],0),(b.clone(),vec![],1),(tag.clone(),vec![],21),(Next,vec![],1),
+            (a.clone(),vec![],0),(b.clone(),vec![],0),(Next,vec![],1),
+            (a,vec![],0),(b,vec![],1),(tag,vec![],1),(Leave,vec![],0),
+        ]).unwrap(),43);
+    }
+
+    #[test]
+    fn helper_return_closes_only_the_observation_it_owns() {
+        let src=r#"int inner(void){return aidbg_tid();}
+            int read_one(void){aidbg_breakpoint("A",50){return inner();}return -1;}
+            int main(void){
+                int id=read_one();
+                if(id>0) aidbg_breakpoint("B",60){target_local tag;return id+tag;}
+                else aidbg_breakpoint("C",70){return 5;}
+                return 0;
+            }"#;
+        assert_eq!(exercise(src,vec![
+            (Wait{symbols:vec!["A".into()]},vec![50],1),(Tid,vec![],12),(Leave,vec![],0),
+            (Wait{symbols:vec!["B".into()]},vec![60],1),
+            (Capture{name:"tag".into(),size:4,key:101},vec![],30),
+        ]).unwrap(),42);
+        assert_eq!(exercise(src,vec![
+            (Wait{symbols:vec!["A".into()]},vec![50],0),
+            (Wait{symbols:vec!["C".into()]},vec![70],1),
+        ]).unwrap(),5);
+    }
+
+    #[test]
+    fn breakpoint_arms_on_entry_and_leaves_on_break() {
+        let src=r#"int main(void){
+            int sum=0;
+            if(0) aidbg_breakpoint("C",10){return -1;}
+            aidbg_breakpoint("B",10) {
+                target_local tag;
+                if(tag==0)continue;
+                sum+=tag;
+                if(sum==42)break;
+            }
+            return sum;
+        }"#;
+        let wait=Wait{symbols:vec!["B".into()]};
+        let tag=Capture{name:"tag".into(),size:4,key:101};
+        assert_eq!(exercise(src,vec![(wait.clone(),vec![10],0)]).unwrap(),0);
+        assert_eq!(exercise(src,vec![(wait.clone(),vec![10],1),
+            (tag.clone(),vec![],0),(Next,vec![],1),(tag.clone(),vec![],20),
+            (Next,vec![],1),(tag.clone(),vec![],22),(Leave,vec![],0)]).unwrap(),42);
+        assert_eq!(exercise(src,vec![(wait,vec![10],1),(tag,vec![],3),(Next,vec![],0)]).unwrap(),3);
+    }
+
+    #[test]
+    fn a_stopped_frame_expires_before_the_next_hit() {
+        let src=r#"int main(void){
+            const int *prev=0;
+            aidbg_breakpoint("B",10){
+                if(prev) return *prev;
+                target_local tag;
+                prev=&tag;
+            }
+            return -1;
+        }"#;
+        let result=exercise(src,vec![
+            (Wait{symbols:vec!["B".into()]},vec![10],1),
+            (Capture{name:"tag".into(),size:4,key:101},vec![],41),(Next,vec![],1),
+        ]);
+        assert_eq!(result.unwrap_err().code,"C_BOUNDS");
+    }
+
+    #[test]
+    fn reject_ambiguous_group_forms_before_arming() {
+        for body in [
+            r#"aidbg_wait(10){}"#,
+            r#"aidbg_wait(10){ aidbg_breakpoint("A",10){} }"#,
+            r#"aidbg_breakpoint("A"){}"#,
+            r#"aidbg_wait(10){ if(1)aidbg_breakpoint("A"){} }"#,
+            r#"aidbg_wait(10){ aidbg_breakpoint("A"){} aidbg_breakpoint("A"){} }"#,
+            r#"aidbg_breakpoint("A",10){aidbg_wait(2){aidbg_breakpoint("B"){}}}"#,
+            r#"aidbg_breakpoint("A",10){aidbg_pause(all,20){}}"#,
+            r#"aidbg_pause(one(2),10){aidbg_breakpoint("B",10){}}"#,
+            r#"aidbg_wait(10){int count=0; aidbg_breakpoint("B"){count++;}}"#,
+            r#"aidbg_breakpoint("",10){}"#,r#"aidbg_breakpoint("B",2.5){}"#,
+            r#"const char *name="B";aidbg_breakpoint(name,10){}"#,
+            r#"aidbg_breakpoint("A",0){}"#,r#"aidbg_breakpoint("A",10001){}"#,
+        ] {
+            assert!(program(&format!("int main(void){{{body}return 0;}}")).is_err(),"{body}");
+        }
+    }
+
+    #[test]
+    fn missing_timeout_points_at_the_entry_even_with_loop_control() {
+        for jump in ["break","continue"] {
+            let src=format!(r#"int main(void){{aidbg_breakpoint("A"){{{jump};}}return 0;}}"#);
+            let err=program(&src).expect_err("a standalone entry requires a timeout");
+            assert_eq!(err.code,"C_CONTROL");
+            assert!(err.message.contains("for a standalone entry"));
+        }
+    }
+
+    #[test]
+    fn retired_call_forms_give_a_statement_example() {
+        for body in [
+            r#"if(aidbg_wait(20)){if(aidbg_hit("A"))return 1;}"#,
+            r#"while(aidbg_wait(20)){if(aidbg_hit("B"))break;}"#,
+            r#"if(aidbg_hit("B"))return 1;"#,
+            r#"if(aidbg_breakpoint("B",10))return 2;"#,
+            r#"extern int aidbg_hit(const char *);return aidbg_hit("B");"#,
+        ] {
+            let src=format!("int main(void){{{body}return 0;}}");
+            let err=program(&src).expect_err("a breakpoint cannot be a function call");
+            let text=err.diagnostic(&format!("#include <aidbg.h>\n{src}"));
+            assert!(text.contains("aidbg_breakpoint(\"work\", 1500) {"),"{text}");
+        }
     }
 
     #[test]
@@ -1025,8 +1184,6 @@ mod debugger {
             "aidbg_pause(one(7),1);","aidbg_pause(all,8){aidbg_tid();}",
             "aidbg_thread(8){}","aidbg_pause(all,8){aidbg_pause(one(4),2){}}",
             "aidbg_pause(all,8){extern int getpid(void);getpid();}",
-            "if (aidbg_wait(4)) {}","if(!aidbg_wait(10))return 1;",
-            "if(aidbg_wait(3)){if(aidbg_hit(\"A\") && aidbg_hit(\"B\"))return 1;}",
             "target_local a;","aidbg_pause(one(3),2){target_local int a;}",
             "aidbg_pause(one(3),2){target_local a;a=2;}","aidbg_reg(\"pc\");"] {
             assert!(program(&format!("int main(){{{body} return 0;}}")).is_err(),"{body}");

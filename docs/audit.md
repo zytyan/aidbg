@@ -14,7 +14,7 @@ aidbg audit report ./case-01.jsonl
 
 - `Paired stops` 和 `cumulative stopped thread-time` 统计成对停顿的次数和累计线程时间。8 个线程同时停 10 ms 会累计 80 ms。最长单次停顿另列，并附起止记录号。业务是否持续推进要结合外部心跳判断。
 - `Interrupt requests` 统计调试器主动发出的中断请求。`paired interrupt stops` 只统计以中断为原因、且能配对的实际停顿。请求与实际停顿可能不同。
-- 报告按命中次数列出前 20 个探针，显示会话、目标代次、探针编号、安装行号、命中次数、TID 数和首末时间跨度。用 [C 采集示例](extended-c.md)里的 `if (aidbg_wait(...))` 等一次，或者用带样本上限的 `while` 连续采样。
+- 报告按命中次数列出前 20 个探针，显示会话、目标代次、探针编号、安装行号、命中次数、TID 数和首末时间跨度。用 [C 采集示例](extended-c.md)里的 `aidbg_breakpoint` 观察单个入口，或用 `aidbg_wait` 同时观察多个入口。取到目标样本后用 `return` 或 `break` 结束。
 - `paired hit stops` 按 `c_hit.observed` 关联同一线程正在发生的内核停顿。其他线程的停顿和后续单步计入全局统计。同一次停顿只计一次。若 `hits after script ended` 非零，检查安装脚本、关闭顺序和日志缺口，当前 C 任务结束前必须清掉自己安装的整组入口。
 
 用 `script_wait` 的 `after` 游标查看指定任务的输出，按 `script_id` 去重。重复读取同一页不会增加命中，也不会消费别人的页。任务的 `dropped`、会话事件队列裁剪和审计缺口 `gap` 分开计算。

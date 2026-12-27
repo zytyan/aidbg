@@ -119,8 +119,6 @@ fn compoundLiteralTail(p: *Parser, l_paren: TokenIndex, tag: Tree.Tag, ty: Type)
         "fn decl(p: *Parser) Error!bool {\n    _ = try p.pragma();\n    if (try p.debugLocal()) return true;");
     edit(&mut parser, "fn stmt(p: *Parser) Error!NodeIndex {",
         "fn stmt(p: *Parser) Error!NodeIndex {\n    if (try p.debugBlock()) |node| return node;");
-    edit(&mut parser, "const then = try p.stmt();\n        const @\"else\" = ",
-        "const prior_site = debugger.site;\n        debugger.enterBranch(p, cond_tok, p.tok_i);\n        const then = blk: {\n            defer debugger.site = prior_site;\n            break :blk try p.stmt();\n        };\n        const @\"else\" = ");
     // Do not discard a constant sizeof when an enclosing expression isn't folded.
     edit(&mut parser, "try res.un(p, .sizeof_expr, tok);",
         "try res.un(p, .sizeof_expr, tok);\n            if (!p.in_macro and res.val.opt_ref != .none) try p.value_map.put(res.node, res.val);");

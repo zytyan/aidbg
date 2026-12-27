@@ -17,11 +17,9 @@ from snapshot_timing import memory_kib, run_round
 
 HIT = """#include <aidbg.h>
 int main(void) {
-    if (aidbg_wait(3000)) {
-        if (aidbg_hit("fixture_stop")) {
-            target_local argument;
-            return argument->length;
-        }
+    aidbg_breakpoint("fixture_stop", 3000) {
+        target_local argument;
+        return argument->length;
     }
     return -1;
 }"""

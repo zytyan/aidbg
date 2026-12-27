@@ -28,18 +28,19 @@ DWARF supplies layouts. Both `extern Packet packet;` and `extern struct Packet p
 
 ## Catch a function entry
 
-Use `c_run({client:"hit.c",until:"armed"})` with this file. Replace the function and argument names from the target source. Keep `aidbg_wait` alone in the condition. Filter inside the block.
+For ongoing traffic send the code below as `c_run({src:...})`. Use one source field. Add `until:"armed"` to trigger activity yourself after installation.
+
+Use the actual function and parameter names. Declare each as `target_local name;` without a type. The block repeats within one 1–10000 ms window.
 
 ```c
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
-    if (aidbg_wait(3000)) {
-        if (aidbg_hit("check_site")) {
-            target_local item;
-            target_local sequence;
-            printf("tid=%d seq=%u id=%u\n", aidbg_tid(), sequence, item->id);
-        }
+    aidbg_breakpoint("check_site", 3000) {
+        target_local item;
+        target_local sequence;
+        if (!item) continue;
+        printf("tid=%d seq=%u id=%u\n", aidbg_tid(), sequence, item->id);
         return 0;
     }
     puts("timeout");
@@ -47,10 +48,11 @@ int main(void) {
 }
 ```
 
+- For a specific ID add `if (item->id != 42) continue;` before printing. Reaching the closing brace also resumes the thread and waits again. Use `return` after a match or `if (++n == 4) break;` and check `n` after the block.
+- For multiple entries write `aidbg_wait(1500) { aidbg_breakpoint("a") { ... } aidbg_breakpoint("b") { ... } }`. Only the group takes a timeout. Both arm together when execution reaches the group. Put shared counters before it and filters inside each entry.
 - `armed` means the entry probes are installed. Trigger normal activity then. A service attached while running needs no `continue`. For a new process, `run({path:"/absolute/path"})` stops at exec. Once armed, send `gdb({command:"continue"})` alone.
 - `script_wait({script_id:41,result_wait_ms:1000})` waits for completion. Substitute the returned ID. `wait_timeout` only ends this tool wait. Keep the ID. For incremental output start at `after:0`, then pass the last `next` as `after` while `more` is true or the task is active.
 - `script_cancel({script_id:41})` requests early cleanup. Check `terminal` and `restored`. Use `status({})` to find active tasks. Never resubmit a call just because its reply was lost.
-- Add `else if (aidbg_hit("other")) { ... }` to the same wait to observe either entry. Use `while (aidbg_wait(1000))` with a sample limit for repeated hits. Read `target_local name;` inside the matching branch. The server releases each hit automatically.
 - One observation and one independent read-only C program can run together. Finish or cancel both before a pause, target call, definition change or GDB control.
 
 ## Inspect a selected thread or call a real function
@@ -67,7 +69,7 @@ int main(void) {
 
 To stop two threads together use `aidbg_pause(some(3142,3143), 50) { aidbg_thread(3142) { aidbg_bt(4); } }`. To stop every thread use `aidbg_pause(all, 50) { ... }`. A group runs the block once. All members share the timeout. Use `aidbg_thread(tid)` to select a stopped member before reading its frame.
 
-For a target function with an output pointer, verify the prototype, side effects and a suitable thread first. Use `c_run({client:"call.c",tid:3142})`. A real call may change state or block.
+For a target function with an output pointer, verify the prototype, side effects and a suitable thread first. Use `c_run({src:...,tid:3142})`. A real call may change state or block.
 
 ```c
 #include <stdio.h>

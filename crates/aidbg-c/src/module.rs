@@ -108,7 +108,7 @@ pub(crate) struct Unit {
     definitions:Vec<Definition>,
 }
 
-const RESERVED:&[&str]=&["aidbg_hit","aidbg_wait","aidbg_pause","aidbg_tid","aidbg_reg","aidbg_thread","aidbg_bt",
+const RESERVED:&[&str]=&["aidbg_breakpoint","aidbg_wait","aidbg_pause","aidbg_tid","aidbg_reg","aidbg_thread","aidbg_bt",
     "target_local","printf","fprintf","puts","fputs","putchar","fflush","stdout","stderr"];
 impl Unit {
     pub fn create(tree:Tree,capacity:usize)->Result<Self> {

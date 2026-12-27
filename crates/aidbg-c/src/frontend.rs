@@ -11,7 +11,7 @@ pub use aidbg_expr::c_types::{Field,Qualifiers,Scalar,Shape,TypeName};
 pub trait Types {
     /// A type handle for Aro and a stable key for the checked frame plan.
     fn frame_local(&mut self,name:&str,_site:Option<&str>,_siblings:&[&str])->Result<(u32,u64)> {
-        Err(Error::new("C_LOCAL_NAME",0,format!("No debug type for {name}. Use target_local inside the corresponding aidbg_hit or pause block.")))
+        Err(Error::new("C_LOCAL_NAME",0,format!("No debug type for {name}. Use target_local inside the corresponding aidbg_breakpoint or pause block.")))
     }
     fn lookup(&mut self,kind:TypeName,name:&str)->Result<Option<u32>>;
     fn shape(&mut self,ty:u32)->Result<(Shape,Qualifiers)>;

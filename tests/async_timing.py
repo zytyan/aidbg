@@ -47,9 +47,7 @@ def check(bin_dir, fixture):
             assert int(client.gdb("p/x $pc"),16)==entry_pc(pid)
             code="""#include <aidbg.h>
             int main(void) {
-                if (aidbg_wait(2000)) {
-                    if (aidbg_hit("fixture_stop")) return aidbg_tid();
-                }
+                aidbg_breakpoint("fixture_stop", 2000) { return aidbg_tid(); }
                 return -1;
             }"""
             ready=client.c(code,until="armed")

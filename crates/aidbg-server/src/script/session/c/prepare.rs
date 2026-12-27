@@ -152,9 +152,9 @@ impl Layouts<'_> {
                 return Err(Error::new("C_REGISTER",pos,format!("Unknown integer register {name:?} on {}. Use aidbg_reg(\"pc\") or check GDB info registers.",crate::regs::ARCH)));
             }
         }
-        if armed && !waits {return Err(Error::new("C_NO_WAIT",0,"until=armed needs an aidbg_wait group. Omit until for a normal program."))}
+        if armed && !waits {return Err(Error::new("C_NO_WAIT",0,"until=armed needs an aidbg_breakpoint or aidbg_wait block. Omit until for a normal program."))}
         if (waits || pauses) && !matches!(self.source,Some(TypeSource::Live{..})) {
-            return Err(Error::new("C_LIVE_REQUIRED",0,"aidbg_wait and aidbg_pause need a live target"));
+            return Err(Error::new("C_LIVE_REQUIRED",0,"aidbg_breakpoint, aidbg_wait and aidbg_pause need a live target"));
         }
         let role=if !p.shareable() || shared || pauses || !defs.same(&next) { Role::Exclusive }
             else if waits {Role::Observer} else {Role::Reader};
@@ -164,7 +164,7 @@ impl Layouts<'_> {
         if waits || !p.functions.is_empty() || owners.iter().any(Option::is_none) || p.definitions().next().is_some() || p.timings.queries>0 {
             let mut resolver=self.source.map(CResolver::new).transpose().map_err(at("C_BIND",0))?;
             for (op,pos) in p.controls() {
-                if let Control::Wait{symbols,..}=op {
+                if let Control::Wait{symbols}=op {
                     let mut addresses=BTreeSet::new();
                     for symbol in symbols {
                         let address=resolver.as_mut().ok_or_else(||Error::new("C_BIND",pos,"no process"))?

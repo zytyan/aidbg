@@ -81,22 +81,41 @@ gdb({command:"p target_word; info threads"})
 
 `rc` 是 `main` 的有符号 32 位返回值。用 `printf` 输出大整数、指针和多项结果。DWARF 提供目标类型和布局。引用结构体时可以省略 `struct`，例如 `extern Packet packet;`。脚本自己声明 `struct Pair { int a, b; };` 后也能直接写 `Pair p;`。命名空间类型可写 `extern demo::Node ports[343];`，已知模块相对位置时可写 `extern unsigned word@libxxx.so+0x1234;`。普通数组循环由执行器自动合并读取，必须逐次取值的字段用 `volatile`。
 
-## 等待多个入口
+## 观察函数入口
 
-将下段保存为 `observe.c`，用 `c_run({client:"observe.c",until:"armed"})` 提交。一次执行保留本地计数器。一个 `while` 的 3000 ms 覆盖整轮采集。
+在运行中的服务上用 `c_run({src:...})` 提交完整程序。替换函数和参数名。下面的例子跳过不匹配的请求，取到第一笔匹配的请求就退出。1500 ms 覆盖整个观察窗口。
+
+```c
+#include <aidbg.h>
+#include <stdio.h>
+int main(void) {
+    aidbg_breakpoint("quote", 1500) {
+        target_local order;
+        target_local claimed;
+        if (order->shop != 27) continue;
+        printf("units=%u claimed=%d\n", order->units, claimed);
+        return 0;
+    }
+    puts("timeout");
+    return 1;
+}
+```
+
+多点同时监听时，把超时只写在外层 `aidbg_wait` 上。执行到这条语句时安装整组，每次只执行命中入口的代码。把跨命中共享的变量放在组外。
 
 ```c
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
     unsigned samples = 0;
-    while (aidbg_wait(3000)) {
-        if (aidbg_hit("check_site")) {
+    aidbg_wait(3000) {
+        aidbg_breakpoint("check_site") {
             target_local item;
             target_local sequence;
             printf("tid=%d seq=%u id=%u\n", aidbg_tid(), sequence, item->id);
             if (++samples == 2) break;
-        } else if (aidbg_hit("ready")) {
+        }
+        aidbg_breakpoint("ready") {
             puts("ready");
         }
     }
@@ -104,6 +123,10 @@ int main(void) {
     return 0;
 }
 ```
+
+`continue` 和自然到达块尾都会释放本次命中并继续等待。`break` 离开最近的循环、`switch` 或观察块。退出观察、超时、取消或执行失败时由服务端撤点和清理。
+
+需要自行触发业务时，用 `c_run({src:...,until:"armed"})` 提交。
 
 1. 确认当前组已 `armed` 才触发业务。附加到运行服务时无需继续。`run` 默认保留启动暂停，确认布点后单独调用 `gdb({command:"continue"})`。
 2. 记录自己的 `script_id`。用 `script_wait({script_id:41,result_wait_ms:1000})` 等结束，用 `after` 取增量页。`result_wait_ms:0` 立即返回，`wait_timeout` 只结束这次工具等待。
@@ -144,7 +167,7 @@ int main(void) {
 }
 ```
 
-读取、观察和分析 core 时，局部数组、结构体副本和字符串可以保存在 VM 内，不用传 `tid`，也不用创建目标映射。这些私有对象的地址只在本次执行的有效作用域内可用。访问持久对象同样无需 `tid`。只有调用目标函数才必须指定 `tid`，传入它也会限制 `aidbg_wait` 的命中线程。
+读取、观察和分析 core 时，局部数组、结构体副本和字符串可以保存在 VM 内，不用传 `tid`，也不用创建目标映射。这些私有对象的地址只在本次执行的有效作用域内可用。访问持久对象同样无需 `tid`。只有调用目标函数才必须指定 `tid`，传入它也会把本程序的所有断点限制在该线程上。
 
 有目标调用或持久状态时，按需使用共享栈和独立的全局、静态对象区。首次映射可能短暂停顿。可取地址的局部对象共用一页栈预算，编译器按同时存活的对象检查峰值，VM 检查访问边界。目标函数使用所选线程的原栈，可能阻塞或改变业务状态。若函数异步使用 `&value`，应在离开作用域前通过业务接口等待完成。VM 对野指针的检查不能保护真实目标函数内部的访问。
 

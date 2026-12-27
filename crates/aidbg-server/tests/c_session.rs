@@ -113,13 +113,14 @@ async fn live_c_control_and_recovery()->Result<()>{
 #include <stdio.h>
 int main(void) {
     unsigned n=0;
-    while (aidbg_wait(2000)) {
-        if (aidbg_hit("check_site")) {
+    aidbg_wait(2000) {
+        aidbg_breakpoint("check_site") {
             target_local item;
             target_local sequence;
             printf("%u:%u\n",sequence,item->id);
             if (++n==2) break;
-        } else if (aidbg_hit("ready")) return -1;
+        }
+        aidbg_breakpoint("ready") { return -1; }
     }
     return n;
 }"#;
@@ -147,7 +148,7 @@ int main(void) {
     assert_eq!(cancelled["restored"],true);
     f.send(b"h")?;
     f.line()?;
-    let timeout="#include <aidbg.h>\nint main(){if(aidbg_wait(10)){if(aidbg_hit(\"check_site\"))return 1;}return 7;}";
+    let timeout="#include <aidbg.h>\nint main(){aidbg_breakpoint(\"check_site\",10){return 1;}return 7;}";
     rc(&request(&w,run(timeout,None)).await?,7);
     let pause=format!("#include <aidbg.h>\nint main(){{aidbg_pause(one({pid}),50){{return aidbg_tid()=={pid};}}return -1;}}");
     let data=request(&w,run(&pause,None)).await?;

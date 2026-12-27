@@ -285,6 +285,7 @@ def audit_summary(path):
     frames=0
     rows,errors=read_audit(path)
     probes={}
+    armed=[]
     begins=0
     for r in rows:
         if r["event"]=="thread":
@@ -304,13 +305,15 @@ def audit_summary(path):
         if r["event"]=="c_hit" and r["state"]=="observed":
             begins+=1
         if r["event"]=="action" and r.get("probe") is not None:
-            if r["action"]=="armed":probes[r["probe"]]=r["action"]
+            if r["action"]=="armed":
+                probes[r["probe"]]=r["action"]
+                armed.append(r["detail"])
             elif r["action"]=="removed":probes.pop(r["probe"],None)
     return {"n_stops":len(pauses),"max_stop_us":max((v["us"] for v in pauses),default=0),
         "sum_stopped_thread_us":sum(v["us"] for v in pauses),"pauses":pauses,
         "unfinished_stops":len(stops),"native_frames":frames,"c_calls":calls,"dispatch_executions":dispatches,
         "c_runs":list(running.values()),"hits":begins,"gaps":len(errors),"audit_errors":errors,
-        "open_probes":sorted(probes)}
+        "open_probes":sorted(probes),"armed":armed}
 
 
 def smoke_script(init,case,fixture):
@@ -329,21 +332,19 @@ def smoke_script(init,case,fixture):
     if case=="timeout":
         return '''#include <aidbg.h>
             int main(void) {
-                if (aidbg_wait(200)) { if(aidbg_hit("on_stack"))return 1; }
+                aidbg_breakpoint("on_stack", 200) { return 1; }
                 puts("timeout");
                 return 0;
             }'''
     if case in ("breakpoint","frames"):
         return r'''#include <aidbg.h>
             int main(void) {
-                if (aidbg_wait(2000)) {
-                    if (aidbg_hit("check_site")) {
-                        target_local item;
-                        target_local sequence;
-                        printf("sequence=%u id=%u\n",sequence,item->id);
-                        unsigned j=sequence%343;
-                        return item->id!=(j==0?37:j==1?42:j);
-                    }
+                aidbg_breakpoint("check_site", 2000) {
+                    target_local item;
+                    target_local sequence;
+                    printf("sequence=%u id=%u\n",sequence,item->id);
+                    unsigned j=sequence%343;
+                    return item->id!=(j==0?37:j==1?42:j);
                 }
                 return 1;
             }'''
@@ -481,7 +482,7 @@ def trial(args,key,case,examples=smoke_calls):
     sources=[a["args"].get("src","") for a in scripts]
     result["frame_submissions"]=sum("target_local" in s for s in sources)
     result["pause_submissions"]=sum("aidbg_pause" in s for s in sources)
-    result["wait_submissions"]=sum("aidbg_wait" in s for s in sources)
+    result["wait_submissions"]=sum("aidbg_breakpoint" in s or "aidbg_wait" in s for s in sources)
     result["first_c_success"]=not issue(scripts[0]) if scripts else None
     result["first_tool"]=next((a["tool"] for a in actions),None)
     result["first_entry"]=next(("C" if a["tool"]=="c_run" else "GDB" for a in actions

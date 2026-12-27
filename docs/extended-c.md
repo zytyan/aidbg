@@ -39,22 +39,46 @@ int main(void) {
 }
 ```
 
-## Wait for one of several entries
+## Catch one matching call
 
-Save as `watch.c`. Submit `c_run({client:"watch.c",until:"armed"})`. Use the actual function names and parameter names. Omit `tid` for all threads or supply one Linux TID to filter hits.
+Submit the whole program as `c_run({src:...})`. Replace the function and parameter names with those in the target. Omit `tid` for all threads or supply one Linux TID to filter hits. Use `until:"armed"` when you need to trigger activity after installation.
+
+```c
+#include <aidbg.h>
+#include <stdio.h>
+int main(void) {
+    aidbg_breakpoint("quote", 1500) {
+        target_local order;
+        target_local claimed;
+        if (order->shop != 27) continue;
+        printf("shop=%u units=%u claimed=%d\n", order->shop, order->units, claimed);
+        aidbg_bt(3);
+        return 0;
+    }
+    puts("timeout");
+    return 1;
+}
+```
+
+The block repeats within one 1–10000 ms window. `continue` and reaching the closing brace release this hit and wait again. Use `return` to finish `main` on the first match. On timeout execution continues after the block.
+
+## Watch several entries together
+
+Declare shared variables before `aidbg_wait`. Each hit runs only the matching entry block. Here the third sample ends the entire group, including the probe on `ready`.
 
 ```c
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
     unsigned samples = 0, other = 0;
-    while (aidbg_wait(3000)) {
-        if (aidbg_hit("check_site")) {
+    aidbg_wait(3000) {
+        aidbg_breakpoint("check_site") {
             target_local item;
             target_local sequence;
             printf("tid=%d seq=%u id=%u\n", aidbg_tid(), sequence, item->id);
             if (++samples == 3) break;
-        } else if (aidbg_hit("ready")) {
+        }
+        aidbg_breakpoint("ready") {
             ++other;
         }
     }
@@ -64,11 +88,12 @@ int main(void) {
 }
 ```
 
-- `if (aidbg_wait(ms)) { ... } else { ... }` takes one hit. `while (aidbg_wait(ms)) { ... }` holds one probe group with a single deadline covering the entire loop. Use 1–10000 ms. Use a sample cap on a busy entry. Keep the body short. Compute summaries after it exits. Add `tid` to `c_run` to filter all sites to one thread.
-- `aidbg_wait` must be the whole condition. Use `aidbg_hit("symbol")` in the body. Literal names are collected before execution, including branches and helpers. All sites must resolve and fit available hardware slots. Use `||` for a shared action or `if` / `else if` for different inputs. A single event belongs to one site.
-- `target_local name;` captures a read-only value from the current frame at the declaration. The compiler obtains its type from DWARF. Put the declaration directly inside the matching `if (aidbg_hit("symbol"))` to disambiguate common names. Locals optimized away or unavailable at this PC fail explicitly. A copied pointer still refers to target data. Copy the fields you need before resuming.
+- Put the timeout only on `aidbg_wait(ms)`. Its body lists distinct `aidbg_breakpoint("name") { ... }` blocks. Use literal function names. The server resolves entries ahead of time, installs the group together when execution reaches it, and removes it on exit.
+- To skip an entire observation put an ordinary `if` around the whole statement. To skip a sample put a filter inside its breakpoint. Each entry still needs a hardware slot. `C_SLOTS` means the group could not be installed. Choose fewer entries.
+- `break` exits the nearest loop, `switch` or observation. Check your sample count after the block. Keep hit processing short and finish one observation before starting another.
+- `target_local name;` captures a read-only value from the current frame at the declaration. The compiler obtains its type from DWARF. Put the declaration directly inside the matching `aidbg_breakpoint("symbol")` to disambiguate common names. Locals optimized away or unavailable at this PC fail explicitly. A copied pointer still refers to target data. Copy the fields you need before resuming.
 - Inside a selected stop use `aidbg_tid()`, `aidbg_reg("rax")` on x86-64 or `aidbg_reg("x0")` on AArch64, and `aidbg_bt(6)` for 1–64 frames. Prefer the named argument over a register. Frame captures are private snapshots. Their addresses cannot be passed to target code.
-- The server restores the hit on every exit including `continue`, `break`, `return`, error and cancellation. Natural expiration makes the wait false. Installation errors and stop budget overruns fail the task.
+- The server restores the hit on every exit including `continue`, `break`, `return`, error and cancellation. On expiration execution continues after the block. Installation errors and stop budget overruns fail the task.
 
 ## Pause explicitly
 
@@ -161,7 +186,7 @@ On a live target the last two results are 1 and 2. Script storage needs no `tid`
 ## Storage, execution and limits
 
 - For reads, core inspection and observation, use ordinary locals such as `int counts[4] = {0};`, `Packet copy = packet;` and `const char *label = ok ? "ok" : "error";`. The VM keeps temporary data private. These operations need no target mapping or `tid`.
-- Only target function calls require `tid`. Supplying it also restricts `aidbg_wait` to that thread. Calls and access to persistent objects need a live target. To give C objects stable target addresses, these programs use shared pages when needed. First setup can briefly pause the process and needs scratchpad support.
+- Only target function calls require `tid`. Supplying it also restricts all breakpoints in that program to that thread. Calls and access to persistent objects need a live target. To give C objects stable target addresses, these programs use shared pages when needed. First setup can briefly pause the process and needs scratchpad support.
 - Addressable locals share a stack budget of one page per execution, typically 4096 bytes. Aro and Cranelift produce checked VM bytecode. The compiler checks peak simultaneous lifetimes and the VM checks access bounds. Limit array lifetimes or read an `extern` array directly. Globals, statics and target-visible string literals use a separate persistent page.
 - Built-ins include `printf`, `fprintf`, `puts`, `fputs`, `putchar`, `fflush` and the memory functions `memset`, `memcpy`, `memmove` and `memcmp`. Memory functions accept up to 64 KiB per operation. Use `memmove` for overlap. Other declared library functions may require calls into the target.
 - Include selected LP64 declarations from `aidbg.h`, `stdio.h`, `stdint.h`, `stddef.h`, `stdbool.h`, `stdalign.h`, `inttypes.h`, `limits.h`, `stdlib.h`, `string.h`, `math.h` and `unistd.h`. Supply missing declarations directly. Source is UTF-8, at most 64 KiB. Use exactly one of `src`, `client` and `server`. File names end in `.c`.

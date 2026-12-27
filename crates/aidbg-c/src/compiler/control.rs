@@ -18,54 +18,39 @@ impl Lifetime {
 }
 
 fn bad(n:&Node,msg:&str)->Error { Error::new("C_CONTROL",n.pos,msg) }
-fn named<'a>(t:&'a frontend::Tree,n:&Node)->Option<&'a str> {
-    if n.tag()!="call" {return None}
-    module::callee(t,n).map(|i|t[i].name())
-}
 fn literal(t:&frontend::Tree,n:&Node)->Result<String> {
     let text=n.kids.get(1).and_then(|&arg|module::literal(t,arg)).and_then(|v|std::str::from_utf8(v).ok())
         .filter(|s|!s.is_empty() && s.len()<=1024 && !s.contains('\0'));
-    Ok(text.ok_or_else(||bad(n,"Use a nonempty string literal, e.g. aidbg_hit(\"work\")."))?.to_owned())
+    Ok(text.ok_or_else(||bad(n,"Use a nonempty register name, e.g. aidbg_reg(\"pc\")."))?.to_owned())
 }
 fn check_tid(t:&frontend::Tree,id:Id)->Result<Option<i32>> {
     module::constant(t,id).map(|v|i32::try_from(v).ok().filter(|v|*v>0)
         .ok_or_else(||Error::new("C_PAUSE_SCOPE",t[id].pos,"Expected a positive Linux TID of the attached process."))).transpose()
 }
 
-// Use the original typed tree, including constant-false branches. An
-// optimizer cannot remove a breakpoint by folding a C expression.
-fn collect(env:&Definitions,u:&Unit,id:Id,sites:&mut Vec<String>,visited:&mut std::collections::BTreeSet<module::Key>,budget:&mut usize)->Result<()> {
-    if id==0 {return Ok(())}
-    if *budget==0 {return Err(Error::limit("wait site traversal is too large"))}
-    *budget-=1;
-    let t=&u.tree;
-    let n=&t[id];
-    if matches!(n.tag(),"pause_one"|"pause_some"|"pause_all"|"member") {
-        return Err(bad(n,"A wait body already has a stopped thread. Leave it before pausing again."));
-    }
-    if n.tag()=="bool_and_expr" && named(t,&t[n.kids[0]])==Some("aidbg_hit") && named(t,&t[n.kids[1]])==Some("aidbg_hit")
-        && literal(t,&t[n.kids[0]])?!=literal(t,&t[n.kids[1]])? {
-        return Err(bad(n,"A single event has one site. Use || or else if for different sites."));
-    }
-    if let Some(name)=named(t,n) {
-        match name {
-            "aidbg_wait"=>return Err(bad(n,"Finish this wait before starting another one.")),
-            "aidbg_hit"=>{
-                let name=literal(t,n)?;
-                if !sites.contains(&name) {sites.push(name)}
-                return Ok(())
-            }
-            _=>{
-                let helper=u.functions.get(name).map(|&i|(u,i)).or_else(||env.helper(name).map(|(unit,i)|(unit.as_ref(),*i)));
-                if let Some((unit,i))=helper && visited.insert((unit.id,i)){
-                    if visited.len()>128 {return Err(Error::limit("too many helpers in a wait"))}
-                    collect(env,unit,i,sites,visited,budget)?;
-                }
-            }
+struct Site<'a> { name:&'a str, statement:Id }
+
+// The group is a list of entries. Never walk arbitrary C expressions or
+// helper bodies to infer which hardware breakpoints should be installed.
+fn group_sites(t:&frontend::Tree,id:Id)->Result<Vec<Site<'_>>> {
+    let body=&t[id];
+    let mut sites=Vec::new();
+    let mut names=std::collections::BTreeSet::new();
+    if body.tag()!="block" {return Err(bad(body,"Expected a block of aidbg_breakpoint entries."))}
+    for &k in &body.kids {
+        if k==0 || t[k].tag()=="null_stmt" {continue}
+        let site=&t[k];
+        if site.tag()=="bp_single" {
+            return Err(bad(site,"Set the timeout once on aidbg_wait. Inside it write aidbg_breakpoint(\"work\") { ... } with only the function name."));
         }
+        if site.tag()!="bp_site" {
+            return Err(bad(site,"Use aidbg_wait(1500) { aidbg_breakpoint(\"work\") { ... } }. Put filters inside a breakpoint. Put shared variables before aidbg_wait."));
+        }
+        let name=site.name();
+        if !names.insert(name){return Err(bad(site,"Use one block per distinct entry in this wait."))}
+        sites.push(Site{name,statement:site.child()});
     }
-    for &k in &n.kids {collect(env,u,k,sites,visited,budget)?;}
-    Ok(())
+    Ok(sites)
 }
 
 impl Lower<'_, '_> {
@@ -79,7 +64,7 @@ impl Lower<'_, '_> {
     fn frame_required(&self,n:&Node)->Result<()> {
         match self.scope() {
             Some(Lifetime::Group)=>Err(Error::new("C_PAUSE_MEMBER",n.pos,"Choose a paused member first: aidbg_thread(tid) { aidbg_bt(4); }")),
-            None if !self.standalone()=>Err(Error::new("C_LOCAL_SCOPE",n.pos,"Read this inside an aidbg_wait hit or aidbg_pause(one(tid), 50) { ... }.")),
+            None if !self.standalone()=>Err(Error::new("C_LOCAL_SCOPE",n.pos,"Read this inside aidbg_breakpoint or aidbg_pause(one(tid), 50) { ... }.")),
             _=>Ok(())
         }
     }
@@ -99,18 +84,14 @@ impl Lower<'_, '_> {
         let t=&unit.tree;
         let int=n.ty.signed() && n.ty.size==4;
         let (op,arg)=match (name,n.kids.as_slice()){
-            ("aidbg_wait",_)=>return Err(bad(n,"Use if (aidbg_wait(1000)) { if (aidbg_hit(\"work\")) { ... } } else puts(\"timeout\"); Filter inside the block.")),
-            ("aidbg_hit",[_,_]) if int=>{
-                if self.scope()!=Some(Lifetime::Hit) && !self.standalone(){return Err(bad(n,"Use aidbg_hit(\"work\") inside if or while (aidbg_wait(ms))."))}
-                (Control::Hit(literal(t,n)?),None)
-            }
             ("aidbg_tid",[_]) if int=>(Control::Tid,None),
             ("aidbg_reg",[_,_]) if n.ty.kind==Kind::Unsigned && n.ty.size==8=>(Control::Reg(literal(t,n)?),None),
             ("aidbg_bt",[_,count]) if int && t[*count].ty.integer()=>{
                 if module::constant(t,*count).is_some_and(|x| !(1..=64).contains(&x)) {return Err(bad(n,"Use aidbg_bt(1) through aidbg_bt(64)."))}
                 (Control::Backtrace,Some(*count))
             }
-            ("aidbg_pause"|"aidbg_thread"|"aidbg_hit"|"aidbg_tid"|"aidbg_reg"|"aidbg_bt"|"aidbg_local"|"aidbg_arg",_)=>{
+            ("aidbg_breakpoint"|"aidbg_wait"|"aidbg_hit",_)=>return Err(bad(n,crate::PROBE_HELP)),
+            ("aidbg_pause"|"aidbg_thread"|"aidbg_tid"|"aidbg_reg"|"aidbg_bt"|"aidbg_local"|"aidbg_arg",_)=>{
                 return Err(bad(n,"Use <aidbg.h>. Write aidbg_pause(one(tid), 50) { target_local name; } as a statement."));
             }
             _=>return Ok(None),
@@ -153,49 +134,55 @@ impl Lower<'_, '_> {
         self.restore(mark,n.pos)
     }
 
-    pub(super) fn control_scope(&mut self,n:&Node)->Result<bool> {
+    pub(super) fn observe_stmt(&mut self,n:&Node)->Result<()> {
         let unit=self.frame.unit.clone();
         let t=&unit.tree;
-        let call=&t[n.child()];
-        if named(t,call)!=Some("aidbg_wait"){return Ok(false)}
-        if self.scope().is_some(){return Err(bad(call,"Leave this stop before waiting again."))}
-        let [_,ms]=call.kids.as_slice() else{return Err(bad(call,"Use aidbg_wait(timeout_ms)."))};
-        if !t[*ms].ty.integer() || !call.ty.signed() || call.ty.size!=4 || module::constant(t,*ms).is_some_and(|x|!(1..=10000).contains(&x)){
-            return Err(bad(call,"Choose a timeout from 1 to 10000 ms for the whole wait."));
+        if self.scope().is_some(){return Err(bad(n,"Leave this stop before waiting again."))}
+        let [ms,body]=n.kids.as_slice() else{return Err(bad(n,"Expected a timeout and a breakpoint block."))};
+        if !t[*ms].ty.integer() || module::constant(t,*ms).is_some_and(|x|!(1..=10000).contains(&x)){
+            return Err(bad(&t[*ms],"Use 1 to 10000 ms for the entire window. Try 1500."));
         }
-        let mut symbols=Vec::new();
-        collect(self.env,&unit,n.kids[1],&mut symbols,&mut Default::default(),&mut 65536)?;
-        if symbols.is_empty(){return Err(bad(call,"Put if (aidbg_hit(\"work\")) { ... } inside the wait body."))}
-        let repeat=n.tag()=="while_stmt";
+        let sites=if n.tag()=="bp_single" {
+            vec![Site{name:n.name(),statement:*body}]
+        }else{group_sites(t,*body)?};
+        if sites.is_empty(){return Err(bad(n,"Write aidbg_breakpoint(\"work\",1500) { ... } for one function."))}
+        let symbols=sites.iter().map(|s|s.name.to_owned()).collect();
         let timeout=self.expr(*ms)?;
         let yes=self.b.create_block();
-        let no=self.b.create_block();
         let end=self.b.create_block();
-        let ready=self.effect(Action::Control(Control::Wait{symbols,repeat}),call.pos,&[timeout])?;
-        self.branch(ready,yes,no);
+        let ready=self.effect(Action::Control(Control::Wait{symbols}),n.pos,&[timeout])?;
+        self.branch(ready,yes,end);
         self.switch(yes);
         let outer=self.mark();
         self.active.push(Lifetime::Hit);
-        if repeat {
-            let mark=self.mark();
-            let step=self.b.create_block();
-            let close=self.b.create_block();
-            self.frame.loops.push((close,Some(step),mark.0));
-            self.statement(n.kids[1])?;
+        let mark=self.mark();
+        let step=self.b.create_block();
+        let close=self.b.create_block();
+        self.frame.loops.push((close,Some(step),mark.0));
+        // A delivered hit belongs to exactly one entry in this fixed group.
+        // The final (or only) entry needs no additional trip through the VM.
+        for (i,site) in sites.iter().enumerate() {
+            let next=if i+1<sites.len(){
+                let hit=self.effect(Action::Control(Control::Hit(site.name.to_owned())),t[site.statement].pos,&[])?;
+                let handle=self.b.create_block();
+                let other=self.b.create_block();
+                self.branch(hit,handle,other);
+                self.switch(handle);
+                Some(other)
+            }else{None};
+            self.statement(site.statement)?;
             self.restore(mark,n.pos)?;
-            self.frame.loops.pop();
             self.jump(step);
-            self.switch(step);
-            let again=self.effect(Action::Control(Control::Next),call.pos,&[])?;
-            self.branch(again,yes,no);
-            self.switch(close);
-        } else {self.statement(n.kids[1])?;}
+            if let Some(block)=next {self.switch(block);}
+        }
+        self.frame.loops.pop();
+        self.switch(step);
+        let again=self.effect(Action::Control(Control::Next),n.pos,&[])?;
+        self.branch(again,yes,end);
+        self.switch(close);
         self.restore(outer,n.pos)?;
         self.jump(end);
-        self.switch(no);
-        if let Some(&other)=n.kids.get(2) {self.statement(other)?;self.restore(outer,n.pos)?;}
-        self.jump(end);
         self.switch(end);
-        Ok(true)
+        Ok(())
     }
 }

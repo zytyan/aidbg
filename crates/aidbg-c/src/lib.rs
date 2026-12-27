@@ -17,6 +17,7 @@ pub use frontend::{Types, TypeName, Shape, Scalar, Field, Qualifiers};
 
 pub const SOURCE_LIMIT: usize = 64 * 1024;
 pub type Result<T> = std::result::Result<T, Error>;
+const PROBE_HELP:&str = r#"Use a statement inside main: aidbg_breakpoint("work", 1500) { aidbg_bt(3); break; }. For two entries use aidbg_wait(1500) { aidbg_breakpoint("a") { ... } aidbg_breakpoint("b") { ... } }."#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -44,6 +45,9 @@ impl Error {
         // Aro already includes original locations, notes and excerpts.
         if self.code=="C_CHECK" && self.message.starts_with("eval.c:") {
             let first=self.message.lines().next().unwrap_or_default();
+            if first.contains("undeclared function 'aidbg_breakpoint'") || first.contains("undeclared function 'aidbg_wait'") || first.contains("undeclared function 'aidbg_hit'") {
+                return format!("{}\n{PROBE_HELP}",self.message);
+            }
             if first.contains("expected ';', found '{'") {
                 return format!("{}\nFor a C initializer, put '=' before the braces, e.g. 'Pair p = {{1, 2}};'.",self.message);
             }

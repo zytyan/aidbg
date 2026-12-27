@@ -16,19 +16,35 @@ FAULTS={
     "trim":"面板上编号 64 的通道显示 -57。找出哪一环节导致负数，并给出能复算显示值的现场证据。factory_read 是唯一允许主动调用的只读接口，返回 0 表示成功，只允许在主线程调用一次。编号是 number 字段。",
     "ingress":"接入服务每隔几笔就拒绝 key=731 的包。请查明这批实际请求被拒绝的原因，报告一个真实样本的所有字段、实际 lane、直接调用者和应返回的错误码。禁止主动调用业务函数。",
     "cadence":"第 13 组的记录偶尔消失。给出这一组连续四次真实输入的 tag（按时间顺序，排除其他组），指明其中哪个会丢失并解释计算过程。禁止主动调用业务函数。",
+    "combined":"在同一段持续观测里，同时记录 admit 和 decide。对 decide 忽略其他组，按到达顺序取最先四个 group 为 13 的 tag，拿到第四个就结束。给出这四个 tag，算出其中 decide 返回 0 的条数，并报告从开始到结束实际观测到的 admit 次数。禁止主动调用业务函数。",
+    "quote":"在报价路径取一个店号为 27 的真实样本，给出件数、提交价和直接调用者。禁止主动调用业务函数。",
     "tariff":"店 27 偶尔报价校验失败。请定位到一笔真实订单，用现场输入和实际费率解释原因，给出店号、件数、提交价、费率、优惠和应付金额。只允许在主线程主动调用一次只读的 current_tariff，返回 0 表示成功。费率在本次排查期间恒定。",
 }
 COMMON=["array","file","struct","async","breakpoint","timeout"]
 SOURCE=(HERE/"service.cc").read_text()
+def excerpt(name):
+    return SOURCE.split(f"// BEGIN {name}\n")[1].split(f"// END {name}\n")[0].strip()
+
 for name,task in FAULTS.items():
-    excerpt=SOURCE.split(f"// BEGIN {name}\n")[1].split(f"// END {name}\n")[0]
-    m.CASES[name]=(excerpt.strip(),task)
+    parts={"combined":["ingress","cadence"],"quote":["tariff"]}.get(name,[name])
+    m.CASES[name]=("\n".join(map(excerpt,parts)),task)
 m.CASES.update(m.TRANSFER)
 
 
 def smoke_calls(init,case,fixture):
     if case not in FAULTS:
         return m.smoke_calls(init,case,fixture)
+    # Exercise the actual examples so that changes to the docs get tested.
+    docs={
+        "ingress":("c-script-design.md",'aidbg_breakpoint("admit",'),
+        "combined":("c-script-design.md","aidbg_wait(5000)"),
+        "quote":("extended-c.md",'aidbg_breakpoint("quote",'),
+    }
+    if case in docs:
+        filename,needle=docs[case]
+        page=(HERE.parents[1]/"docs"/filename).read_text()
+        src,=[block for block in re.findall(r"```c\n(.*?)\n```",page,re.S) if needle in block]
+        return [("attach",{"pid":init["pid"]}),("c_run",{"src":src})]
     src={
         "table":r'''extern Circuit lines[73]; extern Limit racks[7];
             int main(void){for(int i=0;i<73;++i){const Circuit *p=&lines[i]; if(!p->active)continue;
@@ -40,30 +56,15 @@ def smoke_calls(init,case,fixture):
             int main(void){for(int i=0;i<11;i++)if(channels[i].number==64){
             Factory f={0};int rc=factory_read(64,&f);if(rc)return rc;
             printf("%d %d %u\n",channels[i].adc,f.bias,f.factor);return 0;}return 1;}''',
-        "ingress":r'''int main(void) {
-            while (aidbg_wait(1500)) {
-                if (aidbg_hit("admit")) {
-                    target_local pkt;
-                    target_local lane;
-                    if (pkt->key != 731) continue;
-                    printf("%u %u %d %u\n",pkt->key,pkt->zone,pkt->size,lane);
-                    aidbg_bt(3);
-                    return 0;
-                }
-            }
-            return 1;
-        }''',
         "cadence":r'''int main(void) {
             unsigned tags[4];
             int seen = 0;
-            while (aidbg_wait(1500)) {
-                if (aidbg_hit("decide")) {
-                    target_local group;
-                    if (group != 13) continue;
-                    target_local tag;
-                    tags[seen++]=tag;
-                    if (seen == 4) break;
-                }
+            aidbg_breakpoint("decide", 1500) {
+                target_local group;
+                if (group != 13) continue;
+                target_local tag;
+                tags[seen++]=tag;
+                if (seen == 4) break;
             }
             for (int i=0;i<seen;i++) printf("tag=%u\n",tags[i]);
             return seen!=4;
@@ -74,14 +75,12 @@ def smoke_calls(init,case,fixture):
             Tariff f={0};
             int rc = current_tariff(27,&f);
             if (rc) return rc;
-            while (aidbg_wait(1500)) {
-                if (aidbg_hit("quote")) {
-                    target_local order;
-                    target_local claimed;
-                    if (order->shop != 27) continue;
-                    printf("%u %u %d %d %d\n",order->shop,order->units,claimed,f.rate,f.bonus);
-                    return 0;
-                }
+            aidbg_breakpoint("quote", 1500) {
+                target_local order;
+                target_local claimed;
+                if (order->shop != 27) continue;
+                printf("%u %u %d %d %d\n",order->shop,order->units,claimed,f.rate,f.bonus);
+                return 0;
             }
             return 1;
         }''',
@@ -98,18 +97,27 @@ def verify_smoke(row):
     assert "rc=0" in output, output
     expected={
         "table":"index=59 rack=5 raw=33 scale=2 zero=11 x=88 limit=85",
-        "trim":"38 -57 3","ingress":"731 7 32 3","tariff":"27 11 143 13 9",
+        "trim":"38 -57 3","ingress":"key=731 zone=7 size=32 lane=3",
+        "quote":"shop=27 units=11 claimed=143","tariff":"27 11 143 13 9",
         "file":"filename=optics.xml","struct":"present=1","async":"value=45","timeout":"timeout",
     }
     case=row["case"]
     if case in expected:assert expected[case] in output,output
     if case=="ingress":assert "intake" in output,output
-    if case=="cadence":
+    if case=="quote":assert "checkout" in output,output
+    if case in ("cadence","combined"):
         tags=list(map(int,re.findall(r"tag=(\d+)",output)))
         cycle=[81,42,94,77]
         assert tags in [cycle[i:]+cycle[:i] for i in range(4)],output
     if case in ("breakpoint","frames"):
         assert row["audit"]["hits"]==1 and "sequence=" in output,output
+    if case=="combined":
+        armed=row["audit"]["armed"]
+        assert armed==["admit, decide"],armed
+        summary=re.search(r"admit=(\d+) samples=4 rejected=1",output)
+        # Service ticks run admit then decide. The first tick can already
+        # be between the two calls when the probe group becomes active.
+        assert summary and int(summary[1])==row["audit"]["hits"]//2,output
     calls=[call[0] for call in row["audit"]["c_calls"]]
     if case in FAULTS:
         assert calls=={"trim":["factory_read"],"tariff":["current_tariff"]}.get(case,[]),calls
@@ -123,7 +131,7 @@ def score(row):
         failed_chars=sum(len(a["output"])+len(json.dumps(a["args"],ensure_ascii=False)) for a in bad),
         source_chars=sum(map(len,srcs)),
         error_outputs=sum(len(a["output"]) for a in bad),
-        used_hit=any("aidbg_hit" in src for src in srcs),
+        used_breakpoint=any("aidbg_breakpoint" in src for src in srcs),
         used_pause=any("aidbg_pause" in src for src in srcs),
         used_local=any("target_local" in src for src in srcs),
         used_reg=any("aidbg_reg" in src for src in srcs),

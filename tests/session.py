@@ -56,9 +56,11 @@ class Client:
         for section, marker in [("guide","script_cancel"), ("c","target_local"), ("core_dump","BTF")]:
             text = self.text("docs",section=section)
             assert marker in text and text.strip() in docs["text"]
-        for example in ("c_run", "aidbg_pause(one(", "aidbg_pause(some(", "aidbg_pause(all,", "aidbg_thread("):
+        for example in ("c_run", "aidbg_breakpoint(", "aidbg_wait(", "aidbg_pause(one(", "aidbg_pause(some(", "aidbg_pause(all,", "aidbg_thread("):
             assert example in self.basic_help, example
-        assert "aidbg_pause" in reference
+        for text in (docs["text"], reference, tools["c_run"]["description"]):
+            assert "aidbg_breakpoint(" in text and "aidbg_wait(" in text and "aidbg_pause" in text
+            assert "aidbg_hit" not in text and not re.search(r"\b(?:if|while)\s*\(\s*aidbg_wait",text)
         assert "script_run" not in docs["text"] and "TypeScript" not in docs["text"]
         unknown = self.rpc("tools/call", name="docs", arguments={"section": "invalid"})
         assert unknown["isError"] and "Unknown docs section" in unknown["content"][0]["text"], unknown
@@ -368,9 +370,7 @@ def validate_startup(client, fixture, owned):
     assert client.tool("status")["paused_threads"]==[pid]
     probe="""#include <aidbg.h>
     int main(void) {
-        if (aidbg_wait(3000)) {
-            if (aidbg_hit("fixture_stop")) return aidbg_tid();
-        }
+        aidbg_breakpoint("fixture_stop", 3000) { return aidbg_tid(); }
         return -1;
     }"""
     for stop in ("cancel", "timeout"):
@@ -387,8 +387,8 @@ def validate_startup(client, fixture, owned):
     # original stop remains owned, and a smaller group can arm immediately.
     if os.uname().machine=="x86_64":
         names=["fixture_stop","fixture_entry_fields","fixture_sum","fixture_status","fixture_delayed_call"]
-        cond=" || ".join(f'aidbg_hit("{name}")' for name in names)
-        many=probe.replace('aidbg_hit("fixture_stop")',cond)
+        entries=" ".join(f'aidbg_breakpoint("{name}") {{return 1;}}' for name in names)
+        many=f'#include <aidbg.h>\nint main(void){{aidbg_wait(3000){{{entries}}}return 0;}}'
         refused=client.c(many,until="armed",invalid=True)
         assert "C_SLOTS" in refused["error"] and refused["restored"],refused
         assert not any(row["kind"]=="armed" for row in refused["records"])
@@ -396,8 +396,8 @@ def validate_startup(client, fixture, owned):
     mixed="""#include <aidbg.h>
     int main(void) {
         int reached=0;
-        while (aidbg_wait(3000)) {
-            if (aidbg_hit("fixture_entry_fields")) {
+        aidbg_wait(3000) {
+            aidbg_breakpoint("fixture_entry_fields") {
                 target_local first;
                 target_local x;
                 target_local record;
@@ -405,7 +405,8 @@ def validate_startup(client, fixture, owned):
                 target_local last;
                 if (first!=19 || x!=1.5f || record->length!=3 || y!=2.5 || last!=21) return -2;
                 reached=1;
-            } else if (aidbg_hit("fixture_stop")) {
+            }
+            aidbg_breakpoint("fixture_stop") {
                 target_local argument;
                 return reached && argument->length==3 ? aidbg_tid() : -3;
             }
@@ -495,9 +496,7 @@ def validate_debug_cases(client, cases, owned):
         pid=launch(case)
         src=f'''#include <aidbg.h>
             int main(void) {{
-                if (aidbg_wait(4000)) {{
-                    if (aidbg_hit("{site}")) {{ {body} }}
-                }}
+                aidbg_breakpoint("{site}", 4000) {{ {body} }}
                 return -1;
             }}'''
         page=client.c(src,until="armed")
@@ -566,7 +565,7 @@ def validate_signal_decisions(client, fixture):
             return delivery["tid"], delivery["sequence"]
 
         progress()
-        watch = client.c('#include <aidbg.h>\nint main(void){if(aidbg_wait(5000)){if(aidbg_hit("fixture_stop"))return 1;}return 0;}',until="armed")
+        watch = client.c('#include <aidbg.h>\nint main(void){aidbg_breakpoint("fixture_stop",5000){return 1;}return 0;}',until="armed")
         assert watch["status"] == "armed", watch
         tid, seq = fault()
         done = client.wait(watch["script_id"])
@@ -637,7 +636,7 @@ def validate_attach(client, fixture, client_exe, socket, token, lease):
         assert_resolved_capture(snapshot,client.web_snapshot(snapshot_id=snapshot["snapshotId"])["result"])
         progress()
         if lease:
-            watch=client.c('#include <aidbg.h>\nint main(){if(aidbg_wait(10000)){if(aidbg_hit("fixture_stop"))return 1;}return 0;}',until="armed")
+            watch=client.c('#include <aidbg.h>\nint main(){aidbg_breakpoint("fixture_stop",10000){return 1;}return 0;}',until="armed")
             assert watch["status"]=="armed",watch
             client.close()
             time.sleep(7)

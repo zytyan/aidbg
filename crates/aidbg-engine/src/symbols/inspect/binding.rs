@@ -290,10 +290,10 @@ impl CFramePlan {
     pub(super) fn add(&mut self,image:&offline::DwarfImage,cu:DebugInfoOffset,die:Offset,ty:Offset,graph:type_graph::Graph)->Result<()> {
         if let Some((_,_,_,_,first))=self.alternatives.first()
             && (!first.same_layout(&graph) || first.is_reference(first.root)!=graph.is_reference(graph.root)) {
-            return Err(error(format!("C_LOCAL_AMBIGUOUS: incompatible declarations of {:?} in {} and {}. Use the matching aidbg_hit branch or group visible target_local declarations together.",
+            return Err(error(format!("C_LOCAL_AMBIGUOUS: incompatible declarations of {:?} in {} and {}. Use the matching aidbg_breakpoint branch or group visible target_local declarations together.",
                 self.name,first.module.display(),graph.module.display())));
         }
-        if self.alternatives.len()>=256 {return Err(error("C_LOCAL_AMBIGUOUS: too many frame declarations, select an entry with aidbg_hit"))}
+        if self.alternatives.len()>=256 {return Err(error("C_LOCAL_AMBIGUOUS: too many frame declarations, select an entry with aidbg_breakpoint"))}
         self.alternatives.push((image.data.clone(),cu,die,ty,graph));
         Ok(())
     }

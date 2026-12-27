@@ -2197,7 +2197,7 @@
         'float','double','enum','union','struct','typedef','sizeof','_Bool','true','false','NULL','target_local'
       ]);
       const GLOBALS = new Set([
-        'aidbg_wait','aidbg_hit','aidbg_tid','aidbg_reg','aidbg_bt','aidbg_pause','aidbg_thread','one','some','all','printf','puts'
+        'aidbg_wait','aidbg_breakpoint','aidbg_tid','aidbg_reg','aidbg_bt','aidbg_pause','aidbg_thread','one','some','all','printf','puts'
       ]);
       const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:0[xX][0-9a-fA-F]+|0[bB][01]+|\d+(?:\.\d+)?)(?:[uUlLfF]+)?\b|\b[A-Za-z_]\w*\b)/g;
       let out = '';

@@ -25,11 +25,13 @@ threadlocal var records: std.AutoHashMapUnmanaged(*const Type.Record, Pending) =
 threadlocal var names: std.StringHashMapUnmanaged(?u32) = .empty;
 threadlocal var cpp: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 pub threadlocal var bindings: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-pub const Scope = enum { pause_one, pause_some, pause_all, member };
-pub threadlocal var blocks: std.AutoHashMapUnmanaged(Tree.NodeIndex, Scope) = .empty;
+pub const Scope = enum { pause_one, pause_some, pause_all, member, bp_group, bp_single, bp_site };
+pub const Block = struct { kind: Scope, entry: []const u8 = "" };
+pub threadlocal var blocks: std.AutoHashMapUnmanaged(Tree.NodeIndex, Block) = .empty;
 pub threadlocal var locals: std.AutoHashMapUnmanaged(u32, u64) = .empty;
 pub threadlocal var site: []const u8 = "";
-pub threadlocal var failure: ?enum { local, control } = null;
+pub const Failure = enum { local, control, probe };
+pub threadlocal var failure: ?Failure = null;
 pub threadlocal var bad_offset: u32 = 0;
 pub threadlocal var failed_alignment = false;
 pub threadlocal var failed_initializer = false;
@@ -112,17 +114,6 @@ pub fn invalid(p: *Parser, reason: @TypeOf(failure)) error{FatalError} {
     failure = reason;
     bad_offset = p.pp.tokens.get(p.tok_i).loc.byte_offset;
     return error.FatalError;
-}
-
-// An exact positive condition narrows the type search. Actual event matching
-// uses the typed AST and the worker still validates each variable at its PC.
-pub fn enterBranch(p: *Parser, start: u32, end: u32) void {
-    if (end != start+5 or p.tok_ids[start] != .identifier or !eq(u8,p.tokSlice(start),"aidbg_hit") or
-        p.tok_ids[start+1] != .l_paren or p.tok_ids[start+2] != .string_literal or
-        p.tok_ids[start+3] != .r_paren) return;
-    const literal = p.tokSlice(start+2);
-    if (literal.len >= 2 and literal[0] == '"' and std.mem.indexOfScalar(u8,literal,'\\') == null)
-        site = literal[1..literal.len-1];
 }
 
 pub fn frameType(p: *Parser, tok: u32) Error!Type {

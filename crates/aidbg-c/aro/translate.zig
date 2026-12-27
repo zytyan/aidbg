@@ -280,7 +280,10 @@ const Lower = struct {
                     .call_expr, .call_expr_one => "call",
                     else => "init",
                 });
-                if (inject.blocks.get(i)) |kind| node.tag = Bytes.of(@tagName(kind));
+                if (inject.blocks.get(i)) |block| {
+                    node.tag = Bytes.of(@tagName(block.kind));
+                    node.text = Bytes.of(block.entry);
+                }
                 const rec = if (n.tag == .struct_init_expr or n.tag == .struct_init_expr_two) ty.getRecord() else null;
                 var kids: std.ArrayList(u32) = .empty;
                 for (t.childNodes(i),0..) |child,j| {
@@ -423,6 +426,7 @@ export fn aidbg_c_parse(ctx: *anyopaque, src: Bytes, prelude: Bytes, arm64: bool
     parse(scratch.allocator(),ctx,src.data[0..src.len],prelude.data[0..prelude.len],arm64) catch |err| {
         const detail = if (inject.failure) |reason| switch (reason) {
             .local => "C_LOCAL_DECL: Inside a stopped frame write target_local name; without a type, initializer or frame number.",
+            .probe => "C_CONTROL: Use aidbg_breakpoint(\"work\", 1500) { ... } with a literal function name and an integer timeout. In aidbg_wait(1500) { aidbg_breakpoint(\"work\") { ... } } put the timeout on the group only.",
             .control => "C_CONTROL: Use aidbg_pause(one(tid), 50) { ... }, aidbg_pause(some(a, b), 50) { ... } or aidbg_pause(all, 50) { ... }. Choose a member with aidbg_thread(tid) { ... }.",
         } else if (inject.failed_initializer)
             "C_UNSUPPORTED: for this initializer declare the full struct in C first or set the fields by name. Debug types support ordered, named scalar fields."

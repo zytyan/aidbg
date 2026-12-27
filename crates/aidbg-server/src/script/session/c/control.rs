@@ -60,7 +60,6 @@ pub(super) struct Hits{
 struct Probe {
     id:u32,
     symbols:Vec<String>,
-    repeat:bool,
     until:Instant,
     initial:Option<CStop>,
     line:u64,
@@ -242,7 +241,7 @@ impl Task {
         self.resume(1)
     }
 
-    fn arm(&mut self,s:&mut State,symbols:Vec<String>,repeat:bool,ms:u64,pos:u32)->Result<()>{
+    fn arm(&mut self,s:&mut State,symbols:Vec<String>,ms:u64,pos:u32)->Result<()>{
         if !(1..=10000).contains(&ms){return Err(error("C_WAIT_TIMEOUT: choose 1..10000 ms for this group"))}
         if self.scope.probe.is_some() || self.scope.held(){return Err(error("C_CONTROL: nested observation"))}
         self.phase("arming");
@@ -258,7 +257,7 @@ impl Task {
         let initial=live.c_initial();
         // Retain the ID before changing hardware. A failed post-commit release
         // must still be followed by removal on the cleanup path.
-        self.scope.probe=Some(Probe{id,symbols,repeat,until:start,initial,line});
+        self.scope.probe=Some(Probe{id,symbols,until:start,initial,line});
         let result=live.arm_c_group(id,&addresses,self.tid,deadline.work(),&||self.cancel.load(Ordering::Acquire));
         self.scope.pauses.install_us+=s.c.pauses.finish(start);
         s.c.gate.set(false);
@@ -379,7 +378,7 @@ impl Task {
         Ok(true)
     }
     fn next(&mut self,s:&mut State)->Result<()>{
-        if !self.scope.probe.as_ref().is_some_and(|p|p.repeat){return Err(error("missing repeating group"))}
+        if self.scope.probe.is_none() || self.scope.current.is_none(){return Err(error("C_HIT_SCOPE: no active breakpoint hit"))}
         self.release_current(s)?;
         if let Some(hit)=self.scope.queue.pop_front(){return self.deliver(s,hit)}
         s.c.gate.set(false);
@@ -391,7 +390,7 @@ impl Task {
         self.guard(s)?;
         self.scope.check()?;
         match op {
-            Control::Wait{symbols,repeat}=>self.arm(s,symbols,repeat,args[0],pos),
+            Control::Wait{symbols}=>self.arm(s,symbols,args[0],pos),
             Control::Pause(mode)=>self.pause(s,mode,&args),
             Control::Select=>{
                 let tid=positive(args[0])?;
@@ -470,7 +469,6 @@ impl State {
         let mut task=self.c.tasks.remove(&id).unwrap();
         let _call=audit::enter(task.audit.clone());
         let p=task.scope.probe.as_ref().unwrap();
-        let repeat=p.repeat;
         let eligible=stop.observed<p.until && task.failure.is_none();
         task.scope.hits.observed+=1;
         self.c.gate.set(true);
@@ -478,7 +476,7 @@ impl State {
         let deadline=limit.as_ref().copied().unwrap_or(Deadline{at:stop.observed,duty:true});
         let hit=Hit{probe:owner,token:stop,address,deadline,delivered:false};
         hit.record(id,"observed");
-        let result=if !eligible || !repeat && task.scope.current.is_some(){
+        let result=if !eligible {
             task.release_hit(self,hit)
         }else if let Err(e)=limit {
             task.scope.queue.push_back(hit);

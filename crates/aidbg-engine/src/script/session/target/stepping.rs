@@ -4,7 +4,7 @@ impl Live {
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         if !self.held(tid) {
             return Err(error(
-                "thread is not controlled by the debugger. Use a paused thread in the interactive debugger. For sampling use c_run with aidbg_wait and aidbg_hit.",
+                "thread is not controlled by the debugger. Use a paused thread in the interactive debugger. For sampling use c_run with aidbg_breakpoint.",
             ));
         }
         let deadline = args.deadline.unwrap_or_else(|| Instant::now() + DEADLINE);

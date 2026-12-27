@@ -8,8 +8,8 @@ fn ai_command_error(name: &str) -> Option<String> {
         "break" | "tbreak" | "hbreak" => r#"Use c_run with a low-frequency function name. The probe is removed on exit or timeout.
 #include <aidbg.h>
 int main(void) {
-    if (aidbg_wait(1000)) {
-        if (aidbg_hit("target_fn")) aidbg_bt(6);
+    aidbg_breakpoint("target_fn",1000) {
+        aidbg_bt(6);
         return 0;
     }
     return 1;
@@ -21,7 +21,7 @@ int main(void) {
     return 0;
 }"#,
         "step" | "stepi" | "next" | "nexti" | "finish" | "until" =>
-            "Use disassemble to inspect code, or c_run with aidbg_wait and aidbg_hit to observe a function entry.",
+            "Use disassemble to inspect code, or c_run with aidbg_breakpoint to observe a function entry.",
         _ => return None,
     };
     Some(format!("GDB '{name}' can leave a service stopped while waiting for the next tool call. {sample}"))

@@ -72,8 +72,6 @@ const headers = std.StaticStringMap([]const u8).initComptime(.{
     .{ "stdalign.h", "#define alignas _Alignas\n#define alignof _Alignof\n" },
     .{ "aidbg.h",
         \\#include <stdint.h>
-        \\extern int aidbg_wait(int timeout_ms);
-        \\extern int aidbg_hit(const char *);
         \\extern int aidbg_tid(void);
         \\extern uintptr_t aidbg_reg(const char *);
         \\extern int aidbg_bt(int frames);

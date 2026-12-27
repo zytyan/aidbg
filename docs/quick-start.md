@@ -50,25 +50,26 @@ gdb({command:"help"})
 - Use `thread TID` with a Linux TID. A live stack or register inspection may briefly stop threads. Consecutive inspections need not see the same state. Use a bounded C block for a consistent stop.
 - For source use `list FUNCTION`, `info line FUNCTION` and `disassemble /m FUNCTION`. Use `info symbol ADDRESS` for an address. `x/16gx ADDRESS` reads 16 eight-byte words. `x/s ADDRESS` reads a string.
 - Use `set $i = 0` and `p ports[$i].id`. A failed command can leave earlier successful assignments in place. `p` and `whatis` inspect values and types. A standalone `call fn(args)` deliberately executes a real function on a suitable selected live thread with DWARF. Verify it can safely return. Prefer `c_run` for output buffers and explicit prototypes.
-- The MCP GDB tool limits execution controls. For an entry breakpoint use `aidbg_wait` with `aidbg_hit`. For a short interrupt use `aidbg_pause`. For target input, watch the relevant function and capture its argument. The C entry group supports resolved code entries only.
+- The MCP GDB tool limits execution controls. For an entry breakpoint use `aidbg_breakpoint("work", 1500) { ... }`. For a short interrupt use `aidbg_pause`. For target input, watch the relevant function and capture its argument. The C entry group supports resolved code entries only.
 - If a fatal signal is pending, inspect `status`, the stopped thread and its backtrace before deciding. Delivering the signal or detaching can terminate the target. Discarding it does not repair the faulting instruction.
 
 ## Observe events and keep state
 
-Save this as `collect.c`. The program runs `main` once. Its counters persist across hits. All hit sites for a wait are resolved before arming. The timeout covers the group.
+Use this code as the `src` string. The program runs `main` once. Its counters persist across hits. When it reaches `aidbg_wait` the server installs both entries together. Each hit runs its own block. Write the timeout once for the entire group.
 
 ```c
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
     unsigned n = 0, first = 0, last = 0;
-    while (aidbg_wait(5000)) {
-        if (aidbg_hit("check_site")) {
+    aidbg_wait(5000) {
+        aidbg_breakpoint("check_site") {
             target_local item;
             if (n == 0) first = item->id;
             last = item->id;
             if (++n == 2) break;
-        } else if (aidbg_hit("ready")) {
+        }
+        aidbg_breakpoint("ready") {
             puts("ready");
         }
     }
@@ -78,7 +79,9 @@ int main(void) {
 }
 ```
 
-1. `c_run({client:"collect.c",until:"armed",result_wait_ms:2000})`. Keep the returned `script_id`. If the reply timed out before arming, poll `script_wait({script_id:41,after:0,result_wait_ms:1000})`. Check the **current** active group before triggering activity. An old `armed` record can remain after it ends.
+For a service with ongoing traffic use `c_run({src:...})`. If you need to trigger activity yourself, use the following sequence.
+
+1. `c_run({src:...,until:"armed",result_wait_ms:2000})`. Keep the returned `script_id`. If the reply timed out before arming, poll `script_wait({script_id:41,after:0,result_wait_ms:1000})`. Check the **current** active group before triggering activity. An old `armed` record can remain after it ends.
 2. Once armed, trigger normal application activity. On an attached service leave it running. For a fresh `run({path:"/srv/app",arg:["--mode","demo"]})` paused at exec, send `gdb({command:"continue"})` alone after arming. Cancellation or timeout before that command leaves the launch stop intact. Use `run({path:"/srv/app",pause:false})` when a startup probe is unnecessary.
 3. During the wait you may submit one independent reader, for example `c_run({src:"extern unsigned target_word; int main(void){return target_word;}"})`. Keep the two task IDs and cursors separate. Work pauses for hit handling and restoration.
 4. `script_wait({script_id:41,result_wait_ms:1000})` waits for completion. If finished, read all pages and check the sample count, `rc` and cleanup. For an early exit use `script_cancel({script_id:41})`, then observe that ID until cleanup is confirmed.
@@ -89,7 +92,7 @@ One independent reader and one observation can coexist. Private local arrays and
 
 - `accepted:false` means the submission was rejected. For an accepted task keep its `script_id`, including on a compile error. `phase` describes execution. `status` can describe the tool wait, for instance `armed` or `wait_timeout`. Read `terminal`, `restored`, `error` and `rc` together. A nonzero C return code is a program result.
 - Omit `after` to wait for completion and read from the start. Specify `after:0` for the first visible records. Pass that task's `next` as `after` on subsequent reads. `more:true` means there are more records on the server. `result_wait_ms:0` returns immediately. Re-reading the same page is safe.
-- A tool wait expiring leaves the script running. A C wait reaching its own deadline executes its timeout path. A pause budget failure fails the script and starts cleanup. For `recovering` or `call_unknown` consult `status`. No result, cancellation or disconnect can undo an already dispatched call.
+- A tool wait expiring leaves the script running. A breakpoint or group reaching its own deadline continues after the block. A pause budget failure fails the script and starts cleanup. For `recovering` or `call_unknown` consult `status`. No result, cancellation or disconnect can undo an already dispatched call.
 - `status({})` reads active and recent task summaries without consuming output. The journal is bounded. `RESULT_EXPIRED` means the original data cannot be fetched. Never retry a side effect to recover a lost page.
 
 ## A short stop and an output parameter

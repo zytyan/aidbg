@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 from trials import score
 
-OBSERVATIONS={"table","trim","ingress","cadence","tariff"}
+OBSERVATIONS={"table","trim","ingress","cadence","combined","quote","tariff"}
 GENERAL={"array","file","struct","async","breakpoint","timeout"}
 TRANSFER={"readings","ticket","calibration"}
 

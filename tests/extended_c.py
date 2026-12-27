@@ -208,7 +208,7 @@ def check_abi(c,app):
     assert not app.maps()
     for site,cmd in [("canary_site",b"z"),("low_stack_site",b"s")]:
         src = '#include <aidbg.h>\n' + ABI.replace("return "+ON_STACK+";",
-            f'if(aidbg_wait(3000)){{if(aidbg_hit("{site}"))return {ON_STACK};}}return -1;')
+            f'aidbg_breakpoint("{site}",3000){{return {ON_STACK};}}return -1;')
         probe=c.c(src,tid=app.pid,until="armed")
         assert probe["status"]=="armed",probe
         assert app.send(cmd)[2]==start+3
@@ -290,6 +290,7 @@ def main():
                     check_debug_init(c,app)
                     check_controls(c,app)
                     check_workflow(c,app)
+                    check_breakpoint_scopes(c,app)
                     check_safety(c,app)
                     check_output(c,app)
                     check_definitions(c,app)
@@ -322,12 +323,10 @@ def check_private(c,app):
         int main(void) {
             unsigned seq[2]={0};
             int n=0;
-            while (aidbg_wait(4000)) {
-                if (aidbg_hit("check_site")) {
-                    target_local sequence;
-                    seq[n++]=sequence;
-                    if (n==2) return seq[0]+seq[1];
-                }
+            aidbg_breakpoint("check_site", 4000) {
+                target_local sequence;
+                seq[n++]=sequence;
+                if (n==2) return seq[0]+seq[1];
             }
             return -1;
         }''',until="armed")
@@ -420,13 +419,11 @@ def check_live(c,app):
         extern unsigned first_total;
         int main(void) {
             int first=0;
-            while (aidbg_wait(4000)) {
-                if (aidbg_hit("check_site")) {
-                    target_local sequence;
-                    first_total+=sequence;
-                    if (first) return first==aidbg_tid() ? -2 : first_total;
-                    first=aidbg_tid();
-                }
+            aidbg_breakpoint("check_site", 4000) {
+                target_local sequence;
+                first_total+=sequence;
+                if (first) return first==aidbg_tid() ? -2 : first_total;
+                first=aidbg_tid();
             }
             return -1;
         }''',until="armed")
@@ -503,8 +500,68 @@ def check_workflow(c,app):
     assert c.wait(sid)==got
     c.eval(blocks[2].replace("3142",str(app.pid)),0,thread=False)
     c.eval(blocks[3],0,"result=42 value=42\n")
+    for section,count in [("guide",2),("c",3)]:
+        text=c.text("docs",section=section)
+        [src]=[s for s in re.findall(r'```c\n(.*?)```',text,re.S) if "aidbg_wait(" in s]
+        group=c.c(src,until="armed")
+        assert group["active"]["sites"]==["check_site","ready"],group
+        for _ in range(count):
+            app.send(b"h")
+        page=c.wait(group["script_id"])
+        assert_rc(page,0)
+        assert page["hits"]["delivered"]==count and page["restored"] and not page["active"],page
     app.progress()
     print("Quick Start samples, live wait, independent reader and replay passed")
+
+def check_breakpoint_scopes(c,app):
+    header="#include <aidbg.h>\n"
+    for body,code,hint in [
+        ('if(aidbg_wait(100)){if(aidbg_hit("check_site"))return 1;}',"C_CHECK","aidbg_breakpoint"),
+        ('while(aidbg_wait(100)){if(aidbg_hit("check_site"))break;}',"C_CHECK","aidbg_breakpoint"),
+        ('aidbg_wait(100){aidbg_breakpoint("ready",100){break;}}',"C_CONTROL","timeout once"),
+        ('aidbg_wait(100){if(1)aidbg_breakpoint("ready"){break;}}',"C_CONTROL","filters inside"),
+        ('aidbg_wait(100){aidbg_breakpoint("ready"){}aidbg_breakpoint("ready"){}}',"C_CONTROL","distinct"),
+    ]:
+        page=c.rejects(header+"int main(void){"+body+"return 0;}",code)
+        assert hint in page["error"] and not page["hits"]["observed"],page
+        assert not any(r["kind"]=="armed" for r in page["records"]),page
+
+    # Resolving a site at compile time must not install it. Two successive
+    # scopes can reuse an entry, but the first group must have been retired.
+    src=header+'''extern volatile unsigned target_word;
+        int main(void) {
+            unsigned first=0;
+            if(target_word!=91) aidbg_breakpoint("on_stack", 1000){return -1;}
+            aidbg_breakpoint("check_site", 2000){
+                target_local sequence;
+                first=sequence;
+                break;
+            }
+            aidbg_wait(2000){
+                aidbg_breakpoint("ready"){return -2;}
+                aidbg_breakpoint("check_site"){
+                    target_local sequence;
+                    if(sequence==first+1)continue;
+                    return sequence==first+2 ? 0 : -3;
+                }
+            }
+            return -4;
+        }'''
+    first=c.c(src,until="armed")
+    assert first["active"]["sites"]==["check_site"],first
+    sid=first["script_id"]
+    app.send(b"h")
+    second=c.wait(sid,after=first["next"],result_wait_ms=1500)
+    assert second["active"]["round"]==2 and second["active"]["sites"]==["ready","check_site"],second
+    app.send(b"h")
+    app.send(b"h")
+    page=c.wait(sid)
+    assert_rc(page,0)
+    assert [r["sites"] for r in page["records"] if r["kind"]=="armed"]==[["check_site"],["ready","check_site"]]
+    assert page["hits"]["delivered"]==3 and page["restored"] and not page["active"],page
+    assert not c.tool("status")["paused_threads"]
+    app.progress()
+    print("Rejected obsolete forms, skipped branches and consecutive breakpoint scopes passed")
 
 
 def check_safety(c,app):
@@ -694,9 +751,9 @@ def check_observers(c,app):
     # A fault inside a two-site hit must remove the whole group, without
     # taking the concurrent reader's output or affecting its ownership.
     src=r'''int main(void){
-        if(aidbg_wait(4000)){
-            if(aidbg_hit("ready")) return 2;
-            if(aidbg_hit("check_site")){
+        aidbg_wait(4000){
+            aidbg_breakpoint("ready"){return 2;}
+            aidbg_breakpoint("check_site"){
                 puts("inside");
                 return printf("%s",(char*)1);
             }
@@ -737,13 +794,11 @@ def check_observers(c,app):
     for cmd,count in ((b"B",2),(b"H",5)):
         sid=arm(f'''int main(void){{
             int seen=0, sum=0;
-            while(aidbg_wait(3000)){{
-                if(aidbg_hit("check_site")){{
-                    target_local sequence;
-                    sum+=sequence;
-                    for(int j=0;j<8;++j) if(!aidbg_tid()) return -2;
-                    if(++seen=={count}) return sum;
-                }}
+            aidbg_breakpoint("check_site", 3000) {{
+                target_local sequence;
+                sum+=sequence;
+                for(int j=0;j<8;++j) if(!aidbg_tid()) return -2;
+                if(++seen=={count}) return sum;
             }}
             return -1;
         }}''')

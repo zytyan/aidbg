@@ -19,14 +19,12 @@ from session import assert_rc, output
 HIT="""#include <aidbg.h>
 int main(void) {
     unsigned n=0, sum=0;
-    while (aidbg_wait(10000)) {
-        if (aidbg_hit("check_site")) {
-            target_local item;
-            target_local sequence;
-            if (sequence!=n) return -2;
-            sum+=item->id;
-            if (++n==%d) break;
-        }
+    aidbg_breakpoint("check_site", 10000) {
+        target_local item;
+        target_local sequence;
+        if (sequence!=n) return -2;
+        sum+=item->id;
+        if (++n==%d) break;
     }
     return n==%d ? sum : -1;
 }"""

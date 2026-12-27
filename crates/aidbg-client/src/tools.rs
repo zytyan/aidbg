@@ -125,7 +125,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "GDB commands, separated by ; or newline. Use p packet.length for a running global, info threads, thread apply all bt, info locals, info args, ptype, x/16xb &packet, disassemble /m main, info sharedlibrary or help. set $p=&packet persists. Use c_run for bounded probes and temporary pauses. This tool rejects interrupt, stepping and breakpoint creation. Standalone call fn(args) executes real code on the selected thread and may block. Use c_run with a verified tid and prototype for out parameters. Resume a launch stop with continue. Check status for held signals."
+        description = "GDB commands, separated by ; or newline. Use p packet.length for a running global, info threads, thread apply all bt, info locals, info args, ptype, x/16xb &packet, disassemble /m main, info sharedlibrary or help. set $p=&packet persists. Use c_run with aidbg_breakpoint for function entries or aidbg_pause for temporary stops. This tool rejects interrupt, stepping and breakpoint creation. Standalone call fn(args) executes real code on the selected thread and may block. Use c_run with a verified tid and prototype for out parameters. Resume a launch stop with continue. Check status for held signals."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if !args
@@ -151,7 +151,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Run extended C on the debugger VM. Example after attach, c_run({src:\"extern Packet packet; int main(void){return packet.length;}\"}). DWARF supplies layouts. The struct keyword is optional when using a type. Reads and local arrays need no tid. Use printf for output. Without main the file only registers definitions. With <aidbg.h> use if (aidbg_wait(1500)) { if (aidbg_hit(\"work\")) { target_local item; printf(\"%d\",item->id); } } inside main. Use until=armed to trigger business after probes are ready. For a short explicit pause use aidbg_pause(one(tid), 50) { aidbg_bt(6); }. For a target call declare the prototype, pass &local and specify the verified Linux tid. Real calls can change state or block. See docs({section:\"c\"})."
+        description = "Run extended C on the debugger VM. Example after attach, c_run({src:\"extern Packet packet; int main(void){return packet.length;}\"}). DWARF supplies layouts. The struct keyword is optional when using a type. Reads and local arrays need no tid. Use printf for output. Without main the file only registers definitions. With <aidbg.h> use aidbg_breakpoint(\"work\", 1500) { target_local item; if (!item) continue; printf(\"%u\", item->id); return 0; } inside main. Write target_local name; using the actual parameter name without a type. The block repeats until break, return or timeout (1–10000 ms total). For multiple entries put the timeout on the group only. Use aidbg_wait(1500) { aidbg_breakpoint(\"a\") { ... } aidbg_breakpoint(\"b\") { ... } }. For ongoing traffic submit src alone. Use until=armed for external triggers. For a short explicit pause use aidbg_pause(one(tid), 50) { aidbg_bt(6); }. For a target call declare the prototype, pass &local and specify the verified Linux tid. Real calls can change state or block. See docs({section:\"c\"})."
     )]
     async fn c_run(&self, Parameters(args): Parameters<CArgs>) -> CallToolResult {
         if args.tid.is_some_and(|t|t<=0) {return local_error("tid must be a positive Linux TID")}
