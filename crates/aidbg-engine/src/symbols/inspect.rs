@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 mod cache;
 mod binding;
 pub(crate) use binding::VariableBinding;
+pub use binding::{CEntryRegister,CFramePlan};
 mod code_scope;
 pub(crate) mod expression;
 mod source_cache;

@@ -1,90 +1,56 @@
-# Inspect a core without symbols
+# Inspect a core
 
-1. Read captured bytes with `dbg.memory.readBytes(address, 32)`. Check
-   `dbg.mappings()` for the expected range and use `dbg.memory.search` to
-   locate known bytes. A mapped range can contain uncaptured bytes.
-2. Compare several records and infer field offsets, widths, and byte order.
-3. Describe the proposed layout with `m.cdef`. Check it with
-   `Type.layout()` and `Type.offsetOf()`.
-4. Use `Type.at(address)` and explicit field reads to validate the layout at
-   multiple candidate addresses. For a list, check that neighboring nodes
-   link back to each other where their bytes are captured.
+Open a plain or zstd ELF core using server paths. Supply matching executable and debug information when available.
 
-Replace the example addresses with captured record addresses from your core.
-
-```ts
-m.cdef("struct DList { struct DList *next, *prev; };");
-export const someCustomVar = m.DList.at(0x1234n);
+```
+connect({})
+core_open({path:"/srv/core",executable:"/srv/app",debug_symbols:"/srv/app.debug"})
+status({})
+gdb({command:"info files; info threads"})
+gdb({command:"thread apply all bt"})
+gdb({command:"p packet.id; x/16xb &packet"})
+c_run({src:"extern struct Packet packet; int main(void){return packet.id;}"})
 ```
 
-In the next script, reuse the layout and address view from the same session.
+Use `thread TID; frame 0; info args; info locals` for a captured frame with registers. `status` includes the cached ELF summary. A mapped range may contain uncaptured bytes. For missing code pages, load the matching executable before disassembling.
 
-```ts
-console.log($.someCustomVar.next.$read());
-for (const address of [0x1234n, 0x5678n]) {
-    const node = m.DList.at(address);
-    console.log(address, node.next.$read(), node.prev.$read());
+## Read a known address without symbols
+
+Use `gdb({command:"x/8gx 0x1234"})` to inspect captured words. Replace the sample address and layout with values from your dump. Submit the following file with `c_run({client:"list.c"})`.
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+struct Link { struct Link *next, *prev; };
+int main(void) {
+    const struct Link *p = (const struct Link *)0x1234;
+    printf("size=%zu prev_offset=%zu\n", sizeof *p, offsetof(struct Link, prev));
+    for (int i = 0; p && i < 8; ++i) {
+        printf("%p next=%p prev=%p\n", (void *)p, (void *)p->next, (void *)p->prev);
+        if (p->next && p->next->prev != p) return 1;
+        p = p->next;
+    }
+    return 0;
 }
 ```
 
-For repeated bulk reads, allocate a `Uint8Array` once and fill it with
-`dbg.memory.readBytesInto(buffer, address, length)`. Both byte-read methods
-allow up to 16 MiB per call. Inspect the session
-heap with `dbg.scriptHeap()` or change its byte limit for this session with
-`dbg.setScriptHeapLimit(bytes)`. The heap report includes available debugger
-server memory and how much higher the limit can be raised.
+Validate offsets against multiple records. A failure to read a pointer may simply mean its page was omitted from the dump. Keep the traversal bounded. Read-only C programs can use ordinary scalar locals, field reads and printing. Target calls, shared scratch arrays, publishing definitions and execution control require a live process.
 
-For instructions, `dbg.disassemble` reports each row’s `byteSource`. A missing code page can be decoded from a verified executable. Its instruction bytes and references come from the same source.
+## Linux kernel BTF
 
-### Load Linux kernel types from BTF
+```
+core_open({path:"/srv/vmcore",btf:"/srv/matching.btf"})
+```
 
-Open the dump with `core_open({path, btf: "/server/path/to/matching.btf"})`
-or load BTF into an open core with `dbg.attachBtf("/server/path/to/matching.btf")`.
-Use raw BTF or an ELF containing `.BTF` from the kernel build that produced
-the dump. A saved copy of `/sys/kernel/btf/vmlinux` from that build is suitable.
-Call `m.fromBtf("struct task_struct")` in the next script, then use the
-descriptor with a known address. BTF supplies type layouts. The debugger
-still needs an address from the dump, symbol information, or your analysis.
+Supply raw BTF or an ELF containing `.BTF` from the same kernel build. A saved copy of that build's `/sys/kernel/btf/vmlinux` works. BTF supplies layouts. Obtain addresses from the capture or matching symbols. Replace the example address with a captured `task_struct`.
 
-## Wait for a long script
+```c
+#include <stdio.h>
+int main(void) {
+    const struct task_struct *task = (const struct task_struct *)0xffff800080000000UL;
+    printf("pid=%d\n", task->pid);
+    return 0;
+}
+```
 
-Both `script_run` and `script_wait` default to 90 seconds and accept `result_wait_ms`
-from 0 through 300000. Zero collects initial progress without waiting for
-completion. Use the returned `script_id` with `script_wait({script_id})` to
-collect completion. A wait timeout leaves the script running, including
-synchronous code. A script input request returns early with a handler for
-`reply_to_ask`.
-
-The watchdog measures wall-clock time in each uninterrupted JS turn,
-including synchronous target reads. It allows 180 seconds with a core and
-2 seconds with a live target or no target. Waiting on an asynchronous
-operation yields the turn. `SCRIPT_EXECUTION_LIMIT` includes elapsed
-milliseconds, the limit, and target bytes read during that turn.
-
-
-## Inspect ELF metadata
-
-Use `console.log(dbg.elfInfo())` in `script_run` after opening a core. `core_open` and `status` also
-include the cached ELF summary. It reports program header counts, section
-table state, note counts, and thread register availability. Linux
-`/proc/kcore` is identified by its source and reported as a live kernel core.
-
-- Inspect any server-side ELF, even with no target, using
-  `dbg.elfInfo({path: "/absolute/path/to/vmlinux"})`.
-- List programs with `view: "segments"` and optionally `type: "PT_LOAD"`.
-  List section headers with `view: "sections"`, optionally filtering by
-  `type` or exact `name` (for example `.BTF`).
-- List note headers with `view: "notes"`. Filter by exact owner with `name`
-  or by type. A partial scan reports its observed count and a diagnostic.
-- Resolve a virtual address with
-  `dbg.elfInfo({view: "address", address: "0xffff800080000000"})`.
-  Each matching segment reports whether the address has file bytes.
-  Uncaptured core ranges and executable zero-fill ranges have separate states.
-- Inspect a live module by passing `module: "main"`, an absolute module path,
-  or a unique basename. For multiple instances, pass the hexadecimal
-  `instance` base shown in the error. Use `runtime: true` with the address
-  view to supply a runtime address instead of an ELF virtual address.
-
-For list and address views, `limit` accepts 1–128 (default 32).
-Pass `next_offset` back as `offset` with the same filters. Scripts accept addresses and instance bases as `bigint`. The result preserves
-64-bit quantities as hexadecimal strings.
+For long scans use `c_run({client:"scan.c",result_wait_ms:0})` and poll `script_wait` with its `script_id`. Check `more` and advance `after` using `next`. Use `script_cancel` to end a scan early.

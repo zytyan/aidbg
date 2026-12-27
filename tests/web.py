@@ -209,49 +209,35 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert code == 200, body
             assert json.loads(body)["ok"] is True
 
-            # Run TypeScript script compiled on the server via Oxc
-            code, body = http_req(base, "POST", "/api/script_run", {
-                "src": 'const answer: number = 40 + 2; console.log("web-ts-ok", answer);',
-                "result_wait_ms": 15000,
-            })
-            assert code == 200, body
-            ts_res = json.loads(body)
-            assert ts_res["ok"] is True, ts_res
-            state_after = json.loads(http_req(base, "GET", "/api/state")[1])
-            assert any("web-ts-ok" in o["text"] and "42" in o["text"] for o in state_after["outputs"]), state_after["outputs"]
-            assert any("web-ts-ok" in (s.get("code") or "") and s["status"] == "completed" for s in state_after["scripts"]), state_after["scripts"]
+            # C output belongs to a repeatable per-task journal. A read-only
+            # task is legal even with a pre-existing interactive stop.
+            def submit(script, wait=5000):
+                code, body = http_req(base, "POST", "/api/c_run", {
+                    "src": script, "result_wait_ms": wait,
+                })
+                assert code == 200, body
+                return json.loads(body)
 
-            # Checking failed before execution. Refresh must preserve the diagnostic and category.
-            code, body = http_req(base, "POST", "/api/script_run", {"src": 'm.sym("settings")'})
-            assert code == 200, body
-            http_req(base, "POST", "/api/refresh")
-            refreshed = json.loads(http_req(base, "GET", "/api/state")[1])
-            assert any(s["status"] == "compile_error" and 'dbg.requireSymbol("settings")' in (s.get("error") or "")
-                       for s in refreshed["scripts"]), refreshed["scripts"]
-
-            # Test ask() + reply_to_ask() round-trip via Web API
-            code, body = http_req(base, "POST", "/api/script_run", {
-                "src": 'const ans = await dbg.ask({ prompt: "go?" }, 15000); console.log("ask-got:", ans);',
-                "result_wait_ms": 0,
-            })
-            assert code == 200, body
-            waiting = None
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                _, raw = http_req(base, "POST", "/api/refresh")
-                st = json.loads(raw)
-                items = (st.get("status") or {}).get("waiting_inputs") or []
-                if items:
-                    waiting = items[0]
-                    assert any(s["status"] == "awaiting_input" for s in st["scripts"]), st["scripts"]
-                    break
-                time.sleep(0.05)
-            assert waiting is not None, "waiting ask() handler did not appear"
-            code, body = http_req(base, "POST", "/api/reply_to_ask", {
-                "handler": waiting["handler"],
-                "data": "yes-from-web",
-            })
-            assert code == 200 and json.loads(body)["ok"] is True, body
+            response = submit('#include <stdio.h>\nint main(void){puts("web-C");fprintf(stderr,"err");return 42;}')
+            assert response["ok"], response
+            page = response["reply"]["result"]
+            assert page["rc"] == 42 and page["terminal"] and page["restored"], page
+            assert [(row["kind"], row.get("text")) for row in page["records"]] == [
+                ("stdout","web-C\n"),("stderr","err"),("end",None)]
+            for endpoint in ("script_wait","script_cancel"):
+                code, body = http_req(base,"POST","/api/"+endpoint,{"script_id":page["script_id"]})
+                assert code == 200 and json.loads(body)["reply"]["result"] == page, body
+            bad = submit("int main(){return unknown_field;}")
+            assert not bad["ok"] and "unknown_field" in bad["reply"]["result"]["error"], bad
+            code, body = http_req(base,"GET","/api/state")
+            state=json.loads(body)
+            assert any(s["status"]=="completed" and "web-C" in s["code"] for s in state["scripts"]),state["scripts"]
+            assert any(s["status"]=="failed" and s.get("error") for s in state["scripts"])
+            assert any(o["stream"]=="C stdout" and "web-C" in o["text"] for o in state["outputs"])
+            assert any(o["stream"]=="C stderr" and "err" in o["text"] for o in state["outputs"])
+            assert "script_run" not in html and "/api/c_run" in html and "aidbg_wait" in html
+            code, body = http_req(base,"POST","/api/signal",{"tid":1,"sequence":0,"action":"discard"})
+            assert not json.loads(body)["ok"] and "expired" in body, body
         finally:
             if sse1:
                 sse1.close()
@@ -261,7 +247,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             server.terminate()
             web.wait(timeout=5)
             server.wait(timeout=5)
-    print("PASS: standalone web (multi-watcher SSE, run, snapshot, gdb, ts script, ask/reply_to_ask)")
+    print("PASS: standalone Web, SSE, snapshots, GDB and C journal")
 
 
 def test_source_control(client_bin, server_bin):
@@ -284,7 +270,7 @@ def test_source_control(client_bin, server_bin):
             post("run",path=str(tmp/"probe.c"))
             for mode in ("on", "step"):
                 _, body = http_req(base, "POST", "/api/gdb", {"command": f"set scheduler-locking {mode}"})
-                assert "withPauseAll" in body, body
+                assert "aidbg_pause" in body, body
             assert '"off"' in gdb("set scheduler-locking replay; show scheduler-locking")
             assert "contains no code" in gdb("info line probe.c:15")
             assert "15  " in gdb("list probe.c:15")
@@ -302,7 +288,7 @@ def test_source_control(client_bin, server_bin):
             assert "probe.c:17" in gdb("next")
             assert "probe.c:20" in gdb("until 20")
             assert "probe.c:7" in gdb("step")
-            post("script_run",src="await dbg.kill();")
+            gdb("detach")
             post("run",path=str(tmp/"multi.cc"))
             assert "2 locations" in gdb("break multi.cc:2")
             status = gdb("info breakpoints")
@@ -311,7 +297,7 @@ def test_source_control(client_bin, server_bin):
             assert gdb(f"disable {group}; info breakpoints").count("disabled")==2
             gdb(f"enable {group}; clear multi.cc:2")
             assert "Breakpoints:" not in gdb("info breakpoints")
-            post("script_run",src="await dbg.kill();")
+            gdb("detach")
         finally:
             web.terminate()
             server.terminate()
@@ -407,8 +393,8 @@ def test_mcp_companion(client_bin: Path, server_bin: Path):
             assert not res["result"].get("isError"), res
 
             res = rpc(4, "tools/call", {
-                "name": "script_run",
-                "arguments": {"src": 'console.log("mcp-seen-by-web");'},
+                "name": "c_run",
+                "arguments": {"src": 'int main(void){ puts("mcp-seen-by-web"); return 0; }'},
             })
             assert not res["result"].get("isError"), res
             mcp_text = "\n".join(b.get("text", "") for b in res["result"]["content"])
@@ -421,7 +407,7 @@ def test_mcp_companion(client_bin: Path, server_bin: Path):
             assert st["connection"]["connected"] is True
             assert (st.get("status") or {}).get("target", {}).get("state") == "paused"
             mcp_entries = [e for e in st["timeline"] if e["source"] == "mcp"]
-            assert any(e["tool"] == "script_run" and "mcp-seen-by-web" in (e.get("code") or "") for e in mcp_entries), mcp_entries
+            assert any(e["tool"] == "c_run" and "mcp-seen-by-web" in (e.get("code") or "") for e in mcp_entries), mcp_entries
             assert any("mcp-seen-by-web" in o["text"] for o in st["outputs"]), st["outputs"]
             code, body = http_req(base, "POST", "/api/gdb", {"command":"info registers"})
             assert code == 200 and json.loads(body)["ok"], body

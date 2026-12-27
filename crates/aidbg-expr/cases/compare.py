@@ -5,15 +5,11 @@ from history import probe
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[2]
 sys.path.insert(0,str(ROOT/'tests'))
-from session import Client, RUN_TO, logs, wait_for_socket
+from session import Client, await_state, web_call, wait_for_socket
 BIN=Path(os.environ.get('AIDBG_BIN',ROOT/'target/debug')).resolve()
 
 def evaluate(client,cmd,allow=False):
-    if allow:
-        src='console.log((await dbg.thread(dbg.pid).evalAllowTargetCalls('+json.dumps(cmd[2:])+')).text);'
-        reply=client.tool('script_run',src=src,result_wait_ms=5000,error=True)
-        if logs(reply):return logs(reply)[0][0]
-        return 'ERROR '+str(reply.get('error') or reply['output'] or reply['result'])
+    if allow: cmd='call '+cmd[2:]
     row=client.tool('gdb',command=cmd,error=True)
     if row.get('error') or row.get('target_error'):return 'ERROR '+str(row.get('error') or row.get('target_error'))
     text='\n'.join(r['value']['text'] for r in row['output'] if r['value']['kind']=='fmt')
@@ -80,73 +76,10 @@ def contracts(client):
     assert evaluate(client,"set $m=(unsigned int)0xffffffff; p ~$m")=="0"
     assert evaluate(client,"set $i = 1; p conns[$i]->rbytes")=="9"
     assert evaluate(client,"p visits")==baseline
-    for bad in ['await fmt.gdb("while counted(); end")','await fmt.gdb("if 1; set $i += counted(); end")','await t.eval("counted()")','await t.evalAllowTargetCalls("counted()+4")','await t.evalAllowTargetCalls("counted(visits++)")',
-                'await fmt.gdb("p counted()")','await fmt.gdb(\'printf "%n", &visits\')']:
-        result=client.script('const t = dbg.thread(dbg.pid); '+bad+';',invalid=True)
-        assert 'EXPRESSION' in str(result),result
-    def test(src,expected):
-        result=client.script('const t = dbg.thread(dbg.pid);\n'+src,result_wait_ms=5000)
-        assert logs(result)==expected,(src,result)
-    test("""
-console.log(await fmt.gdb("p $p->rbytes"));
-const vars={limit:3, i:0};
-await fmt.gdb("while $i<$limit; set $i=$i+1; end; if 0; set $i=0; end; set $total=$i",vars);
-console.log(vars.i,vars.total);
-console.log((await fmt.gdb("p $p",{})).includes("unknown binding"));
-await fmt.gdb("set $limit=12");
-""",[["9"],[3,3],[True]])
-    assert evaluate(client,"p $limit")=="12"
-    test("""
-const vars = {i:1};
-await fmt.gdb("set $p = conns[$i]; set $bytes = $p->rbytes",vars);
-console.log(vars.bytes,vars.p.$read()!==0n);
-console.log(String((await t.eval("$p->rcurr - $p->rbuf", {locals:vars})).value));
-await fmt.gdb("set $p = $p->next",vars);
-console.log(vars.p.$read()===0n);
-""",[[9,True],["3"],[True]])
-    test("""
-const peer=m.fromDwarf("conn").at((await t.eval("&first")).value as bigint);
-const vars={peer};
-const text=await fmt.gdb("p $peer.rbytes; set $p = &$peer; p $p->rbytes",vars);
-console.log(text,vars.p.$read()===peer.$address());
-""",[["9\n9",True]])
-    test("""
-const vars={i:0};
-try {await fmt.gdb("set $i=1; set $i=conns[2]->state; set $i=2",vars)} catch {console.log(vars.i)}
-try {await fmt.gdb("set $i=4; set "+"$pc=1",vars)} catch {console.log(vars.i)}
-const bad=m.i32().at(1n);
-console.log((await t.eval("0 && $bad",{locals:{bad}})).value);
-""",[[1],[1],[0]])
-    test("""
-const dyn="counted"+"()";
-for(const expr of [dyn,"visits++","1 && counted()"]) {
-    try {await t.eval(expr)} catch {console.log("blocked")}
-}
-const text=await fmt.gdb('printf "fd=%d; bytes=%d", fd, c->rbytes');
-console.log(text);
-""",[["blocked"]]*3+[["fd=1; bytes=9"]])
+    assert evaluate(client,"set $p=conns[$i]; set $bytes=$p->rbytes; p $bytes")=="9"
+    assert evaluate(client,"p $p->rcurr - $p->rbuf")=="3"
+    assert evaluate(client,"set $p=$p->next; p $p==0")=="1"
     assert evaluate(client,"p visits")==baseline
-    test("""
-const addr=(await t.eval("&first")).value as bigint;
-m.cdef("struct Pair {int state, bytes;};"); const pair=m.Pair.at(addr);
-const ints=m.array(m.i32(),2).at(addr);
-const vars={pair,ints};
-console.log((await t.eval("$pair.bytes + $ints[0]",{locals:vars})).value);
-console.log(String((await t.eval("sizeof($ints)",{locals:vars})).value));
-await fmt.gdb("set $p = &$pair",vars);
-console.log((await t.eval("$p->bytes",{locals:vars})).value);
-""",[[10],["8"],[9]])
-    test("""
-const a={i:0};
-let called=0;
-const bad:any={get i(){called++;return 1}};
-try {await fmt.gdb("p $i",bad)} catch {console.log(called)}
-const frozen=(Object as any).freeze({i:1});
-try {await fmt.gdb("set $i=3",frozen)} catch {console.log(frozen.i)}
-console.log(await fmt.gdb("p $i",{i:4}));
-const expr="counted()";
-try {await t.evalAllowTargetCalls(expr,{frame:1})} catch {console.log("blocked")}
-""",[[0],[1],["4"],["blocked"]])
     print("MCP binding and permission checks passed",flush=True)
 
 def history(client):
@@ -172,11 +105,12 @@ def main():
                 if os.environ.get("ONLY") not in (None,lang):continue
                 exe=tmp+'/'+lang
                 subprocess.run([compiler,'-std=c++17' if lang=='cpp' else '-std=c11','-g','-O0','-fno-omit-frame-pointer','-no-pie',*(['-fkeep-inline-functions'] if lang=='cpp' else []),HERE/('fixture.'+ext),'-o',exe],check=True)
-                client=Client(BIN/'aidbg',socket,'integration-'+os.urandom(16).hex())
+                client=Client(BIN/'aidbg',socket,'integration-'+os.urandom(16).hex(),web=True)
                 try:
                     pid=client.tool("run",pause=True,path=exe,arg=[])["result"]["pid"]
                     addr=next(r.split()[0] for r in subprocess.check_output(['nm',exe],text=True).splitlines() if r.endswith(' expr_stop_case'))
-                    client.script(RUN_TO+f'await runTo(0x{addr}n);',result_wait_ms=6000)
+                    web_call(client,"gdb",command=f"tbreak *0x{addr}; continue")
+                    await_state(client,lambda s:pid in s["paused_threads"])
                     assert evaluate(client,"p 41; p $1")=="41\n41"
                     assert "no such history entry" in evaluate(client,"p $99")
                     print('visits',evaluate(client,'p visits'),flush=True)
@@ -192,6 +126,7 @@ def main():
                     if lang=='c' and os.environ.get('AIDBG_HISTORY'):
                         rows=history(client)
                         Path(os.environ['AIDBG_HISTORY']).write_text(''.join(f'{k}\t{v}\n' for k,v in rows))
+                    client.gdb("detach")
                 finally:
                     client.close()
         finally:

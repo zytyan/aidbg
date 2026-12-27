@@ -1,0 +1,16 @@
+# C 控制流与服务调试
+
+[服务夹具](service.cc)和[任务](trials.py)使用当前的 `c_run`、`script_wait`、`script_cancel` 与 GDB。构建只编译被调试的进程。使用仓库里的正式客户端和服务端，调试 API 的示例取自客户端默认帮助。
+
+```sh
+cargo build --locked --release --bins
+python3 tests/c-control/build.py
+out=$(mktemp -d)
+python3 tests/c-control/trials.py target/release target/c-control/fixture "$out/run" \
+  --engine smoke --cases table trim ingress cadence tariff
+python3 tests/c-control/summarize.py "$out/run"
+```
+
+每个任务独立启动可重建的进程和会话。Linux 环境需要 bubblewrap、可用的用户命名空间和调试本机子进程的权限。固定动作的 `smoke` 只验证夹具、回包、动作记录和业务心跳。实测模型时分别使用 `--engine ds` 和 `--engine qwen`，为每轮选择新的输出目录。`ds` 从标准输入读密钥，使用 DeepSeek Flash Low 并开启思考。`qwen` 使用本地服务，端口默认 18089。检查运行记录中的模型、思考档位、调用、命中和清理状态，再判断定位质量。
+
+[集成回归](../extended_c.py)覆盖多线程并发命中、过载、显式暂停、异步出参和取消。[基准](../extended_c_bench.py)分别测编译时间、访存和真实停顿。早期单点原型的设计和测量留在[迁移记录](../../docs/c-script-design.md#frame-mvp)。

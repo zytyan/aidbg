@@ -47,3 +47,4 @@ C45	read	p big.i15	144
 C46	read	p sizeof(((server_config *)0)->data)	8
 C47	read	p (fd) * 2	2
 C48	read	p (int) *(&fd)	1
+C49	read	whatis only_inlined	ERROR .*

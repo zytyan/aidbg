@@ -15,7 +15,6 @@ enum Disposition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Delivery {
     Forward,
-    Callback,
     HoldThread,
     HoldProcess,
 }
@@ -61,10 +60,10 @@ pub(super) fn delivery_number(stop: Stop) -> Option<i32> {
 }
 
 impl Live {
-    pub(super) fn delivery(&self, tid: i32, number: i32, callbacks: &BTreeSet<i32>) -> Delivery {
-        let action=if callbacks.contains(&number) {Delivery::Callback} else {self.default_delivery(tid, number)};
+    pub(super) fn delivery(&self, tid: i32, number: i32) -> Delivery {
+        let action=self.default_delivery(tid, number);
         crate::audit::record(||crate::audit::Event::Signal{tid,number,policy:match action {
-            Delivery::Callback=>"callback",Delivery::Forward=>"forward",Delivery::HoldThread=>"hold_thread",Delivery::HoldProcess=>"hold_process"
+            Delivery::Forward=>"forward",Delivery::HoldThread=>"hold_thread",Delivery::HoldProcess=>"hold_process"
         }});
         action
     }
@@ -93,7 +92,7 @@ impl Live {
 
     // The freeze is an overlay. Do not turn every sibling into a separately
     // owned pause. Once the last decision is made, normal dispatch resumes
-    // temporary interrupts and preserves prior stops, signals and callbacks.
+    // temporary interrupts and preserves prior stops, signals and pending events.
     pub(super) fn hold_fault(&mut self, tid: i32) -> Result<()> {
         let identity = self.identity(tid)?;
         if self.fatal_stops.is_empty() {
@@ -112,13 +111,13 @@ impl Live {
         if self.fatal_stops.is_empty() { self.freeze_error = None; }
     }
 
-    pub(super) fn signal_event(&self, tid: i32, number: i32, callback: bool) -> Event {
+    pub(super) fn signal_event(&self, tid: i32, number: i32) -> Event {
         let fault = matches!(number, libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE)
             .then(|| ptrace::getsiginfo(Pid::from_raw(tid)).ok()
                 .filter(|info| info.si_code > 0)
                 .map(|info| unsafe { info.si_addr() } as u64))
             .flatten();
-        Event::Signal { tid, number, fault, callback }
+        Event::Signal { tid, number, fault }
     }
 }
 

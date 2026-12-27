@@ -1,6 +1,8 @@
 use super::{Live, Stop};
 use crate::{Result, modules, software_breakpoint as software, trace::SavedReturn};
-use nix::{libc, sys::ptrace, unistd::Pid};
+use nix::{sys::ptrace, unistd::Pid};
+#[cfg(target_arch="x86_64")]
+use nix::libc;
 
 impl Live {
     pub(super) fn arm_scratch_return(&mut self, tid:i32, target:u64, caller_sp:u64) -> Result<bool> {
@@ -9,13 +11,7 @@ impl Live {
             return Ok(false);
         };
         let pid = Pid::from_raw(tid);
-        #[cfg(target_arch = "x86_64")]
-        let protected = crate::procfs::Status::read(&crate::procfs::task_path(&self.root, tid))?
-            .field("x86_Thread_features")
-            .is_some_and(|s| s.split_whitespace().any(|v| v == "shstk"));
-        // Conservatively exclude all GCS-capable hosts (HWCAP_GCS).
-        #[cfg(target_arch = "aarch64")]
-        let protected = unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 32) != 0;
+        let protected=self.protected_return(tid)?;
         if protected
             || !matches!(
                 modules::private_code_mapping(&self.root, pad, true)?,

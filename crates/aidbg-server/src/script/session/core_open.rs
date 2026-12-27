@@ -96,7 +96,6 @@ impl Opening {
             cancel: self.cancel,
             command: Command::Result(result),
             reply,
-            submitted: None,
         })
     }
 }

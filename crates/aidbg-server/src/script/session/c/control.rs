@@ -1,0 +1,518 @@
+//! One task owns a group or an explicit pause. All VM exits, cancellation
+//! and deadlines use the same ownership-checked release path.
+use super::*;
+use target::{CStop,ScopedPause,api::{Register,Registers}};
+
+const HIT_LIMIT:Duration=Duration::from_millis(50);
+const DUTY_LIMIT:Duration=Duration::from_millis(100);
+const RESERVE:Duration=Duration::from_micros(250);
+
+#[derive(Default)]
+pub(super) struct Budget(VecDeque<(Instant,Duration)>);
+impl Budget {
+    fn remaining(&mut self)->Duration{
+        while self.0.front().is_some_and(|(t,_)|t.elapsed()>=Duration::from_secs(1)) {self.0.pop_front();}
+        DUTY_LIMIT.saturating_sub(self.0.iter().map(|(_,d)|*d).sum())
+    }
+    fn finish(&mut self,at:Instant)->u64{
+        let elapsed=at.elapsed();
+        self.0.push_back((Instant::now(),elapsed));
+        elapsed.as_micros() as u64
+    }
+    fn deadline(&mut self,start:Instant,limit:Duration)->Result<Deadline>{
+        let allowance=self.remaining();
+        if allowance<=RESERVE{return Err(error("C_LIMIT: target has spent 100 ms stopped in the last second"))}
+        Ok(Deadline{at:start+allowance.min(limit),duty:allowance<limit})
+    }
+}
+
+#[derive(Clone,Copy)]
+struct Deadline{at:Instant,duty:bool}
+impl Deadline {
+    fn work(self)->Instant{self.at-RESERVE}
+    fn expired(self,at:&str)->Result<()>{
+        if Instant::now()<self.work(){return Ok(())}
+        let code=if self.duty{"C_LIMIT"}else{"C_PAUSE_TIMEOUT"};
+        Err(error(format!("{code}: stop budget expired during {at}")))
+    }
+}
+
+#[derive(Default,serde::Serialize)]
+pub(super) struct Pauses {
+    scope:Option<&'static str>,
+    timeout_ms:u64,
+    members:Vec<i32>,
+    requests:u64,
+    entered:u64,
+    new_stops:u64,
+    total_us:u64,
+    longest_us:u64,
+    outstanding:usize,
+    install_us:u64,
+    remove_us:u64,
+}
+#[derive(Default,serde::Serialize)]
+pub(super) struct Hits{
+    observed:u64,delivered:u64,discarded:u64,overruns:u64,
+    register_values:u64,frame_values:u64,
+    total_us:u64,longest_us:u64,
+}
+struct Probe {
+    id:u32,
+    symbols:Vec<String>,
+    repeat:bool,
+    until:Instant,
+    initial:Option<CStop>,
+    line:u64,
+}
+struct Pause {
+    token:ScopedPause,
+    mode:PauseScope,
+    since:Instant,
+    deadline:Deadline,
+}
+struct Hit {
+    probe:u32,
+    token:CStop,
+    address:u64,
+    delivered:bool,
+    deadline:Deadline,
+}
+impl Hit {
+    fn record(&self,script:u64,state:&'static str){
+        audit::record(||Event::CHit{script,probe:self.probe.into(),tid:self.token.tid,identity:self.token.identity,
+            sequence:self.token.sequence,address:self.address,state,elapsed_us:self.token.observed.elapsed().as_micros() as u64});
+    }
+}
+#[derive(Default)]
+pub(super) struct Scope {
+    probe:Option<Probe>,
+    current:Option<Hit>,
+    queue:VecDeque<Hit>,
+    pause:Option<Pause>,
+    releasing:Option<(u64,Instant)>,
+    selected:Option<i32>,
+    // Keep identities across blocks. A TID copied into an ordinary C
+    // integer cannot silently become a reference to a different thread.
+    identities:BTreeMap<i32,u64>,
+    frames:BTreeMap<i32,Arc<target::CFrame>>,
+    registers:Option<Registers>,
+    entry_regs:Option<crate::regs::Registers>,
+    pub pauses:Pauses,
+    pub hits:Hits,
+}
+impl Scope {
+    pub fn held(&self)->bool{self.current.is_some() || self.pause.is_some() || !self.queue.is_empty()}
+    pub fn owns(&self,tid:i32)->bool {
+        self.current.iter().chain(self.queue.iter()).any(|hit|hit.token.tid==tid)
+            || self.pause.as_ref().is_some_and(|p|p.token.tids.contains(&tid))
+    }
+    pub fn waiting(&self)->bool{self.probe.is_some() && self.current.is_none()}
+    pub fn startup(&self)->Option<CStop>{
+        let p=self.probe.as_ref()?;
+        if !self.held() && Instant::now()<p.until {p.initial}else{None}
+    }
+    pub fn active(&self,round:u64,tid:Option<i32>)->Value{
+        let Some(p)=&self.probe else{return Value::Null};
+        json!({"round":round,"sites":p.symbols,"tid":tid,"remaining_ms":p.until.saturating_duration_since(Instant::now()).as_millis() as u64,
+            "current_tid":self.current.as_ref().map(|h|h.token.tid),"queued":self.queue.len()})
+    }
+    pub fn deadline(&self)->Option<Instant>{
+        self.work_deadline().into_iter().chain(self.probe.as_ref().filter(|_|self.waiting()).map(|p|p.until)).min()
+    }
+    pub fn work_deadline(&self)->Option<Instant>{
+        self.pause.iter().map(|p|p.deadline.work())
+            .chain(self.current.iter().chain(self.queue.iter()).map(|h|h.deadline.work())).min()
+    }
+    pub fn check(&self)->Result<()>{
+        if let Some(p)=&self.pause {p.deadline.expired("aidbg_pause block")?}
+        if let Some(hit)=&self.current {hit.deadline.expired("hit handling")?}
+        if self.queue.iter().any(|h|Instant::now()>=h.deadline.work()){
+            return Err(error("C_CAPTURE_OVERRUN: a queued stop exhausted its own budget"))
+        }
+        Ok(())
+    }
+    pub fn can_call(&self,tid:i32)->Result<()>{
+        if self.pause.as_ref().is_some_and(|p|p.mode!=PauseScope::One) {
+            return Err(error("C_CALL_SCOPE: target calls are forbidden in some and all pauses"))
+        }
+        if self.held() && (self.selected!=Some(tid) || !self.queue.is_empty()){
+            return Err(error("C_CALL_SCOPE: c_run.tid must match the only stopped thread"))
+        }
+        self.check()
+    }
+    pub fn clear_frame(&mut self){self.frames.clear();self.registers=None;self.entry_regs=None;}
+    fn remember(&mut self,tid:i32,identity:u64)->Result<()> {
+        if *self.identities.entry(tid).or_insert(identity)!=identity {
+            return Err(error(format!("C_THREAD_STALE: thread {tid} was replaced during this task")))
+        }
+        Ok(())
+    }
+    fn select(&mut self,tid:Option<i32>){
+        self.selected=tid;
+        self.registers=None;
+        self.entry_regs=None;
+    }
+    fn check_member(&self,s:&mut State,tid:i32)->Result<()>{
+        let expected=if let Some(p)=&self.pause{
+            let index=p.token.tids.iter().position(|t|*t==tid)
+                .ok_or_else(||error(format!("C_PAUSE_MEMBER: thread {tid} was not acquired by this pause")))?;
+            p.token.identities()[index]
+        }else if let Some(hit)=&self.current && hit.token.tid==tid{
+            if s.target_mut()?.live()?.c_stop(tid)!=Some(hit.token){return Err(error("C_STOP_STALE: the hit changed"))}
+            hit.token.identity
+        }else{return Err(error("C_LOCAL_SCOPE: select a member of the active pause"))};
+        if s.target_mut()?.inspect_identity(tid)?!=expected{return Err(error("C_THREAD_STALE: member changed"))}
+        Ok(())
+    }
+    fn frame(&mut self,s:&mut State,tid:i32,float:bool,deadline:Instant)->Result<Arc<target::CFrame>>{
+        if let Some(frame)=self.frames.get(&tid){return Ok(frame.clone())}
+        let frame=s.target_mut()?.live()?.capture_c_frame(tid,float,deadline)?;
+        self.frames.insert(tid,frame.clone());
+        Ok(frame)
+    }
+}
+
+fn positive(raw:u64)->Result<i32>{
+    i32::try_from(raw).ok().filter(|n|*n>0).ok_or_else(||error("C_PAUSE_SCOPE: expected a positive Linux TID"))
+}
+impl Task {
+    fn pause(&mut self,s:&mut State,mode:PauseScope,args:&[u64])->Result<()> {
+        if self.scope.held() || self.scope.probe.is_some(){return Err(error("C_PAUSE_SCOPE: nested pause"))}
+        let (&timeout,ids)=args.split_last().ok_or("C_PAUSE_SCOPE: missing timeout")?;
+        if !(1..=750).contains(&timeout){return Err(error("C_PAUSE_SCOPE: timeout must be 1..750 ms"))}
+        let tids=ids.iter().map(|&v|positive(v)).collect::<Result<Vec<_>>>()?;
+        if tids.iter().copied().collect::<BTreeSet<_>>().len()!=tids.len(){
+            return Err(error("C_PAUSE_SCOPE: duplicate TID in some()"))
+        }
+        let start=Instant::now();
+        let deadline=s.c.pauses.deadline(start,Duration::from_millis(timeout))?;
+        let scope=match mode{PauseScope::One=>"one",PauseScope::Some=>"some",PauseScope::All=>"all"};
+        self.scope.pauses.scope=Some(scope);
+        self.scope.pauses.timeout_ms=timeout;
+        self.scope.pauses.requests+=1;
+        self.scope.pauses.members.clear();
+        s.c.next_scope+=1;
+        let id=s.c.next_scope;
+        for &tid in &tids {
+            let identity=s.target_mut()?.inspect_checked_identity(tid)
+                .map_err(|_|error(format!("C_THREAD_STALE: thread {tid} is unavailable")))?;
+            self.scope.remember(tid,identity)?;
+        }
+        let cancel=self.cancel.clone();
+        let shutdown=s.cancelled.clone();
+        let check=|| {
+            if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire){
+                return Err(error("C_CANCELLED: pause acquisition cancelled"))
+            }
+            deadline.expired("acquisition")
+        };
+        let live=s.target_mut()?.live()?;
+        live.check_c_control(false)?;
+        let selected=if mode==PauseScope::All{None}else{Some(tids)};
+        let previous=live.stopped_tids();
+        self.phase("handling");
+        let token=match live.pause_scope(id,selected,deadline.work(),&check){
+            Ok(p)=>p,
+            Err(e)=>{
+                let elapsed=s.c.pauses.finish(start);
+                self.scope.pauses.total_us+=elapsed;
+                self.scope.pauses.longest_us=self.scope.pauses.longest_us.max(elapsed);
+                deadline.expired("acquisition")?;
+                return Err(error(format!("C_PAUSE_ACQUIRE: {e}")))
+            }
+        };
+        let tid=if mode==PauseScope::One {token.tids.first().copied()}else{None};
+        self.scope.pauses.members=token.tids.clone();
+        self.scope.pauses.new_stops+=token.tids.iter().filter(|t|!previous.contains(t)).count() as u64;
+        self.scope.pauses.outstanding=token.tids.len();
+        self.scope.pause=Some(Pause{token,mode,since:start,deadline});
+        self.scope.select(tid);
+        check()?;
+        for i in 0..self.scope.pauses.members.len() {
+            let member=self.scope.pauses.members[i];
+            let identity=self.scope.pause.as_ref().unwrap().token.identities()[i];
+            self.scope.remember(member,identity)?;
+        }
+        deadline.expired("acquisition")?;
+        self.scope.pauses.entered+=1;
+        for &tid in &self.scope.pauses.members {
+            audit::record(||Event::Scope{script:self.id,scope:id,tid,state:"acquired"});
+        }
+        self.resume(1)
+    }
+
+    fn arm(&mut self,s:&mut State,symbols:Vec<String>,repeat:bool,ms:u64,pos:u32)->Result<()>{
+        if !(1..=10000).contains(&ms){return Err(error("C_WAIT_TIMEOUT: choose 1..10000 ms for this group"))}
+        if self.scope.probe.is_some() || self.scope.held(){return Err(error("C_CONTROL: nested observation"))}
+        self.phase("arming");
+        let plan=self.plan.as_ref().ok_or("missing compiled program")?;
+        let addresses=symbols.iter().map(|n|plan.sites.get(n).copied().ok_or("missing prepared site")).collect::<std::result::Result<Vec<_>,_>>()?;
+        plan.dependencies.validate(s.target.as_ref().ok_or_else(no_target)?)?;
+        let id=s.shared.point_id()?;
+        let line=self.text.as_bytes().iter().take(pos as usize).filter(|&&c|c==b'\n').count() as u64+1;
+        let start=Instant::now();
+        let deadline=s.c.pauses.deadline(start,HIT_LIMIT)?;
+        s.c.gate.set(true);
+        let live=s.target_mut()?.live()?;
+        let initial=live.c_initial();
+        // Retain the ID before changing hardware. A failed post-commit release
+        // must still be followed by removal on the cleanup path.
+        self.scope.probe=Some(Probe{id,symbols,repeat,until:start,initial,line});
+        let result=live.arm_c_group(id,&addresses,self.tid,deadline.work(),&||self.cancel.load(Ordering::Acquire));
+        self.scope.pauses.install_us+=s.c.pauses.finish(start);
+        s.c.gate.set(false);
+        result.map_err(|e|error(format!("C_ARM: {e}")))?;
+        deadline.expired("probe installation")?;
+        let p=self.scope.probe.as_mut().unwrap();
+        p.until=Instant::now()+Duration::from_millis(ms);
+        self.round+=1;
+        audit::record(||Event::Action{script:self.id,line,action:"armed",tid:self.tid,probe:Some(id.into()),detail:Some(p.symbols.join(", "))});
+        self.journal.event(json!({"kind":"armed","sites":p.symbols,"round":self.round,"tid":self.tid,"remaining_ms":ms}))?;
+        self.phase("waiting");
+        Ok(())
+    }
+
+    fn deliver(&mut self,s:&mut State,hit:Hit)->Result<()>{
+        let (tid,identity)=(hit.token.tid,hit.token.identity);
+        self.scope.select(Some(tid));
+        self.scope.current=Some(hit);
+        self.scope.remember(tid,identity)?;
+        self.scope.check()?;
+        self.guard(s)?;
+        let startup=self.scope.probe.as_ref().is_some_and(|p|p.initial.is_some());
+        let target=s.target.as_ref().ok_or_else(no_target)?;
+        self.plan.as_ref().ok_or("missing C program")?.dependencies.validate_hit(target,startup)
+            .map_err(|e|error(format!("C_PROGRAM_STALE: {e}")))?;
+        self.scope.check()?;
+        if self.scope.hits.delivered>=4096 {return Err(error("C_LIMIT: observation reached 4096 hits"))}
+        self.scope.hits.delivered+=1;
+        let current=self.scope.current.as_mut().unwrap();
+        current.delivered=true;
+        current.record(self.id,"delivered");
+        self.phase("handling");
+        self.resume(1)
+    }
+    fn release_hit(&mut self,s:&mut State,hit:Hit)->Result<()> {
+        let result=s.target_mut()?.live()?.finish_c_hit(hit.token);
+        if let Err(e)=result{
+            hit.record(self.id,"recovering");
+            self.scope.queue.push_front(hit);
+            return Err(e)
+        }
+        hit.record(self.id,"released");
+        if !hit.delivered{self.scope.hits.discarded+=1;}
+        let elapsed=s.c.pauses.finish(hit.token.observed);
+        self.scope.hits.total_us+=elapsed;
+        self.scope.hits.longest_us=self.scope.hits.longest_us.max(elapsed);
+        Ok(())
+    }
+
+    pub(super) fn settled_pause(&mut self,s:&mut State){
+        let Some((id,since))=self.scope.releasing.take() else{return};
+        let elapsed=s.c.pauses.finish(since);
+        self.scope.pauses.total_us+=elapsed;
+        self.scope.pauses.longest_us=self.scope.pauses.longest_us.max(elapsed);
+        self.scope.pauses.outstanding=0;
+        for &tid in &self.scope.pauses.members {
+            audit::record(||Event::Scope{script:self.id,scope:id,tid,state:"released"});
+        }
+    }
+
+    fn release_current(&mut self,s:&mut State)->Result<()> {
+        self.scope.clear_frame();
+        self.scope.select(None);
+        if let Some(hit)=self.scope.current.take(){self.release_hit(s,hit)?;}
+        if let Some(pause)=self.scope.pause.take(){
+            let id=pause.token.id;
+            let result=s.target_mut()?.live()?.release_scope(pause.token);
+            self.scope.releasing=Some((id,pause.since));
+            if let Err(e)=result {
+                for &tid in &self.scope.pauses.members {
+                    audit::record(||Event::Scope{script:self.id,scope:id,tid,state:"recovering"});
+                }
+                return Err(e)
+            }
+            self.settled_pause(s);
+            if Instant::now()>=pause.deadline.at{pause.deadline.expired("release")?}
+        }
+        Ok(())
+    }
+    pub fn close(&mut self,s:&mut State)->Result<()> {
+        if self.stamp!=Stamp::current(s) {
+            self.scope.forget();
+            return Ok(())
+        }
+        let mut result=Ok(());
+        if let Some(p)=self.scope.probe.take(){
+            let start=Instant::now();
+            s.c.gate.set(true);
+            result=s.target_mut().and_then(Target::live).and_then(|live|live.disarm_c_group(p.id));
+            self.scope.pauses.remove_us+=s.c.pauses.finish(start);
+            audit::record(||Event::Action{script:self.id,line:p.line,action:"removed",tid:self.tid,probe:Some(p.id.into()),detail:result.as_ref().err().map(ToString::to_string)});
+            if result.is_err() && matches!(s.target.as_ref(),Some(Target::Live(t)) if t.has_point(p.id)) {
+                self.scope.probe=Some(p);
+            }
+        }
+        result=result.and(self.release_current(s));
+        for hit in std::mem::take(&mut self.scope.queue) {
+            result=result.and(self.release_hit(s,hit));
+        }
+        if matches!(self.role,Some(Role::Observer | Role::Exclusive)) {
+            s.c.gate.set(self.scope.held());
+        }
+        result
+    }
+
+    pub fn ready(&mut self,s:&mut State)->Result<bool>{
+        self.scope.check()?;
+        if self.scope.waiting() {
+            let probe=self.scope.probe.as_ref().unwrap();
+            if Instant::now()<probe.until {
+                if !s.target_mut()?.live()?.has_point(probe.id){return Err(error("C_PROBE_STALE: probe removed during observation"))}
+                return Ok(false)
+            }
+            self.close(s)?;
+            self.phase("running");
+            self.resume(0)?;
+        }
+        Ok(true)
+    }
+    fn next(&mut self,s:&mut State)->Result<()>{
+        if !self.scope.probe.as_ref().is_some_and(|p|p.repeat){return Err(error("missing repeating group"))}
+        self.release_current(s)?;
+        if let Some(hit)=self.scope.queue.pop_front(){return self.deliver(s,hit)}
+        s.c.gate.set(false);
+        self.phase("waiting");
+        self.ready(s).map(|_|())
+    }
+
+    pub fn control(&mut self,s:&mut State,op:Control,args:Vec<u64>,pos:u32)->Result<()>{
+        self.guard(s)?;
+        self.scope.check()?;
+        match op {
+            Control::Wait{symbols,repeat}=>self.arm(s,symbols,repeat,args[0],pos),
+            Control::Pause(mode)=>self.pause(s,mode,&args),
+            Control::Select=>{
+                let tid=positive(args[0])?;
+                if self.scope.selected.is_some(){return Err(error("C_PAUSE_MEMBER: another member is selected"))}
+                self.scope.check_member(s,tid)?;
+                self.scope.select(Some(tid));
+                self.resume(0)
+            }
+            Control::Unselect=>{self.scope.select(None);self.resume(0)}
+            Control::Next=>self.next(s),
+            Control::Leave=>{self.close(s)?;self.phase("running");self.resume(0)}
+            Control::Hit(name)=>{
+                let hit=self.scope.current.as_ref().ok_or("C_HIT_SCOPE: no active hit")?;
+                let yes=self.plan.as_ref().and_then(|p|p.sites.get(&name))==Some(&hit.address);
+                self.resume(yes as u64)
+            }
+            read=>{
+                let tid=self.scope.selected.ok_or("C_LOCAL_SCOPE: select a member with aidbg_thread(tid) { ... }")?;
+                self.scope.check_member(s,tid)?;
+                let deadline=self.scope.work_deadline().ok_or("missing stop deadline")?;
+                match read {
+                    Control::Tid=>self.resume(tid as u64),
+                    Control::Reg(name)=>{
+                        if self.scope.registers.is_none(){self.scope.registers=Some(s.target_mut()?.inspect_registers(tid,false)?)}
+                        let word=match self.scope.registers.as_ref().unwrap().get(crate::regs::integer_name(&name).ok_or("C_REGISTER: unknown register")?) {
+                            Some(Register::Word(v))=>v.0,Some(Register::Number(n))=>u64::from(*n),
+                            _=>return Err(error(format!("unknown or non-integer register {name:?} on {}",crate::regs::ARCH))),
+                        };
+                        self.resume(word)
+                    }
+                    Control::Capture{key,name,..}=>{
+                        let plan=self.plan.as_ref().unwrap();
+                        if self.scope.current.is_some() && let Some(location)=plan.entry_registers.get(&key) {
+                            if self.scope.entry_regs.is_none() {
+                                let float=plan.entry_registers.values().any(|r|r.floating());
+                                self.scope.entry_regs=Some(s.target_mut()?.live()?.capture_c_registers(tid,float,deadline)?);
+                            }
+                            let bytes=location.read(self.scope.entry_regs.as_ref().unwrap())
+                                .map_err(|e|error(format!("C_LOCAL_UNAVAILABLE: {name}: {e}")))?;
+                            self.scope.hits.register_values+=1;
+                            return Ok(self.vm.as_mut().ok_or("missing C frame")?.resume_capture(bytes)?)
+                        }
+                        if self.scope.current.is_some(){self.scope.hits.frame_values+=1;}
+                        let binding=plan.frames.get(&key).ok_or("missing frame plan")?.clone();
+                        let float=plan.frames.values().any(|p|p.floating());
+                        let frame=self.scope.frame(s,tid,float,deadline)?;
+                        let query=s.target_mut()?.live()?.c_local(frame,binding,deadline);
+                        self.jobs.submit(move||driver::Reply::Capture(query().map_err(|e|error(format!("C_LOCAL_UNAVAILABLE: {name}: {e}")))))
+                    }
+                    Control::Backtrace=>{
+                        let n=args[0];
+                        if !(1..=64).contains(&n){return Err(error("aidbg_bt expects 1..64 frames"))}
+                        let float=self.plan.as_ref().unwrap().frames.values().any(|p|p.floating());
+                        let frame=self.scope.frame(s,tid,float,deadline)?;
+                        let query=s.target_mut()?.live()?.c_backtrace(frame,n as usize,deadline);
+                        self.jobs.submit(move||driver::Reply::Trace(query()))
+                    }
+                    _=>unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+impl Scope {
+    fn forget(&mut self) {
+        self.probe=None;self.current=None;self.queue.clear();self.pause=None;self.releasing=None;
+        self.select(None);self.clear_frame();self.pauses.outstanding=0;
+    }
+}
+
+impl State {
+    /// Called once for each hardware event, in the engine's observation order.
+    pub(in crate::script::session) fn claim_c_hit(&mut self,owner:u32,stop:CStop,address:u64)->bool{
+        let Some(id)=self.c.tasks.values().find(|t|t.scope.probe.as_ref().is_some_and(|p|p.id==owner)).map(|t|t.id) else{return false};
+        let mut task=self.c.tasks.remove(&id).unwrap();
+        let _call=audit::enter(task.audit.clone());
+        let p=task.scope.probe.as_ref().unwrap();
+        let repeat=p.repeat;
+        let eligible=stop.observed<p.until && task.failure.is_none();
+        task.scope.hits.observed+=1;
+        self.c.gate.set(true);
+        let limit=self.c.pauses.deadline(stop.observed,HIT_LIMIT);
+        let deadline=limit.as_ref().copied().unwrap_or(Deadline{at:stop.observed,duty:true});
+        let hit=Hit{probe:owner,token:stop,address,deadline,delivered:false};
+        hit.record(id,"observed");
+        let result=if !eligible || !repeat && task.scope.current.is_some(){
+            task.release_hit(self,hit)
+        }else if let Err(e)=limit {
+            task.scope.queue.push_back(hit);
+            Err(e)
+        }else if task.scope.current.is_none() {
+            task.deliver(self,hit)
+        }else if task.scope.queue.is_empty() {
+            task.scope.queue.push_back(hit);
+            Ok(())
+        }else{
+            task.scope.hits.overruns+=1;
+            task.scope.queue.push_back(hit);
+            Err(error("C_CAPTURE_OVERRUN: multiple pending hits. Narrow the observation with tid."))
+        };
+        if let Err(e)=result {task.fail("failed",e.to_string())}
+        if !task.scope.held(){self.c.gate.set(false)}
+        self.c.tasks.insert(id,task);
+        true
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cannot_rebind_a_numeric_tid_in_a_later_block() {
+        let mut scope=Scope::default();
+        scope.remember(87,9).unwrap();
+        scope.clear_frame();
+        scope.remember(87,9).unwrap();
+        scope.remember(88,10).unwrap();
+        assert!(scope.remember(87,11).unwrap_err().to_string().contains("C_THREAD_STALE"));
+        assert_eq!(scope.identities[&87],9);
+    }
+}

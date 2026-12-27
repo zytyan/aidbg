@@ -3,7 +3,6 @@ mod linespec;
 pub use linespec::LocationSpec;
 mod script_guard;
 mod control;
-pub use control::{ScriptPlan, ScriptStep};
 use aidbg_expr::{Prepared, bytecode::LoopBudget};
 pub use backend::*;
 mod args;
@@ -108,7 +107,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod address;
 mod format;
 /// Narrow, stable SPI injected by the host debugger (`aidbg`).
-/// Notice: zero dependency on `rquickjs`, `tonic`, `tsrs`, or `ptrace`.
+/// Keep the command layer independent of RPC, compilers and ptrace.
 mod host;
 pub use host::GdbHost;
 use host::HostTools;
@@ -355,9 +354,6 @@ impl GdbFrontend {
     }
 
     pub fn execute(&mut self, backend: &mut dyn GdbHost, input: &str) -> Result<()> {
-        if backend.script_steps() {
-            return Err(syntax("Controlled callbacks require an asynchronous ScriptPlan"));
-        }
         control::compile(backend, input)?.run(self, backend)
     }
     fn lookup(
@@ -410,7 +406,6 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct FakeBackend {
-        script: bool,
         iterations: usize,
         paths: Vec<(String, String)>,
         steps: u64,
@@ -418,12 +413,6 @@ mod tests {
         core: bool,
         stack: Vec<m::Frame>,
         output: Vec<String>,
-    }
-
-    impl FakeBackend {
-        pub(super) fn scripted() -> Self {
-            Self { script:true, selected:Some((1001,0)), ..Default::default() }
-        }
     }
 
     use aidbg_model as m;
@@ -724,8 +713,6 @@ mod tests {
         assert_eq!(b.steps, 1);
     }
     impl GdbHost for FakeBackend {
-        fn script_steps(&self) -> bool { self.script }
-        fn script_tid(&self) -> Option<i32> { self.script.then_some(1001) }
         fn condition(&mut self, expr: &Prepared<'_>, _budget: LoopBudget) -> Result<bool> {
             match expr.source() {
                 "1" => Ok(true),
@@ -1054,7 +1041,7 @@ mod tests {
                 g.execute(&mut b, cmd)
                     .unwrap_err()
                     .to_string()
-                    .contains("script_run")
+                    .contains("c_run")
             )
         }
         assert!(
@@ -1080,17 +1067,15 @@ mod tests {
     }
 
     #[test]
-    fn bytecode_pc_survives_script_yields() {
+    fn resume_requires_end_of_batch_before_any_command_runs() {
         let mut g = GdbFrontend::default();
-        let mut b = FakeBackend::scripted();
-        let mut plan = ScriptPlan::new(&b,
-            "if 0; echo skipped; end; si; if 0; echo no; else; echo yes; end; ni; echo done".into()).unwrap();
-        assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method,"stepi");
+        let mut b = FakeBackend::default();
+        for cmd in ["echo early; continue; echo late", "if 0; echo skip; end; ni; si", "finish; p 1"] {
+            let err = g.execute(&mut b,cmd).unwrap_err().to_string();
+            assert!(err.contains("must be last"),"{cmd} => {err}");
+        }
         assert!(b.output.is_empty());
-        assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method,"nexti");
-        assert_eq!(b.output,["yes"]);
-        assert!(plan.advance(&mut g,&mut b).unwrap().is_none());
-        assert_eq!(b.output,["yes","done"]);
+        assert_eq!(b.steps,0);
     }
 
     #[test]

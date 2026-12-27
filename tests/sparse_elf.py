@@ -140,135 +140,48 @@ def make_btf(directory):
             file.write(struct.pack("<IIQQQQIIQQ", name, kind, 0, 0, offset, size, 0, 0, 1, 0))
     return raw_path, elf_path
 
-
-def probe_values(reply):
-    return [row["value"]["values"] for row in reply["output"] if row["value"]["kind"] == "console"]
-
-
 def validate_core_scripts(client, directory, core):
     marker = HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET
     raw, elf = make_btf(directory)
-    info = client.tool("core_open", path=str(core), btf=str(raw))["result"]
-    assert info["btf"]["type_count"] == 3, info
-    assert any("m.cdef" in (row.get("hint") or "") for row in info["warnings"]), info
-    reply = client.script(f"""
-        const at = {marker}n;
-        const start = at - 65534n;
-        const bytes = dbg.memory.readBytes(at - 2n * 1024n * 1024n, 2 * 1024 * 1024 + 8);
-        const buffer = new Uint8Array(12);
-        const count = dbg.memory.readBytesInto(buffer.subarray(2, 10), at);
-        const matches = dbg.memory.search("SPARSE64", start, start + 4n * 1024n * 1024n);
-        const noMatch = dbg.memory.search("SPARSE65", at - 4n * 1024n * 1024n, at);
-        const excludesEnd = dbg.memory.search("SPARSE64", start, at + 7n);
-        console.log(bytes[bytes.length - 8], count, buffer[1], buffer[2], buffer[9], buffer[10],
-            matches.length === 1 && matches[0] === at, noMatch.length, excludesEnd.length);
-        const Node = m.fromBtf("struct node");
-        const node = Node.at(at);
-        const next = node.next.$deref();
-        console.log(Node.$size, node.flags.$read(), typeof next.flags.$read);
-        dbg.setScriptHeapLimit(64 * 1024 * 1024);
-    """)
-    assert probe_values(reply) == [[83, 8, 0, 83, 52, 0, True, 0, 0], [16, 6, "function"]], reply
-    client.script(f"""
-        m.cdef("struct DList {{struct DList *next, *prev;}};");
-        export const someCustomVar = m.DList.at({marker}n);
-    """)
-    reuse = client.script(f"""
-        const node = m.DList.at({marker}n);
-        console.log(node.next.$read() === $.someCustomVar.next.$read());
-    """)
-    assert probe_values(reuse) == [[True]], reuse
-    attach = client.script(f"""
-        console.log(dbg.scriptHeap().limit_bytes);
-        console.log(dbg.attachBtf({json.dumps(str(elf))}).type_count);
-    """)
-    assert probe_values(attach) == [[64 * 1024 * 1024], [3]], attach
-    imported = client.script("""
-        m.cdef(`
-            struct Link { struct Payload *payload; };
-            struct Payload { struct Link *link; int code; };
-            struct Container { struct node n; };
-        `);
-        console.log(m.node.$size, m.Container.$size, m.Link.field("payload").pointee().$size);
-    """)
-    assert probe_values(imported) == [[16, 16, 16]], imported
     replacement = directory / "replacement.btf"
     changed = bytearray(raw.read_bytes())
     struct.pack_into("<I", changed, 24 + 16 + 12 + 8, 24)
     replacement.write_bytes(changed)
-    swapped = client.script(f"""
-        dbg.attachBtf({json.dumps(str(replacement))});
-        const layout = (await m.resolve("node"));
-        console.log(layout.$size);
-        dbg.attachBtf({json.dumps(str(elf))});
-    """)
-    assert probe_values(swapped) == [[24]], swapped
-    stale = client.tool("script_run", src="console.log(m.Container.$size)", result_wait_ms=5000)
-    assert stale["result"]["status"] == "check_failed", stale
+    for btf, size in [(raw,16), (replacement,24), (elf,16)]:
+        info = client.tool("core_open", path=str(core), btf=str(btf))["result"]
+        assert info["btf"]["type_count"] == 3, info
+        reader = f"""
+            int main(void) {{
+                const struct node *p = (const struct node *){hex(marker)}UL;
+                return sizeof(*p) * 100 + p->flags;
+            }}
+        """
+        reply = client.c(reader)
+        assert reply["rc"] == size * 100 + 6, reply
+
     bad = directory / "malformed.btf"
     bad.write_bytes(raw.read_bytes()[:-1])
-    failed_attach = client.script(f"""
-        try {{ dbg.attachBtf({json.dumps(str(bad))}); }} catch {{ console.log((await m.resolve("node")).$size); }}
-    """)
-    assert probe_values(failed_attach) == [[16]], failed_attach
-
-    submitted = client.tool("script_run", result_wait_ms=10, src="""
-        const until = Date.now() + 2200;
-        while (Date.now() < until) {}
-        console.log("finished synchronous core script");
-    """)["result"]
-    assert submitted["status"] == "wait_timeout", submitted
-    script_id = submitted["script_id"]
-    for _ in range(40):
-        assert client.tool("script_wait", script_id=script_id, result_wait_ms=10)["result"]["status"] == "wait_timeout"
-    completed = client.tool("script_wait", script_id=script_id, result_wait_ms=5000)
-    assert completed["result"]["status"] == "completed", completed
-    assert probe_values(completed) == [["finished synchronous core script"]], completed
-
-    client.script("dbg.setScriptHeapLimit(8 * 1024 * 1024);")
-    failed = client.tool("script_run", result_wait_ms=5000, src=f"console.log(dbg.memory.readBytes({marker}n - 16n * 1024n * 1024n, 16 * 1024 * 1024).length);")
-    detail = next(row["value"]["diagnostic"] for row in failed["output"] if row["value"]["kind"] == "script_error")
-    assert detail["code"] == "SCRIPT_OUT_OF_MEMORY" and detail["limit_bytes"] == 8 * 1024 * 1024, failed
-    assert "server_available_bytes" in detail and "additional_bytes" in detail, detail
-    client.script("dbg.setScriptHeapLimit(96 * 1024 * 1024);")
+    assert client.tool("core_open",path=str(core),btf=str(bad),error=True)["error"]
+    assert client.c(reader)["rc"] == 1606
+    layout = """#include <stddef.h>
+    struct Link { struct Link *next, *prev; };
+    int main(void) { return sizeof(struct Link) + offsetof(struct Link, prev); }
+    """
+    assert client.c(layout)["rc"]==24
+    # Only readers can run against a core, including one with no saved threads.
+    for source in ["int published = 1;", "extern int foo(void); int main(void){return foo();}",
+                   "#include <aidbg.h>\nint main(void){aidbg_pause(all,10){}return 0;}"]:
+        failed = client.c(source,invalid=True)
+        expected = "C_LIVE_REQUIRED" if "aidbg_pause" in source else "C_CORE_READ_ONLY"
+        assert expected in failed["error"] and failed["restored"],failed
+    pending = client.c("int main(void){for(;;){}}",result_wait_ms=0)
+    assert not pending["terminal"], pending
+    expired = client.tool("script_wait",script_id=pending["script_id"],result_wait_ms=5000,error=True)["result"]
+    assert expired["terminal"] and "execution budget" in expired["error"], expired
+    assert client.c(reader)["rc"] == 1606
 
 
-
-def validate_watchdog(client):
-    for code, phase in [("", "top_level"), ("await Promise.resolve();", "continuation")]:
-        reply = client.tool("script_run", result_wait_ms=5000, src=code + """
-            const until = Date.now() + 3000;
-            while (Date.now() < until) {}
-        """)
-        assert reply["result"]["status"] == "failed", reply
-        detail = next(row["value"].get("diagnostic") for row in reply["output"]
-                      if row["value"]["kind"] == "script_error")
-        assert detail and detail["code"] == "SCRIPT_EXECUTION_LIMIT", reply
-        assert detail["limit_ms"] == 2000 and detail["elapsed_ms"] >= 2000, detail
-        assert detail["bytes_read"] == 0 and detail["phase"] == phase, detail
-
-
-
-def validate_elf_metadata(client, directory, executable):
-    def elf(**options):
-        return client.elf(**options)
-
-    path = str(executable)
-    summary = elf(path=path)
-    assert summary["elf_type"] == "ET_EXEC" and summary["load_segments"] == 1, summary
-    assert summary["note_records"] == summary["note_segments"] == 1, summary
-    assert summary["build_id"] == BUILD_ID.hex() and summary["symtab_section"], summary
-    notes = elf(path=path, view="notes", name="GNU", type="NT_GNU_BUILD_ID")
-    assert notes["total"] == 1 and notes["items"][0]["decode_state"] == "decoded", notes
-    bss = elf(path=path, view="sections", name=".bss")["items"][0]
-    assert bss["file_state"] == "no_file_bytes" and bss["file_offset"] is None, bss
-    sections = elf(path=path, view="sections", type="SHT_STRTAB", limit=1)
-    assert sections["total"] == 2 and sections["next_offset"] == 1, sections
-    next_page = elf(path=path, view="sections", type="SHT_STRTAB", offset=1, limit=1)
-    assert next_page["next_offset"] is None and next_page["items"][0]["name"] == ".shstrtab", next_page
-    location = elf(path=path, view="address", address=hex(BASE + 0x1000))
-    assert location["items"][0]["state"] == "zero_fill", location
-
+def validate_elf_metadata(client, directory):
     # Extended phnum uses sh_info in section zero. A zeroed PRSTATUS is
     # modeled on kcore, but the fixture is an ordinary file.
     record = note(b"CORE\0", 1, bytes(144))
@@ -290,47 +203,33 @@ def validate_elf_metadata(client, directory, executable):
     assert summary["note_scan"] == "partial" and summary["thread_registers"] == "unavailable", summary
     assert any(w["code"] == "CORE_NOTE_UNAVAILABLE" for w in result["warnings"]), result
     status = client.tool("status")
-    assert status["elf"] == summary == elf(), status
-    assert isinstance(status["result"], str) and "1 load segments" in status["result"], status
-    notes = elf(view="notes")
-    assert notes["note_scan"] == "partial" and notes["items"][0]["decode_state"] == "unavailable", notes
-    tail = elf(view="address", address=hex(HIGH_ADDRESS + 8))
-    assert tail["items"][0]["state"] == "not_captured", tail
-    script = client.script(f"""
-        const summary = dbg.elfInfo();
-        const saved = dbg.elfInfo({{view: "address", address: {HIGH_ADDRESS}n}});
-        console.log(summary.load_segments, saved.items[0]?.file_offset);
-    """)
-    assert probe_values(script) == [[1, "0x1000"]], script
+    assert status["elf"] == summary, status
+    assert client.c(f"int main(void){{return *(unsigned char*){hex(HIGH_ADDRESS)}UL;}}")["rc"]==ord("r")
+    assert "C_READ" in client.c(f"int main(void){{return *(unsigned char*){hex(HIGH_ADDRESS+8)}UL;}}",invalid=True)["error"]
 
 
 def validate(client, directory):
-    validate_watchdog(client)
     core, partial, executable, debug = generate(directory)
-    validate_elf_metadata(client, directory, executable)
+    validate_elf_metadata(client, directory)
     info = client.tool("core_open", path=str(core))["result"]
     assert info["threads"] == 0, info
     assert int(info["captured_bytes"]) == STORED + 4096, info
     assert int(info["mapped_bytes"]) == STORED + 8192, info
     assert "NO_THREAD_REGISTERS" in {warning["code"] for warning in info["warnings"]}, info
-    second_load = client.elf(view="segments", type="PT_LOAD", limit=1, offset=1)
-    assert second_load["items"][0]["file_offset"] == hex(LOAD_OFFSET), second_load
-    file_location = client.elf(view="address",
-                                address=hex(HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET))
-    assert file_location["items"][0]["file_offset"] == hex(HIGH_OFFSET + 16), file_location
     snapshot = client.web_snapshot(danger_resolve_symbols_while_paused=True)["result"]
     assert snapshot["threads"] == [] and len(snapshot["mappings"]) == 2, snapshot
 
-    read_probe = f"""
-        const marker = dbg.memory.readBytes({HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET}n, {len(MARKER)});
-        const hole = dbg.memory.readBytes({HIGH_ADDRESS}n, {len(MARKER)});
-        let missing = false;
-        try {{ dbg.memory.readBytes({HIGH_ADDRESS + STORED}n, 1); }} catch {{ missing = true; }}
-        console.log(dbg.threads().length, Array.from(marker).join(","), hole.every(x => x === 0), missing);
-    """
-    expected = [0, ",".join(map(str, MARKER)), True, True]
-    reply = client.script(read_probe)
-    assert any(row["value"].get("values") == expected for row in reply["output"]), reply
+    marker = HIGH_ADDRESS + HIGH_OFFSET + 16 - LOAD_OFFSET
+    probe = f"""#include <stdio.h>
+    int main(void) {{
+        const unsigned char *p = (const unsigned char *){hex(marker)}UL;
+        for (int i=0;i<8;i++) printf("%c",p[i]);
+        return *(const unsigned long *){hex(HIGH_ADDRESS)}UL != 0;
+    }}"""
+    result = client.c(probe)
+    assert result["rc"]==0 and "".join(r["text"] for r in result["records"] if r["kind"]=="stdout")==MARKER.decode(), result
+    failed = client.c(f"int main(void){{return *(char*){hex(HIGH_ADDRESS+STORED)}UL;}}",invalid=True)
+    assert "C_READ" in failed["error"] and failed["terminal"],failed
 
     validate_core_scripts(client, directory, core)
 
@@ -340,13 +239,9 @@ def validate(client, directory):
     issues = [warning["message"] for warning in info["warnings"]
               if warning["code"] == "CORE_NOTE_UNAVAILABLE"]
     assert len(issues) == 2 and any("NT_PRSTATUS" in issue for issue in issues), info
-    reply = client.tool("script_run", result_wait_ms=5000, src=f"""
-        const main = await dbg.findSymbol("sparse_main");
-        const external = await dbg.findSymbol("sparse_external");
-        console.log(dbg.pid, main?.address === {ENTRY}n, external?.address === {ENTRY}n);
-    """)
-    assert reply["result"]["status"] == "completed", reply
-    assert any(row["value"].get("values") == [17, True, True] for row in reply["output"]), reply
+    for name in ("sparse_main","sparse_external"):
+        row=client.gdb("p/x &"+name)
+        assert hex(ENTRY) in row,row
 
     # Capture the build ID but omit the instruction. A branch in the matching
     # ELF gives both a known instruction and a known reference address.
@@ -359,11 +254,8 @@ def validate(client, directory):
     with executable.open("r+b") as file:
         write_at(file, 0x1100, branch)
     client.tool("core_open", path=str(fallback), executable=str(executable))
-    decoded = client.script(f"""
-        const [op] = dbg.disassemble({ENTRY}n, 1);
-        console.log(op.byteSource, Array.from(op.bytes), op.references[0]?.address === {ENTRY + 4}n);
-    """)
-    assert probe_values(decoded) == [["executable", list(branch), True]], decoded
+    decoded=client.gdb(f"x/i {hex(ENTRY)}")
+    assert hex(ENTRY+4) in decoded, decoded
 
     code_core = directory / "code.core"
     nop = {"x86_64": b"\x90", "aarch64": bytes.fromhex("1f 20 03 d5")}[platform.machine()]
@@ -373,11 +265,8 @@ def validate(client, directory):
                    + program(1, 5, 0x1000, BASE, len(instructions), len(instructions)))
         write_at(file, 0x1000, instructions)
     client.tool("core_open", path=str(code_core))
-    decoded = client.script(f"""
-        const rows = dbg.disassemble({BASE}n, 1024);
-        console.log(rows.length, rows.every(row => row.mnemonic === "nop" && row.byteSource === "core"));
-    """, result_wait_ms=5000)
-    assert probe_values(decoded) == [[1024, True]], decoded
+    decoded=client.gdb(f"x/64i {hex(BASE)}")
+    assert decoded.count("nop")==64,decoded
 
     empty = directory / "header-only.core"
     empty.write_bytes(elf_header(4, 0))
@@ -391,6 +280,7 @@ def validate(client, directory):
         file.truncate(LOAD_OFFSET + STORED - 1)
     reply = client.tool("core_open", path=str(truncated), error=True)
     assert "truncated ELF core load segment" in json.dumps(reply), reply
+    print("Sparse ELF, core boundaries, read-only C, BTF replacement and disassembly passed")
 
 
 if __name__ == "__main__":

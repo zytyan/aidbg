@@ -8,6 +8,7 @@ pub use plan::Plan;
 pub use syntax::{Prepared, Syntax, syntax, syntax_with_types, needs_frame};
 pub use parser::{arguments, parse, parse_with_types, unquote};
 pub mod printf;
+pub mod c_types;
 
 #[derive(Debug, Clone)]
 pub struct Expr {
@@ -51,7 +52,7 @@ pub enum Access {
     Type,
 }
 pub const DENIED: &str = "target calls are disabled in read-only expressions";
-pub const CALL_FORM: &str = "use standalone call function(args) with a prototype from m.cdef or DWARF and read-only arguments";
+pub const CALL_FORM: &str = "use standalone call function(args) with a DWARF prototype and read-only arguments. For an explicit C prototype use c_run with tid";
 pub const WRITE: &str = "direct target writes are disabled in expressions";
 impl Kind {
     fn children(&self) -> Vec<&Expr> {

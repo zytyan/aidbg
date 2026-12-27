@@ -1,6 +1,6 @@
 pub mod rpc;
 pub mod script_source;
-pub mod script_types;
+pub const C_PROTOCOL: u32 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_REVISION: Option<&str> = option_env!("AIDBG_BUILD_REVISION");
 

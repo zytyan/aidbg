@@ -3,82 +3,50 @@ import argparse
 from contextlib import ExitStack
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
-import time
 from unittest.mock import patch
 
 from run import Lab, CASES
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from session import Client, logs, wait_for_socket
+from session import Client, assert_rc, output, wait_for_socket
 
 
 def check(client, lab):
-    def text(name, **args):
-        result = client.rpc("tools/call", name=name, arguments=args)
-        assert not result.get("isError"), result
-        return result["content"][0]["text"]
-
     work = CASES["M02"](lab)
     lab.stack.callback(work.close)
     next(work)
     client.tool("attach", pid=lab.pids["cache"])
-    # Replay the two mistakes from the live model run. The inner Promise
-    # outlives the callback and a JS flag does not unregister the breakpoint.
-    bad = client.script("""
-        const done = createCompletion();
-        let removed = false;
-        const bp = dbg.softwareBreakpoint("process_command_ascii", hit => {
-            if (removed) return;
-            removed = true;
-            (async () => {
-                try { await hit.thread.finish(); }
-                catch (e) { console.log(String(e)); }
-                finally { done.complete(); }
-            })();
-        });
-        try { if (!await done.wait(3000)) throw Error("missing hit"); }
-        finally { if (!removed) bp.remove(); }
-    """, result_wait_ms=5000)
-    assert "callback ended before step completed" in str(logs(bad)), bad
-    deadline = time.monotonic() + 8
-    while True:
+    # Keep the one-shot and bounded sampling paths independent. The active
+    # service can hit the site while the observer is being resumed.
+    for n in (1, 3):
+        condition="if" if n==1 else "while"
+        src=f'''#include <aidbg.h>
+            int main(void){{
+                int seen=0;
+                {condition} (aidbg_wait(3000)) {{
+                    if (aidbg_hit("process_command_ascii")) {{
+                        printf("worker=%d\\n",aidbg_tid());
+                        if (++seen == {n}) return 0;
+                    }}
+                }}
+                return 1;
+            }}'''
+        armed=client.c(src,until="armed")
+        assert armed["status"]=="armed" or armed["terminal"],armed
+        next(work)
+        done=client.wait(armed["script_id"])
+        assert_rc(done,0)
+        assert done["hits"]["delivered"]==n and output(done).count("worker=")==n,done
+        assert not client.tool("status")["paused_threads"]
+        assert " enabled " not in client.gdb("info breakpoints")
         lab.check()
-        status = text("status")
-        hits = re.search(r"(\d+) hits across (\d+) threads", status)
-        if hits and int(hits[1]) >= 100 and int(hits[2]) == 8:
-            break
-        assert time.monotonic() < deadline, status[:1000]
-        time.sleep(.1)
-    assert status.count("reported: breakpoint") == 1 and "truncated" not in status, status
-    cleared = text("gdb", command="clear process_command_ascii; info breakpoints")
-    assert "Target:" in cleared and " enabled " not in cleared and "truncated" not in cleared, cleared
-    next(work)
-    good = client.script("""
-        const done = createCompletion();
-        let calls = 0;
-        const bp = dbg.softwareBreakpointOnce("process_command_ascii", async hit => {
-            ++calls;
-            if (hit.breakpoint.listLocationsNow().length) throw Error("probe still armed");
-            await hit.thread.finish();
-            console.log((await hit.thread.backtrace(1))[0].symbol);
-            done.complete();
-        });
-        try { if (!await done.wait(3000)) throw Error("missing return"); }
-        finally { bp.remove(); }
-        await sleep(300);
-        console.log(calls);
-    """, result_wait_ms=5000)
-    assert logs(good)[-1] == [1] and not good["paused_threads"], good
-    assert " enabled " not in text("gdb", command="info breakpoints")
-    next(work)
-    client.tool("gdb", command="detach")
+    client.gdb("detach")
     next(work)
     lab.finish()
-    print(f"PASS {hits[0]}, clear visible, Once fired once, service still responding after detach")
+    print("Single and repeated observations cleanly disarmed, service responding after detach")
 
 
 if __name__ == "__main__":

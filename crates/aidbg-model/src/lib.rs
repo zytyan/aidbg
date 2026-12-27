@@ -77,7 +77,7 @@ impl TryFrom<i64> for JsInt {
         } else {
             Err(ModelError::new(
                 ErrorKind::InvalidInput,
-                "integer outside JS safe range",
+                "integer outside exact JSON number range",
             ))
         }
     }

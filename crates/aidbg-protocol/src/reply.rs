@@ -6,17 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Serialize, Deserialize)]
-pub struct DecodedInput {
-    pub handler: String,
-    pub tid: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct Output {
-    #[serde(default)]
-    pub script_id: u64,
     #[serde(skip)]
     pub control: bool,
     pub value: OutputItem,
@@ -32,16 +22,8 @@ pub enum OutputItem {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    Console,
     Fmt,
-    OperationResult,
-    ScriptComplete,
-    ScriptCancelled,
-    ScriptError,
-    CallbackError,
     StopSummary,
-    Diagnostic,
-    Action,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,24 +36,6 @@ pub struct OutputFrame {
     pub sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tid: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub values: Option<Vec<Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_line: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub column: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stack: Option<String>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
 }
 impl OutputItem {
     pub fn kind(&self) -> Option<Kind> {
@@ -92,7 +56,7 @@ impl OutputItem {
 #[serde(default)]
 pub struct SessionReply {
     pub result: Value,
-    pub waiting_inputs: Vec<DecodedInput>,
+    pub c_tasks: Value,
     pub output: Vec<Output>,
     pub error: Option<String>,
     pub target_error: Option<String>,
@@ -106,7 +70,6 @@ pub struct SessionReply {
 
     pub session: Option<SessionState>,
     pub diagnostic: Option<ModelError>,
-    pub waiting_events: Vec<WaitingEvent>,
     pub signals: Vec<SignalReport>,
     pub paused_stops: Vec<PausedStop>,
     pub process_output: Option<ProcessOutput>,
@@ -133,7 +96,6 @@ impl SessionReply {
                     state: s.state.clone(),
                 }),
                 events: decode("events", &s.events)?,
-                input_scripts: s.input_scripts.clone().into_iter().collect(),
                 outcomes: s.outcomes.clone().into_iter().collect(),
                 more_output: s.has_more_output,
                 output_dropped: s.output_dropped,
@@ -144,27 +106,12 @@ impl SessionReply {
         Ok(Self {
             session,
             result: decode("result", &r.result_json)?,
-            waiting_inputs: r
-                .waiting_inputs
-                .into_iter()
-                .map(|i| {
-                    Ok(DecodedInput {
-                        handler: i.handler,
-                        tid: i.tid,
-                        payload: if i.payload_json.is_empty() {
-                            None
-                        } else {
-                            Some(decode("input", &i.payload_json)?)
-                        },
-                    })
-                })
-                .collect::<Result<_>>()?,
+            c_tasks: decode("c_tasks", &r.c_tasks_json)?,
             output: r
-                .script_output
+                .session_output
                 .into_iter()
                 .map(|o| {
                     Ok(Output {
-                        script_id: o.script_id,
                         control: o.control,
                         value: serde_json::from_slice(&o.json)
                             .map_err(|e| ModelError::new(ErrorKind::Backend, e.to_string()))?,
@@ -182,7 +129,6 @@ impl SessionReply {
             output_dropped: r.output_dropped,
 
             diagnostic: decode("diagnostic", &r.diagnostic)?,
-            waiting_events: decode("waiting events", &r.waiting_events_json)?,
             signals: decode("signals", &r.signals_json)?,
             paused_stops: decode("paused stops", &r.paused_stops_json)?,
             process_output: decode("process output", &r.process_output_json)?,

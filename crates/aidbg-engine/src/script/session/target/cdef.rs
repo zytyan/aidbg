@@ -56,6 +56,10 @@ fn remap(mut node: Node, mut map: impl FnMut(usize) -> usize) -> Node {
 }
 
 impl Namespace {
+    /// Declarations are append-only within one debug-info generation.
+    /// Replaying an identical declaration does not invalidate a prepared site.
+    pub fn revision(&self) -> usize { self.seen.len() }
+
     pub fn imports_target(&self) -> bool {
         self.imports_target
     }

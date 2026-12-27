@@ -160,3 +160,82 @@ mod tests {
         }
     }
 }
+
+
+// A VM read job owns no Trace, no register access and no fallback to ptrace.
+// pidfd verification after each transfer rejects data from a reused PID.
+#[derive(Clone)]
+pub struct CReader {
+    source: Arc<ReadSource>,
+    reserved: Vec<Range<u64>>,
+}
+enum ReadSource {
+    Live {pid:i32, pidfd:Option<std::os::fd::OwnedFd>, root:PathBuf, start:u64},
+    Core(Arc<Core>),
+}
+impl Target {
+    pub fn c_reader(&self)->Result<CReader>{
+        match self {
+            Target::Core(c)=>Ok(CReader{source:Arc::new(ReadSource::Core(c.clone())),reserved:vec![]}),
+            Target::Live(t)=>{
+                t.require_traced()?;
+                t.verify()?;
+                let mut reserved=vec![];
+                if let Some(m)=t.c_reservation(){reserved.push(m.start..m.end)}
+                if let Some(m)=t.scratch{reserved.push(m.range())}
+                let src=ReadSource::Live{pid:t.pid,root:t.root.clone(),start:t.start,
+                    pidfd:t.trace.pidfd().ok().map(|fd|fd.try_clone()).transpose()?};
+                Ok(CReader{source:Arc::new(src),reserved})
+            }
+        }
+    }
+}
+impl CReader {
+    fn verify(&self)->Result<()> {
+        if let ReadSource::Live{pidfd,root,start,..}=&*self.source {
+            if let Some(fd)=pidfd {
+                let mut p=libc::pollfd{fd:fd.as_raw_fd(),events:libc::POLLIN,revents:0};
+                // SAFETY: one initialized descriptor kept alive by the reader.
+                if Errno::result(unsafe{libc::poll(&mut p,1,0)})?==0{return Ok(())}
+            }else if procfs::start_ticks(root)?==*start{return Ok(())}
+            return Err(error("C_PROGRAM_STALE: target exited while reading"))
+        }
+        Ok(())
+    }
+    fn allowed(&self,at:u64,n:usize)->Result<bool>{
+        Target::check_read_range(at,n)?;
+        Ok(!self.reserved.iter().any(|r| at<r.end && at+n as u64>r.start))
+    }
+    pub fn read(&self,at:u64,n:usize,prefetch:bool)->Result<Option<Vec<u8>>>{
+        if !self.allowed(at,n)? {
+            if prefetch {return Ok(None)}
+            return Err(error("C_BOUNDS: range overlaps debugger storage"))
+        }
+        let mut bytes=vec![0;n];
+        if n==0{return Ok(Some(bytes))}
+        match &*self.source {
+            ReadSource::Core(c)=>{
+                if prefetch {let len=c.read_prefix(at,&mut bytes)?; bytes.truncate(len);}
+                else {c.read_at(at,&mut bytes)?;}
+            }
+            ReadSource::Live{pid,..}=>{
+                let result=crate::trace::read_process_memory(*pid,at,&mut bytes);
+                self.verify()?;
+                let count=result?;
+                if count!=n && !prefetch {return Err(error("short read from target"))}
+                bytes.truncate(count);
+            }
+        }
+        crate::audit::memory(false,at,&bytes);
+        Ok(Some(bytes))
+    }
+    pub fn gather(&self,mut plan:ReadPlan)->Result<Option<Vec<u8>>>{
+        let ReadSource::Live{pid,..}=&*self.source else{return Ok(None)};
+        for r in &plan.ranges {if !self.allowed(r.base as u64,r.len)?{return Ok(None)}}
+        let mut bytes=vec![0;plan.bytes];
+        gather(&mut plan.ranges,&mut bytes,||self.verify(),|ranges,output|{
+            process_vm_readv(Pid::from_raw(*pid),&mut [IoSliceMut::new(output)],ranges)
+        })?;
+        Ok(Some(bytes))
+    }
+}

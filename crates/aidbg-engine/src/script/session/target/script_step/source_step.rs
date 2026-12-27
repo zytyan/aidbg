@@ -65,13 +65,13 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn advance_until(&mut self,task:&mut StepTask,stop:Stop,signals:&BTreeSet<i32>)->Result<bool>{
+    pub(super) fn advance_until(&mut self,task:&mut StepTask,stop:Stop)->Result<bool>{
         let tid=task.tid;
         let plan=task.until.as_mut().unwrap();
         if plan.armed() {
             if matches!(stop,Stop::Interrupt|Stop::Event(libc::PTRACE_EVENT_CLONE))
                 || (matches!(stop,Stop::Syscall) && self.filtered_syscall(tid)?)
-                || delivery_number(stop).is_some_and(|n|self.delivery(tid,n,signals)==Delivery::Forward) {
+                || delivery_number(stop).is_some_and(|n|self.delivery(tid,n)==Delivery::Forward) {
                 self.trace.resume(tid)?;
                 return Ok(false)
             }
@@ -81,11 +81,11 @@ impl Live {
                     plan.sites.iter().enumerate().any(|(i,&at)|pc==at &&
                         if cfg!(target_arch="x86_64"){slots==1<<(base+i)}else{address==Some(at)})
                 }),
-                Stop::Software{address} if self.suppressed(tid) || !self.new_step_event(tid)?=>plan.software.contains(&address),
+                Stop::Software{address} if !self.new_step_event(tid)?=>plan.software.contains(&address),
                 _=>false,
             };
             if !ours {
-                if let Stop::Software{address}=stop && (self.suppressed(tid) || (self.step_sites.contains_key(&address) && !self.new_step_event(tid)?)) {
+                if let Stop::Software{address}=stop && self.step_sites.contains_key(&address) && !self.new_step_event(tid)? {
                     self.cross_step_site(tid,address,task.deadline)?;
                     self.trace.resume(tid)?;
                     return Ok(false)

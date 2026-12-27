@@ -183,17 +183,17 @@ def summarize(rounds):
 # Local interactive latency limits in ms. Relative guards additionally catch
 # slowdowns well below these ceilings.
 def budget(name):
-    if name in ("docs", "docs.text", "status", "status.text", "script_wait", "reply_to_ask"):
+    if name in ("docs", "docs.text", "status", "status.text", "script_wait"):
         return 10
-    if name in ("initialize", "connect", "shell.ps", "script.elf", "script.simple", "inner.arm"):
+    if name in ("initialize", "connect", "shell.ps", "c.simple", "inner.hit", "inner.pause"):
         return 50
     if name.startswith("snapshot.deferred.") and name.count(".") == 2:
         return 30
     if name.startswith("snapshot."):
         return 1000 if ".cold" in name else 250
-    if name in ("run", "run.steps", "run.steps.catch", "run.steps.full", "flow.run_to_hit", "flow.save_to_inspect"):
+    if name in ("run", "flow.run_to_hit"):
         return 1500
-    if name.startswith(("core.", "types.", "inner.convert")):
+    if name.startswith(("core.", "types.", "c.native")):
         return 500
     return 200
 
@@ -375,7 +375,7 @@ def metadata(args, work, rev, rustc, targets, hashes, pinned):
         },
     }
     return dict(
-        schema=1,
+        schema=2,
         id=run_id,
         **rev,
         device=device(),

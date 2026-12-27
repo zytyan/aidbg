@@ -70,7 +70,7 @@ ROOT {
     "end" @End, "End if or while";
     "loop_break" @LoopBreak, "Leave the innermost while";
     "loop_continue" @LoopContinue, "Retest the innermost while";
-    "print-object" | "po" PrintObject(expr: Expr<'a>) => inspect::unsupported, "Unsupported. Use script_run";
+    "print-object" | "po" PrintObject(expr: Expr<'a>) => inspect::unsupported, "Unsupported. Use print EXPR or c_run";
     "printf" [Output] Printf(args: inspect::Printf<'a> as borrow) => inspect::printf, "FORMAT, EXPR...";
     "x" [Query] X(spec: Slash<ExamineSpec>, addr: Option<inspect::ExamineAddress<'a>> as borrow) => inspect::cmd_examine, "[/[COUNT][FMT][UNIT]] [ADDR]";
     "find" [Query] Find(plan: find::Search<'a> as borrow) => find::run, "[/[b|h|w|g][COUNT]] START, END|+LEN, VALUE...";
@@ -79,7 +79,7 @@ ROOT {
     "apropos" Apropos(query: SearchHelp as borrow) => cmd_apropos, "[-v] REGEXP";
     "help" Help(topic: Option<Expr<'a>>) => cmd_help, "Show command help";
     "ptype" [Query] Ptype(arg: Expr<'a>) => inspect::cmd_ptype, "NAME_OR_EXPR";
-    "call" [Control] @Call, "FUNCTION(ARGS) Execute on the selected live thread at frame 0. Send alone. Uses m.cdef then DWARF";
+    "call" [Control] @Call, "FUNCTION(ARGS) Execute on the selected live thread at frame 0. Send alone. Requires a DWARF prototype. Use c_run for explicit prototypes";
     "whatis" [Query] Whatis(arg: Expr<'a>) => inspect::cmd_whatis, "NAME_OR_EXPR";
     "disassemble" | "disas" [Query] Disassemble(mode: Slash<DisasMode>, range: disasm::Range<'a>) => disasm::cmd_disassemble, "[/r|/b|/m|/s] [START[,END|,+LEN]]";
     "list" | "l" [Query] List(arg: Option<Location<'a>>) => inspect::cmd_list, "[LOCATION|+|-|.]";

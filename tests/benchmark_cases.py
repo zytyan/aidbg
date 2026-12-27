@@ -11,26 +11,29 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from server_fixture import wait_for_socket
-from session import STEP_CATCH_TIMING, STEP_FULL_TIMING, STEP_TIMING, Client, logs
+import signal
+from session import Client, assert_rc
 from snapshot_timing import memory_kib, run_round
 
-HIT = """
-const address = (await dbg.requireSymbol("fixture_stop")).address;
-const hit = await dbg.measure(() => dbg.thread(dbg.pid).withPauseThis(thread => thread.runToAddress(address)));
-console.log((await dbg.thread(dbg.pid).backtrace(1))[0].pc === address, hit.elapsedMs);
-"""
-INSPECT = """
-const Packet = m.fromDwarf("Packet");
-const symbol = await dbg.requireSymbol("packet");
-const value = Packet.at(symbol.address);
-const batch = dbg.measure(() => {
-    for (let i=0; i<100; i++) {
-        if ((value.$toJS() as {length:number}).length !== 3) throw new Error("bad packet");
+HIT = """#include <aidbg.h>
+int main(void) {
+    if (aidbg_wait(3000)) {
+        if (aidbg_hit("fixture_stop")) {
+            target_local argument;
+            return argument->length;
+        }
     }
-});
-console.log(batch.elapsedMs);
+    return -1;
+}"""
+INSPECT = """
+extern struct Packet packet;
+int main(void) {
+    int sum=0;
+    for (int i=0; i<100; i++)
+        sum+=packet.length+packet.node->next->value;
+    return sum;
+}
 """
-
 
 class BenchClient(Client):
     def __init__(self, binary, socket):
@@ -47,16 +50,16 @@ class BenchClient(Client):
         assert not reply.get("target_error") and not reply.get("error"), (label, reply)
         self.samples[label].append(elapsed / 1e6)
         if name not in ("connect", "docs"):
-            op = "input" if name == "reply_to_ask" else name
-            script = reply["result"]["script_id"] if op in ("script_run", "script_wait") else None
-            self.requests.append((label, op, script))
-        if name in ("script_run", "gdb", "script_wait") and args.get("result_wait_ms") != 0:
-            assert reply["result"]["status"] == "completed", (label, reply)
-            assert not any(r["value"]["kind"] == "script_error" for r in reply["output"]), reply
+            script=reply["result"]["script_id"] if name in ("c_run","script_wait","script_cancel") else None
+            self.requests.append((label,name,script))
         return reply
 
-    def execute(self, label, src):
-        return logs(self.call(label, "script_run", src=src, result_wait_ms=10000))
+    def execute(self,label,src,rc,**args):
+        page=self.call(label,"c_run",src=src,result_wait_ms=5000,**args)["result"]
+        assert_rc(page,rc)
+        for field in ("compile_us","vm_us","bind_us","map_us"):
+            self.samples["inner."+label+"."+field.removesuffix("_us")].append(page[field]/1000)
+        return page
 
     def text(self, name):
         start = time.monotonic_ns()
@@ -68,7 +71,7 @@ class BenchClient(Client):
         return result["content"][0]["text"]
 
 
-def workload(c, socket, fixture, dump):
+def workload(c,socket,fixture):
     connected = c.call(
         "connect", "connect", session="benchmark-session-00000001", socket=str(socket), new_session=True
     )
@@ -80,129 +83,66 @@ def workload(c, socket, fixture, dump):
     run = c.call("run", "run", path=str(fixture), pause=True)
     pid = run["result"]["pid"]
     assert run["paused_threads"] == [pid] and run["result"]["scratchpad"], run
-    [[at_target, hit]] = c.execute("run_until", HIT)
-    assert at_target
-    c.samples["flow.run_to_hit"].append((time.monotonic_ns() - start) / 1e6)
-    c.samples["inner.until"].append(hit)
-    for _ in range(5):
-        assert c.call("status", "status")["paused_threads"] == [pid]
-        assert "State: paused" in c.text("status")
-        assert c.execute("script.simple", "console.log(6*7);") == [[42]]
-    assert c.call("shell.ps", "shell", command=f"ps -p {pid} -o pid=")["result"]["stdout"].strip() == str(pid)
-    assert c.execute("script.elf", 'console.log(dbg.elfInfo({module:"main"}).instance?.base);')[0][0]
+    fd=os.pidfd_open(pid)
+    try:
+        ready=c.call("c.arm","c_run",src=HIT,until="armed")["result"]
+        assert ready["status"]=="armed",ready
+        c.execute("c.concurrent","extern struct Packet packet;int main(){return packet.length;}",3)
+        c.call("startup.continue","gdb",command="continue")
+        hit=c.call("script_wait","script_wait",script_id=ready["script_id"],result_wait_ms=3500)["result"]
+        assert_rc(hit,3)
+        c.samples["flow.run_to_hit"].append((time.monotonic_ns()-start)/1e6)
+        c.samples["inner.hit"].append(hit["hits"]["longest_us"]/1000)
+        for _ in range(5):
+            assert not c.call("status","status")["paused_threads"]
+            assert c.text("status")
+            c.execute("c.simple","int main(void){return 6*7;}",42)
+        assert c.call("shell.ps","shell",command=f"ps -p {pid} -o pid=")["result"]["stdout"].strip()==str(pid)
+        for label,cmd in [
+            ("registers","info registers"),("memory","x/16xb packet"),("stack.first","bt"),
+            ("stack.repeat","bt"),("symbol","info symbol fixture_stop"),("disassemble","x/64i fixture_disassembly")
+        ]:
+            reply=c.call("gdb."+label,"gdb",command=cmd)
+            text="\n".join(r["value"].get("text","") for r in reply["output"])
+            assert text and not text.startswith("Error"),(label,text)
+        for _ in range(4):
+            c.execute("types.packet",INSPECT,3200)
+        paused=c.execute("c.pause",f"#include <aidbg.h>\nint main(void){{aidbg_pause(one({pid}),50){{return aidbg_tid();}}return -1;}}",pid)
+        assert paused["pauses"]["outstanding"]==0
+        c.samples["inner.pause"].append(paused["pauses"]["total_us"]/1000)
+        function="extern int fixture_status(unsigned, unsigned *); int main(){unsigned value=0; return fixture_status(7,&value) ? -1 : value;}"
+        c.execute("c.native.first",function,1,tid=pid)
+        c.execute("c.native.warm",function,1,tid=pid)
+        c.call("launch.detach","gdb",command="detach")
+    finally:
+        try:signal.pidfd_send_signal(fd,signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.close(fd)
 
-    for label, cmd in (
-        ("registers", "info registers"),
-        ("memory", "x/16xb packet"),
-        ("stack.first", "bt"),
-        ("stack.repeat", "bt"),
-        ("symbol", "info symbol fixture_stop"),
-        ("disassemble", "x/1024i fixture_disassembly"),
-    ):
-        reply = c.call("gdb." + label, "gdb", command=cmd)
-        out = reply["output"]
-        while reply["session"]["moreOutput"]:
-            reply = c.call("gdb." + label + ".page", "shell", command=":")
-            assert reply["output"], reply
-            out.extend(reply["output"])
-        text = "\n".join(row["value"]["text"] for row in out if row["value"]["kind"] == "fmt")
-        assert text and (not label.startswith("stack") or "fixture_stop" in text), (cmd, text)
-        if label == "disassemble":
-            assert len(text.splitlines()) >= 1024
-    for kind in ("first", "repeat"):
-        [[ms]] = c.execute("types." + kind, INSPECT)
-        c.samples["inner.convert100." + kind].append(ms)
-    assert c.execute(
-        "memory.write_read",
-        """
-        const address = (await dbg.requireSymbol("packet")).address;
-        dbg.memory.writeUint32(address, 42);
-        console.log(dbg.memory.readUint32(address));
-        dbg.memory.writeUint32(address, 3);
-    """,
-    ) == [[42]]
-    assert c.execute(
-        "step",
-        """
-        await dbg.thread(dbg.pid).withPauseThis(async t => {
-            const pc = (await t.backtrace(1))[0].pc;
-            await t.stepi();
-            console.log((await t.backtrace(1))[0].pc !== pc);
-        });
-    """,
-    ) == [[True]]
-
-    start = time.monotonic_ns()
-    question = c.call("ask", "script_run", src="console.log(await dbg.ask({},5000));", result_wait_ms=0)
-    inputs = question["waiting_inputs"]
-    while not inputs and time.monotonic_ns() - start < 3_000_000_000:
-        inputs = c.call("poll", "status")["waiting_inputs"]
-    answer = c.call("reply_to_ask", "reply_to_ask", handler=inputs[0]["handler"], data="ok")
-    done = c.call("script_wait", "script_wait", script_id=question["result"]["script_id"], result_wait_ms=5000)
-    assert logs(answer) + logs(done) == [["ok"]], (answer, done)
-    c.samples["flow.ask_answer"].append((time.monotonic_ns() - start) / 1e6)
-    c.samples.pop("poll", None)
-
-    start = time.monotonic_ns()
-    c.execute("core.save", f'await dbg.coredump({json.dumps(str(dump))}, "full");')
-    c.execute("kill", "await dbg.kill();")
-    core = c.call("core.open", "core_open", path=str(dump), executable=str(fixture))
-    assert core["result"]["dwarf_available"]
-    assert c.execute("core.snapshot", """
-        const frames = (await dbg.snapshot()).threads[0].frames;
-        console.log(frames.some(f => f.symbol === "fixture_stop"));
-    """) == [[True]]
-    c.samples["flow.save_to_inspect"].append((time.monotonic_ns() - start) / 1e6)
-
-    c.call("run.steps", "run", path=str(fixture), pause=True, arg=["steps"])
-    [[next_ms, source_ms]] = c.execute("step.scenario", STEP_TIMING)
-    c.samples["inner.next1024"].append(next_ms)
-    c.samples["inner.step16"].append(source_ms)
-    assert c.execute("exit.steps", """
-        await fmt.gdb("continue");
-        console.log((await dbg.waitExit(3000)).kind);
-    """) == [["exit"]]
-
-    c.call("run.steps.catch", "run", path=str(fixture), pause=True, arg=["steps"])
-    [[caught_ms]] = c.execute("step.catch", STEP_CATCH_TIMING)
-    c.samples["inner.next1024.catch"].append(caught_ms)
-    c.execute("kill.steps.catch", "await dbg.kill();")
-
-    c.call("run.steps.full", "run", path=str(fixture), pause=True, arg=["steps"])
-    [[full_ms]] = c.execute("step.full", STEP_FULL_TIMING)
-    c.samples["inner.next1024.full"].append(full_ms)
-    c.execute("kill.steps.full", "await dbg.kill();")
-
-    with subprocess.Popen([fixture, "attach"], stdout=subprocess.PIPE) as target:
+    with subprocess.Popen([fixture,"attach-signals"],stdout=subprocess.PIPE) as target:
         try:
-            assert select.select([target.stdout], [], [], 5)[0] and target.stdout.readline() == b"ready\n"
-            attached = c.call("attach", "attach", pid=target.pid)
+            assert select.select([target.stdout],[],[],5)[0] and target.stdout.readline()==b"ready\n"
+            attached=c.call("attach","attach",pid=target.pid)
             assert not attached["paused_threads"]
-            c.execute("detach", "await dbg.detach();")
+            c.call("detach","gdb",command="detach")
         finally:
             target.kill()
 
 
-def attribute(requests, log):
+def attribute(requests,log):
     prefix = "aidbg request timing "
     records = [json.loads(line[len(prefix) :]) for line in log.splitlines() if line.startswith(prefix)]
-    observed = {r["operation"] for r in records}
-    workers = iter(r for r in records if "worker_ns" in r)
-    labels = {}
-    for label, op, script in requests:
-        # core_open loads on a background thread, then commits via Command::Result.
-        for expected in [op, "result"] if op == "core_open" else [op]:
-            # Older workers do not instrument these two early-return paths.
-            if expected in ("status", "core_open") and expected not in observed:
-                continue
-            r = next(workers, {})
-            assert (r.get("operation"), r.get("script_id")) == (expected, script), (label, r)
-            assert sum(r["phases_ns"].values()) == r["worker_ns"]
-            labels[r["request_id"]] = label if expected == op else label + ".reply"
-    assert next(workers, None) is None
-    for r in records:
-        r["case"] = labels[r["request_id"]]
-    assert {"input", "event"} <= {r["phase"] for r in records if "elapsed_ns" in r}
+    workers=iter(r for r in records if "worker_ns" in r)
+    labels={}
+    for label,op,script in requests:
+        row=next(workers,{})
+        assert (row.get("operation"),row.get("script_id"))==(op,script),(label,row)
+        assert sum(row["phases_ns"].values())==row["worker_ns"]
+        labels[row["request_id"]]=label
+    assert next(workers,None) is None
+    for row in records:
+        row["case"]=labels[row["request_id"]]
+    assert any(r.get("phase")=="c_program" for r in records)
     return records
 
 
@@ -220,7 +160,7 @@ def live(binaries, fixture, profile):
                 client = BenchClient(binaries / "aidbg", socket)
                 client.samples["initialize"].append((time.monotonic_ns() - start) / 1e6)
                 try:
-                    workload(client, socket, fixture, Path(tmp) / "dump.zst")
+                    workload(client, socket, fixture)
                     memory = {"client": memory_kib(client.process.pid), "server": memory_kib(server.pid)}
                 finally:
                     client.close()

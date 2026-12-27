@@ -74,6 +74,12 @@ pub(crate) fn session_program(tid: i32, slots: &[Option<(u64, Kind)>]) -> Result
     hardware::program_raw(tid, &hardware)
 }
 
+/// Verify that the bank contains only the specified execution points.
+/// C group acquisition starts from an empty, verified bank.
+pub(crate) fn check_execution(tid:i32,sites:&[u64])->Result<usize>{
+    hardware::check_execution(tid,sites)
+}
+
 pub(crate) fn session_prepare_resume(tid: i32, execution: bool) -> Result<()> {
     hardware::prepare_resume(tid, execution)
 }
@@ -103,6 +109,19 @@ mod hardware {
         Ok(())
     }
 
+    pub(super) fn check_execution(tid:i32,sites:&[u64])->Result<usize>{
+        let pid=Pid::from_raw(tid);
+        let control=ptrace::read_user(pid,debug_offset(7) as ptrace::AddressType)? as u64;
+        for slot in 0..super::SLOTS {
+            let active=control>>(slot*2)&3;
+            let mismatch=if let Some(&address)=sites.get(slot){
+                active!=1 || control>>(16+slot*4)&15!=0 ||
+                    ptrace::read_user(pid,debug_offset(slot) as ptrace::AddressType)? as u64!=address
+            }else{active!=0};
+            if mismatch {return Err(crate::error(format!("thread {tid} debug slot {slot} has an unexpected owner or address")))}
+        }
+        Ok(super::SLOTS)
+    }
     pub(super) fn triggered(tid: i32) -> Result<u64> {
         // The low four status bits identify the triggered debug registers.
         Ok(

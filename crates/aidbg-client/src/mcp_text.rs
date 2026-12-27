@@ -92,14 +92,11 @@ pub struct Presentation {
 }
 
 use aidbg_model::session::*;
-use aidbg_protocol::reply::{Kind, Output, OutputFrame, OutputItem, SessionReply};
+use aidbg_protocol::reply::{Kind, Output, OutputItem, SessionReply};
 #[path = "output_buffer.rs"]
 mod output_buffer;
 #[path = "render.rs"]
 mod render;
-#[path = "result_text.rs"]
-mod result_text;
-use result_text::*;
 #[cfg(test)]
 #[path = "reply_tests.rs"]
 mod reply_tests;
@@ -179,49 +176,33 @@ fn fatal_signal_prompt(data: &SessionReply) -> Option<String> {
     } else {
         format!("All threads paused ({}).", data.paused_threads.len())
     };
-    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with await dbg.thread({tid}).backtrace(8). dbg.thread({tid}).deliverSignalAndResume() or detach may terminate the process. Use discardSignalAndStayPaused() to discard and inspect, or discardSignalAndResume() to discard and resume. An unchanged fault may recur."))
+    Some(format!("Fatal {signal} pending on thread {tid}. {freeze} Watchdog risk. Inspect with gdb thread {tid} and bt. Continuing or detaching may deliver the fatal signal and terminate the target."))
 }
 
-fn check_failure_prompt(data: &SessionReply) -> &'static str {
-    if data.paused_stops.iter().any(|stop| stop.reason == "exec") {
-        "This script did not run. Threads are paused at launch. Fix it and retry script_run on this process. Set up probes before continuing."
-    } else if !data.paused_threads.is_empty() {
-        "This script did not run. Threads are paused. Check status for the stop reason before retrying script_run. No resume in this script took effect."
-    } else {
-        "This script did not run. Fix it and retry script_run in the same session."
-    }
-}
-
-// Generate follow-up calls from session state, shared by text and structured output.
 impl Presentation {
-    fn followups(&self, data: &SessionReply) -> Vec<String> {
-        let mut prompts = Vec::new();
-        let session = data.session.as_ref();
-        let current = data.result["script_id"].as_u64();
-        for input in &data.waiting_inputs {
-            let handler = serde_json::json!(input.handler);
-            prompts.push(format!(r#"reply_to_ask({{handler: {handler}, data: "your answer"}}) or reject_ask({{handler: {handler}, msg: "cancelled"}})"#));
-        }
-        let buffered = session.is_some_and(|s| s.more_output)
-            || data.process_output.as_ref().is_some_and(|p| p.more || p.released.iter().flatten().any(|r| r.more));
-        let collect = if buffered {
-            self.remainder.front().map(|(r,_)|r.script_id)
-                .or_else(|| data.output.last().map(|r|r.script_id))
-                .or(current.filter(|_| data.result["status"] != "check_failed"))
-                .or_else(|| data.running_scripts.first().copied())
-        } else { None };
-        if let Some(id) = collect {
-            prompts.push(format!("Collect buffered output with script_wait({{script_id: {id}, result_wait_ms: 0}})."));
-        } else if buffered {
-            prompts.push(r#"Collect buffered session output with script_run({src: "void 0"})."#.into());
-        }
-        let pending = matches!(data.result["status"].as_str(),Some("accepted"|"wait_timeout"));
-        for id in data.running_scripts.iter().copied().chain(current.filter(|id| pending && !data.running_scripts.contains(id))) {
-            if Some(id) == collect || session.is_some_and(|s| s.input_scripts.values().any(|v| *v == id))
-                || (!data.waiting_inputs.is_empty() && session.is_none_or(|s| s.input_scripts.is_empty())) {
-                continue;
+    fn followups(&self, data:&SessionReply)->Vec<String>{
+        let result=&data.result;
+        let mut prompts=Vec::new();
+        if let Some(id)=result["script_id"].as_u64(){
+            if result["more"]==true {
+                prompts.push(format!("More records available. Use script_wait({{script_id:{id}, after:{}, result_wait_ms:0}}).", result["next"]));
+            }else if result["terminal"]!=true{
+                if result["status"]=="armed" && result["active"].is_object(){
+                    prompts.push("Trigger normal business activity now. For a launch stopped at exec, send gdb({command:\"continue\"}) first.".into());
+                }
+                if result["calls"]["pending"].is_string() || result["calls"]["unknown"]==true {
+                    prompts.push("A native call may still have effects. Do not resubmit it.".into());
+                }
+                prompts.push(format!("Use script_wait({{script_id:{id},result_wait_ms:1000}}) or script_cancel({{script_id:{id}}})."));
             }
-            prompts.push(format!("Wait with script_wait({{script_id: {id}, result_wait_ms: 1000}})."));
+        }
+        for &id in &data.running_scripts{
+            if result["script_id"].as_u64()!=Some(id){
+                prompts.push(format!("C #{id} active. Check script_wait({{script_id:{id},result_wait_ms:0}})."));
+            }
+        }
+        if data.session.as_ref().is_some_and(|s|s.more_output) || data.process_output.as_ref().is_some_and(|p|p.more) {
+            prompts.push("For buffered GDB or process output use another GDB command when idle.".into());
         }
         prompts
     }
@@ -234,18 +215,14 @@ fn structured_reply(
     version: Option<&str>,
 ) -> serde_json::Result<Value> {
     let mut prompts = Vec::new();
-    let rejected = result.result["status"] == "check_failed";
-    if rejected {
-        prompts.push(check_failure_prompt(result));
-    }
     let fatal = fatal_signal_prompt(result);
     if let Some(prompt) = fatal.as_deref() {
         prompts.push(prompt);
-    } else if !rejected && result.paused_stops.iter().any(|stop| stop.reason == "exec") {
-        prompts.push("Paused at exec. Set probes, then use gdb({command: \"continue\"}).");
-    } else if !rejected && !result.paused_threads.is_empty() {
+    } else if result.paused_stops.iter().any(|stop| stop.reason == "exec") {
+        prompts.push("Paused at exec. To observe startup use c_run with until=armed before gdb({command: \"continue\"}).");
+    } else if !result.paused_threads.is_empty() {
         prompts.push(
-            "Target threads are paused by the debugger. Use GDB continue for an intentional GDB stop, or inspect await dbg.thread(tid).backtrace(8) before choosing deliverSignalAndResume(), discardSignalAndStayPaused() or discardSignalAndResume().",
+            "Inspect status before resuming paused threads. Continuing a fault may terminate the process.",
         );
     }
     prompts.extend(followups.iter().map(String::as_str));
@@ -288,15 +265,7 @@ impl Presentation {
     ) -> CallToolResult {
         self.page(&mut data, tool, structured);
         let result = &data.result;
-        let id = result["script_id"].as_u64();
-        let status = result["status"].as_str().unwrap_or_default();
-
-        let mut failed = data.error.is_some()
-            || matches!(status, "check_failed" | "failed")
-            || data
-                .output
-                .iter()
-                .any(|r| Some(r.script_id) == id && r.value.kind() == Some(Kind::ScriptError));
+        let mut failed = data.error.is_some() || result["error"].is_string();
         if structured {
             let doc = match structured_reply(self.followups(&data), &data, tool, version) {
                 Ok(v) => v,
@@ -346,7 +315,7 @@ impl Presentation {
                 state(target, result)
             ));
             if result["reason"] == "exec" && data.paused_stops.iter().any(|stop| stop.reason == "exec") {
-                blocks.push("Paused at exec. Set probes, then use gdb({command: \"continue\"}).".into());
+                blocks.push("Paused at exec. To observe startup use c_run with until=armed before gdb({command: \"continue\"}).".into());
             }
             if result["scratchpad_skipped"] == true { blocks.push("Scratchpad preparation skipped.".into()); }
             if let Some(warning) = result["scratchpad_error"].as_str() {
@@ -376,16 +345,7 @@ impl Presentation {
         }
 
         match tool {
-            "script_run" | "script_wait" | "gdb" => {}
-            "run" | "attach" => {}
-            "reply_to_ask" | "reject_ask" if result["handler"].is_string() => {
-                let verb = if tool == "reply_to_ask" {
-                    "Answered"
-                } else {
-                    "Interrupted"
-                };
-                blocks.push(format!("{verb} {}.", scalar(&result["handler"])));
-            }
+            "c_run" | "script_wait" | "script_cancel" | "gdb" | "run" | "attach" => {}
             "shell" if result.is_object() => {
                 let status = if result["timed_out"] == true { "Timed out".to_owned() }
                     else if result["signal"].is_number() { format!("Signal {}", result["signal"]) }
@@ -411,10 +371,6 @@ impl Presentation {
             _ => {}
         }
 
-        if status == "check_failed" {
-            blocks.push(diagnostics(id, rows(&result["diagnostics"]), check_failure_prompt(&data)));
-        }
-
         self.activity(&data, session, tool, &mut ordinary, &mut blocks);
         let text = if blocks.is_empty() && ordinary.is_empty() {
             String::from("OK")
@@ -422,15 +378,7 @@ impl Presentation {
             limited_text(ordinary, blocks)
         };
         let content = vec![ContentBlock::text(text)];
-        let mut reply = if failed {
-            CallToolResult::error(content)
-        } else {
-            CallToolResult::success(content)
-        };
-        if status == "check_failed" && structured_fits(result) {
-            reply.structured_content = Some(result.clone());
-        }
-        reply
+        if failed {CallToolResult::error(content)} else {CallToolResult::success(content)}
     }
 }
 

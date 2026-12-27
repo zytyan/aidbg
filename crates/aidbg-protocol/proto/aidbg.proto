@@ -10,21 +10,23 @@ service Debugger {
   rpc Status (HeartbeatRequest) returns (ToolReply);
   rpc Attach (AttachRequest) returns (ToolReply);
   rpc Gdb (GdbRequest) returns (ToolReply);
-  rpc ScriptRun (RunScriptRequest) returns (stream ScriptFrame);
+  rpc DecideSignal (SignalRequest) returns (ToolReply);
+  rpc CRun (CRunRequest) returns (stream ScriptFrame);
   rpc ScriptWait (WaitScriptRequest) returns (ToolReply);
   rpc CoreOpen (OpenCoreRequest) returns (ToolReply);
   rpc Shell (ShellRequest) returns (ToolReply);
-  rpc ReplyToAsk (ReplyToAskRequest) returns (ToolReply);
-  rpc RejectAsk (RejectAskRequest) returns (ToolReply);
+  rpc ScriptCancel (CancelScriptRequest) returns (ToolReply);
+  rpc CClear (ClearCRequest) returns (ToolReply);
   rpc Snapshot (SessionSnapshotRequest) returns (ToolReply);
   rpc SnapshotSymbols (SessionSnapshotSymbolsRequest) returns (ToolReply);
 }
 
 message AuditCursor { uint64 after = 1; bool end = 2; }
 message AuditBatch { bytes rows = 1; uint64 through = 2; bool more = 3; uint64 unix_us = 4; }
-message HeartbeatReply { optional string server_version = 1; }
+message HeartbeatReply { optional string server_version = 1; uint32 c_protocol = 2; }
 message HeartbeatRequest {
   optional bool create_session = 1;
+  uint32 c_protocol = 2;
 }
 message RunProcessRequest {
   string path = 1;
@@ -33,16 +35,19 @@ message RunProcessRequest {
   optional bool scratchpad = 4;
 }
 message AttachRequest { int32 pid = 1; reserved 2; optional bool scratchpad = 3; }
-message RunScriptRequest {
+message CRunRequest {
   oneof source { string src = 1; string server = 4; }
   uint32 result_wait_ms = 2;
-  reserved "run";
-  // Reject old combined requests. Ignoring field 3 would run the script on the current target.
-  optional bytes rejected_launch = 3;
+  reserved 3;
   optional string client_file = 5;
   bool audit_check = 6;
+  optional int32 tid = 7;
+  string until = 8;
+  string request_id = 9;
 }
-message WaitScriptRequest { uint64 script_id = 1; uint32 result_wait_ms = 2; }
+message WaitScriptRequest { uint64 script_id = 1; uint32 result_wait_ms = 2; optional uint64 after = 3; }
+message CancelScriptRequest { uint64 script_id = 1; }
+message ClearCRequest {}
 message OpenCoreRequest {
   string path = 1;
   optional string executable = 2;
@@ -54,14 +59,6 @@ message ShellRequest {
   optional string cwd = 2;
   optional uint32 timeout_ms = 3;
 }
-message ReplyToAskRequest {
-  string handler = 1;
-  string data = 2;
-}
-message RejectAskRequest {
-  string handler = 1;
-  optional string msg = 2;
-}
 message SessionSnapshotRequest {
   optional int32 tid = 1;
   bool context = 2;
@@ -71,26 +68,21 @@ message SessionSnapshotRequest {
   optional uint32 thread_limit = 6;
 }
 message SessionSnapshotSymbolsRequest { string snapshot_id = 1; }
-message WaitingInput {
-  string handler = 1;
-  optional int32 tid = 2;
-  bytes payload_json = 3;
-}
-message ScriptOutput {
+message SessionOutput {
+  reserved 1;
   bool control = 3;
-  uint64 script_id = 1;
   bytes json = 2;
 }
 message ToolReply {
   bytes result_json = 1;
   optional string error = 2;
   repeated int32 paused_threads = 3;
-  repeated WaitingInput waiting_inputs = 4;
-  repeated ScriptOutput script_output = 5;
+  reserved 4;
+  repeated SessionOutput session_output = 5;
   bool output_dropped = 6;
   repeated uint64 running_scripts = 7;
   optional string target_error = 8;
-  bytes waiting_events_json = 9;
+  reserved 9;
   bytes signals_json = 10;
   uint32 pending_events = 11;
   bool event_queue_full = 12;
@@ -101,6 +93,20 @@ message ToolReply {
   uint64 dropped_events = 17;
   uint64 dropped_signals = 18;
   bytes diagnostic = 19;
+  bytes c_tasks_json = 20;
+}
+
+// Interactive stop controls must refer to the exact stop shown by the UI.
+message SignalRequest {
+  int32 tid = 1;
+  uint64 sequence = 2;
+  enum Action {
+    UNSPECIFIED = 0;
+    DISCARD = 1;
+    DISCARD_RESUME = 2;
+    DELIVER_RESUME = 3;
+  }
+  Action action = 3;
 }
 
 message GdbRequest {
@@ -113,7 +119,7 @@ message SessionState {
  optional int32 pid = 1;
  string state = 2;
  bytes events = 3;
- map<string,uint64> input_scripts = 4;
+ reserved 4;
  map<uint64,string> outcomes = 5;
  bool has_more_output = 6;
  bool output_dropped = 7;
@@ -130,6 +136,6 @@ message ScriptFrame {
 message ScriptAudit {
   uint64 id = 1;
   string src = 2;
-  string globals = 3;
+  reserved 3;
   bytes result_json = 4;
 }

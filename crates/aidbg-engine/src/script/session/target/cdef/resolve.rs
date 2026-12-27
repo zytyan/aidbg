@@ -108,7 +108,7 @@ impl Namespace {
                         (Some(a), Some(b)) if a != b => format!(" (declared {a} bytes, DWARF {b})"),
                         _ => String::new(),
                     };
-                    warnings.push(format!("Warning: m.cdef declaration of {name} differs from DWARF{detail}. Using the handwritten declaration."));
+                    warnings.push(format!("Warning: explicit declaration of {name} differs from DWARF{detail}. Using the handwritten declaration."));
                 }
             }
         }
@@ -162,7 +162,7 @@ impl TypeSource {
             };
             let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 2, module)?;
             if matches.len() != 1 || !matches!(matches[0].1.nodes[matches[0].1.root], Node::Function { .. }) {
-                return Err(error(format!("no unique DWARF function declaration for {qualified:?}; declare its prototype with m.cdef")));
+                return Err(error(format!("no unique DWARF function declaration for {qualified:?}. Use c_run with tid and a C prototype.")));
             }
             types.prefer(matches.pop().unwrap().1)
         };

@@ -2,7 +2,7 @@
 """Verify cross-module DWARF from a late stop inside the libuv fixture's wait."""
 
 import argparse
-import json
+import re
 import os
 import signal
 import subprocess
@@ -13,25 +13,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server_fixture import wait_for_socket
-from session import Client, logs
+from session import Client, assert_rc, output
 
-PROBE = """
-const loop = await dbg.requireSymbol("service_loop");
-const callback = await dbg.requireSymbol("consume");
-const timer = await dbg.requireSymbol("ready");
-const loopType = !!(await m.typeOfVar("service_loop"));
-console.log(dbg.stringify(await dbg.thread(dbg.pid).withPauseThis(async thread => {
-    const frames = await thread.backtrace(10);
-    const lookup = async (expr:string) => (await thread.eval(expr)).value;
-    return {
-        frames:frames.map(f => f.symbol), loop:loop.address, loopType,
-        active:String(await lookup("service_loop.active_handles")),
-        asyncLoop:String(await lookup("notifications.loop")),
-        asyncCallback:String(await lookup("notifications.async_cb")),
-        timerCallback:String(await lookup("startup.timer_cb")),
-        callback:callback.address,timer:timer.address
-    };
-})));
+PROBE = r"""#include <aidbg.h>
+#include <stdio.h>
+extern uv_loop_t service_loop;
+extern uv_async_t notifications;
+extern uv_timer_t startup;
+int main(void) {
+    aidbg_pause(one(MAIN_TID), 75) {
+        printf("active=%u loop=%p async=%p timer=%p\n",service_loop.active_handles,
+               (void *)notifications.loop, (void *)notifications.async_cb, (void *)startup.timer_cb);
+        aidbg_bt(10);
+    }
+    return 0;
+}
 """
 
 
@@ -53,40 +49,18 @@ def verify(bin_dir, service):
                 time.sleep(0.025)
             else:
                 raise RuntimeError("service did not reach epoll wait")
-            result = client.tool("script_run", src=PROBE, result_wait_ms=10000)
-            values = logs(result)
-            if not values:
-                raise AssertionError(result)
-            data = json.loads(values[0][0])
-            if not data["loopType"]:
-                issues = [x["value"].get("code") for x in result["output"]]
-                assert "DWARF_LOOKUP_LIMIT" in issues, result
-                print(
-                    "Cold typeOfVar reached its foreground budget; checking the warmed index",
-                    flush=True,
-                )
-                retry = client.tool(
-                    "script_run",
-                    src="""
-                    for (let i=0; i<8; ++i) {
-                        await sleep(200);
-                        if (await m.typeOfVar("service_loop")) { console.log(true); break; }
-                    }
-                """,
-                    result_wait_ms=12000,
-                )
-                data["loopType"] = logs(retry) == [[True]]
-                if not data["loopType"]:
-                    print(retry, flush=True)
-            print(json.dumps(data))
-            assert "epoll_pwait" in data["frames"] and "uv_run" in data["frames"], data
-            assert data["loopType"] and int(data["active"], 0) == 1, data
-            for field, expected in (
-                ("asyncLoop", "loop"),
-                ("asyncCallback", "callback"),
-                ("timerCallback", "timer"),
-            ):
-                assert int(data[field], 0) == int(data[expected], 0), data
+            # Obtain independent symbol addresses before taking the frame snapshot.
+            oracle = [int(re.search(r"0x[0-9a-f]+",client.gdb(f"info address {name}")).group(),16)
+                      for name in ("service_loop","consume","ready")]
+            result = client.c(PROBE.replace("MAIN_TID",str(pid)),result_wait_ms=10000)
+            assert_rc(result,0)
+            trace = output(result)
+            print(trace)
+            assert "epoll" in trace and "uv_run" in trace, trace
+            sample = re.search(r"active=1 loop=(0x\w+) async=(0x\w+) timer=(0x\w+)",trace)
+            assert sample and [int(x,16) for x in sample.groups()] == oracle, (trace,oracle)
+            assert not client.tool("status")["paused_threads"]
+            client.gdb("detach")
         finally:
             try:
                 if client:

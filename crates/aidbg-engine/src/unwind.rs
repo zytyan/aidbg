@@ -598,8 +598,13 @@ impl Images {
         deadline: Option<Instant>,
         live: Option<(&Path, &[Module], Option<&Metadata>)>,
     ) {
-        // A large DWARF line table must not consume the time available for
-        // naming callers whose ELF symbols are already loaded.
+        self.symbolize_names(stack,deadline);
+        self.symbolize_sources(stack,deadline,live);
+    }
+
+    // C backtraces need only PC and function. Reading line tables, variables
+    // and inline frames here could consume the entire stop budget.
+    pub(crate) fn symbolize_names(&self, stack: &mut Stack, deadline: Option<Instant>) {
         let names = crate::snapshot_timing::phase("elf_names");
         let mut matches = BTreeMap::new();
         for frame in &mut stack.frames {
@@ -639,6 +644,14 @@ impl Images {
             });
         }
         drop(names);
+    }
+
+    fn symbolize_sources(
+        &self,
+        stack: &mut Stack,
+        deadline: Option<Instant>,
+        live: Option<(&Path, &[Module], Option<&Metadata>)>,
+    ) {
         let mut loaded = BTreeMap::new();
         for frame in &mut stack.frames {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

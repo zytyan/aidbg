@@ -8,9 +8,9 @@ use serde_json::json;
 fn status_leaves_paginated_output_in_its_session() {
     let mut first = Presentation::default();
     let reply = document(
-        json!({"output":[{"value":{"kind":"console","text":"x".repeat(TEXT_BUDGET)}},{"value":{"kind":"console","text":"rest"}}]}),
+        json!({"output":[{"value":{"kind":"fmt","text":"x".repeat(TEXT_BUDGET)}},{"value":{"kind":"fmt","text":"rest"}}]}),
     );
-    first.render(reply, "script_run", None, false, None);
+    first.render(reply, "gdb", None, false, None);
     let empty = || document(json!({"output":[],"session":{"moreOutput":false}}));
     let status = first
         .render(empty(), "status", None, true, None)
@@ -19,12 +19,12 @@ fn status_leaves_paginated_output_in_its_session() {
     assert_eq!(status["session"]["moreOutput"], true);
     assert!(status["output"].as_array().unwrap().is_empty());
     let other = Presentation::default()
-        .render(empty(), "script_wait", None, true, None)
+        .render(empty(), "gdb", None, true, None)
         .structured_content
         .unwrap();
     assert_eq!(other["session"]["moreOutput"], false);
     let next = first
-        .render(empty(), "script_wait", None, true, None)
+        .render(empty(), "gdb", None, true, None)
         .structured_content
         .unwrap();
     assert_eq!(next["output"][0]["value"]["text"], "rest");
@@ -35,13 +35,13 @@ fn status_leaves_paginated_output_in_its_session() {
 fn global_budget_preserves_stop_and_reports_utf8_clipping() {
     let reply = document(json!({
         "output": [
-            {"value":{"kind":"console", "text":"火".repeat(TEXT_BUDGET)}},
+            {"value":{"kind":"fmt", "text":"火".repeat(TEXT_BUDGET)}},
             ], "session":{"moreOutput":true,
                 "events":[{"sequence":1,"kind":"signal","tid":10,"paused":true,
                     "name":"SIGSEGV","faultAddress":"0x18"}]},
         "process_output":{"pid":10,"chunks":[["stdout","more"]],"more":true,"truncated":true}
     }));
-    let result = Presentation::default().render(reply, "script_run", None, false, None);
+    let result = Presentation::default().render(reply, "gdb", None, false, None);
     let text = &result.content[0].as_text().unwrap().text;
     assert!(text.len() <= TEXT_BUDGET);
     assert!(text.contains("Output truncated for display"));
@@ -56,7 +56,7 @@ fn structured_output_has_a_resource_limit() {
         "result":"x".repeat(STRUCTURED_BUDGET),
         "paused_stops":[{"tid":9,"reason":"signal","signalName":"SIGSEGV"}],
     }));
-    let result = Presentation::default().render(reply, "script_run", None, true, None);
+    let result = Presentation::default().render(reply, "gdb", None, true, None);
     let text = &result.content[0].as_text().unwrap().text;
     assert_eq!(result.is_error, Some(true));
     assert!(result.structured_content.is_none());
@@ -124,74 +124,69 @@ fn diagnostic_in_both_formats() {
 }
 
 #[test]
-fn completion_stays_with_full_page() {
+fn stop_summary_stays_with_full_page() {
     let mut reply = document(json!({"output":[
-        {"script_id":1,"value":{"kind":"console","text":"x".repeat(TEXT_BUDGET)}},
-        {"script_id":1,"value":{"kind":"script_complete"}},
-        {"script_id":2,"value":{"kind":"console","text":"rest"}}
+        {"value":{"kind":"fmt","text":"x".repeat(TEXT_BUDGET)}},
+        {"value":{"kind":"stop_summary","text":"paused"}},
+        {"value":{"kind":"fmt","text":"rest"}}
     ]}));
     reply.output[1].control = true;
     let mut p = Presentation::default();
-    p.page(&mut reply, "script_wait", false);
+    p.page(&mut reply, "gdb", false);
     assert_eq!(reply.output.len(), 2);
     assert!(reply.session.unwrap().more_output);
     assert_eq!(p.remainder.len(), 1);
 }
 
 #[test]
-fn check_failure_uses_the_actual_stop_state_and_keeps_all_locations() {
-    for paused in [false, true] {
-        let rows = [1,5].map(|col|json!({
-            "code":"2339","source":"typescript","range":{"line":1,"column":col,"start":col-1},
-            "source_line":"bad.a + bad.b","message":"Unknown field"
-        }));
-        let reply = SessionReply {
-            result:json!({"status":"check_failed","script_id":4,"diagnostics":rows}),
-            paused_threads:if paused {vec![11]} else {vec![]},
-            ..Default::default()
-        };
-        let doc=structured_reply(vec![],&reply,"script_run",None).unwrap();
-        let prompt=doc["prompts"][0].as_str().unwrap();
-        assert!(prompt.contains("This script did not run"));
-        assert_eq!(prompt.contains("Threads are paused"),paused);
-        assert_eq!(doc["result"]["diagnostics"],json!(rows));
-        let rendered=Presentation::default().render(reply,"script_run",None,false,None);
-        let text=&rendered.content[0].as_text().unwrap().text;
-        assert!(text.contains(prompt) && text.contains("script.ts:1:1") && text.contains("script.ts:1:5"));
-        assert_eq!(text.matches("bad.a + bad.b").count(),1);
-    }
-}
-
-#[test]
-fn followups_use_the_buffered_script_even_after_a_different_call() {
-    for structured in [false,true] {
-        let mut p = Presentation::default();
-        let reply = document(json!({
-            "result":{"script_id":3,"status":"completed"},
-            "output":[{"script_id":3,"value":{"kind":"console","text":"x".repeat(1_100_000)}},
-                      {"script_id":3,"value":{"kind":"console","text":"more"}}]
-        }));
-        let r=p.render(reply,"script_run",None,structured,None);
-        let expected="script_wait({script_id: 3, result_wait_ms: 0})";
-        let text=if structured {r.structured_content.unwrap()["prompts"].to_string()}
-            else {r.content[0].as_text().unwrap().text.clone()};
-        assert!(text.contains(expected));
-        let status=p.render(document(json!({})), "status",None,false,None);
-        assert!(status.content[0].as_text().unwrap().text.contains(expected));
-    }
-}
-
-#[test]
-fn followups_distinguish_timeouts_and_input() {
-    let wait = document(json!({"result":{"status":"wait_timeout","script_id":0},"running_scripts":[0]}));
+fn c_diagnostics_survive_both_reply_formats() {
+    let message="C_COMPILE: script.c:1:24: unknown identifier 'bad'";
+    let make=||document(json!({"result":{
+        "phase":"failed","terminal":true,"script_id":4,"file":"example.c","error":message,
+        "records":[{"seq":1,"kind":"diagnostic","text":message}]
+    }}));
     let mut p=Presentation::default();
-    assert!(p.render(wait,"script_wait",None,false,None).content[0].as_text().unwrap().text
-        .contains("script_wait({script_id: 0, result_wait_ms: 1000})"));
-    let ask=document(json!({"waiting_inputs":[{"handler":"x\"7","payload":"question"}],
-        "running_scripts":[7],"session":{"inputScripts":{"x\"7":7}}}));
-    let reply=p.render(ask,"script_run",None,false,None);
-    let text=&reply.content[0].as_text().unwrap().text;
-    assert!(text.contains(r#"reply_to_ask({handler: "x\"7","#) && text.contains("reject_ask({handler:") && !text.contains("script_wait("),"{text}");
+    let structured=p.render(make(),"c_run",None,true,None).structured_content.unwrap();
+    assert_eq!(structured["result"]["error"],message);
+    let rendered=p.render(make(),"c_run",None,false,None);
+    let text=&rendered.content[0].as_text().unwrap().text;
+    assert!(text.contains("C #4 failed") && text.contains("example.c") && text.matches(message).count()==1, "{text}");
+    assert!(!text.contains("script_wait("));
+}
+
+#[test]
+fn followups_use_the_result_cursor_and_preserve_stream_order() {
+    let make=||document(json!({"result":{
+        "script_id":3,"phase":"completed","terminal":true,"more":true,"next":7,"rc":2,
+        "records":[{"kind":"stdout","text":"sta"},{"kind":"stdout","text":"rt"},
+                   {"kind":"stderr","text":"warning"},{"kind":"stdout","text":"done"}]
+    }}));
+    let mut p=Presentation::default();
+    let expected="script_wait({script_id:3, after:7, result_wait_ms:0})";
+    let structured=p.render(make(),"script_wait",None,true,None).structured_content.unwrap();
+    assert!(structured["prompts"].to_string().contains(expected));
+    assert_eq!(structured["result"]["records"].as_array().unwrap().len(),4);
+    let rendered=p.render(make(),"c_run",None,false,None);
+    let text=&rendered.content[0].as_text().unwrap().text;
+    assert!(text.contains("rc=2") && text.contains(expected),"{text}");
+    assert!(text.find("start").unwrap()<text.find("warning").unwrap() && text.find("warning").unwrap()<text.find("done").unwrap());
+    assert!(p.remainder.is_empty());
+}
+
+#[test]
+fn followups_distinguish_wait_timeout_arming_and_pending_calls() {
+    let mut p=Presentation::default();
+    for status in ["wait_timeout","armed"] {
+        let wait=document(json!({"result":{"phase":"observing","status":status,"script_id":7,
+            "terminal":false,"active":{"round":1,"sites":["sample"],"remaining_ms":5},
+            "calls":{"pending":"sample"},"next":1},"running_scripts":[7,8]}));
+        let r=p.render(wait,"script_wait",None,false,None);
+        let text=&r.content[0].as_text().unwrap().text;
+        assert!(text.contains("script_wait({script_id:7,result_wait_ms:1000})") &&
+            text.contains("script_cancel({script_id:7})") && text.contains("C #8 active"),"{text}");
+        assert_eq!(text.contains("Trigger normal business activity"), status=="armed");
+        assert!(text.contains("Do not resubmit") && text.contains("sample"));
+    }
 }
 
 #[test]

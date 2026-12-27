@@ -42,6 +42,7 @@ impl Live {
             dwarf: Vec::new(),
             auto_scratch: true,
             scratch: None,
+            c_mapping: None,
             injection: None,
             call_result: None,
         }
@@ -308,7 +309,7 @@ impl Live {
         let path = module.path();
         let file = module
             .open(&self.root, is_main(module))
-            .map_err(|issue| error(format!("dbg.elfInfo: {}: {issue}", path.display())))?;
+            .map_err(|issue| error(format!("ELF inspection: {}: {issue}", path.display())))?;
         let elf = Target::inspect_elf_file(&file)?;
         let segments = elf
             .programs
@@ -478,7 +479,7 @@ impl Live {
             return Ok(None);
         };
         let owner=point.owner;
-        // Decide ownership before callbacks can remove a point that another
+        // Decide ownership before disarming a point that another
         // thread hit in the same batch. Only native GDB points retain stops.
         if point.native_gdb && let Some(thread) = self.trace.threads.get_mut(&tid) { thread.control.hold = Some(Hold::Debugger); }
         // A pending breakpoint survives unload/rebind of its concrete site.
@@ -508,7 +509,7 @@ impl Live {
                             .map_or_else(|_| format!("SIG{n}"), |s| s.to_string()));
                         if self.freeze_error.is_some() { "fatal_signal_partial" } else { "fatal_signal" }
                     }
-                    _ if self.fatal_pending() && !self.paused(*tid) && !self.in_callback(*tid) => "signal_peer",
+                    _ if self.fatal_pending() && !self.paused(*tid) && !self.owns_event_stop(*tid) => "signal_peer",
                     _ if self.cleanup.hardware.contains(&(*tid, self.trace.threads[tid].identity)) => "hardware_rollback",
                     _ if self.recovering_thread(*tid) => "step_cleanup",
                     Some(Stop::ExecBoundary) => "exec",
@@ -530,6 +531,9 @@ impl Live {
                     .expect("serializable Paused");
                 if let Some(name) = signal_name {
                     row["signalName"] = serde_json::Value::from(name);
+                    if let Some((sequence, _, _)) = self.pending_signal_snapshot(*tid) {
+                        row["sequence"] = sequence.into();
+                    }
                 }
                 row
             })
@@ -586,7 +590,7 @@ impl Live {
         self.with_frozen_until(Instant::now() + DEADLINE, action)
     }
 
-    pub(super) fn with_frozen_until<T>(
+    pub(in crate::script::session) fn with_frozen_until<T>(
         &mut self,
         deadline: Instant,
         action: impl FnOnce(&mut Self) -> Result<T>,
@@ -594,8 +598,15 @@ impl Live {
         self.verify()?;
         let previous = self.stopped_before();
         let result = self.trace.freeze(deadline).and_then(|()| action(self));
-        let cleanup = self.restore_temporary_stops(&previous);
-        result.and_then(|value| cleanup.map(|()| value))
+        // Even a normally retryable setup error is terminal when any of
+        // the original thread states could not be restored.
+        if let Err(cleanup) = self.restore_temporary_stops(&previous) {
+            return Err(match result {
+                Ok(_) => cleanup,
+                Err(failure) => error(format!("{failure}. Restoring temporary stops failed: {cleanup}")),
+            });
+        }
+        result
     }
 
     pub fn tids(&self) -> Vec<i32> {
@@ -659,7 +670,7 @@ impl Target {
                     Ok(())
                 }
             })
-            .map_err(|issue| error(format!("dbg.elfInfo: {path}: {issue}")))?;
+            .map_err(|issue| error(format!("ELF inspection: {path}: {issue}")))?;
             let mut result = Self::inspect_elf_file(&file)?.query(args, None)?;
             result.set_path(Some(path.to_string()));
             return Ok(result);
@@ -667,7 +678,7 @@ impl Target {
         if let Some(name) = &args.module {
             return match target {
                 Some(Self::Live(live)) => live.elf_info(name, args),
-                _ => Err(error("dbg.elfInfo module requires a live target")),
+                _ => Err(error("ELF inspection module requires a live target")),
             };
         }
         match target {
@@ -680,7 +691,7 @@ impl Target {
                 Ok(result)
             }
             _ => Err(error(
-                "dbg.elfInfo requires a current core, an absolute server path, or a live module",
+                "ELF inspection requires a current core, an absolute server path, or a live module",
             )),
         }
     }

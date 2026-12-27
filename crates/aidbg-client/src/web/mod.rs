@@ -1,4 +1,4 @@
-use crate::{ConnectArgs, Connection, DEFAULT_SCRIPT_WAIT_MS, Mcp};
+use crate::{ConnectArgs, Connection, DEFAULT_SCRIPT_WAIT_MS, Mcp, ScriptWaitArgs, CancelArgs};
 use aidbg_protocol::{reply::SessionReply, rpc::*};
 use axum::{
     Router,
@@ -101,9 +101,11 @@ fn router(state: AppState) -> Router {
         .route("/api/snapshot_symbols", post(api_snapshot_symbols))
         .route("/api/gdb", post(api_gdb))
         .route("/api/disasm", post(api_disasm))
-        .route("/api/script_run", post(api_script_run))
-        .route("/api/reply_to_ask", post(api_reply_to_ask))
-        .route("/api/reject_ask", post(api_reject_ask))
+        .route("/api/c_run", post(api_c_run))
+        .route("/api/signal", post(api_signal))
+        .route("/api/script_wait", post(api_script_wait))
+        .route("/api/script_cancel", post(api_script_cancel))
+        .route("/api/c_clear", post(api_c_clear))
         .route("/api/control", post(api_control))
         .layer(axum::middleware::from_fn_with_state(state.clone(),trace_post))
         .with_state(state)
@@ -127,7 +129,7 @@ async fn passive_poller(mcp: Mcp, hub: Arc<WebHub>) {
             .client
             .clone()
             .status(conn.request(HeartbeatRequest {
-                create_session: None,
+                create_session: None, c_protocol: aidbg_protocol::C_PROTOCOL,
             }))
             .await
             && let Ok(reply) = SessionReply::decode(resp.into_inner())
@@ -222,7 +224,7 @@ async fn handle_reply(
         Ok(resp) => match SessionReply::decode(resp.into_inner()) {
             Ok(reply) => {
                 hub.observe_reply("web", tool, Some(summary), code, &reply);
-                let ok = reply.error.is_none() && reply.diagnostic.is_none();
+                let ok = reply.error.is_none() && reply.diagnostic.is_none() && !reply.result["error"].is_string();
                 json_response(
                     StatusCode::OK,
                     json!({
@@ -303,7 +305,7 @@ async fn refresh_status(State(state): State<AppState>) -> Response {
         .client
         .clone()
         .status(conn.request(HeartbeatRequest {
-            create_session: None,
+            create_session: None, c_protocol: aidbg_protocol::C_PROTOCOL,
         }))
         .await
     {
@@ -363,7 +365,7 @@ async fn api_connect(
                     .client
                     .clone()
                     .status(conn.request(HeartbeatRequest {
-                        create_session: None,
+                        create_session: None, c_protocol: aidbg_protocol::C_PROTOCOL,
                     }))
                     .await
                 && let Ok(reply) = SessionReply::decode(resp.into_inner())
@@ -607,10 +609,34 @@ async fn api_gdb(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
 #[serde(deny_unknown_fields)]
 struct WebScriptReq {
     src: String,
+    tid:Option<i32>,
+    until:Option<String>,
     result_wait_ms: Option<u32>,
 }
 
-async fn api_script_run(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebSignalReq { tid: i32, sequence: u64, action: String }
+
+async fn api_signal(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    use signal_request::Action;
+    if let Err(resp) = check_write(&state.hub, &headers) { return *resp }
+    let req: WebSignalReq = match parse_json(&body) { Ok(v) => v, Err(r) => return *r };
+    let action = match req.action.as_str() {
+        "discard" => Action::Discard,
+        "discard_resume" => Action::DiscardResume,
+        "deliver_resume" => Action::DeliverResume,
+        _ => return json_error(StatusCode::BAD_REQUEST, "Unknown signal action."),
+    };
+    let conn = match require_connection(&state.mcp).await { Ok(c) => c, Err(r) => return *r };
+    let resp = conn.client.clone().decide_signal(conn.request(SignalRequest {
+        tid: req.tid, sequence: req.sequence, action: action as i32
+    })).await;
+    handle_reply(&state.hub, "decide_signal",
+        format!("TID {} stop #{} {}", req.tid, req.sequence, req.action), None, resp).await
+}
+
+async fn api_c_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
@@ -623,7 +649,7 @@ async fn api_script_run(
         Err(resp) => return *resp,
     };
     if req.src.trim().is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "TypeScript source must not be empty.");
+        return json_error(StatusCode::BAD_REQUEST, "C source must not be empty.");
     }
     let conn = match require_connection(&state.mcp).await {
         Ok(c) => c,
@@ -635,84 +661,40 @@ async fn api_script_run(
         .find(|l| !l.trim().is_empty())
         .unwrap_or("script")
         .trim();
-    let summary = format!("script_run: {first_line}");
+    let summary = format!("c_run: {first_line}");
     let code = Some(req.src.clone());
     let resp = conn
-        .submit_script(RunScriptRequest {
-            source: Some(run_script_request::Source::Src(req.src)),
+        .submit_c(CRunRequest {
+            tid:req.tid,until:req.until.unwrap_or_else(||"done".into()),
+            source: Some(c_run_request::Source::Src(req.src)),
             result_wait_ms: req.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS).min(300_000),
             ..Default::default()
         })
         .await;
-    handle_reply(&state.hub, "script_run", summary, code, resp).await
+    handle_reply(&state.hub, "c_run", summary, code, resp).await
 }
 
-#[derive(Deserialize)]
-struct WebReplyToAskReq {
-    handler: String,
-    data: String,
+async fn api_script_wait(State(state):State<AppState>,headers:HeaderMap,body:Bytes)->Response{
+    if let Err(resp)=check_write(&state.hub,&headers){return *resp}
+    let req:ScriptWaitArgs=match parse_json(&body){Ok(v)=>v,Err(r)=>return *r};
+    let conn=match require_connection(&state.mcp).await{Ok(c)=>c,Err(r)=>return *r};
+    let resp=conn.client.clone().script_wait(conn.request(WaitScriptRequest{
+        script_id:req.script_id,after:req.after,result_wait_ms:req.result_wait_ms.unwrap_or(0)
+    })).await;
+    handle_reply(&state.hub,"script_wait",format!("C #{}",req.script_id),None,resp).await
 }
-
-async fn api_reply_to_ask(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = check_write(&state.hub, &headers) {
-        return *resp;
-    }
-    let req: WebReplyToAskReq = match parse_json(&body) {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
-    let conn = match require_connection(&state.mcp).await {
-        Ok(c) => c,
-        Err(resp) => return *resp,
-    };
-    let summary = format!("reply_to_ask {} → {}", req.handler, req.data);
-    let resp = conn
-        .client
-        .clone()
-        .reply_to_ask(conn.request(ReplyToAskRequest {
-            handler: req.handler,
-            data: req.data,
-        }))
-        .await;
-    handle_reply(&state.hub, "reply_to_ask", summary, None, resp).await
+async fn api_script_cancel(State(state):State<AppState>,headers:HeaderMap,body:Bytes)->Response{
+    if let Err(resp)=check_write(&state.hub,&headers){return *resp}
+    let req:CancelArgs=match parse_json(&body){Ok(v)=>v,Err(r)=>return *r};
+    let conn=match require_connection(&state.mcp).await{Ok(c)=>c,Err(r)=>return *r};
+    let resp=conn.client.clone().script_cancel(conn.request(CancelScriptRequest{script_id:req.script_id})).await;
+    handle_reply(&state.hub,"script_cancel",format!("Cancel #{}",req.script_id),None,resp).await
 }
-
-#[derive(Deserialize)]
-struct WebRejectAskReq {
-    handler: String,
-    msg: Option<String>,
-}
-
-async fn api_reject_ask(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = check_write(&state.hub, &headers) {
-        return *resp;
-    }
-    let req: WebRejectAskReq = match parse_json(&body) {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
-    let conn = match require_connection(&state.mcp).await {
-        Ok(c) => c,
-        Err(resp) => return *resp,
-    };
-    let summary = format!("reject_ask {}", req.handler);
-    let resp = conn
-        .client
-        .clone()
-        .reject_ask(conn.request(RejectAskRequest {
-            handler: req.handler,
-            msg: req.msg,
-        }))
-        .await;
-    handle_reply(&state.hub, "reject_ask", summary, None, resp).await
+async fn api_c_clear(State(state):State<AppState>,headers:HeaderMap)->Response{
+    if let Err(resp)=check_write(&state.hub,&headers){return *resp}
+    let conn=match require_connection(&state.mcp).await{Ok(c)=>c,Err(r)=>return *r};
+    let resp=conn.client.clone().c_clear(conn.request(ClearCRequest{})).await;
+    handle_reply(&state.hub,"c_clear","Clear C definitions".into(),None,resp).await
 }
 
 #[derive(Deserialize, Default)]
@@ -727,8 +709,7 @@ struct WebDisasmReq {
 fn extract_gdb_text(reply: &SessionReply, last_only: bool) -> String {
     let mut parts = Vec::new();
     for row in &reply.output {
-        if row.script_id == 0
-            && let Some(text) = row.value.text()
+        if let Some(text) = row.value.text()
             && !text.is_empty()
         {
             parts.push(text);

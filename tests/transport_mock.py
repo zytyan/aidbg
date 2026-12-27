@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from threading import Event, Thread
 import time
+import subprocess
+import select
 
 
 class TransportMock:
@@ -94,74 +96,72 @@ class TransportMock:
             self.handlers.discard(task)
 
 
-def validate_transport_recovery(client_factory, mock, server_socket, client_path, core_path):
+def validate_transport_recovery(client_factory, mock, server_socket, client_path, fixture):
     token = "transport-mock-session-0123456789"
     client = client_factory(client_path, str(mock.listen), token, use_env=True)
     direct = None
+    app=subprocess.Popen([fixture,"attach-signals"],stdout=subprocess.PIPE)
     try:
-        opened = client.tool("core_open", path=str(core_path))["result"]
-        assert "elf" in opened, opened
-        initialized = client.tool("script_run", result_wait_ms=5000, src="export const state = {counter: 0}; console.log(state.counter);")
-        assert initialized["result"]["status"] == "completed", initialized
-        direct = client_factory(client_path, server_socket, token, resume=True)
+        assert select.select([app.stdout],[],[],4)[0] and app.stdout.readline()==b"ready\n"
+        client.tool("attach",pid=app.pid)
+        direct = client_factory(client_path,server_socket,token,resume=True)
+        counted="extern unsigned fixture_counted(void); int main(){return fixture_counted();}"
 
-        # Wait until the side effect is visible before cutting the pending reply.
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            submitted = executor.submit(client.tool, "script_run", error=True, result_wait_ms=5000,
-                                        src="$.state.counter++; console.log('incremented'); await sleep(4000);")
-            try:
-                until = time.monotonic() + 5
-                while time.monotonic() < until:
-                    probe = direct.script("console.log($.state.counter);")
-                    values = [entry["value"]["values"] for entry in probe["output"]
-                              if entry["value"]["kind"] == "console"]
-                    if [1] in values:
-                        break
-                    time.sleep(.05)
-                else:
-                    raise AssertionError("the command did not reach the server")
-            finally:
-                mock.run(mock.cut())
-            failure = submitted.result(timeout=10)
-            assert failure["error_code"] == "TRANSPORT_ERROR", failure
-            assert "may have executed" in failure["error"], failure
-
-        offline = client.tool("status", error=True)
-        assert offline["error_code"] == "TRANSPORT_ERROR", offline
-        mock.run(mock.restore())
-        until = time.monotonic() + 8
-        while True:
-            status = client.tool("status", error=True)
-            if status.get("error") is None:
-                break
-            assert time.monotonic() < until, status
-            time.sleep(.2)
-        assert status["elf"] == opened["elf"], status
-        state = client.script("console.log($.state.counter);")
-        assert any(entry["value"].get("values") == [1] for entry in state["output"]), state
-        # Hide all replies. A server-side rejection must prevent even the first
-        # statement from running, without waiting for a client acknowledgement.
-        mock.run(mock.hide())
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            submitted = executor.submit(client.tool, "script_run", error=True,
-                                        src="$.state.counter++; dbg.unknown();")
-            try:
-                assert mock.hidden.wait(5)
-                until = time.monotonic() + 5
+        def lose_reply(source, reconnect):
+            previous=direct.tool("status")["c_tasks"]["recent"]
+            old={row["script_id"] for row in previous}
+            mock.run(mock.hide())
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending=pool.submit(client.tool,"c_run",error=True,tid=app.pid,
+                                    src=source,result_wait_ms=5000)
+                try:
+                    assert mock.hidden.wait(4)
+                    end=time.monotonic()+4
+                    while True:
+                        history=direct.tool("status")["c_tasks"]["recent"]
+                        new=[r for r in history if r["script_id"] not in old]
+                        if new: break
+                        assert time.monotonic()<end,history
+                        time.sleep(.01)
+                    assert len(new)==1,history
+                finally:
+                    mock.run(mock.cut())
+                    if reconnect:
+                        # Leave a gap in which the client's first read-only
+                        # reconnect will fail. Never retry the submission.
+                        time.sleep(.10)
+                        mock.run(mock.restore())
+                answer=pending.result(timeout=10)
+            if not reconnect:
+                assert answer["error_code"]=="TRANSPORT_ERROR",answer
+                assert new[0]["request_id"] in answer["error"],answer
+                offline=client.tool("status",error=True)
+                assert offline["error_code"]=="TRANSPORT_ERROR",offline
+                mock.run(mock.restore())
+                end=time.monotonic()+5
                 while True:
-                    probe = direct.script("console.log($.state.counter);")
-                    if "check_failed" in probe["session"]["outcomes"].values():
-                        break
-                    assert time.monotonic() < until, probe
-                    time.sleep(.05)
-            finally:
-                mock.run(mock.cut())
-            assert submitted.result(timeout=10)["error_code"] == "TRANSPORT_ERROR"
-        mock.run(mock.restore())
-        state = direct.script("console.log($.state.counter);")
-        assert any(entry["value"].get("values") == [1] for entry in state["output"]), state
-        print("validated transport disconnect, automatic recovery, and no replay", flush=True)
+                    status=client.tool("status",error=True)
+                    if not status.get("error"): break
+                    assert time.monotonic()<end,status
+                    time.sleep(.1)
+                assert any(t["request_id"]==new[0]["request_id"] for t in status["c_tasks"]["recent"])
+                answer=client.tool("script_wait",script_id=new[0]["script_id"],error=True)
+            assert answer.get("result",{}).get("request_id")==new[0]["request_id"],answer
+            return answer["result"]
+
+        before=int(direct.gdb("p/d signal_beat"))
+        for count,reconnect in enumerate([False,True],1):
+            result=lose_reply(counted,reconnect)
+            assert result["rc"]==count and result["calls"]["returned"]==1,result
+            assert int(direct.gdb("p/d fixture_calls"))==count
+        invalid=lose_reply(counted.replace("return fixture_counted();","fixture_counted(); return missing_symbol;"),True)
+        assert "missing_symbol" in invalid["error"] and invalid["calls"]["dispatched"]==0,invalid
+        assert int(direct.gdb("p/d fixture_calls"))==2
+        assert int(direct.gdb("p/d signal_beat"))>before
+        direct.gdb("detach")
+        print("Lost C replies recovered by ID, no replay and no effects on compilation errors")
     finally:
-        if direct:
-            direct.close()
+        if direct: direct.close()
         client.close()
+        app.kill()
+        app.wait(3)

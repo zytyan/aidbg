@@ -219,29 +219,6 @@
     .banner.warn { background: var(--warn-soft); }
     .banner.err { background: var(--err-soft); }
 
-    /* Ask bar pinned above dock if waiting */
-    #ask-dock-strip {
-      flex-shrink: 0;
-      max-height: 210px;
-      overflow-y: auto;
-      background: var(--warn-soft);
-      border-bottom: 1px solid var(--warn);
-      display: none;
-      padding: 8px 12px;
-      gap: 8px;
-    }
-    .ask-card {
-      border: 1px solid var(--warn);
-      background: var(--card);
-      border-radius: 7px;
-      padding: 8px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin-bottom: 6px;
-    }
-    .ask-card:last-child { margin-bottom: 0; }
-
     /* ---------- IDE Dockable Split Workspace ---------- */
     #dock-root {
       flex: 1;
@@ -551,12 +528,12 @@
       text-decoration: underline dotted color-mix(in srgb, var(--syn-imm) 75%, transparent);
     }
     .tok-jump:hover { color: var(--accent); }
-    .ts-kw { color: var(--syn-branch); font-weight: 600; }
-    .ts-global { color: var(--syn-reg); font-weight: 600; }
-    .ts-str { color: var(--syn-sym); }
-    .ts-num { color: var(--syn-imm); }
-    .ts-fn { color: var(--syn-mem); }
-    .ts-cmt { color: var(--syn-comment); font-style: italic; }
+    .syntax-kw { color: var(--syn-branch); font-weight: 600; }
+    .syntax-global { color: var(--syn-reg); font-weight: 600; }
+    .syntax-str { color: var(--syn-sym); }
+    .syntax-num { color: var(--syn-imm); }
+    .syntax-fn { color: var(--syn-mem); }
+    .syntax-cmt { color: var(--syn-comment); font-style: italic; }
     .code-editor-wrap {
       position: relative;
       flex: 1;
@@ -846,7 +823,6 @@
     </header>
 
     <div id="alert-banner" class="banner warn"></div>
-    <div id="ask-dock-strip"></div>
 
     <!-- IDE Dockable Workspace (100% bounded inside viewport) -->
     <div id="dock-root"></div>
@@ -1029,8 +1005,10 @@
       showBytes: true,
       expandedTimeline: new Set(),
       expandedScripts: new Set(),
+      cAfter: new Map(), cTid: '', cArm: false,
+      drafts: { gdb: '', c: '' },
       consoleLogs: [
-        { cls: 'muted', text: '已就绪。GDB 模式支持 bt / info locals / x/16xb；TypeScript 模式经服务端 Oxc 检查后运行。可拖动任意面板标签重构 IDE 布局。' }
+        { cls: 'muted', text: '已就绪。GDB 模式支持 bt / info locals / x/16xb。C 模式用 int main(void) 执行，省略 main 只保存定义。' }
       ],
       cmdHistory: [],
       cmdCursor: -1,
@@ -1835,24 +1813,6 @@
       renderDisasmPanel();
     }
 
-    async function replyAsk(handler, customInputId) {
-      const input = document.getElementById(customInputId);
-      const data = input ? input.value : '';
-      try {
-        await apiPost('/api/reply_to_ask', { handler, data });
-        showToast(`已回复 ${handler}`);
-      } catch {}
-    }
-
-    async function interruptAsk(handler) {
-      const msg = window.prompt(`中断 ${handler} 的错误消息（可选）：`, 'interrupted from web UI');
-      if (msg === null) return;
-      try {
-        await apiPost('/api/reject_ask', { handler, msg: msg || undefined });
-        showToast(`已中断 ${handler}`);
-      } catch {}
-    }
-
     function setTimelineFilter(f) {
       ui.timelineFilter = f;
       renderTimelinePanel();
@@ -1872,7 +1832,7 @@
     function loadScriptIntoConsole(id) {
       const rec = (ui.data?.scripts || []).find(s => s.id === id);
       if (!rec || !rec.code) return;
-      ui.consoleMode = 'ts';
+      setConsoleMode('c');
       activatePanel('console');
       renderConsolePanel(true);
       const inp = document.getElementById('console-input');
@@ -1883,18 +1843,54 @@
       }
     }
 
-    async function rerunScript(id) {
-      const rec = (ui.data?.scripts || []).find(s => s.id === id);
-      if (!rec || !rec.code) return;
+    function showCResult(result, reset = false) {
+      const id = result.script_id;
+      if (id == null) return;
+      let cursor = reset ? 0 : (ui.cAfter.get(id) || 0);
+      for (const row of result.records || []) {
+        if (row.seq <= cursor) continue;
+        if (row.kind === 'stdout' || row.kind === 'stderr') {
+          ui.consoleLogs.push({ cls: row.kind === 'stderr' ? 'err' : '', text: row.text });
+        }
+      }
+      ui.cAfter.set(id, Math.max(cursor, result.next || 0));
+      const info = ['C #' + id, result.phase, result.wait_timeout && '本次等待超时',
+        result.active?.sites?.join(' | '), result.rc != null && 'rc=' + result.rc,
+        result.more && '还有下一页', result.error].filter(Boolean);
+      ui.consoleLogs.push({ cls: result.error ? 'err' : 'muted', text: info.join(' · ') });
+      ui.consoleLogs = ui.consoleLogs.slice(-250);
+      renderConsoleLogsOnly();
+    }
+
+    async function readScript(id, cancel = false, reset = false) {
       try {
-        const res = await apiPost('/api/script_run', { src: rec.code, result_wait_ms: 30000 });
-        if (res.reply && res.reply.error) showToast(res.reply.error, true);
-        else showToast(`已重新执行脚本`);
+        const payload = { script_id: id };
+        if (!cancel) {
+          payload.after = reset ? 0 : (ui.cAfter.get(id) || 0);
+          payload.result_wait_ms = 0;
+        }
+        const res = await apiPost(cancel ? '/api/script_cancel' : '/api/script_wait', payload);
+        if (res.reply?.error) return showToast(res.reply.error, true);
+        if (res.reply?.result) {
+          showCResult(res.reply.result, reset);
+          showToast('C #' + id + ' · ' + res.reply.result.phase);
+        }
+      } catch {}
+    }
+
+    async function clearC() {
+      if (!confirm('清除当前目标的全部 C 定义和持久变量？')) return;
+      try {
+        const res = await apiPost('/api/c_clear', {});
+        showToast(res.reply?.error || '已清除 C 定义与持久变量', !!res.reply?.error);
       } catch {}
     }
 
     function setConsoleMode(mode) {
+      const inp = document.getElementById('console-input');
+      if (inp) ui.drafts[ui.consoleMode] = inp.value;
       ui.consoleMode = mode;
+      if (inp) inp.value = ui.drafts[mode];
       renderConsolePanel(true);
     }
 
@@ -1903,18 +1899,26 @@
       if (!input) return;
       const text = input.value.trim();
       if (!text) return;
+      const isC = ui.consoleMode === 'c';
+      const payload = isC ? { src: text, result_wait_ms: 1000, until: ui.cArm ? 'armed' : 'done' } : { command: text };
+      if (isC && ui.cTid) {
+        const tid = Number(ui.cTid);
+        if (!Number.isInteger(tid) || tid < 1 || tid > 2147483647) return showToast('请指定有效的 Linux TID', true);
+        payload.tid = tid;
+      }
+      ui.drafts[ui.consoleMode] = '';
       ui.cmdHistory.push(text);
       ui.cmdCursor = ui.cmdHistory.length;
       input.value = '';
-      const prefix = ui.consoleMode === 'gdb' ? '(gdb)' : 'ts>';
+      const prefix = ui.consoleMode === 'gdb' ? '(gdb)' : 'c>';
       ui.consoleLogs.push({ cls: 'cmd', text: `${prefix} ${text}` });
       renderConsoleLogsOnly();
       try {
-        const path = ui.consoleMode === 'gdb' ? '/api/gdb' : '/api/script_run';
-        const payload = ui.consoleMode === 'gdb' ? { command: text } : { src: text, result_wait_ms: 30000 };
+        const path = ui.consoleMode === 'gdb' ? '/api/gdb' : '/api/c_run';
         const res = await apiPost(path, payload);
         const reply = res.reply || {};
         if (reply.error) ui.consoleLogs.push({ cls: 'err', text: reply.error });
+        if (isC && reply.result?.script_id != null) return showCResult(reply.result);
         if (reply.result && typeof reply.result === 'string') {
           ui.consoleLogs.push({ cls: '', text: reply.result });
         } else if (reply.result && typeof reply.result === 'object' && Object.keys(reply.result).length > 0 && reply.result.status !== 'completed') {
@@ -1924,7 +1928,7 @@
           for (const row of reply.output) {
             const v = row.value || {};
             const msg = v.text || v.message || v.error || (Array.isArray(v.values) ? v.values.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ') : '');
-            if (msg) ui.consoleLogs.push({ cls: v.kind && v.kind.includes('error') ? 'err' : '', text: msg });
+            if (msg) ui.consoleLogs.push({ cls: v.stream === 'stderr' || (v.kind && v.kind.includes('error')) ? 'err' : '', text: msg });
           }
         }
       } catch (e) {
@@ -2185,18 +2189,17 @@
       return out;
     }
 
-    function highlightTs(code) {
+    function highlightC(code) {
       if (!code) return '';
       const KW = new Set([
-        'const','let','var','function','async','await','return','if','else','for','while','do',
-        'switch','case','default','break','continue','try','catch','finally','throw','new',
-        'export','import','from','type','interface','class','extends','implements','of','in',
-        'as','typeof','instanceof','void','delete','true','false','null','undefined'
+        'const','static','extern','register','auto','inline','volatile','restrict','return','if','else','for','while','do',
+        'switch','case','default','break','continue','goto','int','char','void','long','short','signed','unsigned',
+        'float','double','enum','union','struct','typedef','sizeof','_Bool','true','false','NULL','target_local'
       ]);
       const GLOBALS = new Set([
-        'dbg','m','fmt','console','$','BigInt','JSON','Promise','Uint8Array','Array','Object','Map','Set','Number','String','Error'
+        'aidbg_wait','aidbg_hit','aidbg_tid','aidbg_reg','aidbg_bt','aidbg_pause','aidbg_thread','one','some','all','printf','puts'
       ]);
-      const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b0[xX][0-9a-fA-F_]+n?\b|\b0[bB][01_]+n?\b|\b\d[\d_]*(?:\.[\d_]+)?n?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b)/g;
+      const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:0[xX][0-9a-fA-F]+|0[bB][01]+|\d+(?:\.\d+)?)(?:[uUlLfF]+)?\b|\b[A-Za-z_]\w*\b)/g;
       let out = '';
       let last = 0;
       let m;
@@ -2205,17 +2208,17 @@
         const tok = m[0];
         const nextCh = code[m.index + tok.length];
         if (tok.startsWith('//') || tok.startsWith('/*')) {
-          out += `<span class="ts-cmt">${esc(tok)}</span>`;
+          out += `<span class="syntax-cmt">${esc(tok)}</span>`;
         } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
-          out += `<span class="ts-str">${esc(tok)}</span>`;
+          out += `<span class="syntax-str">${esc(tok)}</span>`;
         } else if (/^\d/.test(tok)) {
-          out += `<span class="ts-num">${esc(tok)}</span>`;
+          out += `<span class="syntax-num">${esc(tok)}</span>`;
         } else if (KW.has(tok)) {
-          out += `<span class="ts-kw">${esc(tok)}</span>`;
+          out += `<span class="syntax-kw">${esc(tok)}</span>`;
         } else if (GLOBALS.has(tok)) {
-          out += `<span class="ts-global">${esc(tok)}</span>`;
+          out += `<span class="syntax-global">${esc(tok)}</span>`;
         } else if (nextCh === '(') {
-          out += `<span class="ts-fn">${esc(tok)}</span>`;
+          out += `<span class="syntax-fn">${esc(tok)}</span>`;
         } else {
           out += esc(tok);
         }
@@ -2240,11 +2243,11 @@
       while ((m = re.exec(cmd)) !== null) {
         if (m.index > last) out += esc(cmd.slice(last, m.index));
         const tok = m[0];
-        if (tok.startsWith('"')) out += `<span class="ts-str">${esc(tok)}</span>`;
-        else if (tok.startsWith('$')) out += `<span class="ts-global">${esc(tok)}</span>`;
-        else if (tok.startsWith('/')) out += `<span class="ts-fn">${esc(tok)}</span>`;
-        else if (/^(0x|\d)/.test(tok)) out += `<span class="ts-num">${esc(tok)}</span>`;
-        else if (GDB_KW.has(tok.toLowerCase())) out += `<span class="ts-kw">${esc(tok)}</span>`;
+        if (tok.startsWith('"')) out += `<span class="syntax-str">${esc(tok)}</span>`;
+        else if (tok.startsWith('$')) out += `<span class="syntax-global">${esc(tok)}</span>`;
+        else if (tok.startsWith('/')) out += `<span class="syntax-fn">${esc(tok)}</span>`;
+        else if (/^(0x|\d)/.test(tok)) out += `<span class="syntax-num">${esc(tok)}</span>`;
+        else if (GDB_KW.has(tok.toLowerCase())) out += `<span class="syntax-kw">${esc(tok)}</span>`;
         else out += esc(tok);
         last = m.index + tok.length;
       }
@@ -2254,19 +2257,18 @@
 
     function highlightCodeForTool(tool, code) {
       if (!code) return '';
-      if (tool === 'script_run') return highlightTs(code);
+      if (tool === 'c_run') return highlightC(code);
       if (tool === 'gdb' || tool === 'control') return highlightGdb(code);
       return esc(code);
     }
 
-    async function handleSignalStop(tid, action) {
-      if (!Number.isInteger(tid) || !['deliverSignalAndResume', 'discardSignalAndStayPaused', 'discardSignalAndResume'].includes(action)) return;
-      const src = `dbg.thread(${tid}).${action}();`;
+    async function handleSignalStop(tid, sequence, action) {
+      if (!Number.isSafeInteger(tid) || !Number.isSafeInteger(sequence)) return;
+      if (action === 'deliver_resume' && !confirm('投递待处理信号并恢复？致命信号可能终止进程。')) return;
       try {
-        const res = await apiPost('/api/script_run', { src, result_wait_ms: 5000 });
-        if (res.reply && res.reply.error) showToast(res.reply.error, true);
-        else if (res.reply?.result?.status === 'completed') showToast(`已处理 TID ${tid} 的待投递信号`);
-        else showToast('信号处理尚未确认，请检查脚本结果和线程状态', true);
+        const res = await apiPost('/api/signal', { tid, sequence, action });
+        if (res.reply?.error) showToast(res.reply.error, true);
+        else if (res.reply?.result?.status === 'completed') showToast('已处理 TID ' + tid + ' 的信号');
         await refreshNow();
       } catch {}
     }
@@ -2296,7 +2298,6 @@
     function renderChrome() {
       renderHeader();
       renderBanner();
-      renderAskStrip();
     }
 
     function renderHeader() {
@@ -2360,8 +2361,6 @@
       const d = ui.data;
       if (!d) { el.style.display = 'none'; return; }
       const alerts = [];
-      const waiting = d.status?.waiting_inputs || [];
-      if (waiting.length > 0) alerts.push(`<strong>${waiting.length} 个待回复 ask()</strong>`);
       const paused = d.status?.paused_threads || [];
       if (paused.length > 0) alerts.push(`暂停线程：${paused.join(', ')}`);
       if (d.status?.event_queue_full) alerts.push('事件队列已满');
@@ -2375,38 +2374,6 @@
       el.innerHTML = `<div>${alerts.join(' &nbsp;|&nbsp; ')}</div><span class="mono muted">${d.watchers} 位在线观看</span>`;
     }
 
-    function renderAskStrip() {
-      const el = document.getElementById('ask-dock-strip');
-      const items = ui.data?.status?.waiting_inputs || [];
-      if (items.length === 0) {
-        el.style.display = 'none';
-        el.innerHTML = '';
-        return;
-      }
-      el.style.display = 'block';
-      el.innerHTML = items.map((item, idx) => {
-        const inputId = `ask-input-${idx}`;
-        const payload = item.payload !== undefined ? JSON.stringify(item.payload, null, 2) : 'null';
-        return `
-          <div class="ask-card">
-            <div class="row" style="justify-content:space-between;">
-              <div class="row">
-                <span class="badge warn">等待 ask() 输入</span>
-                <span class="mono"><strong>${esc(item.handler)}</strong></span>
-              </div>
-              <span class="mono muted">${item.script_id ? `script #${item.script_id}` : ''}${item.tid ? ` · TID ${item.tid}` : ''}</span>
-            </div>
-            <pre style="max-height:80px;">${esc(payload)}</pre>
-            <div class="row">
-              <input id="${inputId}" style="flex:1;min-width:140px;" placeholder="输入回复字符串给 reply_to_ask()..." />
-              <button class="primary" ${!isWritable() ? 'disabled' : ''} onclick="replyAsk('${esc(item.handler)}', '${inputId}')">回复</button>
-              <button class="danger" ${!isWritable() ? 'disabled' : ''} onclick="interruptAsk('${esc(item.handler)}')">中断</button>
-            </div>
-          </div>
-        `;
-      }).join('');
-    }
-
     function renderStatusSummaryPanel() {
       const mount = getPanelMount('status_summary');
       const s = ui.data?.status;
@@ -2418,19 +2385,19 @@
         <div class="list-item mono" style="font-size:11.5px;">
           <div class="row" style="justify-content:space-between;">
             <span><strong>TID ${p.tid}</strong> · ${esc(p.reason)}${p.signalName ? ` (${esc(p.signalName)})` : ''}</span>
-            ${p.signalName && isWritable() ? `
+            ${p.signalName && p.sequence != null && isWritable() ? `
               <span class="row" style="gap:4px;">
-                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, 'discardSignalAndStayPaused')" title="丢弃待投递信号并保持暂停">丢弃并暂停</button>
-                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, 'discardSignalAndResume')" title="故障指令可能立即再次触发信号">丢弃并恢复</button>
-                <button class="danger" style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, 'deliverSignalAndResume')" title="将信号投递给目标，致命信号可能终止进程">投递并恢复</button>
+                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, ${p.sequence}, 'discard')" title="丢弃待投递信号并保持暂停">丢弃并暂停</button>
+                <button style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, ${p.sequence}, 'discard_resume')" title="故障指令可能立即再次触发信号">丢弃并恢复</button>
+                <button class="danger" style="padding:1px 6px;font-size:11px;" onclick="handleSignalStop(${p.tid}, ${p.sequence}, 'deliver_resume')" title="将信号投递给目标，致命信号可能终止进程">投递并恢复</button>
               </span>
             ` : ''}
           </div>
         </div>
       `).join('');
-      const waitingEvents = (s.waiting_events || []).map(w => `
+      const waitingEvents = (s.c_tasks?.active || []).map(w => `
         <div class="list-item mono" style="font-size:11.5px;">
-          wait #${w.id} · ${esc(w.kind)}${w.tid ? ` tid=${w.tid}` : ''}${w.scriptId ? ` script=#${w.scriptId}` : ''}
+          C #${w.script_id} · ${esc(w.phase)} · ${esc((w.active?.sites || []).join(' | '))}
         </div>
       `).join('');
       mount.innerHTML = `
@@ -2827,7 +2794,7 @@
       const mount = getPanelMount('outputs');
       const outputs = ui.data?.outputs || [];
       const rows = outputs.slice().reverse().map(o => {
-        const cls = o.stream === 'error' || o.stream === 'stderr' ? 'err' : (o.stream === 'event' ? 'warn' : 'accent');
+        const cls = o.stream === 'error' || o.stream === 'stderr' || o.stream === 'C stderr' ? 'err' : (o.stream === 'event' ? 'warn' : 'accent');
         return `
           <div class="list-item">
             <div class="row" style="justify-content:space-between;margin-bottom:3px;">
@@ -2896,11 +2863,11 @@
       if (!el) return;
       el.innerHTML = ui.consoleLogs.map(l => {
         if (l.cls === 'cmd') {
-          if (l.text.startsWith('ts> ')) {
-            return `<div class="console-line"><span class="ts-global">ts&gt;</span> ${highlightTs(l.text.slice(4))}</div>`;
+          if (l.text.startsWith('c> ')) {
+            return `<div class="console-line"><span class="syntax-global">c&gt;</span> ${highlightC(l.text.slice(3))}</div>`;
           }
           if (l.text.startsWith('(gdb) ')) {
-            return `<div class="console-line"><span class="ts-global">(gdb)</span> ${highlightGdb(l.text.slice(6))}</div>`;
+            return `<div class="console-line"><span class="syntax-global">(gdb)</span> ${highlightGdb(l.text.slice(6))}</div>`;
           }
         }
         return `<div class="console-line ${l.cls}">${esc(l.text)}</div>`;
@@ -2913,7 +2880,7 @@
       const hl = document.getElementById('console-hl');
       if (!inp || !hl) return;
       const val = inp.value;
-      const rendered = ui.consoleMode === 'ts' ? highlightTs(val) : highlightGdb(val);
+      const rendered = ui.consoleMode === 'c' ? highlightC(val) : highlightGdb(val);
       // Trailing newline ensures final blank line matches textarea height
       hl.innerHTML = rendered + (val.endsWith('\n') ? '\n ' : '');
       hl.scrollTop = inp.scrollTop;
@@ -2931,15 +2898,20 @@
             <div class="console-bar">
               <div class="row">
                 <button class="${ui.consoleMode === 'gdb' ? 'primary' : ''}" style="padding:2px 8px;" onclick="setConsoleMode('gdb')">GDB</button>
-                <button class="${ui.consoleMode === 'ts' ? 'primary' : ''}" style="padding:2px 8px;" onclick="setConsoleMode('ts')">TypeScript</button>
+                <button class="${ui.consoleMode === 'c' ? 'primary' : ''}" style="padding:2px 8px;" onclick="setConsoleMode('c')">C</button>
+                ${ui.consoleMode === 'c' ? `
+                  <input aria-label="Linux TID" inputmode="numeric" style="width:85px" placeholder="TID 可选" value="${esc(ui.cTid)}" oninput="ui.cTid = this.value.trim()">
+                  <label><input type="checkbox" ${ui.cArm ? 'checked' : ''} onchange="ui.cArm = this.checked">等布点</label>
+                  <button ${!canWrite ? 'disabled' : ''} onclick="clearC()">清除定义</button>
+                ` : ''}
               </div>
-              <span class="muted" style="font-size:11px;">${ui.consoleMode === 'gdb' ? 'Enter 执行 · ↑↓ 历史' : 'Ctrl+Enter 执行 TypeScript'}</span>
+              <span class="muted" style="font-size:11px;">${ui.consoleMode === 'gdb' ? 'Enter 执行 · ↑↓ 历史' : 'Ctrl+Enter 执行 C'}</span>
             </div>
             <div id="console-log" class="console-log"></div>
             <div class="console-input-row">
               <div class="code-editor-wrap">
                 <pre id="console-hl" class="code-editor-hl" aria-hidden="true"></pre>
-                <textarea id="console-input" rows="2" class="code-editor-ta" spellcheck="false" placeholder="${ui.consoleMode === 'gdb' ? '输入 GDB 命令，例如 bt / info locals / x/16xb' : '输入 TypeScript，例如 console.log(dbg.backtraceAll());'}">${esc(draft)}</textarea>
+                <textarea id="console-input" rows="2" class="code-editor-ta" spellcheck="false" placeholder="${ui.consoleMode === 'gdb' ? '输入 GDB 命令，例如 bt / info locals / x/16xb' : '输入 C，例如 int main(void) { puts(&quot;ok&quot;); return 0; }'}">${esc(draft)}</textarea>
               </div>
               <button id="console-send" class="primary" ${!canWrite ? 'disabled' : ''} onclick="submitConsole()">执行</button>
             </div>
@@ -2973,13 +2945,17 @@
       renderConsoleLogsOnly();
     }
 
+    function scriptActive(s) {
+      return !['completed', 'failed', 'cancelled', 'stale', 'expired'].includes(s.status);
+    }
     function scriptStatusBadge(status) {
       switch (status) {
         case 'running': return { cls: 'accent', label: 'RUNNING', dot: 'ok' };
-        case 'awaiting_input': return { cls: 'warn', label: 'ASKING', dot: 'warn' };
+        case 'armed': return { cls: 'accent', label: 'ARMED', dot: 'ok' };
+        case 'call_unknown': return { cls: 'err', label: 'CALL UNKNOWN', dot: 'warn' };
         case 'completed': return { cls: 'ok', label: 'DONE', dot: null };
         case 'cancelled': return { cls: 'warn', label: 'CANCELLED', dot: null };
-        case 'compile_error': return { cls: 'err', label: 'TS ERR', dot: null };
+        case 'stale': return { cls: 'warn', label: 'STALE', dot: null };
         case 'failed': return { cls: 'err', label: 'FAILED', dot: null };
         default: return { cls: '', label: (status || 'UNKNOWN').toUpperCase(), dot: null };
       }
@@ -2990,17 +2966,17 @@
       const prevScroll = mount.querySelector('.panel-scroll');
       const savedTop = prevScroll ? prevScroll.scrollTop : 0;
       const all = ui.data?.scripts || [];
-      const runningCount = all.filter(s => s.status === 'running' || s.status === 'awaiting_input').length;
+      const runningCount = all.filter(s => scriptActive(s)).length;
       const list = all.filter(s => {
-        if (ui.scriptsFilter === 'running') return s.status === 'running' || s.status === 'awaiting_input';
+        if (ui.scriptsFilter === 'running') return scriptActive(s);
         if (ui.scriptsFilter === 'done') return s.status === 'completed';
-        if (ui.scriptsFilter === 'error') return s.status === 'failed' || s.status === 'compile_error' || s.status === 'cancelled';
+        if (ui.scriptsFilter === 'error') return s.status === 'failed' || s.status === 'stale' || s.status === 'cancelled';
         return true;
       });
       const allOutputs = ui.data?.outputs || [];
 
       const cards = list.map(s => {
-        const expanded = ui.expandedScripts.has(s.id) || s.status === 'running' || s.status === 'awaiting_input';
+        const expanded = ui.expandedScripts.has(s.id) || scriptActive(s);
         const st = scriptStatusBadge(s.status);
         const srcBadge = s.source === 'mcp' ? 'accent' : 'ok';
         const relatedOutputs = s.script_id ? allOutputs.filter(o => o.script_id === s.script_id) : [];
@@ -3019,17 +2995,18 @@
                 <div class="row" style="justify-content:space-between;">
                   <span class="muted" style="font-size:11px;">
                     来源: ${esc(s.source.toUpperCase())}${s.script_id ? ` · Script #${s.script_id}` : ''}
-                    ${s.waiting_handler ? ` · 等待输入 ${esc(s.waiting_handler)}` : ''}
                     ${s.waiting_event ? ` · 等待事件 ${esc(s.waiting_event)}` : ''}
                   </span>
-                  ${s.code ? `
-                    <span class="row" style="gap:4px;">
-                      <button style="padding:1px 7px;font-size:11px;" onclick="loadScriptIntoConsole(${s.id})">载入终端</button>
-                      <button style="padding:1px 7px;font-size:11px;" ${!isWritable() ? 'disabled' : ''} onclick="rerunScript(${s.id})">重跑</button>
-                    </span>
-                  ` : ''}
+                  <span class="row" style="gap:4px;">
+                    ${s.code ? `<button onclick="loadScriptIntoConsole(${s.id})">载入终端</button>` : ''}
+                    ${s.script_id != null && isWritable() ? `
+                      <button onclick="readScript(${s.script_id})">取结果</button>
+                      <button onclick="readScript(${s.script_id}, false, true)">从头读</button>
+                      ${scriptActive(s) ? `<button class="danger" onclick="readScript(${s.script_id}, true)">取消</button>` : ''}
+                    ` : ''}
+                  </span>
                 </div>
-                ${s.code ? `<pre>${highlightTs(s.code)}</pre>` : `<div class="muted" style="font-size:11.5px;">（无本地源码记录）</div>`}
+                ${s.code ? `<pre>${highlightC(s.code)}</pre>` : `<div class="muted" style="font-size:11.5px;">（无本地源码记录）</div>`}
                 ${s.error ? `<pre style="border-color:var(--err);color:var(--err);">${esc(s.error)}</pre>` : ''}
                 ${relatedOutputs.length > 0 ? `<div class="muted" style="font-size:11px;">输出 (${relatedOutputs.length})</div><pre>${esc(relatedOutputs.map(o => `[${o.stream}] ${o.text}`).join('\n'))}</pre>` : ''}
               </div>
@@ -3048,7 +3025,7 @@
             <button class="${ui.scriptsFilter === 'error' ? 'primary' : ''}" style="padding:2px 6px;" onclick="setScriptsFilter('error')">异常</button>
           </div>
         </div>
-        <div class="panel-scroll">${cards || '<div class="muted">暂无脚本记录。MCP 或终端提交的 TypeScript 脚本及运行状态会实时显示在这里。</div>'}</div>
+        <div class="panel-scroll">${cards || '<div class="muted">暂无脚本记录。MCP 或终端提交的 C 脚本及运行状态会实时显示在这里。</div>'}</div>
       `;
       const nextScroll = mount.querySelector('.panel-scroll');
       if (nextScroll) nextScroll.scrollTop = savedTop;

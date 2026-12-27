@@ -2,12 +2,35 @@
 //! This is deliberately not an API for running arbitrary callees.
 use super::*;
 use crate::rpc::RunProcessRequest;
+use std::os::fd::AsRawFd;
 use std::process::Command;
 
 #[cfg(target_arch = "x86_64")]
 const CALL: (&str, u64, &str) = ("call", 5, "mov (%rsp),%rax");
 #[cfg(target_arch = "aarch64")]
 const CALL: (&str, u64, &str) = ("bl", 4, "mov x0,x30");
+
+// This process belongs to the benchmark. Live normally detaches on drop,
+// which is correct for a user's program but would leave our child running
+// when setup returns an error or a measurement assertion unwinds.
+struct Leaf(Option<Live>);
+
+impl Leaf {
+    fn stop(&mut self) -> Result<()> {
+        if let Some(mut live) = self.0.take()
+            && !live.kill_and_detach(libc::SIGKILL)?
+        {
+            return Err(error("return benchmark did not observe fixture exit"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Leaf {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
 
 fn set_pc(r: &mut libc::user_regs_struct, pc: u64) {
     #[cfg(target_arch = "x86_64")]
@@ -49,7 +72,12 @@ fn compare_return_methods() -> Result<()> {
     for i in 0..sizes.len() {
         code.push_str(&format!("{} leaf{i}\n", CALL.0));
     }
-    code.push_str("nop\n");
+    // A detached process must not fall through into leaf0 with a stale
+    // return address, even if the test runner itself has been interrupted.
+    #[cfg(target_arch = "x86_64")]
+    code.push_str("nop\nxor %edi,%edi\nmov $60,%eax\nsyscall\n");
+    #[cfg(target_arch = "aarch64")]
+    code.push_str("nop\nmov x0,#0\nmov x8,#93\nsvc #0\n");
     for (i, n) in sizes.iter().enumerate() {
         code.push_str(&format!(
             "leaf{i}:\n.rept {n}\nnop\n.endr\n{}\nret\n",
@@ -66,16 +94,33 @@ fn compare_return_methods() -> Result<()> {
             .status()?
             .success()
     );
-    let mut live = Live::launch(RunProcessRequest {
+    let launch = || Live::launch(RunProcessRequest {
         path: fixture.to_str().unwrap().into(),
         ..Default::default()
-    })?;
+    }).map(|live| Leaf(Some(live)));
+    // Drop a prepared fixture without running the successful finish path.
+    // Keep a descriptor to this exact child, independent of PID reuse.
+    let mut interrupted = launch()?;
+    let fd = {
+        let live = interrupted.0.as_mut().unwrap();
+        live.prepare_scratch(None)?;
+        live.trace.pidfd()?.try_clone()?
+    };
+    drop(interrupted);
+    let mut exited = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: fd is owned for the duration of the poll and one entry is supplied.
+    assert_eq!(unsafe { libc::poll(&mut exited, 1, 1000) }, 1);
+    assert_ne!(exited.revents & libc::POLLIN, 0);
+
+    let mut measured = launch()?;
+    let live = measured.0.as_mut().unwrap();
     let tid = live.pid;
     let pid = Pid::from_raw(tid);
     live.prepare_scratch(None)?;
-    let pad = live.scratch.unwrap().code + RETURN_OFFSET;
-    // Amortize this trap as if a permanent return slot were reserved.
-    live.trace.patch(pad)?;
+    // prepare_scratch already filled the return slots with traps. Use the
+    // same ownership record as a redirected step, never a second patch.
+    let pad = live.scratch.unwrap().next_stop().unwrap();
+    assert_eq!(crate::software_breakpoint::read_instruction(tid,pad)?, crate::software_breakpoint::TRAP);
     let (start, sp) = regs::pc_sp(tid)?;
     let initial = ptrace::getregs(pid)?;
     println!(
@@ -130,6 +175,11 @@ fn compare_return_methods() -> Result<()> {
                             r.regs[30] = pad;
                             ptrace::setregs(pid, r)?;
                         }
+                        live.trace.redirected = Some(crate::trace::SavedReturn {
+                            tid, pad, real: dest,
+                            #[cfg(target_arch = "x86_64")]
+                            slot: sp - 8,
+                        });
                     } else {
                         assert!(live.trace.patch_return(target)?);
                     }
@@ -146,6 +196,7 @@ fn compare_return_methods() -> Result<()> {
                         {
                             r.regs[30] = dest;
                         }
+                        live.trace.redirected = None;
                     } else {
                         live.trace.remove_return_trap(dest, deadline)?;
                     }
@@ -166,7 +217,5 @@ fn compare_return_methods() -> Result<()> {
         }
     }
     println!("observed return address: step=original scratch=changed software=original");
-    live.trace.unpatch(pad)?;
-    live.kill_and_detach(libc::SIGKILL)?;
-    Ok(())
+    measured.stop()
 }

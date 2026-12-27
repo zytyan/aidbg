@@ -127,7 +127,7 @@ pub(crate) fn output(ctx:&mut GdbContext<'_>,fmt:Slash<PrintFmt>,expr:&Prepared<
 }
 
 pub(crate) fn unsupported(_: &mut GdbContext<'_>, _: Expr<'_>) -> Result<()> {
-    Err(aidbg_model::ModelError::not_support("use script_run").into())
+    Err(aidbg_model::ModelError::not_support("use print EXPR or c_run").into())
 }
 pub(super) enum ExamineAddress<'a> {
     Location(&'a str),

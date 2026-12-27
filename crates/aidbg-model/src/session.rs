@@ -89,17 +89,11 @@ pub struct SignalReport {
 #[serde(rename_all = "camelCase")]
 pub struct PausedStop {
     pub tid: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal_name: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WaitingEvent {
-    pub id: u64,
-    pub kind: String,
-    pub tid: Option<i32>,
-    pub script_id: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,7 +107,6 @@ pub struct SessionTarget {
 pub struct SessionState {
     pub target: Option<SessionTarget>,
     pub events: Vec<StopEvent>,
-    pub input_scripts: BTreeMap<String, u64>,
     pub outcomes: BTreeMap<u64, String>,
     pub output_dropped: bool,
     pub more_output: bool,

@@ -11,7 +11,7 @@ pub(crate) fn check(verb: &str) -> Result<()> {
     ) || verb.starts_with('$')
     {
         return Err(syntax(&format!(
-            "GDB scripting ({verb:?}) is disabled. Use script_run with TypeScript."
+            "GDB scripting ({verb:?}) is disabled. Use c_run with int main(void) and ordinary C control flow."
         )));
     }
     Ok(())

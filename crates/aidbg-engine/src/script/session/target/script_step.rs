@@ -79,16 +79,6 @@ impl Live {
 
     pub fn has_steps(&self) -> bool { !self.steps.is_empty() }
 
-    pub fn discard_callback_signal(&mut self, tid: i32) -> Result<()> {
-        if !self.in_callback(tid) || !self.handled(tid)
-            || !self.pending_signal(tid) || self.steps.contains_key(&tid) {
-            return Err(error("this signal stop is no longer pending"));
-        }
-        self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
-        self.advanced(tid);
-        Ok(())
-    }
-
     // At function entry the frame-pointer chain still names the caller's
     // caller. Validate an actual call to this PC before trusting SP/LR.
     fn entry_return(&self,tid:i32)->Option<Destination> {
@@ -118,19 +108,14 @@ impl Live {
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         let tid = args.tid;
         if !self.held(tid) {
-            return Err(error("thread is not controlled by a callback"));
+            return Err(error("stepping requires a stopped thread"));
         }
-        let delivering = args.mode == "deliver";
-        if delivering {
-            if !self.pending_signal(tid) || !self.in_callback(tid) || !self.handled(tid) {
-                return Err(error("this signal stop is no longer pending"));
-            }
-        } else if self.pending_signal(tid) {
-            return Err(error("Resolve the pending signal before stepping. Use hit.discardSignal() or await hit.deliverSignalAndStep(). A callback-end decision is deferred."));
+        if self.pending_signal(tid) {
+            return Err(error("Resolve the pending signal before stepping."));
         }
         if matches!(self.trace.threads.get(&tid).and_then(|t|t.stop),Some(Stop::Syscall))
             && !self.handled(tid) {
-            return Err(error("Return from this callback to dispatch the next syscall catch"));
+            return Err(error("Dispatch the pending syscall catch before stepping"));
         }
         if self.recovering_thread(tid) { return Err(error("Thread is waiting for debugger cleanup")); }
         if self.steps.contains_key(&tid) {
@@ -167,20 +152,12 @@ impl Live {
                 let frame=frames.first()?;
                 cfi.then_some(Destination { pc:frame.caller, sp:Some(frame.caller_sp), call:None })
             }).or_else(||self.entry_return(tid)),
-            "step" | "next" | "branch" | "call" | "deliver" => None,
+            "step" | "next" | "branch" | "call" => None,
             _ => return Err(error("unknown step mode")),
         };
         if destination.is_some() { remaining = 0; }
-        // Commit delivery synchronously. Once accepted it cannot be undone,
-        // even when JS drops the promise or the thread exits immediately.
-        let phase = if delivering {
-            self.trace.deliver_and_step(tid)?;
-            self.advanced(tid);
-            remaining = 0;
-            StepPhase::Instruction(Instruction { exec_pc:None, disarmed:false, pc:None })
-        } else { StepPhase::Ready };
+        let phase = StepPhase::Ready;
         crate::audit::record(|| crate::audit::Event::Step{tid,step:id,state:"begin",mode:match args.mode.as_str(){
-            "deliver"=>"deliverSignalAndStep",
             "stepLine"=>"step","nextLine"=>"next","untilLine"=>"until",
             "finish"=>"finish","until"=>"runToAddress","step"=>"stepi","next"=>"nexti","branch"=>"runToBranch",
             _ if args.follow==Some(true)=>"runToAndEnterCall", _=>"runToCall",
@@ -193,15 +170,14 @@ impl Live {
         Ok(())
     }
 
-    // A step still owns its stop when it resolves or rejects. Its JS callback
-    // can inspect the result before handing the thread back to normal dispatch.
-    pub fn poll_steps(&mut self, signals: &BTreeSet<i32>) -> Result<Vec<StepCompletion>> {
+    // Keep the resulting stop until the interactive step has been reported.
+    pub fn poll_steps(&mut self) -> Result<Vec<StepCompletion>> {
         self.trace.poll()?;
         self.trace.detach_foreign_children()?;
         let mut completed = Vec::new();
         for tid in self.steps.keys().copied().collect::<Vec<_>>() {
             let mut task = self.steps.remove(&tid).unwrap();
-            let outcome = self.advance_step(&mut task, signals);
+            let outcome = self.advance_step(&mut task);
             if matches!(outcome, Ok(false)) {
                 self.steps.insert(tid, task);
                 continue;
@@ -282,7 +258,7 @@ impl Live {
         Ok(())
     }
 
-    fn advance_step(&mut self, task: &mut StepTask, signals: &BTreeSet<i32>) -> Result<bool> {
+    fn advance_step(&mut self, task: &mut StepTask) -> Result<bool> {
         if self.fatal_pending() { return Err(error("step interrupted by pending fatal signal")); }
         if self.recovering_thread(task.tid) { return Err(error("Step interrupted by pending hardware breakpoint rollback")); }
         let tid = task.tid;
@@ -297,7 +273,7 @@ impl Live {
                 return Err(error("syscall step interrupted by another target event"));
             }
             // Leave a requested exit intact for dispatch after the entry
-            // callback returns. Never deliver it recursively or step over it.
+            // event is handled. Never dispatch it recursively or step over it.
             if !self.filtered_syscall(tid)? {
                 if task.remaining == 0 { return Ok(true); }
                 return Err(error("step interrupted by a syscall catch"));
@@ -317,20 +293,17 @@ impl Live {
                 return self.single_instruction(task);
             }
             if !matches!(self.trace.threads[&tid].stop, Some(Stop::Step | Stop::Interrupt)) {
-                if self.suppressed(tid) && matches!(stop, Stop::Software {..} | Stop::Breakpoint {..}) {
-                    return self.single_instruction(task);
-                }
                 return Err(error("step interrupted by a signal, breakpoint or target event"));
             }
         }
         if let Some(done)=self.transfer_stop(task,stop)? {return Ok(done)}
         if task.until.is_some(){
             self.guard_transfers(task)?;
-            return self.advance_until(task,stop,signals)
+            return self.advance_until(task,stop)
         }
         if let StepPhase::Return(trap) = task.phase {
             if let Some(number) = delivery_number(stop)
-                && self.delivery(tid, number, signals) == Delivery::Forward
+                && self.delivery(tid, number) == Delivery::Forward
             {
                 self.trace.resume(tid)?;
                 return Ok(false);
@@ -356,12 +329,12 @@ impl Live {
                     self.trace.redirected.is_some_and(|link| address == link.pad && link.tid == tid),
                 _ => false,
             };
-            if ours && !self.suppressed(tid) && task.line.is_some() && matches!(trap,ReturnTrap::Software) && self.new_step_event(tid)? {
+            if ours && task.line.is_some() && matches!(trap,ReturnTrap::Software) && self.new_step_event(tid)? {
                 return Err(error("source step interrupted by user breakpoint"))
             }
             if !ours {
                 if let Stop::Software {address} = stop
-                    && (self.suppressed(tid) || (self.step_sites.contains_key(&address) && !self.new_step_event(tid)?))
+                    && self.step_sites.contains_key(&address) && !self.new_step_event(tid)?
                 {
                     // Another task owns this site. Cross it without dropping our
                     // own return point or resuming unrelated debugger stops.
@@ -685,23 +658,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn callback_cleanup_retries_without_another_client_request() {
+    fn event_cleanup_retries_without_another_client_request() {
         let mut child = ready_child();
         let tid = child.id() as i32;
         let mut live = Live::attach(tid).unwrap();
         live.unhold(tid);
-        live.trace.threads.get_mut(&tid).unwrap().control.begin_callback();
+        live.trace.threads.get_mut(&tid).unwrap().control.begin_event();
         let args = serde_json::from_value(serde_json::json!({"tid":tid,"mode":"step"})).unwrap();
         live.start_step(1, args).unwrap();
         live.cleanup.fail_next = true;
-        assert!(live.finish_callback(tid, None).is_err());
-        assert!(!live.in_callback(tid) && live.recovering_thread(tid));
+        assert!(live.finish_event(tid).is_err());
+        assert!(!live.owns_event_stop(tid) && live.recovering_thread(tid));
         assert!(!live.thread_running(tid) && live.cleanup_deadline().is_some());
         assert!(live.resume(tid).is_err());
-        live.tick(&BTreeSet::new()).unwrap();
+        live.tick().unwrap();
         assert!(live.thread_running(tid) && live.cleanup_deadline().is_none(), "{}", live.describe_status());
 
-        let scope = live.pause_scope(2, Some(vec![tid]), Instant::now() + DEADLINE).unwrap();
+        let scope = live.pause_scope(2, Some(vec![tid]), Instant::now() + DEADLINE,&|| Ok(())).unwrap();
         // Reuse the same numeric tid and scope with a different incarnation.
         let current = live.trace.threads.get_mut(&tid).unwrap();
         let original = current.identity;

@@ -27,7 +27,7 @@ impl Packing {
                 source.push('\n');
             } else {
                 if line.contains('#') {
-                    return Err(error("put #pragma pack on its own line in m.cdef"));
+                    return Err(error("put #pragma pack on its own line in the C declaration parser"));
                 }
                 source.push_str(line);
             }
@@ -54,7 +54,7 @@ fn pragma<'a>(
         .and_then(|tail| tail.trim_start().strip_prefix('('))
         .and_then(|tail| tail.strip_suffix(')'))
     else {
-        return Err(error("m.cdef only accepts #pragma pack directives"));
+        return Err(error("the C declaration parser only accepts #pragma pack directives"));
     };
     let value = |s: &str| match s {
         "0" => Ok(DEFAULT),
@@ -87,7 +87,7 @@ fn pragma<'a>(
                 }
                 stack
                     .pop()
-                    .ok_or("unmatched #pragma pack(pop) in this m.cdef")?
+                    .ok_or("unmatched #pragma pack(pop) in these C declarations")?
                     .1
             };
             Ok(override_cap.unwrap_or(cap))

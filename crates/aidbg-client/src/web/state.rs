@@ -1,7 +1,7 @@
 use crate::{LinkHealth, ServerAddress, connection::version_warning};
 use aidbg_model::{
     ModelError,
-    session::{ElfSummary, PausedStop, SessionTarget, SignalReport, StopEvent, WaitingEvent},
+    session::{ElfSummary, PausedStop, SessionTarget, SignalReport, StopEvent},
 };
 use aidbg_protocol::{
     BUILD_VERSION,
@@ -40,17 +40,6 @@ pub(crate) struct ConnectionView {
     pub health: String,
 }
 
-#[derive(Clone, Serialize)]
-pub(crate) struct WaitingInputView {
-    pub handler: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tid: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub script_id: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Value>,
-}
-
 #[derive(Clone, Serialize, Default)]
 pub(crate) struct StatusView {
     pub text: String,
@@ -58,8 +47,7 @@ pub(crate) struct StatusView {
     pub target: Option<SessionTarget>,
     pub paused_threads: Vec<i32>,
     pub paused_stops: Vec<PausedStop>,
-    pub waiting_inputs: Vec<WaitingInputView>,
-    pub waiting_events: Vec<WaitingEvent>,
+    pub c_tasks:Value,
     pub signals: Vec<SignalReport>,
     pub events: Vec<StopEvent>,
     pub running_scripts: Vec<u64>,
@@ -143,8 +131,6 @@ pub(crate) struct ScriptRecord {
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_handler: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_event: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,17 +230,6 @@ fn address_label(address: &ServerAddress) -> String {
 
 fn extract_status(reply: &SessionReply, previous_text: &str, previous_elf: &Option<ElfSummary>) -> StatusView {
     let session = reply.session.as_ref();
-    let input_scripts = session.map(|s| &s.input_scripts);
-    let waiting_inputs = reply
-        .waiting_inputs
-        .iter()
-        .map(|input| WaitingInputView {
-            handler: input.handler.clone(),
-            tid: input.tid,
-            script_id: input_scripts.and_then(|map| map.get(&input.handler).copied()),
-            payload: input.payload.clone(),
-        })
-        .collect();
     let text = reply
         .result
         .as_str()
@@ -265,8 +240,7 @@ fn extract_status(reply: &SessionReply, previous_text: &str, previous_elf: &Opti
         target: session.and_then(|s| s.target.clone()),
         paused_threads: reply.paused_threads.clone(),
         paused_stops: reply.paused_stops.clone(),
-        waiting_inputs,
-        waiting_events: reply.waiting_events.clone(),
+        c_tasks:reply.c_tasks.clone(),
         signals: reply.signals.clone(),
         events: session.map(|s| s.events.clone()).unwrap_or_default(),
         running_scripts: reply.running_scripts.clone(),
@@ -311,50 +285,24 @@ fn format_result_preview(tool: &str, result: &Value) -> Option<String> {
 
 fn extract_outputs(reply: &SessionReply, next_id: &mut u64, ts: u64) -> Vec<OutputEntry> {
     let mut entries = Vec::new();
+    for row in reply.result["records"].as_array().into_iter().flatten() {
+        let (stream,text)=match row["kind"].as_str() {
+            Some("stdout")=>("C stdout",row["text"].as_str().unwrap_or_default().to_owned()),
+            Some("stderr")=>("C stderr",row["text"].as_str().unwrap_or_default().to_owned()),
+            Some("diagnostic")=>("error",row["message"].as_str().unwrap_or_default().to_owned()),
+            Some("armed")=>("event",format!("armed {}",row["sites"])),
+            Some("end")=>("result",format!("{} rc={}",row["phase"].as_str().unwrap_or_default(),row["rc"])),
+            _=>continue,
+        };
+        *next_id+=1;
+        entries.push(OutputEntry{id:*next_id,timestamp_ms:ts,stream:stream.into(),script_id:reply.result["script_id"].as_u64(),text});
+    }
     for row in &reply.output {
         let (stream, text) = match &row.value {
-            OutputItem::Frame(frame) => {
-                let stream = match frame.kind {
-                    Kind::Console => "console",
-                    Kind::Fmt => "fmt",
-                    Kind::OperationResult => "result",
-                    Kind::ScriptError | Kind::CallbackError => "error",
-                    Kind::StopSummary => "event",
-                    Kind::ScriptComplete | Kind::ScriptCancelled | Kind::Diagnostic | Kind::Action => "event",
-                };
-                let text = if let Some(text) = frame.text.as_deref() {
-                    text.to_owned()
-                } else if let Some(msg) = frame.message.as_deref().or(frame.error.as_deref()) {
-                    let mut s = msg.to_owned();
-                    if let (Some(file), Some(line)) = (frame.file.as_deref(), frame.line) {
-                        s.push_str(&format!("\n{file}:{line}"));
-                    }
-                    if let Some(src) = frame.source_line.as_deref() {
-                        s.push_str(&format!("\n  {src}"));
-                    }
-                    if let Some(stack) = frame.stack.as_deref().filter(|v| !v.is_empty()) {
-                        s.push_str(&format!("\n{stack}"));
-                    }
-                    s
-                } else if let Some(vals) = &frame.values {
-                    vals.iter()
-                        .map(|v| crate::presentation::readable(v, false))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    match frame.kind {
-                        Kind::ScriptComplete => "Script completed".into(),
-                        Kind::ScriptCancelled => "Script cancelled".into(),
-                        Kind::ScriptError => "Script error".into(),
-                        Kind::CallbackError => "Callback error".into(),
-                        Kind::StopSummary => "Stop summary".into(),
-                        Kind::Diagnostic => "Diagnostic".into(),
-                        Kind::Action => "Action".into(),
-                        Kind::Console | Kind::Fmt | Kind::OperationResult => String::new(),
-                    }
-                };
-                (stream.to_owned(), text)
-            }
+            OutputItem::Frame(frame) => (
+                match frame.kind { Kind::Fmt => "gdb", Kind::StopSummary => "event" }.into(),
+                frame.text.clone().unwrap_or_default(),
+            ),
             OutputItem::Raw(v) => (
                 "event".to_owned(),
                 v["text"]
@@ -369,7 +317,7 @@ fn extract_outputs(reply: &SessionReply, next_id: &mut u64, ts: u64) -> Vec<Outp
                 id: *next_id,
                 timestamp_ms: ts,
                 stream,
-                script_id: (row.script_id != 0).then_some(row.script_id),
+                script_id: None,
                 text: clip_utf8(&text, MAX_TEXT_PREVIEW),
             });
         }
@@ -602,14 +550,29 @@ impl WebHub {
             } else {
                 inner.status.as_ref().and_then(|s| s.elf.clone())
             };
-            let next_status = extract_status(reply, prev_text, &prev_elf);
+            let mut next_status = extract_status(reply, prev_text, &prev_elf);
+            if next_status.c_tasks.is_null() {
+                if let Some(prev)=&inner.status{next_status.c_tasks=prev.c_tasks.clone()}
+                if let Some(id)=reply.result["script_id"].as_u64(){
+                    for k in ["active","recent"]{
+                        if let Some(rows)=next_status.c_tasks.get_mut(k).and_then(Value::as_array_mut){rows.retain(|row|row["script_id"]!=id)}
+                    }
+                    let key=if reply.result["terminal"]==true{"recent"}else{"active"};
+                    if !next_status.c_tasks[key].is_array(){next_status.c_tasks[key]=serde_json::json!([])}
+                    let rows=next_status.c_tasks[key].as_array_mut().unwrap();
+                    let mut summary=reply.result.clone();
+                    if let Some(v)=summary.as_object_mut(){v.remove("records");}
+                    rows.insert(0,summary);
+                    rows.truncate(16);
+                }
+            }
             let script_code = code.clone();
             let script_summary = summary.clone();
-            if tool == "script_run" {
+            if tool == "c_run" {
                 record_script_submission(
                     &mut inner,
                     source,
-                    script_summary.unwrap_or_else(|| "script_run".into()),
+                    script_summary.unwrap_or_else(|| "c_run".into()),
                     script_code,
                     reply,
                     ts,
@@ -727,51 +690,8 @@ fn record_script_submission(
     ts: u64,
 ) {
     let script_id = reply.result.get("script_id").and_then(Value::as_u64);
-    let raw_status = reply
-        .result
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let has_err = reply.error.is_some()
-        || reply.diagnostic.is_some()
-        || reply
-            .result
-            .get("diagnostics")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-    let status = match raw_status {
-        "completed" => "completed",
-        "check_failed" => "compile_error",
-        "failed" => "failed",
-        "cancelled" => "cancelled",
-        "accepted" | "wait_timeout" | "waiting_input" => "running",
-        _ if has_err && script_id.is_none() => "compile_error",
-        _ if has_err => "failed",
-        _ => "completed",
-    }
-    .to_owned();
-    let error = reply.error.clone().or_else(|| {
-        reply
-            .result
-            .get("diagnostics")
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
-            .map(|a| {
-                a.iter()
-                    .map(|row| {
-                        let msg = row["message"].as_str().unwrap_or("diagnostic");
-                        match (
-                            row["range"]["line"].as_u64(),
-                            row["range"]["column"].as_u64(),
-                        ) {
-                            (Some(line), Some(col)) => format!("L{line}:{col} {msg}"),
-                            _ => msg.to_owned(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-    });
+    let error=reply.error.clone().or_else(||reply.result["error"].as_str().map(str::to_owned));
+    let status=reply.result["phase"].as_str().unwrap_or(if error.is_some(){"failed"}else{"running"}).to_owned();
     if let Some(sid) = script_id
         && let Some(existing) = inner.scripts.iter_mut().find(|s| s.script_id == Some(sid))
     {
@@ -794,7 +714,6 @@ fn record_script_submission(
         submitted_at_ms: ts,
         summary,
         code: code.map(|c| clip_utf8(&c, MAX_CODE_PREVIEW)),
-        waiting_handler: None,
         waiting_event: None,
         error,
     });
@@ -819,7 +738,6 @@ fn sync_scripts_from_status(inner: &mut Inner, status: &StatusView) -> bool {
                 submitted_at_ms: ts,
                 summary: format!("Script #{sid}"),
                 code: None,
-                waiting_handler: None,
                 waiting_event: None,
                 error: None,
             });
@@ -828,35 +746,15 @@ fn sync_scripts_from_status(inner: &mut Inner, status: &StatusView) -> bool {
     }
     for rec in inner.scripts.iter_mut() {
         let Some(sid) = rec.script_id else { continue };
-        let waiting_handler = status
-            .waiting_inputs
-            .iter()
-            .find(|w| w.script_id == Some(sid))
-            .map(|w| w.handler.clone());
-        let waiting_event = status
-            .waiting_events
-            .iter()
-            .find(|e| e.script_id == Some(sid))
-            .map(|e| match e.tid {
-                Some(tid) => format!("{} (tid {tid})", e.kind),
-                None => e.kind.clone(),
-            });
-        let next_status = if waiting_handler.is_some() {
-            "awaiting_input".to_owned()
-        } else if status.running_scripts.contains(&sid) {
-            "running".to_owned()
-        } else if let Some(outcome) = status.outcomes.get(&sid) {
-            if outcome == "check_failed" { "compile_error".into() } else { outcome.clone() }
-        } else {
-            rec.status.clone()
-        };
-        if rec.status != next_status
-            || rec.waiting_handler != waiting_handler
-            || rec.waiting_event != waiting_event
-        {
-            rec.status = next_status;
-            rec.waiting_handler = waiting_handler;
-            rec.waiting_event = waiting_event;
+        let info=["active","recent"].into_iter().filter_map(|k|status.c_tasks[k].as_array()).flatten()
+            .find(|t|t["script_id"]==sid);
+        let waiting_event=info.and_then(|t|t["active"]["sites"].as_array())
+            .map(|sites|sites.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | "));
+        let next_status=info.and_then(|t|t["phase"].as_str()).or_else(||status.outcomes.get(&sid).map(String::as_str))
+            .unwrap_or(&rec.status).to_owned();
+        if rec.status!=next_status || rec.waiting_event!=waiting_event {
+            rec.status=next_status;
+            rec.waiting_event=waiting_event;
             changed = true;
         }
     }

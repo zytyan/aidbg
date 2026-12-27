@@ -7,8 +7,8 @@ use std::{
 pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
 
 pub fn read(path: &Path) -> crate::Result<String> {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("ts") {
-        return Err(crate::error("expected a .ts file"));
+    if path.extension().and_then(|ext| ext.to_str()) != Some("c") {
+        return Err(crate::error("expected a .c file"));
     }
     Ok(String::from_utf8(read_file(
         path,

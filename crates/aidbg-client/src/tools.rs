@@ -78,7 +78,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Start paused at exec. Set breakpoints, then use continue. Set pause:false to run immediately. Set scratchpad:false to skip allocation."
+        description = "Start a server executable paused at exec. For the first hit submit c_run with until=armed, then gdb continue after armed. Set pause:false to run immediately. Set scratchpad:false to skip allocation."
     )]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> CallToolResult {
         self.finish_reply(
@@ -101,7 +101,7 @@ impl Connection {
             self.client
                 .clone()
                 .status(self.request(HeartbeatRequest {
-                    create_session: None,
+                    create_session: None, c_protocol: aidbg::C_PROTOCOL,
                 }))
                 .await,
         )
@@ -125,7 +125,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Inspect with GDB. p and whatis are read-only. While running, p packet.length reads a global without pausing. At a held stop, locals take priority. For a local on a running thread use script_run with await dbg.thread(tid).localVar(\"name\"). Standalone call fn(args) executes target code on the selected thread at frame 0 using m.cdef or DWARF. This MCP tool rejects interrupt, stepping and breakpoint creation. For step, next, until, si, ni or finish use script_run with await dbg.thread(tid).withPauseThis(async () => { await fmt.gdb(\"ni; x/i $pc\"); }). Use thread apply all bt for stacks. In script_run use const bp = dbg.softwareBreakpointOnce(\"main\", hit => console.log(hit.thread.tid)); if (!await bp.waitHit(1000)) console.log(\"timeout\"); For repeated hits use dbg.hardwareBreakpoint with createCompletion() and remove the probe in finally. Use apropos REGEXP to find commands, help for forms, info proc cmdline for arguments, info threads for names and locations, info locals or info args with an optional name regexp, list +/- to page and list . for the selected frame, info sources/types [REGEXP] for debug names, info source for compilation details, info scope LOCATION for declarations, find/b START,+LEN,BYTE for memory, clear LOCATION to remove breakpoints, show substitute-path [PATH] for source mappings, unset substitute-path [FROM] to remove them, x/80i main or disassemble /m main for instructions, info sharedlibrary for libraries. Separate commands with ; or newline. set $p=&packet persists on this target. Try p $p->length, p $, show convenience, show values. Send each block in one request, e.g. set $i=0; while $i<3; p packet.tail[$i]; set $i=$i+1; end. A batch containing loops shares a 250 ms time budget. c/continue/resume return immediately after resuming. Execution control must come last. Inspection lookup errors print and subsequent commands continue. Inspect status for stops."
+        description = "GDB commands, separated by ; or newline. Use p packet.length for a running global, info threads, thread apply all bt, info locals, info args, ptype, x/16xb &packet, disassemble /m main, info sharedlibrary or help. set $p=&packet persists. Use c_run for bounded probes and temporary pauses. This tool rejects interrupt, stepping and breakpoint creation. Standalone call fn(args) executes real code on the selected thread and may block. Use c_run with a verified tid and prototype for out parameters. Resume a launch stop with continue. Check status for held signals."
     )]
     async fn gdb(&self, Parameters(args): Parameters<GdbArgs>) -> CallToolResult {
         if !args
@@ -151,9 +151,11 @@ impl Connection {
     }
 
     #[tool(
-        description = "TypeScript · p packet.length · script_run({src: \"const p = await m.globalVar('packet'); console.log(p.length.$read());\"}). One of src, client or server. Read globals without pausing. m.cdef declarations take priority over DWARF. Use extern for m.globalVar(name) and a prototype for await t.function(name). Use await t.localVar(name) for a read-only frame snapshot. Use m.cdef for missing layouts, including #pragma pack and _Alignas. Session exports: $.name. More examples: docs({})."
+        description = "Run extended C on the debugger VM. Example after attach, c_run({src:\"extern struct Packet packet; int main(void){return packet.length;}\"}). DWARF supplies layouts. Use printf for output. Without main the file only registers definitions. With <aidbg.h> use if (aidbg_wait(1500)) { if (aidbg_hit(\"work\")) { target_local item; printf(\"%d\",item->id); } } inside main. Use until=armed to trigger business after probes are ready. For a short explicit pause use aidbg_pause(one(tid), 50) { aidbg_bt(6); }. For a target call declare the prototype, pass &local and specify the verified Linux tid. Real calls can change state or block. See docs({section:\"c\"})."
     )]
-    async fn script_run(&self, Parameters(args): Parameters<ScriptArgs>) -> CallToolResult {
+    async fn c_run(&self, Parameters(args): Parameters<CArgs>) -> CallToolResult {
+        if args.tid.is_some_and(|t|t<=0) {return local_error("tid must be a positive Linux TID")}
+        if args.result_wait_ms.is_some_and(|n|n>300_000) {return local_error("result_wait_ms must be in 0..300000")}
         let client_file=args.client.as_ref().map(|p|p.to_string_lossy().into_owned());
         let (src, server) = match (args.src, args.client, args.server) {
             (Some(src), None, None) => (Some(src), None),
@@ -175,12 +177,14 @@ impl Connection {
             }
         };
         self.finish_reply(
-            self.submit_script(RunScriptRequest {
+            self.submit_c(CRunRequest {
                 client_file,
                 source: src
-                    .map(run_script_request::Source::Src)
-                    .or_else(|| server.map(run_script_request::Source::Server)),
+                    .map(c_run_request::Source::Src)
+                    .or_else(|| server.map(c_run_request::Source::Server)),
                 result_wait_ms: args.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
+                tid:args.tid,
+                until:args.until.unwrap_or_else(||"done".to_owned()),
                 ..Default::default()
             })
             .await,
@@ -189,7 +193,7 @@ impl Connection {
     }
 
     #[tool(
-        description = "Wait by script_id and collect buffered session output. waiting_input needs reply_to_ask or reject_ask. wait_timeout leaves the script running. Use result_wait_ms:0 to poll."
+        description = "Read a C task by script_id without re-executing it. Omit after to wait for completion. Use after:0 for the first events, then after:next for later pages. A wait_timeout only ends this wait."
     )]
     async fn script_wait(&self, Parameters(args): Parameters<ScriptWaitArgs>) -> CallToolResult {
         self.finish_reply(
@@ -197,6 +201,7 @@ impl Connection {
                 .clone()
                 .script_wait(self.request(WaitScriptRequest {
                     script_id: args.script_id,
+                    after:args.after,
                     result_wait_ms: args.result_wait_ms.unwrap_or(DEFAULT_SCRIPT_WAIT_MS),
                 }))
                 .await,
@@ -222,32 +227,13 @@ impl Connection {
         .await
     }
 
-    #[tool(description = "Deliver data to a handler waiting for an ask response.")]
-    async fn reply_to_ask(&self, Parameters(args): Parameters<InputArgs>) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .reply_to_ask(self.request(ReplyToAskRequest {
-                    handler: args.handler,
-                    data: args.data,
-                }))
-                .await,
-        )
-        .await
+    #[tool(description = "Cancel one C task. Check terminal and restored. A dispatched native call must reach a safe return before cleanup. Repeated cancellation is safe.")]
+    async fn script_cancel(&self, Parameters(args): Parameters<CancelArgs>) -> CallToolResult {
+        self.finish_reply(self.client.clone().script_cancel(self.request(CancelScriptRequest{script_id:args.script_id})).await).await
     }
 
-    #[tool(description = "Reject a handler's ask promise with a message.")]
-    async fn reject_ask(&self, Parameters(args): Parameters<InterruptArgs>) -> CallToolResult {
-        self.finish_reply(
-            self.client
-                .clone()
-                .reject_ask(self.request(RejectAskRequest {
-                    handler: args.handler,
-                    msg: args.msg,
-                }))
-                .await,
-        )
-        .await
+    #[tool(description = "Clear C definitions and persistent C storage on an idle target. Does not free allocations made by the target.")]
+    async fn c_clear(&self) -> CallToolResult {
+        self.finish_reply(self.client.clone().c_clear(self.request(ClearCRequest{})).await).await
     }
-
 }

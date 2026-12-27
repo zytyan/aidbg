@@ -5,7 +5,7 @@ pub struct Bindings {
     pub(super) cache: Option<ReadCache>,
     values: BTreeMap<Arc<str>, usize>,
     slots: Vec<Slot>,
-    // Keep snapshots bounded and separate from user variables and JS writeback.
+    // Keep snapshots bounded and separate from user convenience variables.
     history: std::collections::VecDeque<Val>,
     last: u64,
     automatic: BTreeMap<String, Val>,
@@ -13,40 +13,22 @@ pub struct Bindings {
 struct Slot {
     name: Arc<str>,
     value: Val,
-    changed: bool,
 }
 
-#[derive(serde::Deserialize)]
-pub struct Import {
-    pub name: String,
-    pub kind: String,
-    pub value: String,
-    pub address: Option<VAddr>,
-    shape: Option<Vec<Shape>>,
-    bit: Option<(u64, u64)>,
-}
-#[derive(serde::Serialize)]
-pub struct Export {
-    pub name: String,
-    pub value: V,
-    pub graph: Option<Graph>,
-}
 impl Bindings {
     pub fn cache_expressions(&mut self, enabled: bool) {
         self.cache = enabled.then(ReadCache::default);
     }
 
-    // A loop assignment only replaces the value. Keep the writeback flag
-    // with the slot so it follows swap_remove when GDB updates $_ or $__.
-    fn store(&mut self, key: &str, value: Val, changed: bool) {
+    // Keep slot indices stable while GDB evaluates a loop.
+    fn store(&mut self, key: &str, value: Val) {
         if let Some(&index) = self.values.get(key) {
             let slot = &mut self.slots[index];
             slot.value = value;
-            slot.changed |= changed;
         } else {
             let name = Arc::<str>::from(key);
             self.values.insert(name.clone(), self.slots.len());
-            self.slots.push(Slot { name, value, changed });
+            self.slots.push(Slot { name, value });
         }
     }
 
@@ -61,7 +43,7 @@ impl Bindings {
             }
         };
         // Recheck on every load, even when the name and slot still match.
-        // Imports can be lvalues or aggregates and assignments can change type.
+        // Assignments can change the cached value or its type.
         match (node(&slot.value.g),slot.value.n) {
             (Node::Scalar { .. }, Some(n)) => Some(n),
             (Node::Pointer { .. }, Some(n @ N::Pointer(_))) => Some(n),
@@ -91,73 +73,7 @@ impl Bindings {
                 return Ok(self.slots[slot].value.clone());
             }
         }
-        self.values.get(k).map(|&i| &self.slots[i].value).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Pass {{ {k}: 1 }} to fmt.gdb or use set ${k} = 1 before reading it")))
-    }
-    pub fn imports(target: &Target, rows: Vec<Import>) -> Result<Self> {
-        let mut vars = Self::default();
-        for row in rows {
-            if register(&row.name) {
-                return Err(error(format!("register ${} is read-only", row.name)));
-            }
-            let v = match row.kind.as_str() {
-                "bool" => Val::number(N::Bool(row.value == "true")),
-                "i32" => Val::number(N::I32(row.value.parse()?)),
-                "i64" => Val::number(N::I64(row.value.parse()?)),
-                "u64" => Val::number(N::U64(row.value.parse()?)),
-                "f64" => Val::number(N::F64(row.value.parse()?)),
-                ty => {
-                    let g = if let Some(shape) = row.shape {
-                        import_shape(shape)?
-                    } else {
-                        resolve_type(target, ty)?
-                    };
-                    if let Some(a) = row.address {
-                        Val {
-                            bit: row.bit,
-                            ..Val::address(g, a.0)
-                        }
-                    } else {
-                        let raw = row.value.parse::<u64>()?;
-                        let n = match node(&g) {
-                            Node::Scalar { scalar, .. } if scalar == "f32" => {
-                                N::F32(f32::from_bits(raw as u32))
-                            }
-                            Node::Scalar { scalar, .. } if scalar == "f64" => {
-                                N::F64(f64::from_bits(raw))
-                            }
-                            _ => convert(&g, N::U64(raw))?,
-                        };
-                        Val::immediate(g, n)
-                    }
-                }
-            };
-            vars.store(&row.name, v, false);
-        }
-        Ok(vars)
-    }
-    pub fn exports(&self) -> Vec<Export> {
-        self.values.values()
-            .map(|&index| &self.slots[index])
-            .filter(|slot| slot.changed)
-            .map(|slot| {
-                let v = &slot.value;
-                let value = match v.n.unwrap() {
-                    N::I32(n) => V::Number(n.into()),
-                    N::U32(n) => V::Number(n.into()),
-                    N::I64(n) => V::Signed(n),
-                    N::U64(n) => V::Unsigned(n),
-                    N::Pointer(p) => V::Pointer(VAddr(p)),
-                    N::Bool(b) => V::Bool(b),
-                    N::F32(n) => V::Number(n.into()),
-                    N::F64(n) => V::Number(n),
-                };
-                Export {
-                    name: slot.name.to_string(),
-                    value,
-                    graph: v.is_ptr().then(|| v.g.clone()),
-                }
-            })
-            .collect()
+        self.values.get(k).map(|&i| &self.slots[i].value).or_else(||self.automatic.get(k)).cloned().ok_or_else(||error(format!("unknown binding ${k}. Use set ${k} = 1 before reading it")))
     }
     pub fn print_fields(&mut self, t:&mut Target, args:&EvalArgs, fields:&[&Prepared<'_>]) -> Result<Option<Vec<String>>> {
         let Some(trees) = fields.iter().map(|f| f.unambiguous().cloned()).collect::<Option<Vec<_>>>() else { return Ok(None) };
@@ -237,13 +153,13 @@ impl Bindings {
             && let Some(N::I32(i)) = self.immediate(index) && i > plan.start
             && let Some(v) = snapshot.load(i, a, t)? {
             self.automatic.remove(key);
-            self.store(key,v,true);
+            self.store(key,v);
             return Ok(());
         }
         let result = vm::operand(expr,self,budget)?;
         if let Some(vm::Output::Scalar(n)) = result {
             self.automatic.remove(key);
-            self.store(key, Val::number(n), true);
+            self.store(key, Val::number(n));
             return Ok(());
         }
         let mut types = Types { export: true, ..Types::gdb(t,a.tid) };
@@ -271,97 +187,26 @@ impl Bindings {
         })?;
         if scan.is_some() && let Some(cache) = &mut self.cache { cache.scan = snapshot; }
         self.automatic.remove(key);
-        self.store(key, v, true);
+        self.store(key, v);
         Ok(())
     }
 }
 
 #[test]
-fn only_final_writes_are_exported_even_after_slot_moves() {
+fn updates_survive_automatic_slot_moves() {
     let mut vars = Bindings::default();
-    vars.store("_", Val::number(N::I32(1)), true);
-    vars.store("input", Val::number(N::I32(2)), false);
-    vars.store("z", Val::number(N::I32(3)), true);
-    vars.store("count", Val::number(N::I32(4)), false);
+    vars.store("_", Val::number(N::I32(1)));
+    vars.store("input", Val::number(N::I32(2)));
+    vars.store("z", Val::number(N::I32(3)));
+    vars.store("count", Val::number(N::I32(4)));
     let name = vars.slots[3].name.clone();
     for i in 0..100 {
-        vars.store("count", Val::number(N::I32(i)), true);
+        vars.store("count", Val::number(N::I32(i)));
     }
     vars.automatic("_", 1, 4);
     assert!(Arc::ptr_eq(&name, &vars.slots[0].name));
-    let rows = vars.exports();
-    assert_eq!(rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["count", "z"]);
-    assert!(matches!(rows[0].value, V::Number(99.0)));
-}
-
-type WireField = (String, u64, usize, Option<(u64, u64)>);
-
-// A private wire format for TypeSystem descriptors. Never run JavaScript
-// formatters, dynamic length callbacks or lazy type constructors in the reader.
-#[derive(serde::Deserialize)]
-struct Shape {
-    kind: String,
-    name: Option<String>,
-    size: Option<usize>,
-    element: Option<usize>,
-    count: Option<u64>,
-    fields: Option<Vec<WireField>>,
-}
-fn import_shape(nodes: Vec<Shape>) -> Result<Graph> {
-    use symbols::inspect::type_graph::Member;
-    let mut graph = Graph::simple(Node::Void);
-    let mut imported = Vec::with_capacity(nodes.len());
-    let count = nodes.len();
-    if !(1..=1024).contains(&count) {
-        return Err(error("binding type graph exceeds limits"));
-    }
-    for n in nodes {
-        let element = || {
-            n.element
-                .filter(|&i| i < count)
-                .ok_or("invalid binding type reference")
-        };
-        let item = match n.kind.as_str() {
-            "ptr" => Node::Pointer {
-                element: element()?,
-            },
-            "array" => Node::Array {
-                element: element()?,
-                dimensions: vec![n.count.ok_or("expected fixed array length")?],
-            },
-            "struct" | "union" => {
-                let size = n.size.ok_or("missing aggregate size")?;
-                let mut fields = vec![];
-                for (name, offset, ty, bit) in n.fields.unwrap_or_default() {
-                    if ty >= count || offset > size as u64 || fields.len() >= 1024 {
-                        return Err(error("invalid binding field"));
-                    }
-                    fields.push(Member {
-                        name: Some(name),
-                        offset,
-                        ty,
-                        bit,
-                    });
-                }
-                Node::Aggregate {
-                    name: n.name,
-                    union: n.kind == "union",
-                    size,
-                    align: 1,
-                    fields,
-                    bases: vec![],
-                    related: Default::default(),
-                }
-            }
-            "void" => Node::Void,
-            k @ ("i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64"
-            | "bool") => scalar_node(k),
-            _ => return Err(error("unsupported TypeSystem binding")),
-        };
-        imported.push(item)
-    }
-    *graph.nodes_mut() = imported.into();
-    Ok(graph)
+    assert!(matches!(vars.get("count",None).unwrap().n,Some(N::I32(99))));
+    assert!(matches!(vars.get("input",None).unwrap().n,Some(N::I32(2))));
 }
 
 #[cfg(test)]
@@ -380,20 +225,20 @@ mod bytecode_tests {
         let expr=compile("$i+1");
         let mut vars=Bindings::default();
         assert!(vm::run(&expr,&vars).is_none());
-        vars.store("_",Val::number(N::I32(5)),false);
-        vars.store("i",Val::number(N::I32(41)),false);
+        vars.store("_",Val::number(N::I32(5)));
+        vars.store("i",Val::number(N::I32(41)));
         assert!(matches!(vm::run(&expr,&vars),Some(vm::Output::Scalar(N::I32(42)))));
         vars.automatic("_",0,8); // swap_remove moves i
-        vars.store("other",Val::number(N::I32(99)),false);
+        vars.store("other",Val::number(N::I32(99)));
         assert!(matches!(vm::run(&expr,&vars),Some(vm::Output::Scalar(N::I32(42)))));
-        vars.store("i",Val::number(N::I32(i32::MAX)),true);
+        vars.store("i",Val::number(N::I32(i32::MAX)));
         assert!(vm::run(&expr,&vars).is_none());
-        vars.store("i",Val::number(N::U32(u32::MAX)),true);
+        vars.store("i",Val::number(N::U32(u32::MAX)));
         assert!(matches!(vm::run(&expr,&vars),Some(vm::Output::Scalar(N::U32(0)))));
-        vars.store("i",Val::number(N::Pointer(4096)),true);
+        vars.store("i",Val::number(N::Pointer(4096)));
         assert!(vm::run(&expr,&vars).is_none(), "pointer arithmetic needs its element type");
         assert!(matches!(vm::run(&compile("$i != 0"),&vars),Some(vm::Output::Scalar(N::I32(1)))));
-        vars.store("i",Val::address(scalar("i32"),1234),false);
+        vars.store("i",Val::address(scalar("i32"),1234));
         assert!(vm::run(&expr,&vars).is_none(), "target memory needs a read scope");
     }
 
@@ -402,11 +247,11 @@ mod bytecode_tests {
         let expired = LoopBudget(Some(Instant::now()));
         let expr = compile("$i+1");
         let mut vars = Bindings::default();
-        vars.store("i",Val::number(N::I32(2)),true);
+        vars.store("i",Val::number(N::I32(2)));
         // Pure arithmetic is covered by the dispatcher's periodic check.
         assert!(matches!(vm::operand(&expr,&vars,expired),Ok(Some(vm::Output::Scalar(N::I32(3))))));
         assert!(vm::operand(&compile("conns[$i]"),&vars,expired).is_err());
-        vars.store("i",Val::address(scalar("i32"),1234),true);
+        vars.store("i",Val::address(scalar("i32"),1234));
         assert!(vm::operand(&expr,&vars,expired).is_err());
         let fallback = Prepared::read("sizeof(int)").unwrap();
         assert!(vm::operand(&fallback,&vars,expired).is_err());
@@ -416,7 +261,7 @@ mod bytecode_tests {
     #[test]
     fn scalar_registers_and_typed_memory_instructions() {
         let mut vars=Bindings::default();
-        vars.store("i",Val::number(N::I32(2)),true);
+        vars.store("i",Val::number(N::I32(2)));
         for (s,expected) in [
             ("$i+1",3), ("($i*4-2)/2",3), ("!$i",0), ("~$i",-3),
             ("($i << 3) | 1",17), ("65536 + $i",65538),

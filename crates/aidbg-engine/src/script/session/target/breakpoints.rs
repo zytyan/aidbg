@@ -15,7 +15,6 @@ impl Live {
         let Some(thread) = self.trace.threads.get(&tid) else {
             return vec![];
         };
-        if thread.control.suppressed() {return vec![]}
         let identity = thread.identity;
         self.points
             .iter()
@@ -34,7 +33,7 @@ impl Live {
             .into_iter()
             .map(|(_, point)| Some((point.address, point.kind)))
             .collect();
-        // A user breakpoint can be edited by another callback while this thread
+        // A user breakpoint can be edited by another command while this thread
         // is running to a private return point. Preserve its hardware slot.
         let task = self.steps.get_mut(&tid);
         let mut extra = task.and_then(|task| task.hardware_slots());
@@ -55,7 +54,7 @@ impl Live {
 
     // The logical layout has already been rolled back. Mark each affected
     // incarnation dirty BEFORE freezing, since even the freeze can fail.
-    fn queue_hardware_restore(&mut self, selected: Option<(i32, u64)>) {
+    pub(super) fn queue_hardware_restore(&mut self, selected: Option<(i32, u64)>) {
         if let Some(key) = selected {
             self.cleanup.hardware.insert(key);
         } else {
@@ -108,7 +107,7 @@ impl Live {
     }
 
     pub fn pending_signal_snapshot(&self, tid: i32) -> Option<(u64, i32, String)> {
-        if !self.paused(tid) || self.in_callback(tid) {
+        if !self.paused(tid) || self.owns_event_stop(tid) {
             return None;
         }
         let number = delivery_number(self.trace.threads.get(&tid)?.stop?)?;
@@ -119,7 +118,7 @@ impl Live {
 
     pub fn decide_signal(&mut self, tid: i32, sequence: Option<u64>, decision: SignalDecision) -> Result<()> {
         if !self.paused(tid)
-            || self.in_callback(tid)
+            || self.owns_event_stop(tid)
             || !self.pending_signal(tid)
             || sequence.is_some_and(|sequence| !self.holds_stop(tid, sequence))
         {
@@ -225,7 +224,7 @@ impl Live {
         for tid in self.original_tids(tid) {
             if !self.paused(tid)
                 || self.trace.threads[&tid].control.scope.is_some()
-                || self.in_callback(tid)
+                || self.owns_event_stop(tid)
                 || self.pending_signal(tid)
             {
                 continue;
@@ -644,13 +643,13 @@ impl Live {
         Ok(())
     }
 
-    pub fn tick(&mut self, signals: &BTreeSet<i32>) -> Result<Vec<Event>> {
+    pub fn tick(&mut self) -> Result<Vec<Event>> {
         self.trace.poll()?;
         if self.poll_call()? { return Ok(Vec::new()); }
         if self.has_steps() && (self.trace.exec_observed() || self.trace.awaiting_fork()
             || self.steps.keys().any(|tid| !self.trace.threads.contains_key(tid)))
         {
-            // Finish rejected promises before replacing the target or retiring their callbacks.
+            // Finish pending steps before replacing the target.
             return Ok(Vec::new());
         }
         if self.cleanup_deadline().is_some_and(|at| at <= Instant::now()) {
@@ -712,6 +711,7 @@ impl Live {
             self.raw_snapshot = None;
             self.stack_images.get_mut().take();
             self.scratch = None;
+            self.c_mapping = None;
             self.trace.return_sites = Default::default();
             for (&tid, thread) in &mut self.trace.threads {
                 if matches!(thread.stop, Some(Stop::Event(libc::PTRACE_EVENT_EXEC))) {
@@ -768,23 +768,21 @@ impl Live {
         self.refresh_faults();
         if self.fatal_pending() { return Ok(events); }
         for tid in self.tids() {
-            if self.steps.contains_key(&tid) || self.in_callback(tid) || self.recovering_thread(tid) {
+            if self.steps.contains_key(&tid) || self.owns_event_stop(tid) || self.recovering_thread(tid) {
                 continue;
             }
             let Some(stop) = self.trace.threads.get(&tid).and_then(|thread| thread.stop) else {
                 continue;
             };
             if let Some(number) = delivery_number(stop) && !self.handled(tid) {
-                let action = self.delivery(tid, number, signals);
+                let action = self.delivery(tid, number);
                 if action == Delivery::Forward {
                     self.resume(tid)?;
                     continue;
                 }
                 self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
-                let callback = action == Delivery::Callback;
-                events.push(self.signal_event(tid, number, callback));
+                events.push(self.signal_event(tid, number));
                 match action {
-                    Delivery::Callback => { self.trace.threads.get_mut(&tid).unwrap().control.begin_callback(); }
                     Delivery::HoldThread => { self.hold(tid,Hold::Signal); }
                     Delivery::HoldProcess => {
                         self.hold_fault(tid)?;
@@ -858,7 +856,7 @@ impl Live {
                         self.trace.rewind_software_stops()?;
                     }
                     events.extend(new_events);
-                    self.trace.threads.get_mut(&tid).unwrap().control.begin_callback();
+                    self.trace.threads.get_mut(&tid).unwrap().control.begin_event();
                     continue;
                 }
             }

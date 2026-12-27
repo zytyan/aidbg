@@ -72,7 +72,7 @@ mod tests {
     use super::*;
 
     fn planned(src:&str) -> Option<ArrayScan> {
-        let program = compile(&crate::tests::FakeBackend::scripted(),src).unwrap();
+        let program = compile(&crate::tests::FakeBackend::default(),src).unwrap();
         program.commands.iter().find_map(|cmd| match &cmd.op {
             Op::Set(a) => a.value.program()?.location.as_ref()?.scan,
             _ => None,

@@ -9,31 +9,24 @@ pub(crate) enum Hold {
     Signal,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Callback { Active, Suppressed }
-
 #[derive(Default)]
 pub(crate) struct Control {
     pub hold: Option<Hold>,
     pub scope: Option<u64>,
-    callback: Option<Callback>,
+    event: bool,
     pub handled: bool,
     pub sequences: BTreeSet<u64>,
 }
 
 impl Control {
     pub fn paused(&self) -> bool { self.hold.is_some() || self.scope.is_some() }
-    pub fn callback(&self) -> bool { self.callback.is_some() }
-    pub fn held(&self) -> bool { self.paused() || self.callback() }
-    pub fn suppressed(&self) -> bool { self.callback == Some(Callback::Suppressed) }
-    pub fn suppress(&mut self) {
-        if self.callback() { self.callback = Some(Callback::Suppressed); }
+    pub fn has_event(&self) -> bool { self.event }
+    pub fn held(&self) -> bool { self.paused() || self.has_event() }
+    pub fn begin_event(&mut self) {
+        debug_assert!(!self.event);
+        self.event = true;
     }
-    pub fn begin_callback(&mut self) {
-        debug_assert!(!self.callback());
-        self.callback = Some(Callback::Active);
-    }
-    pub fn end_callback(&mut self) { self.callback = None; }
+    pub fn end_event(&mut self) { self.event = false; }
     pub fn advanced(&mut self) {
         self.handled = false;
         self.sequences.clear();
@@ -44,12 +37,12 @@ impl Control {
 mod tests {
     use super::*;
     #[test]
-    fn independent_holds_and_callback() {
+    fn independent_holds_and_event() {
         let mut c = Control { hold: Some(Hold::Debugger), scope: Some(13), ..Default::default() };
-        c.begin_callback();
-        c.suppress();
-        c.end_callback();
-        assert!(!c.suppressed() && c.paused());
+        c.begin_event();
+        assert!(c.has_event() && c.paused());
+        c.end_event();
+        assert!(!c.has_event() && c.paused());
         c.scope = None;
         assert!(c.held());
         c.hold = None;

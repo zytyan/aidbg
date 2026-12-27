@@ -18,205 +18,74 @@ impl Presentation {
         let launched = tool == "run" && result["pid"].is_number();
         let output = &data.output;
         let id = result["script_id"].as_u64();
-        let status = result["status"].as_str().unwrap_or_default();
-        let running: BTreeSet<_> = data.running_scripts.iter().copied().collect();
-        let mut participants = self.asynchronous.clone();
-        participants.extend(running.iter().copied());
-        participants.extend(id);
-        let mut terminal = HashSet::new();
         let mut summarized = HashSet::new();
         let mut summarized_threads = HashSet::new();
         for row in output {
-            let value = &row.value;
-            if matches!(
-                value.kind(),
-                Some(Kind::Console | Kind::Fmt | Kind::OperationResult | Kind::ScriptError)
-            ) {
-                participants.insert(row.script_id);
+            match &row.value {
+                OutputItem::Frame(f) if f.kind==Kind::StopSummary=>{
+                    summarized.extend(f.sequence);
+                    summarized_threads.extend(f.tid);
+                    blocks.push(format!("* {}",f.text.as_deref().unwrap_or_default()));
+                }
+                value=>if let Some(text)=value.text(){ordinary.push(text.to_owned())},
             }
         }
-        let mut group = None;
-        for row in output {
-            let value = match &row.value {
-                OutputItem::Frame(f) => f,
-                OutputItem::Raw(v) => {
-                    blocks.push(format!(
-                        "* {}",
-                        v["text"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| readable(v, true))
-                    ));
-                    continue;
-                }
-            };
-            let script = row.script_id;
-            let kind = value.kind;
-            match kind {
-                Kind::Console | Kind::Fmt => {
-                    if participants.len() > 1 && group != Some(script) {
-                        ordinary.push(format!("[Script #{script}]"));
-                        group = Some(script);
+        if let Some(id)=id {
+            let phase=result["phase"].as_str().unwrap_or("unknown");
+            let status=result["status"].as_str().unwrap_or(phase);
+            let mut heading=format!("C #{id} {phase}");
+            if result["rc"].is_number(){write!(heading,"  rc={}",result["rc"]).unwrap()}
+            if let Some(names)=result["definitions"].as_array().filter(|a|!a.is_empty()){
+                write!(heading,"  definitions {}",names.iter().map(scalar).collect::<Vec<_>>().join(", ")).unwrap()
+            }
+            if result["calls"]["dispatched"].as_u64().unwrap_or_default()>0 {
+                write!(heading,"  calls {}/{} returned",result["calls"]["returned"],result["calls"]["dispatched"]).unwrap()
+            }
+            if result["pauses"]["requests"].as_u64().unwrap_or_default()>0 {
+                let p=&result["pauses"];
+                write!(heading,"  {} pause {} ms, {} blocks, {} new stops, {} µs total, {} µs max, {} outstanding",
+                    scalar(&p["scope"]),p["timeout_ms"],p["entered"],p["new_stops"],p["total_us"],p["longest_us"],p["outstanding"]).unwrap()
+            }
+            if result["hits"]["observed"].as_u64().unwrap_or_default()>0 {
+                let h=&result["hits"];
+                write!(heading,"  hits {}/{} delivered, {} µs max",h["delivered"],h["observed"],h["longest_us"]).unwrap()
+            }
+            if result["terminal"]==true && result["restored"]==true{heading.push_str("  cleanup complete")}
+            if status!=phase {write!(heading,"  {status}").unwrap()}
+            if result["terminal"]!=true || result["more"]==true{write!(heading,"  next={}",result["next"]).unwrap()}
+            blocks.push(heading);
+            if let Some(sites)=result["active"]["sites"].as_array() {
+                blocks.push(format!("Armed round {} for {} ({} ms remaining).",result["active"]["round"],
+                    sites.iter().map(scalar).collect::<Vec<_>>().join(", "),result["active"]["remaining_ms"]));
+            }
+            let mut out=String::new();
+            let mut stream="";
+            for row in rows(&result["records"]){
+                if let Some(kind @ ("stdout" | "stderr")) = row["kind"].as_str() {
+                    if stream != kind {
+                        if !out.is_empty() { ordinary.push(std::mem::take(&mut out)); }
+                        stream = kind;
+                        if kind == "stderr" { out.push_str("stderr\n"); }
                     }
-                    if let Some(text) = value.text.as_deref() {
-                        ordinary.push(text.to_owned());
-                    } else {
-                        ordinary.push(
-                            value
-                                .values
-                                .as_deref()
-                                .unwrap_or_default()
-                                .iter()
-                                .map(|value| readable(value, false))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        );
-                    }
-                    continue;
-                }
-                Kind::OperationResult => {
-                    if let Some(text) = value.text.as_deref() {
-                        blocks.push(text.to_owned());
-                    }
-                }
-                Kind::ScriptComplete | Kind::ScriptCancelled | Kind::ScriptError => {
-                    terminal.insert(script);
-                    let was_async = self.asynchronous.remove(&script)
-                        || tool == "script_wait" && id == Some(script);
-                    match kind {
-                        Kind::ScriptComplete if was_async => {
-                            blocks.push(format!("* Script #{script} completed."))
-                        }
-                        Kind::ScriptCancelled => {
-                            blocks.push(format!("* Script #{script} cancelled."))
-                        }
-                        Kind::ScriptError => {
-                            let heading =
-                                if was_async || participants.len() > 1 || id != Some(script) {
-                                    format!("* Script #{script} failed")
-                                } else {
-                                    String::from("Script failed")
-                                };
-                            blocks.push(runtime_error(&heading, value));
-                        }
-                        _ => continue,
-                    }
-                }
-                Kind::CallbackError => {
-                    blocks.push(runtime_error("* Debugger callback failed", value))
-                }
-                Kind::StopSummary => {
-                    if let Some(seq) = value.sequence {
-                        summarized.insert(seq);
-                    }
-                    if let Some(tid) = value.tid {
-                        summarized_threads.insert(tid);
-                    }
-                    blocks.push(format!("* {}", value.text.as_deref().unwrap_or_default()));
-                }
-                _ => {
-                    if let Some(text) = value.text.as_deref() {
-                        blocks.push(format!("* {text}"));
-                    } else {
-                        blocks.push(format!(
-                            "* {}",
-                            value.message.as_deref().unwrap_or("Diagnostic")
-                        ));
-                    }
+                    out.push_str(row["text"].as_str().unwrap_or_default());
                 }
             }
+            if !out.is_empty(){ordinary.push(out)}
+            if result["terminal"]==true{self.asynchronous.remove(&id);}
         }
-
-        if let Some(script) = id
-            && !terminal.contains(&script)
-        {
-            match status {
-                "completed" if tool == "script_wait" || self.asynchronous.remove(&script) => {
-                    blocks.push(format!("* Script #{script} completed."))
-                }
-                "cancelled" => {
-                    self.asynchronous.remove(&script);
-                    blocks.push(format!("* Script #{script} cancelled."));
-                }
-                "failed" => {
-                    self.asynchronous.remove(&script);
-                    blocks.push(format!("* Script #{script} failed."));
-                }
-                "accepted" | "wait_timeout" if !running.contains(&script) && !has_session => {
-                    blocks.push(format!("Script #{script} submitted."))
-                }
-                _ => {}
-            }
-        }
-
-        for input in &data.waiting_inputs {
-            let handler = &input.handler;
-            let script = session.input_scripts.get(handler).copied();
-            let heading = script
-                .map(|id| format!("Script #{id} awaiting input"))
-                .unwrap_or_else(|| "Awaiting input".into());
-            let payload = readable(input.payload.as_ref().unwrap_or(&Value::Null), false);
-            let excerpt = clip(&payload, 1536);
-            let note = if excerpt.len() < payload.len() {
-                " <request preview truncated>"
-            } else {
-                ""
-            };
-            blocks.push(format!(
-                "* {heading}\n  Request {handler}: {excerpt}{note}"
-            ));
-        }
-        for wait in &data.waiting_events {
-            let heading = wait
-                .script_id
-                .map(|id| format!("Script #{id} waiting"))
-                .unwrap_or_else(|| "Waiting".into());
-            let event = match Some(wait.kind.as_str()) {
-                Some("hit") => "a breakpoint or watchpoint hit",
-                Some("thread_exit") => "thread exit",
-                Some("process_exit") => "process exit",
-                _ => "a target stop",
-            };
-            let thread = wait
-                .tid
-                .map(|tid| format!(" on thread {tid}"))
-                .unwrap_or_default();
-            blocks.push(format!("* {heading} for {event}{thread}."));
-        }
-        for &script in &running {
-            let awaiting = data
-                .waiting_events
-                .iter()
-                .any(|wait| wait.script_id == Some(script))
-                || session.input_scripts.values().any(|v| *v == script);
-            if !awaiting
-                && (!full || result.as_str().is_none())
-                && (Some(script) == id || !self.asynchronous.contains(&script))
-            {
-                let timeout =
-                    if Some(script) == id && tool == "script_wait" && status == "wait_timeout" {
-                        " Completion wait timed out."
-                    } else {
-                        ""
-                    };
-                blocks.push(format!("Script #{script} running.{timeout}"));
-            }
+        if let Some(message)=result["error"].as_str(){
+            if let Some(file)=result["file"].as_str(){blocks.push(file.into())}
+            blocks.push(message.to_owned());
         }
         if !full {
-            let previous: Vec<_> = self.asynchronous.iter().copied().collect();
-            for script in previous {
-                if let Some(outcome) = session.outcomes.get(&script) {
-                    self.asynchronous.remove(&script);
-                    blocks.push(format!("* Script #{script} {outcome}."));
-                }
-            }
+            self.asynchronous.retain(|script|{
+                if let Some(outcome)=session.outcomes.get(script) {
+                    blocks.push(format!("C #{script} {outcome}. Read it with script_wait({{script_id:{script}}})."));
+                    false
+                }else{true}
+            });
         }
-        self.asynchronous.extend(
-            running
-                .into_iter()
-                .filter(|id| !session.outcomes.contains_key(id)),
-        );
-
+        self.asynchronous.extend(data.running_scripts.iter().copied());
         let signals: Vec<_> = data
             .signals
             .iter()
@@ -336,12 +205,12 @@ impl Presentation {
             ordinary.push(format!("* {} more probes in structured event history.", groups.len() - MAX_GROUPS));
         }
         if data.output_dropped || full && session.output_dropped {
-            blocks.push("* Script output was dropped from its buffer.".into());
+            blocks.push("* GDB output was dropped from its buffer.".into());
         }
         blocks.extend(self.followups(data));
         if session.more_output {
             blocks.push(
-                "* More script output is buffered.".into(),
+                "* More GDB output is buffered.".into(),
             );
         }
         if let Some(count) = Some(data.dropped_events).filter(|&count| count > 0) {

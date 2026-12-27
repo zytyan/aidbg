@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import json, os, sys, subprocess, tempfile, time
 from pathlib import Path
 from statistics import median
-from compare import Client, BIN, ROOT, wait_for_socket, evaluate, logs
+from compare import Client, BIN, ROOT, wait_for_socket, evaluate
 sys.path.insert(0,str(ROOT/'tests/real-projects/live'))
 from run import Lab, CASES
 
@@ -20,27 +20,22 @@ def check(client,lab):
     try:
         if lab.case=="N02":
             # M103 used to exhaust the read budget. Re-evaluate on the same
-            # image and check the actual peer, without timing MCP transport.
+            # image and check the actual peer, including MCP latency.
             history = Path(__file__).with_name('observed.tsv').read_text().splitlines()
             command = next(row.split('\t')[5] for row in history if row.startswith('M103\t'))
             assert command.startswith('p ') and command.endswith('->peer[2]')
             expr = command[2:] + '.max_conns'
-            sample = client.script(f'''
-const t = dbg.thread(dbg.pid);
-for (let i = 0; i < 6; i++) {{
-    const start = dbg.monotonicMs();
-    const value = (await t.eval({json.dumps(expr)})).value;
-    console.log(String(value), dbg.monotonicMs() - start);
-}}
-''', result_wait_ms=8000)
-            rows = logs(sample)
-            assert len(rows) == 6 and all(row[0] == '1' for row in rows), sample
-            print('M103 first / repeated field read median (ms)', rows[0][1], median(row[1] for row in rows[1:]))
+            samples=[]
+            for _ in range(6):
+                start=time.monotonic_ns()
+                assert evaluate(client,"p "+expr)=="1"
+                samples.append((time.monotonic_ns()-start)/1e6)
+            print("M103 first / repeated field read including MCP (ms)", samples[0], median(samples[1:]))
             lab.check()
             read("info types ^ngx_http_upstream_srv_conf_t$")
             read("ptype /o ngx_http_upstream_srv_conf_t")
             assert "ngx_cycle_s" in read("ptype ngx_cycle")  # M449, variable not type
-            assert logs(client.script('console.log(m.fromDwarf("ngx_http_upstream_srv_conf_t").$size);',result_wait_ms=8000))==[[120]]
+            assert read("p sizeof(ngx_http_upstream_srv_conf_t)")=="120"
             assert read("p ngx_http_module.index")=="7"
             assert read("p ngx_http_module.index + ngx_http_module.index")=="14"
             assert read('printf "%u %u", ngx_http_module.index, ngx_http_upstream_module.ctx_index')=="7 2"

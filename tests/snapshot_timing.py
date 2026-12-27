@@ -7,6 +7,7 @@ import math
 import statistics
 import os
 import platform
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -93,6 +94,13 @@ def run_round(args, round_number, mode, symbols, *, emit=True):
                 wait_for_socket(daemon, socket, timeout=2)
                 client = Client(args.client, str(socket), "snapshot-timing-session-000001", web=True)
                 try:
+                    def release():
+                        fd=os.pidfd_open(pid)
+                        try:
+                            client.gdb("detach")
+                            signal.pidfd_send_signal(fd,signal.SIGKILL)
+                        finally:
+                            os.close(fd)
                     pid = run_target(client, args.fixture)
                     def sample(kind):
                         row = snapshot(client, round_number, kind, symbols)
@@ -101,10 +109,10 @@ def run_round(args, round_number, mode, symbols, *, emit=True):
                         return row
                     rows = [sample("cold")]
                     rows.extend(sample("warm") for _ in range(4))
-                    client.tool("script_run", src="await dbg.kill();", result_wait_ms=5000)
+                    release()
                     pid = run_target(client, args.fixture)
                     rows.append(sample("new_target"))
-                    client.tool("script_run", src="await dbg.kill();", result_wait_ms=5000)
+                    release()
                 finally:
                     client.close()
             finally:

@@ -1,4 +1,7 @@
 pub(crate) mod btf;
+pub(crate) mod c;
+#[cfg(test)]
+mod aro_probe;
 
 use super::*;
 use serde::Serialize;
@@ -44,6 +47,10 @@ impl std::ops::Deref for Graph {
 }
 
 impl Graph {
+    pub fn is_reference(&self,index:usize)->bool { self.info.refs.contains(&index) }
+    pub fn size_at(&self,index:usize)->Option<usize> {
+        node_layout(&self.nodes.base,&self.nodes.derived,index)?.0
+    }
     pub(crate) fn nodes_mut(&mut self) -> &mut Nodes {
         &mut Arc::make_mut(&mut self.data).nodes
     }
@@ -272,6 +279,9 @@ struct CachedGraph {
 }
 #[derive(Default)]
 pub(super) struct GraphCache {
+    c_frames: Option<Arc<c::FrameNames>>,
+    c_members: super::recent::Recent<(gimli::DebugInfoOffset, Offset), Arc<c::Members>>,
+    c_names: super::recent::Recent<String, Vec<(gimli::DebugInfoOffset, Offset)>>,
     entries: VecDeque<CachedGraph>,
     pages: super::recent::Recent<(String, bool, usize), (gimli::DebugInfoOffset<usize>, Offset)>,
     bytes: usize,
@@ -436,6 +446,13 @@ impl offline::DwarfImage {
             deadline,
         };
         let root = builder.entry(offset, 0)?;
+        if matches!(builder.nodes[root], Node::Function { .. }) {
+            let entry=unit.entry(offset)?;
+            builder.info.inline_origin_only=entry.tag()==gimli::DW_TAG_subprogram
+                && entry.attr_value(gimli::DW_AT_inline).is_some()
+                && [gimli::DW_AT_low_pc,gimli::DW_AT_entry_pc,gimli::DW_AT_ranges].iter()
+                    .all(|&attr|entry.attr_value(attr).is_none());
+        }
         if builder.snapshot { builder.info.snapshot_root = Some(root); }
         Ok(Graph {
             source: (!builder.info.deferred.is_empty()).then(|| self.data.clone()),
@@ -830,6 +847,9 @@ type MethodSignature = (Vec<String>, usize, bool);
 
 #[derive(Clone, Default)]
 pub(crate) struct ExprInfo {
+    // An abstract inline origin supplies a prototype, but need not denote
+    // a function with its own address in the current image.
+    pub inline_origin_only:bool,
     // Positive evidence for a DWARF array/pointer and its immediate element.
     // Untyped imports and declarations without qualifier metadata stay scalar.
     pub snapshot_root: Option<usize>,
@@ -1441,7 +1461,7 @@ impl Graph {
     }
 
     pub(crate) fn size(&self) -> Option<usize> {
-        node_layout(&self.nodes.base, &self.nodes.derived, self.root)?.0
+        self.size_at(self.root)
     }
     pub(crate) fn signature(&self) -> Option<(Vec<&str>, &str, bool)> {
         let Node::Function {
@@ -1467,86 +1487,6 @@ impl Graph {
         ))
     }
 
-    pub fn typescript(&self, prefix: &str) -> (String, String) {
-        use std::fmt::Write;
-        let api = "import(\"aidbg\")";
-        let key = |id| format!("{prefix}_{id}");
-        let scalar = |kind: &str| {
-            if kind.ends_with("64") && !kind.starts_with('f') {
-                "bigint"
-            } else {
-                "number"
-            }
-        };
-        let mut definitions = String::new();
-        for (id, node) in self.nodes.iter().enumerate() {
-            let ty = match node {
-                Node::Void => format!("{api}.Type.Base<void>"),
-                // The checker needs the JS conversion as well as the raw $read type.
-                Node::Scalar { scalar: kind, enumerators, .. } if !enumerators.is_empty() => {
-                    let keys=enumerators.iter().map(|(n,_)|serde_json::to_string(n).unwrap()).collect::<Vec<_>>().join("|");
-                    format!("{api}.Type.Enum<{}, {keys}>",scalar(kind))
-                }
-                Node::Scalar { character: true, .. } => format!("{api}.Type.Char"),
-                Node::Scalar { boolean: true, scalar: kind, .. } => format!("{api}.Type.Scalar<{}, boolean>", scalar(kind)),
-                Node::Scalar { scalar: kind, .. } => format!("{api}.Type.Scalar<{}>", scalar(kind)),
-                Node::Pointer { element } => format!("{api}.Type.Pointer<{}>", key(*element)),
-                Node::Array {
-                    element,
-                    dimensions,
-                } => {
-                    let mut result = key(*element);
-                    for _ in 0..dimensions.len().max(1) {
-                        result = format!("{api}.Type.Array<{result}>");
-                    }
-                    result
-                }
-                Node::Aggregate { fields, .. } => {
-                    let mut members = String::new();
-                    let mut pending: Vec<_> = fields.iter().rev().collect();
-                    let mut visited = std::collections::HashSet::from([id]);
-                    while let Some(field) = pending.pop() {
-                        let Some(name) = &field.name else {
-                            if let Node::Aggregate { fields, .. } = &self.nodes[field.ty]
-                                && visited.len() < 4096
-                                && visited.insert(field.ty)
-                            {
-                                pending.extend(fields.iter().rev());
-                            }
-                            continue;
-                        };
-                        let field_name = serde_json::to_string(name).unwrap();
-                        let ty = match (&field.bit, &self.nodes[field.ty]) {
-                            (Some(_), Node::Scalar { scalar: kind, .. }) => {
-                                format!("{api}.Type.Base<{api}.Value.Bitfield<{}>>", scalar(kind))
-                            }
-                            _ => key(field.ty),
-                        };
-                        let _ = write!(members, "{field_name}: {ty}; ");
-                    }
-                    format!("{api}.Type.Aggregate<{{{members}}}>")
-                }
-                Node::Function {
-                    args,
-                    returns,
-                    variadic,
-                } => format!(
-                    "{api}.Type.Base<{api}.Value.Fn<[{}],{},{}>>",
-                    args.iter().map(|&id| key(id)).collect::<Vec<_>>().join(","),
-                    key(*returns),
-                    variadic
-                ),
-                Node::Incomplete { .. } | Node::BtfReference { .. } => {
-                    format!("{api}.Type.Base<{api}.Value.Base>")
-                }
-                Node::Opaque { .. } => {
-                    format!("{api}.Type.Base<{api}.Value.Base & {api}.Address & {api}.Bytes>")
-                }
-            };
-            let _ = writeln!(definitions, "type {} = {ty};", key(id));
-        }
-        (key(self.root), definitions)
-    }
 }
 
 mod layout_int {
@@ -1556,7 +1496,7 @@ mod layout_int {
         i64::try_from(n)
             .ok()
             .and_then(|n| JsInt::try_from(n).ok())
-            .ok_or_else(|| S::Error::custom("layout exceeds JS safe integer range"))
+            .ok_or_else(|| S::Error::custom("layout exceeds exact JSON number range"))
     }
     pub fn index<S: Serializer>(n: &usize, s: S) -> Result<S::Ok, S::Error> {
         word(&(*n as u64), s)

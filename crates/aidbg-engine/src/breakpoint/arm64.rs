@@ -131,3 +131,17 @@ pub(super) fn triggered(_: i32) -> Result<u64> {
 pub(super) fn prepare_resume(_: i32, _: bool) -> Result<()> {
     Ok(())
 }
+
+
+pub(super) fn check_execution(tid:i32,sites:&[u64])->Result<usize>{
+    let exec=Bank::read(tid,EXEC)?;
+    let watch=Bank::read(tid,WATCH)?;
+    if (0..watch.capacity).any(|i| watch.words[2+2*i]&1!=0){return Err(error("hardware watchpoint bank occupied"))}
+    for i in 0..exec.capacity {
+        let enabled=exec.words[2+2*i]&1!=0;
+        if enabled!=sites.get(i).is_some() || enabled && exec.words[1+2*i]!=sites[i] {
+            return Err(error(format!("thread {tid} debug slot {i} has an unexpected owner or address")))
+        }
+    }
+    Ok(exec.capacity)
+}

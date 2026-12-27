@@ -4,33 +4,28 @@ fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
     crate::into_model_error(e).into()
 }
 fn ai_command_error(name: &str) -> Option<String> {
-    let breakpoint;
     let sample = match name {
-        "break" | "tbreak" | "hbreak" => {
-            let method = if name == "hbreak" { "hardwareBreakpoint" } else { "softwareBreakpoint" };
-            breakpoint = format!(r#"const bp = dbg.{method}Once("target_fn", hit => console.log(hit.thread.tid));
-if (!await bp.waitHit(1000)) console.log("timeout");"#);
-            &breakpoint
-        }
-        "interrupt" => "console.log(await dbg.thread(dbg.pid).withPauseThis(t => t.backtrace(8)));",
-        "step" => "await dbg.thread(dbg.pid).withPauseThis(t => t.step());",
-        "stepi" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.stepi(); console.log(await t.backtrace(1)); });",
-        "next" => "await dbg.thread(dbg.pid).withPauseThis(t => t.next());",
-        "nexti" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.nexti(); console.log(await t.backtrace(1)); });",
-        "finish" => "await dbg.thread(dbg.pid).withPauseThis(async t => { await t.finish(); console.log(await t.backtrace(1)); });",
-        "until" => "await dbg.thread(dbg.pid).withPauseThis(t => t.until());",
+        "break" | "tbreak" | "hbreak" => r#"Use c_run with a low-frequency function name. The probe is removed on exit or timeout.
+#include <aidbg.h>
+int main(void) {
+    if (aidbg_wait(1000)) {
+        if (aidbg_hit("target_fn")) aidbg_bt(6);
+        return 0;
+    }
+    return 1;
+}"#,
+        "interrupt" => r#"Use info threads, then c_run with the actual TID in place of 123.
+#include <aidbg.h>
+int main(void) {
+    aidbg_pause(one(123), 50) { aidbg_bt(6); }
+    return 0;
+}"#,
+        "step" | "stepi" | "next" | "nexti" | "finish" | "until" =>
+            "Use disassemble to inspect code, or c_run with aidbg_wait and aidbg_hit to observe a function entry.",
         _ => return None,
     };
-    let note = match name {
-        "stepi" | "nexti" | "finish" => r#" Inside a controlled callback you can also use await t.fmt.gdb("ni; x/i $pc") on its thread."#,
-        "step" | "next" => " Inside a controlled callback use await t.fmt.gdb(\"next\") for a source line.",
-        "break" | "tbreak" | "hbreak" => " Replace target_fn with a low-frequency symbol. For repeated hits use dbg.hardwareBreakpoint and complete after the desired hit. For one hit use this example.",
-        "until" => " Use t.until(42) for a line or t.runToAddress(pc) for an unrestricted address.",
-        _ => "",
-    };
-    Some(format!("aidbg AI tools reject GDB '{name}' here. A thread left stopped while the model thinks can stall the service and trigger a watchdog restart. You must use script_run with automatic resume.{note}\n{sample}"))
+    Some(format!("GDB '{name}' can leave a service stopped while waiting for the next tool call. {sample}"))
 }
-
 impl GdbHost for SessionGdbAdapter<'_> {
     fn cache_expressions(&mut self, enabled: bool) {
         self.vars.cache_expressions(enabled);
@@ -42,23 +37,9 @@ impl GdbHost for SessionGdbAdapter<'_> {
         }
         Ok(())
     }
-    fn script_steps(&self) -> bool { self.scope.is_some() }
-    fn script_tid(&self) -> Option<i32> { self.pinned.or(self.scope.as_ref()?.selected) }
-    fn can_bind_thread(&self, tid:i32) -> bool {
-        self.pinned.is_none_or(|p|p == tid) && self.scope.as_ref().is_some_and(|s|s.members.contains_key(&tid))
-    }
-    fn bind_thread(&mut self, tid:i32) {
-        if self.pinned.is_none() && let Some(scope) = &mut self.scope { scope.selected = Some(tid); }
-    }
     fn disabled_command(&self, name: &str) -> Option<String> {
-        if let Some(scope) = &self.scope && matches!(name, "step" | "next" | "until" | "stepi" | "nexti" | "finish") {
-            return scope.signal_pending.then(||"Pending signal. Use hit.discardSignal() or await hit.deliverSignalAndStep() before stepping. A callback-end decision is deferred.".into());
-        }
         if !self.interactive && let Some(message) = ai_command_error(name) {
             return Some(message);
-        }
-        if self.scoped && matches!(name, "continue" | "detach" | "interrupt" | "step" | "stepi" | "next" | "nexti" | "finish" | "until") {
-            return Some("GDB execution control is unavailable in pause and hit callbacks. Use the callback thread for stepping.".into());
         }
         None
     }
@@ -226,22 +207,6 @@ impl SessionGdbAdapter<'_> {
         }
     }
     fn line(&mut self, s: &str) {
-        // Capture before display chunking. Other scripts and action feedback
-        // share the output queue, so reading the queue back would mix sources.
-        if let Some(text) = self.capture.as_deref_mut() {
-            if !text.is_empty() && text.len() < super::super::MAX_OUTPUT {
-                text.push('\n');
-            }
-            let line = s.strip_suffix('\n').unwrap_or(s);
-            let remaining = super::super::MAX_OUTPUT.saturating_sub(text.len());
-            if line.len() > remaining {
-                text.push_str(&line[..line.floor_char_boundary(remaining)]);
-                text.push_str("\n* GDB return text truncated at 1 MiB.");
-                self.capture = None;
-            } else {
-                text.push_str(line);
-            }
-        }
         super::super::disassembly_view::emit_chunks(s, &mut self.output);
     }
 }

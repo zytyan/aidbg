@@ -138,16 +138,16 @@ pub(crate) mod control;
 pub struct Thread {
     pub(crate) control: control::Control,
     pub(crate) identity: u64,
+    pub(crate) observation: (u64,Instant),
     pub before: Option<Status>,
     pub stop: Option<Stop>,
-    requested: bool,
+    pub(crate) requested: bool,
     pub newborn: bool,
     private_fork: bool,
     // A running thread can already have hit an instruction we just restored.
     // An interrupt may precede delivery of that trap even after a full freeze.
     removed: Vec<(u64, Rc<Patch>)>,
     stepping: bool,
-    delivering_step: bool,
 }
 
 #[derive(Serialize)]
@@ -175,6 +175,9 @@ impl Cleanup {
 }
 
 pub struct Trace {
+    // A single VM evaluation may yield to the session between two reads.
+    // Invalidate its speculative data on debugger writes or resuming a task.
+    pub(crate) memory_epoch: std::cell::Cell<u64>,
     pub stdio: Option<crate::process_io::ProcessIo>,
     pub stops: crate::wait::Stops,
     pub threads: BTreeMap<i32, Thread>,
@@ -297,6 +300,7 @@ impl Trace {
             inherited_returns: BTreeMap::new(),
             call_return:None, fork_returns:BTreeMap::new(),
             foreign_software: false,
+            memory_epoch: std::cell::Cell::new(0),
             _same_thread: PhantomData,
         })
     }
@@ -385,6 +389,7 @@ impl Trace {
             self.pid.as_raw(),
             Thread {
                 identity: next_thread_identity(),
+                observation: (0,Instant::now()),
                 control: Default::default(),
                 before: Status::read(&self.root).ok(),
                 stop: None,
@@ -393,7 +398,6 @@ impl Trace {
                 private_fork: false,
                 removed: Vec::new(),
                 stepping: false,
-                delivering_step: false,
             },
         );
         Ok(())
@@ -403,6 +407,7 @@ impl Trace {
     /// Reach the exit stop before changing registers for scratchpad setup.
     pub(crate) fn finish_launch(&mut self, deadline: Instant) -> Result<()> {
         let tid = self.pid.as_raw();
+        self.invalidate_reads();
         let Some(thread) = self.threads.get_mut(&tid) else {
             return Err(error("launch thread exited"));
         };
@@ -479,6 +484,7 @@ impl Trace {
                             tid,
                             Thread {
                                 identity: next_thread_identity(),
+                                observation: (0,Instant::now()),
                                 control: Default::default(),
                                 before: self.observed.remove(&tid).flatten(),
                                 stop: None,
@@ -487,7 +493,6 @@ impl Trace {
                                 private_fork: false,
                                 removed: Vec::new(),
                                 stepping: false,
-                                delivering_step: false,
                             },
                         );
                         if !task.is_dir() {
@@ -526,6 +531,12 @@ impl Trace {
     }
 
     pub(crate) fn stop_thread(&mut self, tid: i32, deadline: Instant) -> Result<()> {
+        self.stop_thread_checked(tid,deadline,&|| Ok(()))
+    }
+
+    pub(crate) fn stop_thread_checked(&mut self,tid:i32,deadline:Instant,check:&impl Fn()->Result<()>) -> Result<()> {
+        check()?;
+        if Instant::now()>=deadline {return Err(error("thread stop deadline"));}
         let thread = self
             .threads
             .get_mut(&tid)
@@ -536,6 +547,7 @@ impl Trace {
             thread.requested = true;
         }
         loop {
+            check()?;
             self.poll()?;
             self.detach_foreign_children()?;
             match self.threads.get(&tid) {
@@ -544,7 +556,7 @@ impl Trace {
                 _ if Instant::now() >= deadline => {
                     return Err(error("timed out waiting for thread"));
                 }
-                _ => self.wait_for_change(deadline)?,
+                _ => self.wait_for_change(deadline.min(Instant::now()+Duration::from_millis(5)))?,
             }
         }
     }
@@ -592,7 +604,8 @@ impl Trace {
             if Instant::now() >= deadline {
                 return Err(error("timed out waiting for ptrace stop"));
             }
-            self.wait_for_change(deadline)?;
+            // Cancellation can arrive on the command queue without a stop.
+            self.wait_for_change(deadline.min(Instant::now()+Duration::from_millis(5)))?;
         }
     }
 
@@ -640,6 +653,10 @@ impl Trace {
             // SIGKILL can retire a task even while it is held in a ptrace stop.
             if matches!(status, Ok(Wait::Named(WaitStatus::StillAlive))) {
                 continue;
+            }
+            static NEXT_STOP:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+            if status.is_ok() {
+                thread.observation=(NEXT_STOP.fetch_add(1,std::sync::atomic::Ordering::Relaxed),Instant::now());
             }
             let mut delayed_site=None;
             thread.stop = match status {
@@ -689,11 +706,6 @@ impl Trace {
                     let info = ptrace::getsiginfo(Pid::from_raw(tid)).ok();
                     let code = info.as_ref().map(|info| info.si_code);
                     match code {
-                        // signal_setup_done() calls ptrace_notify(SIGTRAP)
-                        // on handler entry during SINGLESTEP. Its si_code is
-                        // TRAP_UNK on both x86_64 and arm64. Do not consume
-                        // user-sent SIGTRAP or traps outside this delivery.
-                        Some(libc::TRAP_UNK) if thread.delivering_step => Some(Stop::Step),
                         Some(libc::TRAP_TRACE) if thread.stepping && !self.monitored => {
                             Some(Stop::Step)
                         }
@@ -727,7 +739,7 @@ impl Trace {
                         // syscall. INT3 reports SI_KERNEL. Never consume a
                         // user-generated SIGTRAP or a trap outside this step.
                         #[cfg(target_arch = "x86_64")]
-                        Some(libc::TRAP_BRKPT) if thread.stepping && !thread.delivering_step
+                        Some(libc::TRAP_BRKPT) if thread.stepping
                             && stepped_syscall(tid) => {
                             Some(Stop::Step)
                         }
@@ -820,7 +832,6 @@ impl Trace {
                 }
                 thread.requested = false;
                 thread.stepping = false;
-                thread.delivering_step = false;
             }
         }
         for tid in exited {
@@ -839,6 +850,7 @@ impl Trace {
         for (tid, private_fork, removed) in children {
             self.threads.entry(tid).or_insert_with(|| Thread {
                 identity: next_thread_identity(),
+                observation: (0,Instant::now()),
                 control: Default::default(),
                 before: Status::read(&task_path(&self.root, tid)).ok(),
                 stop: None,
@@ -847,7 +859,6 @@ impl Trace {
                 private_fork,
                 removed,
                 stepping: false,
-                delivering_step: false,
             });
         }
         // The child of fork() has no debugger caller. Only in its private
@@ -889,7 +900,12 @@ impl Trace {
         Ok(())
     }
 
+    fn invalidate_reads(&self) {
+        self.memory_epoch.set(self.memory_epoch.get().wrapping_add(1));
+    }
+
     pub fn resume(&mut self, tid: i32) -> Result<()> {
+        self.invalidate_reads();
         let thread = self.threads.get_mut(&tid).expect("known thread");
         let stop = thread.stop.expect("stopped thread");
         let pid = Pid::from_raw(tid);
@@ -1277,22 +1293,8 @@ impl Trace {
         Ok(self.threads.get(&tid).and_then(|thread| thread.stop))
     }
 
-    pub(crate) fn deliver_and_step(&mut self, tid: i32) -> Result<()> {
-        let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
-        let number = match thread.stop {
-            Some(Stop::Delivery(signal)) => signal as i32,
-            Some(Stop::UnnamedDelivery(number)) => number,
-            _ => return Err(error("signal is no longer pending")),
-        };
-        forward_signal(libc::PTRACE_SINGLESTEP as _, tid, number)?;
-        Stop::Step.audit(self.pid,tid,thread.identity,"resumed");
-        thread.stop = None;
-        thread.stepping = true;
-        thread.delivering_step = true;
-        Ok(())
-    }
-
     pub(crate) fn step_syscall(&mut self, tid: i32) -> Result<()> {
+        self.invalidate_reads();
         let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
         ptrace::syscall(Pid::from_raw(tid), None)?;
         Stop::Syscall.audit(self.pid,tid,thread.identity,"resumed");
@@ -1301,6 +1303,7 @@ impl Trace {
     }
 
     pub(crate) fn start_single_step(&mut self, tid: i32, syscall_exit: bool) -> Result<Option<u64>> {
+        self.invalidate_reads();
         let thread = self.threads.get_mut(&tid).ok_or_else(|| error("unknown thread"))?;
         if !matches!(
             thread.stop,
@@ -1361,6 +1364,13 @@ impl Trace {
         self.finish_read(bytes, result)
     }
 
+    /// One speculative transfer over a validated data object. A short
+    /// transfer is discarded by the caller, with no page-by-page retries.
+    pub(crate) fn read_window(&self, address: u64, bytes: &mut [u8]) -> Result<usize> {
+        let result = read_process_memory(self.pid.as_raw(), address, bytes);
+        self.finish_read(bytes, result)
+    }
+
     pub(crate) fn read_code_prefix(&self, address: u64, bytes: &mut [u8]) -> Result<usize> {
         let count = self.read_prefix(address, bytes)?;
         let width = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
@@ -1394,6 +1404,7 @@ impl Trace {
     }
 
     pub fn write_memory(&self, addr: u64, buf: &[u8]) -> Result<()> {
+        self.invalidate_reads();
         let len = buf.len();
         addr.checked_add(len as u64)
             .ok_or_else(|| error("invalid remote write range"))?;

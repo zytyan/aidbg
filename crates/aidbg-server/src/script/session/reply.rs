@@ -3,21 +3,12 @@ impl State {
     pub(super) fn send_reply(
         &mut self,
         reply: oneshot::Sender<ToolReply>,
-        mut result: Result<Value>,
-        pending: &[Pending<'_>],
+        result: Result<Value>,
     ) {
         if !reply.is_closed() {
-            if let Ok(value) = &mut result
-                && matches!(value["status"].as_str(), Some("accepted" | "wait_timeout"))
-                && let Some(id) = value["script_id"].as_u64()
-                && let Some(outcome) = self.script_outcomes.get(&id).copied().or_else(||
-                    self.waiting.values().any(|w| w.script_id == Some(id)).then_some("waiting_input"))
-            {
-                value["status"] = serde_json::to_value(outcome).expect("serializable report");
-            }
-            let (mut message, collected) =
+            let mut message =
                 crate::snapshot_timing::measure("reply_encoding", || {
-                    self.tool_reply(result, pending, true)
+                    self.tool_reply(result, true)
                 });
             let mut stream_budget: usize = 8 * 1024;
             let output_cursor = match self.target.as_ref() {
@@ -70,12 +61,12 @@ impl State {
                 }
                 Err(message) => {
                     self.output_size += message
-                        .script_output
+                        .session_output
                         .iter()
                         .map(|row| row.json.len() + 16)
                         .sum::<usize>();
-                    for (position, row) in collected.into_iter().zip(message.script_output) {
-                        self.output.insert(position, QueuedOutput::encoded(row));
+                    for row in message.session_output.into_iter().rev() {
+                        self.output.push_front(QueuedOutput::encoded(row));
                     }
                     self.output_dropped |= message.output_dropped;
                     self.reported_signals =
@@ -88,9 +79,8 @@ impl State {
     pub(super) fn tool_reply(
         &mut self,
         result: Result<Value>,
-        pending: &[Pending<'_>],
         collect_output: bool,
-    ) -> (ToolReply, Vec<usize>) {
+    ) -> ToolReply {
         let (result_json, error, diagnostic) = match result {
             Ok(value) => (value.to_string().into_bytes(), None, Vec::new()),
             Err(err) => {
@@ -107,12 +97,9 @@ impl State {
                 )
             }
         };
-        let (script_output, collected, more) = take_page(
-            &mut self.output,
-            &mut self.output_size,
-            &self.script_waiting,
-            collect_output,
-        );
+        let session_output = if collect_output {
+            take_page(&mut self.output, &mut self.output_size)
+        } else { Vec::new() };
         let session = {
             let (pid, state) = match &self.target {
                 Some(Target::Live(live)) => (Some(live.pid), live.execution_state()),
@@ -124,22 +111,16 @@ impl State {
                 pid,
                 state: state.into(),
                 events: serde_json::to_vec(&events).expect("serializable report"),
-                input_scripts: self
-                    .waiting
-                    .iter()
-                    .filter_map(|(k, v)| v.script_id.map(|id| (k.clone(), id)))
-                    .collect(),
                 outcomes: self
                     .script_outcomes
                     .iter()
                     .map(|(id, v)| (*id, (*v).to_owned()))
                     .collect(),
                 output_dropped: self.output_dropped,
-                has_more_output: more,
+                has_more_output: !self.output.is_empty(),
             })
         };
-        (
-            ToolReply {
+        ToolReply {
                 session,
                 diagnostic,
                 result_json,
@@ -156,21 +137,11 @@ impl State {
                     }
                     _ => Vec::new(),
                 },
-                waiting_inputs: self
-                    .waiting
-                    .iter()
-                    .map(|(handler, state)| WaitingInput {
-                        handler: handler.clone(),
-                        tid: state.tid,
-                        payload_json: state.payload.to_string().into_bytes(),
-                    })
-                    .collect(),
-                script_output,
+                session_output,
                 output_dropped: collect_output && std::mem::take(&mut self.output_dropped),
-                running_scripts: pending.iter().map(|script| script.id).collect(),
+                running_scripts: self.c.active_ids(),
+                c_tasks_json: Vec::new(),
                 target_error: self.target_error.clone(),
-                waiting_events_json: serde_json::to_vec(&self.events.status())
-                    .expect("serializable report"),
                 signals_json: if collect_output {
                     serde_json::to_vec(&self.reported_signals.drain(..).collect::<Vec<_>>())
                         .expect("serializable report")
@@ -183,64 +154,41 @@ impl State {
                 event_queue_full: self.events.len() >= events::QUEUE_LIMIT,
                 process_output_json: Vec::new(),
                 elf_summary_json: Vec::new(),
-            },
-            collected,
-        )
+        }
+    }
+
+    // A C page is wholly owned by the requested task. Repeated polls must
+    // never drain debugger output or acknowledge a process stream.
+    pub(super) fn send_observation(&mut self, reply:oneshot::Sender<ToolReply>, result:Result<Value>) {
+        if !reply.is_closed() { let _ = reply.send(self.tool_reply(result, false)); }
     }
 }
 
-fn take_page(
-    output: &mut VecDeque<QueuedOutput>,
-    output_size: &mut usize,
-    waiting: &BTreeSet<u64>,
-    collect_output: bool,
-) -> (Vec<ScriptOutput>, Vec<usize>, bool) {
-    let mut script_output = Vec::new();
-    let mut collected = Vec::new();
+fn take_page(output: &mut VecDeque<QueuedOutput>, output_size: &mut usize) -> Vec<SessionOutput> {
+    let mut page = Vec::new();
     let mut bytes = 0;
-    let mut more = false;
-    for position in 0..if collect_output { output.len() } else { 0 } {
+    while let Some(row) = output.front() {
+        if bytes > 0 && !row.control && bytes + row.size > TEXT_OUTPUT_BATCH { break; }
         let row = output.pop_front().unwrap();
-        let size = row.size;
-        let reserved = waiting.contains(&row.script_id);
-        // Keep a single preformatted entry intact, even if it exceeds the batch budget.
-        if !reserved && (bytes == 0 || row.control || bytes + size <= TEXT_OUTPUT_BATCH) && !more {
-            *output_size -= size;
-            if !row.control {
-                bytes += size;
-            }
-            collected.push(position);
-            script_output.push(row.into_wire());
-        } else {
-            more |= !reserved;
-            output.push_back(row);
-        }
+        *output_size -= row.size;
+        if !row.control { bytes += row.size; }
+        page.push(row.into_wire());
     }
-    (script_output, collected, more)
+    page
 }
 
 #[test]
-fn reserved_and_oversized_rows() {
+fn oversized_gdb_rows_remain_whole() {
     let mut rows = VecDeque::new();
     let mut size = 0;
     let mut dropped = false;
-    for (id, n) in [(1, 1), (2, TEXT_OUTPUT_BATCH), (3, 1), (4, MAX_OUTPUT - 12)] {
-        State::push_output(
-            &mut rows,
-            &mut size,
-            &mut dropped,
-            QueuedOutput::fmt(id, "x".repeat(n)),
-        );
+    for n in [1, TEXT_OUTPUT_BATCH, 1, MAX_OUTPUT - 12] {
+        State::push_output(&mut rows, &mut size, &mut dropped, QueuedOutput::fmt("x".repeat(n)));
     }
     assert!(dropped);
-    assert_eq!(rows.len(), 3);
-    let (page, _, more) = take_page(&mut rows, &mut size, &BTreeSet::from([1, 2, 3]), true);
-    assert!(page.is_empty() && !more);
-    let (page, positions, more) = take_page(&mut rows, &mut size, &BTreeSet::from([1]), true);
-    assert_eq!(page[0].script_id, 2);
-    assert_eq!(positions, [1]);
-    assert!(more);
-    let (page, _, more) = take_page(&mut rows, &mut size, &BTreeSet::new(), true);
-    assert_eq!(page.iter().map(|r| r.script_id).collect::<Vec<_>>(), [1, 3]);
-    assert!(!more && size == 0);
+    for left in (0..3).rev() {
+        assert_eq!(take_page(&mut rows, &mut size).len(), 1);
+        assert_eq!(rows.len(), left);
+    }
+    assert_eq!(size, 0);
 }

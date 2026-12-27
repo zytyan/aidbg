@@ -1,0 +1,17 @@
+[package]
+name = "aro-calls"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+aro-pipeline = { path = "../pipeline" }
+aidbg-engine = { path = "../../../crates/aidbg-engine" }
+aidbg-model = { path = "../../../crates/aidbg-model" }
+libc = "0.2"
+tempfile = "3"
+
+[profile.dev]
+debug = 0

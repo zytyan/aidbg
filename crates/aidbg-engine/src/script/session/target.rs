@@ -1,6 +1,13 @@
 pub mod cdef;
+mod c_bind;
+mod c_control;
+pub use c_control::CStop;
+pub use c_bind::{CAddress,CDependencies,CResolver};
+pub use crate::symbols::inspect::type_graph::c::CTypes;
+pub use crate::symbols::inspect::{CEntryRegister,CFramePlan};
+pub use variables::CFrame;
 mod memory_plan;
-use memory_plan::ReadPlan;
+pub use memory_plan::{ReadPlan,CReader};
 mod scratch_return;
 mod script_step;
 mod source;
@@ -281,6 +288,7 @@ pub struct Live {
     dwarf: Vec<super::dwarf::AttachedDwarf>,
     pub auto_scratch: bool,
     pub scratch: Option<super::inferior::Scratch>,
+    pub(super) c_mapping: Option<super::inferior::shared::Mapping>,
     pub(super) injection: Option<super::inferior::Injection>,
     pub call_result: Option<Result<super::inferior::CallValue>>,
 }
@@ -321,7 +329,6 @@ pub enum Event {
         tid: i32,
         number: i32,
         fault: Option<u64>,
-        callback: bool,
     },
     Exit {
         tid: i32,
@@ -811,7 +818,7 @@ impl TypeSource {
             if matches.is_empty() {
                 return Ok(btf);
             }
-            return Err(error(format!("ambiguous type {name:?}; choose m.fromDwarf or m.fromBtf")));
+            return Err(error(format!("ambiguous type {name:?}. Qualify the DWARF type as module!name.")));
         }
         if matches.len() == 1 {
             return Ok(matches.pop().unwrap().1);
@@ -863,7 +870,7 @@ impl TypeSource {
             "ambiguous DWARF type"
         };
         Err(error(format!(
-            "{reason}: {qualified:?}. Candidates: [{candidates}]. Use await m.findTypes({name:?}) to list candidate names and modules, then use m.fromDwarf(\"module!Namespace::Type\") with the exact candidate name and module path."
+            "{reason}: {qualified:?}. Candidates: [{candidates}]. Use info types to list candidate names and modules. Qualify a DWARF type as module!Namespace::Type."
         )))
     }
 }
@@ -968,7 +975,7 @@ fn list_source(
 pub fn parse_address_text(text: &str) -> Result<u64> {
     Ok(u64::from_str_radix(
         text.strip_prefix("0x")
-            .ok_or_else(|| error("expected a bigint address"))?,
+            .ok_or_else(|| error("expected an unsigned address"))?,
         16,
     )?)
 }

@@ -7,6 +7,7 @@ type ProbeKey = (u64, u64, u64); // session, target generation, point
 #[derive(Default)]
 struct Probe {
     source: Option<(u64, u64)>,
+    c_program: bool,
     after_script: u64,
     hits: u64,
     tids: BTreeSet<i64>,
@@ -56,9 +57,11 @@ impl Impact {
                     self.generations.insert(session, generation);
                 }
             }
-            Some("action") if matches!(row["action"].as_str(), Some("probe"|"pending"|"once")) => {
+            Some("action") if matches!(row["action"].as_str(), Some("armed"|"probe"|"pending"|"once")) => {
                 if let (Some(key), Some(script), Some(line)) = (probe, row["script"].as_u64(), row["line"].as_u64()) {
-                    self.probes.entry(key).or_default().source = Some((script, line));
+                    let point=self.probes.entry(key).or_default();
+                    point.source=Some((script,line));
+                    point.c_program=row["action"]=="armed";
                 }
             }
             Some("script") if matches!(row["state"].as_str(), Some("completed"|"failed"|"cancelled")) => {
@@ -66,7 +69,7 @@ impl Impact {
                     self.ended_scripts.insert((session, script));
                 }
             }
-            Some("callback") if row["state"] == "begin" => {
+            Some("c_hit"|"callback") if matches!(row["state"].as_str(), Some("observed"|"begin")) => {
                 let (Some(key), Some(tid), Some(us)) = (probe, row["tid"].as_i64(), row["us"].as_u64()) else { return };
                 let p = self.probes.entry(key).or_default();
                 if p.hits == 0 { p.first_us = us; }
@@ -79,7 +82,8 @@ impl Impact {
                 // Several watchpoints may share one stop. Attribute only the
                 // hit thread's current span, never unrelated concurrent stops.
                 if let Some((_, stop)) = self.stops.range_mut((session,0)..=(session,u64::MAX))
-                    .find(|(_,s)| s.tid == tid) && !stop.probes.contains(&key) {
+                    .find(|((_,identity),s)| s.tid==tid && row["identity"].as_u64().is_none_or(|i|i==*identity))
+                    && !stop.probes.contains(&key) {
                     stop.probes.push(key);
                 }
             }
@@ -132,7 +136,8 @@ impl Impact {
         let mut probes: Vec<_> = self.probes.iter().filter(|(_, p)| p.hits > 0).collect();
         probes.sort_by_key(|(_, p)| std::cmp::Reverse((p.hits, p.stopped_us)));
         for ((session, generation, id), p) in probes.iter().take(20) {
-            let source = p.source.map_or_else(String::new, |(script,line)| format!(" script-{script}.ts:{line}"));
+            let extension=if p.c_program {"c"} else {"ts"};
+            let source = p.source.map_or_else(String::new, |(script,line)| format!(" script-{script}.{extension}:{line}"));
             let late = if p.after_script > 0 { format!(", {} hits after script ended", p.after_script) } else { String::new() };
             let tids = if p.tids.len()==1 { "TID" } else { "TIDs" };
             println!("Session {session} target {generation} probe {id}{source}: {} hits on {} {tids} over {:.3} ms, {} paired hit stops {:.3} ms{late}",

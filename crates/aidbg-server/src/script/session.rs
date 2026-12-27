@@ -1,42 +1,24 @@
 pub use crate::wait::start_server_notifications;
-mod check;
-mod feedback;
+mod c;
 mod core_open;
 mod events;
-mod execution;
-mod pause;
-mod async_context;
-mod files;
 mod gdb;
-mod heap;
-mod inspection;
-mod memory;
-mod native_api;
-mod native_value;
-mod runtime;
-mod serde_qjs;
-use crate::process_io;
+mod state;
+mod output;
+mod reply;
 mod disassembly_view;
+mod worker;
+use worker::run;
+use output::QueuedOutput;
+use crate::process_io;
 use aidbg_engine::script::session::target;
-mod source_map;
-pub use check::CheckObserver;
-
-use self::{
-    execution::Execution,
-    target::{Event, Live, Lookup, Target},
-};
+use target::{Event, Live, Target};
 use crate::script_source::{self, MAX_SOURCE_BYTES};
-use crate::{Result, error, regs, rpc::*};
-use rquickjs::{
-    CatchResultExt, Context, Ctx, Exception, Function, Module, Object, Promise, Runtime,
-    Value as JsValue,
-};
-use serde_json::Value;
+use crate::{Result, error, rpc::*};
+use serde_json::{json, Value};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    path::{Path, PathBuf},
-    rc::Rc,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -48,10 +30,8 @@ use tokio::sync::oneshot;
 
 const MAX_OUTPUT: usize = 1024 * 1024;
 const TEXT_OUTPUT_BATCH: usize = 16 * 1024;
-const MAX_GLOBALS: usize = 1024 * 1024;
-const MAX_PENDING: usize = 64;
 const MAX_QUEUED_COMMANDS: usize = 32;
-const INITIAL_DISPATCH: Duration = Duration::from_millis(100);
+pub type CheckObserver = Box<dyn FnOnce(ScriptAudit) + Send>;
 
 fn process_output_size(value: &Value) -> usize {
     value["chunks"]
@@ -76,13 +56,15 @@ fn append_exit_status(output: &mut Value, exit: Option<crate::trace::LaunchExit>
 
 pub enum Command {
     Gdb(GdbRequest),
+    DecideSignal(SignalRequest),
     Run(RunProcessRequest),
     Attach(i32, Option<bool>),
     Status,
     Core(OpenCoreRequest),
-    Script(RunScriptRequest, Option<CheckObserver>),
-    ScriptWait(u64, u32),
-    Input(String, std::result::Result<String, String>),
+    CRun(CRunRequest, Option<CheckObserver>),
+    ScriptWait(WaitScriptRequest),
+    ScriptCancel(u64),
+    CClear,
     Snapshot(crate::rpc::SessionSnapshotRequest),
     SnapshotSymbols(String),
     Shell(Result<Value>),
@@ -96,27 +78,22 @@ struct Message {
     cancel: Arc<AtomicBool>,
     command: Command,
     reply: oneshot::Sender<ToolReply>,
-    submitted: Option<oneshot::Sender<Value>>,
 }
 
 type CommandQueue = Arc<Mutex<Option<VecDeque<Message>>>>;
 
-struct CommandReceiver(CommandQueue);
+type CancelFlags = Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>;
+struct CommandReceiver(CommandQueue, CancelFlags);
 
 impl CommandReceiver {
-    fn pop(&self, opening: bool, checking: bool) -> Option<Message> {
+    fn pop(&self, opening: bool) -> Option<Message> {
         let mut guard = self.0.lock().unwrap();
         let queue = guard.as_mut()?;
-        if opening || checking {
-            // Target-changing commands retain FIFO order until the new target is committed.
-            let index = queue.iter().position(|message| {
-                matches!(message.command, Command::Status)
-                    || (checking && matches!(message.command, Command::Input(..)))
-            })?;
-            queue.remove(index)
-        } else {
-            queue.pop_front()
-        }
+        let index = queue.iter().position(|m| matches!(m.command, Command::ScriptCancel(_)))
+            .or_else(|| if opening {
+                queue.iter().position(|m| matches!(m.command, Command::Status | Command::ScriptWait(_)))
+            } else { Some(0) })?;
+        queue.remove(index)
     }
 }
 
@@ -133,85 +110,34 @@ impl Drop for CancelOnDrop {
     }
 }
 pub struct Request {
-    holding: Arc<AtomicBool>,
     _cancel: CancelOnDrop,
     reply: oneshot::Receiver<ToolReply>,
-    submitted: Option<oneshot::Receiver<Value>>,
-    running_wait: Option<u64>,
-    wait: Duration,
 }
-
 impl Request {
-    pub async fn receive(mut self) -> Result<ToolReply> {
-        let mut status = "wait_timeout";
-        let mut response = if let Some(submitted) = &mut self.submitted {
-            match submitted.await {
-                Ok(response) => response,
-                Err(_) => return Ok(self.reply.await?),
-            }
-        } else if let Some(id) = self.running_wait {
-            serde_json::to_value(ScriptId { script_id: id }).expect("serializable ScriptId")
-        } else {
-            return Ok(self.reply.await?);
-        };
-        if self.wait.is_zero() && self.submitted.is_some() {
-            status = "accepted";
-        }
-        // A zero wait still collects the initial dispatch when the session
-        // can respond. The bound keeps an uninterrupted JS turn from blocking
-        // progress, including when it never reaches its first await.
-        let wait = if self.wait.is_zero() {
-            INITIAL_DISPATCH
-        } else {
-            self.wait
-        };
-        tokio::select! {
-            biased;
-            reply = &mut self.reply => Ok(reply?),
-            _ = tokio::time::sleep(wait) => {
-                // Don't return a synthetic timeout while a short callback still
-                // owns target stops. An acknowledged input wait is explicit.
-                while self.holding.load(Ordering::Acquire) {
-                    tokio::select! {
-                        reply = &mut self.reply => return Ok(reply?),
-                        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-                    }
-                }
-                // Close first, then collect any reply that won the race with
-                // the timer. A successful send consumes the queued output.
-                self.reply.close();
-                if let Ok(reply) = self.reply.try_recv() { return Ok(reply); }
-                let id = response["script_id"].as_u64().unwrap();
-                response["status"] = serde_json::Value::from(status);
-                Ok(ToolReply {
-                    result_json: response.to_string().into_bytes(),
-                    running_scripts: vec![id],
-                    ..Default::default()
-                })
-            }
-        }
-    }
+    pub async fn receive(self) -> Result<ToolReply> { Ok(self.reply.await?) }
 }
 
 pub struct Worker {
     calling: Arc<AtomicBool>,
-    holding: Arc<AtomicBool>,
+    heartbeat: Arc<Mutex<Instant>>,
     wake: Arc<Wake>,
     queue: CommandQueue,
+    cancel_flags: CancelFlags,
     cancelled: Arc<AtomicBool>,
-    running: Arc<Mutex<BTreeSet<u64>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Worker {
     pub fn calling(&self) -> bool { self.calling.load(Ordering::Acquire) }
+    pub fn heartbeat(&self) { *self.heartbeat.lock().unwrap() = Instant::now(); }
     pub fn start(state_dir: PathBuf, session_id: String) -> Result<Self> {
         Self::start_with_audit(state_dir,session_id,Arc::default())
     }
 
     pub fn start_with_audit(state_dir:PathBuf, session_id:String, log:Arc<crate::audit::Log>) -> Result<Self> {
         let queue = Arc::new(Mutex::new(Some(VecDeque::new())));
-        let commands = CommandReceiver(queue.clone());
+        let cancel_flags = CancelFlags::default();
+        let commands = CommandReceiver(queue.clone(), cancel_flags.clone());
         let cancelled = Arc::new(AtomicBool::new(false));
         static WORKERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
             std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
@@ -222,27 +148,25 @@ impl Worker {
         let wake = Wake::new()?;
         let worker_wake = wake.clone();
         let flag = cancelled.clone();
-        let running = Arc::new(Mutex::new(BTreeSet::new()));
-        let active = running.clone();
-        let holding = Arc::new(AtomicBool::new(false));
+        let heartbeat = Arc::new(Mutex::new(Instant::now()));
+        let client = heartbeat.clone();
         let calling = Arc::new(AtomicBool::new(false));
         let worker_calling = calling.clone();
-        let worker_holding = holding.clone();
         let thread = thread::Builder::new()
             .name("aidbg-session".into())
             .spawn(move || {
                 let _permit = permit;
                 crate::audit::install(log);
-                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, active, Activity{holding:worker_holding,calling:worker_calling}) {
+                if let Err(err) = run(state_dir, session_id, commands, flag, worker_wake, client, worker_calling) {
                     eprintln!("aidbg session: {err}");
                 }
             })?;
         Ok(Self {
             wake,
             queue,
+            cancel_flags,
             cancelled,
-            running,
-            holding, calling,
+            heartbeat, calling,
             thread: Some(thread),
         })
     }
@@ -253,46 +177,38 @@ impl Worker {
     pub fn request_traced(&self,command:Command,call:Option<Arc<str>>) -> Result<Request> {
         let cancel = Arc::new(AtomicBool::new(false));
         let (reply, receive) = oneshot::channel();
-        let (submitted, submission, running_wait, result_wait_ms) = match &command {
-            Command::Script(request, _) if request.result_wait_ms <= 300_000 => {
-                let (send, receive) = oneshot::channel();
-                (Some(send), Some(receive), None, request.result_wait_ms)
-            }
-            Command::ScriptWait(id, result_wait_ms)
-                if *result_wait_ms <= 300_000 && self.running.lock().unwrap().contains(id) =>
-            {
-                (None, None, Some(*id), *result_wait_ms)
-            }
-            _ => (None, None, None, 0),
-        };
         {
             let mut queue = self.queue.lock().unwrap();
             let commands = queue
                 .as_mut()
                 .ok_or_else(|| error("debugger session has ended"))?;
-            // A completion wait can expire while the session is still in a
-            // synchronous JS turn. These abandoned requests must not use up
-            // all queue slots before the worker can dispatch again.
-            commands.retain(|message| !message.reply.is_closed());
-            if commands.len() == MAX_QUEUED_COMMANDS {
+            commands.retain(|m| !m.reply.is_closed() || matches!(m.command, Command::ScriptCancel(_)));
+            let extra = match command {
+                Command::ScriptCancel(_) => 8,
+                Command::Status => 4,
+                _ => 0,
+            };
+            if commands.len() >= MAX_QUEUED_COMMANDS + extra {
                 return Err(error("debugger session queue is full"));
+            }
+            // Publish cancellation before the worker reaches its next
+            // dispatch point, even if it is currently acquiring a stop.
+            if let Command::ScriptCancel(id) = &command
+                && let Some(flag) = self.cancel_flags.lock().unwrap().get(id)
+            {
+                flag.store(true, Ordering::Release);
             }
             commands.push_back(Message {
                 call,
                 cancel: cancel.clone(),
                 command,
                 reply,
-                submitted,
             });
         }
         self.wake.notify();
         Ok(Request {
-            holding: self.holding.clone(),
             _cancel: CancelOnDrop(cancel),
             reply: receive,
-            submitted: submission,
-            running_wait,
-            wait: Duration::from_millis(u64::from(result_wait_ms)),
         })
     }
 
@@ -312,24 +228,14 @@ impl Drop for Worker {
     }
 }
 
-struct Waiting {
-    timing: Option<crate::snapshot_timing::AsyncWait>,
-    script_id: Option<u64>,
-    tid: Option<i32>,
-    deadline: Instant,
-    payload: Value,
-}
-
 struct State {
     calling: Arc<AtomicBool>,
-    suspended: Option<pause::Suspended>,
-    type_files: Arc<Mutex<Vec<target::TypeSource>>>,
+    heartbeat: Arc<Mutex<Instant>>,
+    gdb_call: Option<gdb::PendingCall>,
     type_revision: u64,
     c_types: Arc<target::cdef::Namespace>,
-    execution: Rc<Execution>,
-    pause: Option<pause::Pause>,
-    next_pause: u64,
-    contexts: async_context::Scopes,
+    c: c::Session,
+    cancel_flags: CancelFlags,
     shared: gdb::SharedDebugState,
     gdb: aidbg_gdb::GdbFrontend,
     wake: Arc<Wake>,
@@ -339,29 +245,15 @@ struct State {
     follow_fork: bool,
     generation: u64,
     lookup_generation: u64,
-    target_change_script: Option<u64>,
-    state_dir: PathBuf,
     cancelled: Arc<AtomicBool>,
-    waiting: BTreeMap<String, Waiting>,
-    next_handler: u64,
     output: VecDeque<QueuedOutput>,
     output_size: usize,
     output_dropped: bool,
     script_outcomes: BTreeMap<u64, &'static str>,
-    running: Arc<Mutex<BTreeSet<u64>>>,
-    script_waiting: BTreeSet<u64>,
-    active_scripts: BTreeSet<u64>,
     target_error: Option<String>,
-    signals: BTreeSet<i32>,
     events: events::Queue,
-    dispatches: BTreeMap<i32, Vec<u64>>,
     reported_signals: VecDeque<aidbg_model::session::StopEvent>,
     dropped_signals: u64,
-    started: Instant,
-    source_maps: BTreeMap<u64, source_map::SourceMap>,
-    feedback: feedback::Feedback,
-    timers: BTreeMap<u64, Instant>,
-    next_timer: u64,
 }
 
 // The inner epoll belongs to the trace (ptrace notifications and open output
@@ -378,107 +270,14 @@ fn no_target() -> Box<dyn std::error::Error + Send + Sync> {
     ).into()
 }
 
-fn signal_number(signal: &host::Signal) -> Result<i32> {
-    if let host::Signal::Number(n) = *signal
-        && (1..=64).contains(&n)
-    {
-        return Ok(n);
+impl State {
+    fn target_mut(&mut self) -> Result<&mut Target> {
+        self.target.as_mut().ok_or_else(no_target)
     }
-    if let host::Signal::Name(name) = signal {
-        let name = name.to_ascii_uppercase();
-        let name = if name.starts_with("SIG") {
-            name
-        } else {
-            format!("SIG{name}")
-        };
-        if let Ok(signal) = name.parse::<nix::sys::signal::Signal>() {
-            return Ok(signal as i32);
-        }
-    }
-    Err(error("unknown signal"))
-}
-
-struct ScriptWait {
-    until: Instant,
-    response: Value,
-    reply: oneshot::Sender<ToolReply>,
-}
-
-struct Pending<'js> {
-    id: u64,
-    call: Option<Arc<str>>,
-    generation: u64,
-    module: Module<'js, rquickjs::module::Evaluated>,
-    promise: Promise<'js>,
-    declarations: String,
-}
-
-#[derive(Default)]
-struct Exports {
-    modules: BTreeMap<u64, String>,
-    keys: BTreeMap<String, u64>,
-}
-
-impl Exports {
-    fn declarations(&self) -> String {
-        use std::fmt::Write;
-        let mut text = String::from("interface AidbgGlobals {\n");
-        for (key, id) in &self.keys {
-            let key = serde_json::to_string(key).unwrap();
-            let _ = writeln!(
-                text,
-                "readonly {key}: (typeof import(\"aidbg-export-{id}\"))[{key}];"
-            );
-        }
-        text.push_str("}\n");
-        for (id, declarations) in &self.modules {
-            let _ = writeln!(
-                text,
-                "declare module \"aidbg-export-{id}\" {{\n{declarations}\n}}"
-            );
-        }
-        text
-    }
-
-    fn merge(&mut self, id: u64, keys: Vec<String>, definitions: String) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let mut next = self.keys.clone();
-        next.extend(keys.into_iter().map(|key| (key, id)));
-        let active: BTreeSet<_> = next.values().copied().collect();
-        let bytes = definitions.len()
-            + next.keys().map(|key| key.len() + 80).sum::<usize>()
-            + self
-                .modules
-                .iter()
-                .filter(|(id, _)| active.contains(id))
-                .map(|(_, definitions)| definitions.len())
-                .sum::<usize>();
-        if bytes > MAX_GLOBALS {
-            return Err(error("export declarations exceed the session limit"));
-        }
-        self.keys = next;
-        self.modules.retain(|id, _| active.contains(id));
-        self.modules
-            .insert(id, definitions.replace("export declare ", "export "));
-        Ok(())
-    }
-}
-
-mod worker;
-use worker::*;
-// Clear the raw context pointer outside Context::with (which locks the runtime).
-struct InterruptGuard<'a>(&'a Runtime);
-impl Drop for InterruptGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set_interrupt_handler(None);
-    }
-}
-struct JobsGuard<'js>(Ctx<'js>);
-impl Drop for JobsGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.remove_userdata::<files::Jobs>();
+    fn require_idle_call(&self) -> Result<()> {
+        if self.calling.load(Ordering::Acquire) {return Err(error("C_BUSY: a target call has not returned"))}
+        if let Some(Target::Live(live)) = &self.target { live.require_idle_call()?; }
+        self.c.require_idle()
     }
 }
 
@@ -486,161 +285,9 @@ impl Drop for JobsGuard<'_> {
 fn poisoned_receiver_closes_queue() {
     let q: CommandQueue = Arc::new(Mutex::new(Some(VecDeque::new())));
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _receiver = CommandReceiver(q.clone());
+        let _receiver = CommandReceiver(q.clone(), CancelFlags::default());
         let _lock = q.lock().unwrap();
         panic!("worker failed");
     }));
     assert!(q.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-}
-
-fn snapshot_worker<'js>(
-    ctx: &Ctx<'js>,
-    state: Rc<RefCell<State>>,
-) -> rquickjs::Result<Function<'js>> {
-    Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| {
-        let state = state.borrow();
-        let job = state
-            .target
-            .as_ref()
-            .ok_or_else(no_target)
-            .and_then(|t| t.resolve_in_background(&id))
-            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
-        files::submit_snapshot(&ctx, job)
-    })
-}
-
-fn lookup_worker<'js>(
-    ctx: &Ctx<'js>,
-    state: Rc<RefCell<State>>,
-) -> rquickjs::Result<Function<'js>> {
-    Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, request: serde_qjs::Js<Lookup>| {
-            let request: Result<Lookup> = Ok(request.0);
-            let state = state.borrow();
-            let task = request
-                .and_then(|request| {
-                    state
-                        .target
-                        .as_ref()
-                        .ok_or_else(no_target)?
-                        .lookup_in_background(request)
-                })
-                .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
-            let cancelled = state.cancelled.clone();
-            files::submit_lookup(&ctx, move || {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(error("debugger session ended"));
-                }
-                task()
-            })
-        },
-    )
-}
-
-fn sync_generation(
-    state: &RefCell<State>,
-    input: &Function<'_>,
-    reset: &Function<'_>,
-    exports: &mut Exports,
-    previous: &mut u64,
-) -> Result<()> {
-    let generation = state.borrow().generation;
-    if generation == *previous {
-        return Ok(());
-    }
-    *previous = generation;
-    let handlers = std::mem::take(&mut state.borrow_mut().waiting);
-    for (handler, _) in handlers {
-        deliver(input, &handler, Err("target changed".into()))?;
-    }
-    reset.call::<_, ()>(())?;
-    *exports = Exports::default();
-    Ok(())
-}
-
-fn deliver(
-    input: &Function<'_>,
-    handler: &str,
-    result: std::result::Result<String, String>,
-) -> Result<()> {
-    let (ok, data) = match result {
-        Ok(data) => (true, data),
-        Err(message) => (false, message),
-    };
-    input.call::<_, ()>((handler, ok, data))?;
-    Ok(())
-}
-
-mod dispatch;
-use dispatch::*;
-fn clear_exception(ctx: &Ctx<'_>) {
-    if ctx.has_exception() {
-        let _ = ctx.catch();
-    }
-}
-
-fn exception_stack(error: &rquickjs::CaughtError<'_>) -> Option<String> {
-    match error {
-        rquickjs::CaughtError::Exception(exception) => exception.stack(),
-        _ => None,
-    }
-}
-
-fn exception_text<'js>(ctx: &Ctx<'js>, error: rquickjs::CaughtError<'js>) -> String {
-    use rquickjs::{Coerced, FromJs};
-    match error {
-        rquickjs::CaughtError::Exception(exception) => {
-            let name = exception
-                .as_object()
-                .get::<_, String>("name")
-                .unwrap_or_else(|_| "Error".into());
-            let mut message = exception.message().unwrap_or_default();
-            if name == "TypeError" && message == "not a function" {
-                message.push_str(". Check the receiver in docs. Step inside dbg.thread(tid).withPauseThis(async t => { await t.stepi(); }).");
-            }
-            if name == "Error" {
-                message
-            } else {
-                format!("{name}: {message}")
-            }
-        }
-        rquickjs::CaughtError::Value(value) => Coerced::<String>::from_js(ctx, value)
-            .map(|value| value.0)
-            .unwrap_or_else(|_| "script rejected".into()),
-        other => other.to_string(),
-    }
-}
-
-#[test]
-fn jobs_unwind_before_context() {
-    let rt = Runtime::new().unwrap();
-    let context = Context::full(&rt).unwrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _interrupt = InterruptGuard(&rt);
-        context.with(|ctx| {
-            let _jobs = JobsGuard(ctx.clone());
-            assert!(
-                ctx.store_userdata(files::Jobs::new(Wake::new().unwrap()))
-                    .is_ok()
-            );
-            let _ = files::submit_lookup_text(&ctx, || Ok("ok".into())).unwrap();
-            panic!("simulate worker panic")
-        })
-    }));
-    assert!(result.is_err());
-    context.with(|ctx| assert!(ctx.userdata::<files::Jobs>().is_none()));
-}
-
-mod state;
-mod output;
-use output::QueuedOutput;
-
-mod host;
-
-mod reply;
-
-#[derive(serde::Serialize)]
-struct ScriptId {
-    script_id: u64,
 }

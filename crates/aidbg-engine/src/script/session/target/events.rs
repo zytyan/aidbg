@@ -116,40 +116,24 @@ impl Live {
         })
     }
 
-    pub fn finish_callback(&mut self, tid: i32, decision: Option<SignalDecision>) -> Result<()> {
+    pub fn finish_event(&mut self, tid: i32) -> Result<()> {
         let cleanup = self.cancel_step(tid);
-        // The JS grant has ended even when teardown must be retried. In
-        // that case the recovery queue, never a dead callback, owns the stop.
-        let suppressed=self.suppressed(tid);
-        if let Some(t) = self.trace.threads.get_mut(&tid) { t.control.end_callback(); }
-        if suppressed {self.programmed.remove(&tid);}
+        // A failed teardown transfers ownership to the recovery queue.
+        if let Some(t) = self.trace.threads.get_mut(&tid) { t.control.end_event(); }
         cleanup?;
         if self.recovering_thread(tid) { return Ok(()); }
-        // A new signal interrupting a step still needs normal dispatch. Only
-        // apply a callback decision to a delivery we have already reported.
-        if self.handled(tid)
-            && let Some(number) = self.trace.threads.get(&tid).and_then(|t| t.stop).and_then(delivery_number)
-        {
-            match decision {
-                Some(SignalDecision::DeliverAndResume) => {}
-                Some(action) => {
-                    self.trace.threads.get_mut(&tid).unwrap().stop = Some(Stop::Interrupt);
-                    if action == SignalDecision::DiscardAndStayPaused {
-                        self.hold(tid, Hold::Debugger);
-                    }
-                }
-                None if self.default_delivery(tid, number) == Delivery::HoldProcess => {
-                    self.hold_fault(tid)?;
-                }
-                None => { self.hold(tid, Hold::Debugger); }
-            }
-        }
+        // Signals are owned separately and need a decision at the original stop.
+        if self.pending_signal(tid) { return Ok(()); }
         // Release a handled hit before waking script waiters or replying to MCP.
         // A new event encountered while stepping still needs normal dispatch.
         if !self.paused(tid)
             && let Some(stop) = self.trace.threads.get(&tid).and_then(|t| t.stop)
             && (self.handled(tid) || matches!(stop, Stop::Interrupt | Stop::Step))
         {
+            #[cfg(test)]
+            if std::mem::take(&mut self.cleanup.fail_release) {
+                return Err(error("injected event release failure"));
+            }
             self.resume(tid)?;
         }
         Ok(())
@@ -201,6 +185,7 @@ impl Live {
         if self.cleanup_deadline().is_some() {
             return Err(error("Debugger cleanup is still pending. Retry detach after the thread stops."));
         }
+        let released = self.release_c_storage();
         self.release_scratch();
         let cleanup = self.trace.close_with_signal_delivery(deliver_signals);
         if self.launched {
@@ -232,7 +217,7 @@ impl Live {
             self.launched = false;
         }
         if cleanup.ok() {
-            Ok(())
+            released
         } else {
             Err(error(format!(
                 "ptrace cleanup: {}",

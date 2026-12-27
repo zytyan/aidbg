@@ -167,7 +167,7 @@ impl<'a> ParseArg<'a> for UnlockedScheduler {
         if value == "off" || value == "of" || "replay".starts_with(value) {
             Ok(Self)
         } else if value == "on" || "step".starts_with(value) {
-            Err(syntax("Scheduler locking is disabled. To pause all threads for one step, use script_run: await dbg.withPauseAll(async ts => { await ts.find(t => t.tid === dbg.pid)!.stepi(); })"))
+            Err(syntax("Scheduler locking is disabled. Use aidbg_pause(all, 50) in c_run for a bounded snapshot without stepping."))
         } else {
             Err(syntax("Choose off or replay. Both leave peer threads runnable."))
         }

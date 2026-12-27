@@ -245,12 +245,11 @@ pub enum Register {
 }
 impl<'de> serde::Deserialize<'de> for Register {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // serde_qjs sends nonnegative BigInts as u64 and integral Numbers as i64.
         struct Input { human: bool }
         impl<'de> serde::de::Visitor<'de> for Input {
             type Value = Register;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a bigint, unsigned 32-bit number or Uint8Array register")
+                f.write_str("an integer register or a byte array")
             }
             fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<Register, E> {
                 Ok(Register::Word(VAddr(n)))
@@ -267,7 +266,7 @@ impl<'de> serde::Deserialize<'de> for Register {
                 VAddr::parse_hex_or_dec(s).map(Register::Word).map_err(E::custom)
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Register, A::Error> {
-                if !self.human { return Err(serde::de::Error::custom("expected Uint8Array")); }
+                if !self.human { return Err(serde::de::Error::custom("expected a byte array")); }
                 serde::Deserialize::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
                     .map(Register::Vector)
             }
@@ -721,15 +720,4 @@ pub struct XrefLine {
 pub struct GlobalVariable {
     pub graph: Graph,
     pub address: VAddr,
-}
-#[derive(serde::Deserialize)]
-pub struct LocalVarArgs {
-    pub tid: i32,
-    pub name: String,
-    pub frame: u32,
-}
-#[derive(serde::Serialize)]
-pub struct LocalVariable {
-    pub graph: Graph,
-    pub bytes: Bytes,
 }

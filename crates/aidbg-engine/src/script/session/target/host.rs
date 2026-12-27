@@ -16,7 +16,7 @@ impl Target {
             }
         }
     }
-    // A ptrace-stopped callback owns this particular thread instance. Ordinary
+    // A held event owns this particular thread instance. Ordinary
     // running handles still check /proc for exits not yet observed by waitpid.
     pub fn inspect_checked_identity(&mut self,tid:i32)->Result<u64> {
         let id=self.inspect_identity(tid)?;
@@ -393,8 +393,8 @@ impl Target {
             .memory_operation(args.tid, MemoryAction::Protect(args))?;
         Ok(())
     }
-    pub fn inspect_call(&mut self, args: CallArgs) -> Result<()> {
-        self.live()?.start_call(args.tid, &args, None)
+    pub fn inspect_call(&mut self, args: CallArgs, permit: crate::script::session::inferior::CDispatch) -> Result<()> {
+        self.live()?.start_call(args.tid, &args, None, Some(permit))
     }
     pub fn inspect_preload_dwarf(&mut self) -> Result<()> {
         if let Self::Live(live) = self {
@@ -571,13 +571,6 @@ impl Target {
         let tid = args.tid;
         if let Some(t) = live.trace.threads.get_mut(&tid) { t.control.sequences.clear(); }
         live.step(tid, &args)
-    }
-    pub fn inspect_prevent_other_stops(&mut self, tid: i32) -> Result<()> {
-        let live = self.live()?;
-        if live.in_callback(tid) {
-            live.trace.threads.get_mut(&tid).unwrap().control.suppress();
-        }
-        Ok(())
     }
     pub fn inspect_link_obj_at(&mut self, path: &str, address: VAddr) -> Result<()> {
         if let Self::Core(_) = self {

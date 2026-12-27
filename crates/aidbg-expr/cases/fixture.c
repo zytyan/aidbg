@@ -40,4 +40,5 @@ __attribute__((noinline)) void checkpoint(conn *c, int fd) {
     (void)c;
     (void)fd;
 }
-int main(void) { checkpoint(&first, 1); }
+static inline __attribute__((always_inline)) int only_inlined(int value) { return value; }
+int main(void) { checkpoint(&first, only_inlined(1)); }

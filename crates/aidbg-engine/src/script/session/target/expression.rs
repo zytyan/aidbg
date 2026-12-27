@@ -16,7 +16,7 @@ mod evaluate;
 mod vm;
 mod scan;
 mod lookup;
-pub use bindings::{Bindings, Export, Import, register};
+pub use bindings::{Bindings, register};
 
 #[derive(serde::Serialize)]
 pub struct Outcome {
@@ -38,13 +38,13 @@ struct Types {
     named: BTreeMap<String, Graph>,
     images: Option<symbols::inspect::ExpressionImages>,
     prepared: bool,
-    // Bindings exported to JS need a self-contained graph.
+    // Assignments to GDB convenience variables need a self-contained graph.
     export: bool,
 }
 
 impl Types {
     // Choose at execution, before acquiring any read stop. Register reads
-    // in the same batch must never introduce a lexical scope. Thread.eval
+    // in the same batch must never introduce a lexical scope. Frame expressions
     // and explicit target calls keep their own frame-aware entry points.
     fn gdb(target: &Target, tid:i32) -> Self {
         let globals_only = matches!(target, Target::Live(live) if !live.held(tid) || live.thread_running(tid));
@@ -315,6 +315,10 @@ impl Target {
             .iter().any(|p| s.starts_with(p));
         let mut types = Types::gdb(self,a.tid);
         match lookup_type(self, s, explicit, &mut types) {
+            // Keep abstract prototypes for ABI checks. A bare 'whatis'
+            // also needs a concrete definition, or a variable in scope.
+            Ok(g) if g.info.inline_origin_only && matches!(node(&g),Node::Function{..})
+                && !s.contains("::") && self.symbols(s,SymbolMatch::Exact,1)?.is_empty()=>{}
             Ok(g) => return Ok(layout(&g, full)),
             Err(err) if explicit => return Err(err),
             Err(_) => {}
@@ -350,9 +354,6 @@ fn return_type(g: Graph) -> Result<Graph> {
         return Err(error("missing DWARF function signature"));
     };
     Ok(at(g, returns))
-}
-fn resolve_type(t: &Target, s: &str) -> Result<Graph> {
-    lookup_type(t, s, true, &mut Types { export: true, ..Default::default() })
 }
 fn lookup_type(t: &Target, s: &str, suggest: bool, types: &mut Types) -> Result<Graph> {
     if s.len() > 1024 || s.matches('*').count() > 32 {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::symbols::inspect::{ExpressionImages, Place, VariableBinding, offline::DwarfImage};
 use crate::unwind::UnwindMemory;
-use aidbg_model::{Bytes, VAddr};
+use aidbg_model::VAddr;
 
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 1024 || name.contains('\0') {
@@ -36,7 +36,7 @@ impl TypeSource {
             if let Some(previous) = &found {
                 if previous.address != address || previous.graph != binding.graph {
                     return Err(error(format!(
-                        "ambiguous global {qualified:?}; use m.globalVar(\"module!name\")"
+                        "ambiguous global {qualified:?}; qualify the symbol as module!name"
                     )));
                 }
             } else {
@@ -48,7 +48,7 @@ impl TypeSource {
             Ok(())
         };
         let attached = match self {
-            Self::File(_) => return Err(error("globalVar needs a process or core")),
+            Self::File(_) => return Err(error("resolving a global address requires a live process or core")),
             Self::Live { dwarf, .. } => dwarf.clone(),
             Self::Core(core) => core
                 .attached_dwarf
@@ -82,7 +82,7 @@ impl TypeSource {
         }
         found.ok_or_else(|| {
             error(format!(
-                "no DWARF global {qualified:?}; for a local use await t.localVar(name)"
+                "no DWARF global {qualified:?}. Check info address for a symbol, or info locals and info args for a stopped frame."
             ))
         })
     }
@@ -93,7 +93,7 @@ fn snapshot(
     binding: VariableBinding,
     place: Place,
     memory: &dyn UnwindMemory,
-) -> Result<api::LocalVariable> {
+) -> Result<Vec<u8>> {
     let mut graph = binding.graph;
     // variable_place has already followed C++ references. Snapshot the referent.
     if graph.info.refs.contains(&graph.root) {
@@ -107,7 +107,7 @@ fn snapshot(
     let size = graph
         .size()
         .filter(|s| (1..=65536).contains(s))
-        .ok_or("localVar needs a known size of 1 to 65536 bytes")?;
+        .ok_or("target_local needs a known size of 1 to 65536 bytes")?;
     let bytes = match place {
         Place::Bytes(mut data) => {
             if data.len() < size {
@@ -128,112 +128,82 @@ fn snapshot(
             data
         }
     };
-    Ok(api::LocalVariable {
-        graph,
-        bytes: Bytes(bytes),
-    })
+    Ok(bytes)
 }
 
-impl Target {
-    pub fn prepare_local_var(
-        &mut self,
-        args: api::LocalVarArgs,
-    ) -> Result<Query<api::LocalVariable>> {
-        let api::LocalVarArgs { tid, name, frame } = args;
-        validate_name(&name)?;
-        let types = self.c_types();
-        let index = frame as usize;
-        if index >= 1024 {
-            return Err(error("localVar frame must be in 0..1023"));
+/// One immutable capture per (thread identity, stop). Queries may finish on
+/// another thread after cancellation without further access to live memory.
+pub struct CFrame {
+    entry:std::sync::OnceLock<Vec<u8>>,
+    captured:Arc<CapturedThread>,
+    original:std::sync::OnceLock<std::result::Result<(DwarfImage,crate::unwind::OfflineFrame),String>>,
+}
+impl Live {
+    pub fn capture_c_registers(&self,tid:i32,floating:bool,deadline:Instant)->Result<regs::Registers> {
+        if !self.trace.threads.get(&tid).is_some_and(|t|t.stop.is_some() && t.control.held()) {
+            return Err(error("C_LOCAL_SCOPE: no active stop for this thread"));
         }
-        let missing = format!(
-            "no local or argument {name:?} in frame {frame} of thread {tid}; for a global use await m.globalVar(name)"
-        );
-        match self {
-            Self::Core(core) => {
-                let core = core.clone();
-                Ok(Box::new(move || {
-                    let binding = core
-                        .expression_variable(tid, index, &name, Instant::now() + DEADLINE, false)?
-                        .filter(VariableBinding::local)
-                        .ok_or_else(|| error(missing))?;
-                    let place = core.expression_place(tid, index, &binding)?;
-                    snapshot(&types, binding, place, core.as_ref())
-                }))
+        let mut regs=self.frame_registers(tid,0,deadline)?.ok_or("missing top frame")?;
+        if floating {regs.read_float_lanes(tid)?;}
+        Ok(regs)
+    }
+    pub fn capture_c_frame(&mut self,tid:i32,floating:bool,deadline:Instant)->Result<Arc<CFrame>> {
+        let regs=self.capture_c_registers(tid,floating,deadline)?;
+        let red_zone=if cfg!(target_arch="x86_64"){128}else{0};
+        let captured=CapturedThread::capture_stack(self,regs,128*1024,deadline,red_zone);
+        Ok(Arc::new(CFrame{entry:Default::default(),captured:Arc::new(captured),original:Default::default()}))
+    }
+    pub fn c_backtrace(&self,frame:Arc<CFrame>,limit:usize,deadline:Instant)->Query<(usize,String)>{
+        self.symbol_query(move |symbols|{
+            use std::fmt::Write;
+            let captured=frame.captured.as_ref();
+            let mut loaded=symbols.frame_images()?;
+            let mut stack=loaded.images.walk_prefix(
+                captured,captured.regs,&loaded.modules,symbols.root,loaded.executable.as_ref(),
+                deadline,crate::unwind::WalkLimit::Frames(limit),|_,_|{},
+            );
+            loaded.images.symbolize_names(&mut stack,Some(deadline));
+            let mut text=String::new();
+            for (i,f) in stack.frames.iter().enumerate(){
+                writeln!(text,"#{i} {} {}",f.pc,f.function.as_deref().unwrap_or("??"))?;
             }
-            Self::Live(live) => {
-                // Never give the DWARF worker a trace handle or reread a running stack.
-                let deadline = Instant::now() + DEADLINE;
-                let captured = live.with_stopped_until(tid, deadline, |live| {
-                    let regs = live
-                        .frame_registers(tid, 0, deadline)?
-                        .ok_or("missing top frame")?;
-                    let red_zone = if cfg!(target_arch = "x86_64") { 128 } else { 0 };
-                    let budget = ((index + 1) * 4096).clamp(128 * 1024, 1024 * 1024);
-                    Ok(CapturedThread::capture_stack(
-                        live, regs, budget, deadline, red_zone,
-                    ))
-                })?;
-                Ok(live.symbol_query(move |symbols| {
-                    let deadline = Instant::now() + DEADLINE;
-                    let mut regs = captured.regs;
-                    if index > 0 {
-                        let mut loaded = symbols.frame_images()?;
-                        let mut selected = None;
-                        loaded.images.walk_prefix(
-                            &captured,
-                            regs,
-                            &loaded.modules,
-                            symbols.root,
-                            loaded.executable.as_ref(),
-                            deadline,
-                            crate::unwind::WalkLimit::Registers(index + 1),
-                            |frame, r| {
-                                if frame == index {
-                                    selected = Some(r)
-                                }
-                            },
-                        );
-                        regs = selected.ok_or_else(|| {
-                            error(format!("frame {index} unavailable for thread {tid}"))
-                        })?;
-                    }
-                    let original = symbols::inspect::stopped_dwarf(symbols.root, &captured, regs);
-                    let pc = regs.get(regs::PC)?;
-                    let resolve = |image: &DwarfImage,
-                                   link,
-                                   cfa|
-                     -> Result<Option<api::LocalVariable>> {
-                        let Some(binding) = image
-                            .bind_variable(&name, Some(link), image.bias.into(), deadline, false)?
-                            .filter(VariableBinding::local)
-                        else {
-                            return Ok(None);
-                        };
-                        let place = binding.place(&captured, regs, || cfa)?;
-                        snapshot(&types, binding, place, &captured).map(Some)
-                    };
-                    for file in symbols.dwarf.iter().rev() {
-                        if let Some(link) = file.link_address(pc)
-                            && file.uniform_bias().is_some()
-                            && let Some(value) = resolve(
-                                &file.image,
-                                link,
-                                original.as_ref().ok().and_then(|(_, frame)| frame.cfa),
-                            )?
-                        {
-                            return Ok(value);
-                        }
-                    }
-                    let (image, frame) = original?;
-                    resolve(
-                        &image,
-                        frame.link.ok_or("missing frame link address")?,
-                        frame.cfa,
-                    )?
-                    .ok_or_else(|| error(missing))
-                }))
+            Ok((stack.frames.len(),text))
+        })
+    }
+    pub fn c_local(&self,frame:Arc<CFrame>,plan:Arc<CFramePlan>,deadline:Instant)->Query<Vec<u8>> {
+        // Verify the compile-time instruction prefix once under stop ownership.
+        // The asynchronous expression evaluator sees only captured data.
+        if !plan.entry_code().is_empty() {
+            let code=frame.entry.get_or_init(||{
+                let mut code=vec![0;64];
+                let size=frame.captured.regs.get(regs::PC).ok().and_then(|pc|
+                    crate::trace::read_process_memory(self.pid,pc,&mut code).ok()).unwrap_or(0);
+                code.truncate(size);
+                code
+            });
+            if !code.starts_with(plan.entry_code()){
+                return Box::new(||Err(error("C_PROGRAM_STALE: function prologue changed before entry")));
             }
         }
+        let types=self.c_types.clone();
+        self.symbol_query(move |symbols|{
+            let memory=frame.captured.as_ref();
+            let regs=memory.regs;
+            let pc=regs.get(regs::PC)?;
+            let original=frame.original.get_or_init(||symbols::inspect::stopped_dwarf(symbols.root,memory,regs)
+                .map_err(|e|e.to_string()));
+            let cfa=original.as_ref().ok().and_then(|(_,f)|f.cfa);
+            let read=|binding:VariableBinding|->Result<Vec<u8>>{
+                let place=binding.place(memory,regs,||cfa)?;
+                snapshot(&types,binding,place,memory)
+            };
+            for file in symbols.dwarf.iter().rev() {
+                if let Some(link)=file.link_address(pc) && file.uniform_bias().is_some()
+                    && let Some(binding)=plan.at(&file.image,link,deadline)? {return read(binding)}
+            }
+            let (image,frame)=original.as_ref().map_err(|e|error(e.clone()))?;
+            read(plan.at(image,frame.link.ok_or("missing frame link address")?,deadline)?
+                .ok_or("no matching declaration in the current frame")?)
+        })
     }
 }

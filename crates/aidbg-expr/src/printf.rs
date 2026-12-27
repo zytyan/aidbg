@@ -4,15 +4,19 @@ pub struct Format<'a> {
     parts: Vec<Part>,
     pub args: Vec<Prepared<'a>>,
 }
-#[derive(Debug)]
-enum Part {
+#[derive(Clone, Debug)]
+pub enum Part {
     Text(String),
     Slot {
         kind: char,
         flags: String,
         width: usize,
         precision: Option<usize>,
+        // Only the C VM consumes '*' as a promoted int before the value.
+        dynamic_width: bool,
+        dynamic_precision: bool,
         bits: u32,
+        length: &'static str,
     },
 }
 fn digits(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<usize, String> {
@@ -38,6 +42,24 @@ pub fn parse(s: &str) -> Result<Format<'_>, String> {
         return Err("expected printf format string".into());
     }
     let fmt = unquote(fmt)?;
+    let (parts,count) = parse_inner(&fmt,false)?;
+    let args: Vec<_> = args.collect();
+    if args.len() != count {
+        return Err(format!(
+            "printf expected {count} arguments, got {}",
+            args.len()
+        ));
+    }
+    Ok(Format { parts, args })
+}
+
+/// Parse the already decoded format without parsing or evaluating arguments.
+/// C and GDB expressions have different argument grammars.
+pub fn parse_format(fmt: &str) -> Result<(Vec<Part>,usize), String> {
+    parse_inner(fmt,true)
+}
+
+fn parse_inner(fmt:&str,extended:bool) -> Result<(Vec<Part>,usize),String> {
     let mut it = fmt.chars().peekable();
     let mut parts = vec![];
     let mut count = 0;
@@ -57,41 +79,43 @@ pub fn parse(s: &str) -> Result<Format<'_>, String> {
         while it.peek().is_some_and(|c| "#0- +".contains(*c)) {
             flags.push(it.next().unwrap())
         }
-        let width = digits(&mut it)?;
+        let dynamic_width = extended && it.next_if_eq(&'*').is_some();
+        let width = if dynamic_width { 0 } else { digits(&mut it)? };
+        let mut dynamic_precision = false;
         let precision = if it.peek() == Some(&'.') {
             it.next();
-            Some(digits(&mut it)?)
+            dynamic_precision = extended && it.next_if_eq(&'*').is_some();
+            Some(if dynamic_precision { 0 } else { digits(&mut it)? })
         } else {
             None
         };
-        let bits = match it.peek() {
+        let (bits,length) = match it.peek() {
             Some('l') => {
                 it.next();
                 if it.peek() == Some(&'l') {
                     it.next();
-                }
-                64
+                    (64,"ll")
+                }else{(64,"l")}
             }
             Some('h') => {
                 it.next();
                 if it.peek() == Some(&'h') {
                     it.next();
-                    8
+                    (8,"hh")
                 } else {
-                    16
+                    (16,"h")
                 }
             }
             Some('z' | 't' | 'j') => {
-                it.next();
-                64
+                (64,match it.next(){Some('z')=>"z",Some('t')=>"t",_=>"j"})
             }
-            _ => 32,
+            _ => (32,""),
         };
         let kind = it.next().ok_or("incomplete printf conversion")?;
         if kind == 'n' {
             return Err(format!("{WRITE}: printf %n"));
         }
-        if !"diuxXopcsfe".contains(kind) {
+        if !("diuxXopcsfe".contains(kind) || extended && "FEgG".contains(kind)) {
             return Err(format!("unsupported printf conversion %{kind}"));
         }
         parts.push(Part::Slot {
@@ -99,19 +123,15 @@ pub fn parse(s: &str) -> Result<Format<'_>, String> {
             flags,
             width,
             precision,
+            dynamic_width,
+            dynamic_precision,
             bits,
+            length,
         });
-        count += 1;
+        count += 1 + usize::from(dynamic_width) + usize::from(dynamic_precision);
     }
     parts.push(Part::Text(buf));
-    let args: Vec<_> = args.collect();
-    if args.len() != count {
-        return Err(format!(
-            "printf expected {count} arguments, got {}",
-            args.len()
-        ));
-    }
-    Ok(Format { parts, args })
+    Ok((parts,count))
 }
 impl Format<'_> {
     pub fn render(
@@ -129,6 +149,7 @@ impl Format<'_> {
                     width,
                     precision,
                     bits,
+                    ..
                 } => {
                     let raw = arg(i, *kind, precision.unwrap_or(4096))?;
                     i += 1;

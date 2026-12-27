@@ -16,7 +16,7 @@ fn encoded_size(row: &Output) -> usize {
 }
 impl Presentation {
     pub(super) fn page(&mut self, data: &mut SessionReply, tool: &str, structured: bool) {
-        if tool == "status" {
+        if matches!(tool,"status"|"c_run"|"script_wait"|"script_cancel") {
             if !self.remainder.is_empty() {
                 data.session
                     .get_or_insert_with(Default::default)
@@ -40,7 +40,7 @@ impl Presentation {
                 let size = if row.control
                     && matches!(
                         row.value.kind(),
-                        Some(Kind::ScriptComplete | Kind::StopSummary)
+                        Some(Kind::StopSummary)
                     ) {
                     0
                 } else if structured {
@@ -53,14 +53,6 @@ impl Presentation {
                 }
                 let (row, bytes) = self.remainder.pop_front().unwrap();
                 self.remainder_bytes -= bytes;
-                if structured
-                    && matches!(
-                        row.value.kind(),
-                        Some(Kind::OperationResult | Kind::ScriptCancelled)
-                    )
-                {
-                    continue;
-                }
                 used += size;
                 output.push(row);
             }

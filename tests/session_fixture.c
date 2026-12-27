@@ -267,6 +267,15 @@ __attribute__((noinline)) int32_t fixture_sum(int32_t a, int32_t b) {
     return a + b;
 }
 
+struct DispatchTable { int32_t (*add)(int32_t, int32_t); };
+struct DispatchTable fixture_dispatch = { fixture_sum };
+
+__attribute__((noinline)) int fixture_status(unsigned slot, unsigned *present) {
+    if (!present || slot >= 8) return -1;
+    *present = slot == 7;
+    return 0;
+}
+
 __attribute__((noinline)) void fixture_stop(struct Packet *argument) {
     asm volatile("" : : "r"(argument) : "memory");
 }
@@ -781,6 +790,8 @@ int main(int argc, char **argv) {
         for (;;) pause();
     }
     signal(SIGUSR1, on_signal);
+    extern int fixture_entry_fields(int, float, struct Packet *, double, unsigned);
+    if (!fixture_entry_fields(19, 1.5f, &packet, 2.5, 21)) return 90;
     fixture_stop(&packet);
     watched_copy = watched;
     watched = 44;
@@ -797,4 +808,19 @@ __attribute__((noinline)) int fixture_lexical_scope(int value) {
         result += value;
     }
     return result;
+}
+
+
+/* The proxy regression must distinguish observing a completed call from
+   issuing the same target-side effect a second time. */
+unsigned fixture_calls;
+__attribute__((noinline)) unsigned fixture_counted(void) {
+    return ++fixture_calls;
+}
+
+
+__attribute__((noinline)) int fixture_entry_fields(int first, float x, struct Packet *record,
+                                                   double y, unsigned last) {
+    volatile int uninitialized = 123;
+    return first == 19 && x == 1.5f && record == &packet && y == 2.5 && last == 21 && uninitialized == 123;
 }

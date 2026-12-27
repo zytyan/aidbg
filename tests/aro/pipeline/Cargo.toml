@@ -1,0 +1,20 @@
+[package]
+name = "aro-pipeline"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cranelift-codegen = { version = "=0.139.1", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = { version = "=0.139.1", default-features = false, features = ["std"] }
+target-lexicon = "0.13"
+libc = "0.2"
+gimli = { version = "=0.34.0", default-features = false, features = ["read"] }
+object = { version = "=0.41.0", default-features = false, features = ["elf", "read_core", "std"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

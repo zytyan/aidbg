@@ -10,26 +10,36 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang libc++-dev libc++abi-dev
-      - name: Keep Oxc on the server and tsrs out of both binaries
+      - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang strace libc++-dev libc++abi-dev
+      - name: Install the pinned Zig and Aro frontend
+        run: |
+          python3 -m pip --disable-pip-version-check install --target "$RUNNER_TEMP/zig" ziglang==0.15.2
+          echo "$RUNNER_TEMP/zig/ziglang" >> "$GITHUB_PATH"
+      - name: Keep the C compiler on the server and JavaScript engines out of both binaries
         run: |
           cargo tree --locked -p aidbg-server -e normal > server-deps.txt
-          grep -F 'aidbg-oxc ' server-deps.txt
-          if grep -E 'aidbg-ts |tsrs_' server-deps.txt; then exit 1; fi
+          grep -F 'aidbg-c ' server-deps.txt
+          if grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser |rquickjs' server-deps.txt; then exit 1; fi
           cargo tree --locked -p aidbg-client -e normal > client-deps.txt
-          if grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser ' client-deps.txt; then exit 1; fi
+          if grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser |rquickjs|aidbg-c |cranelift-' client-deps.txt; then exit 1; fi
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo test --locked -p aidbg-engine shared_backends -- --ignored
       - run: bash tests/run.sh --lease
-      - run: npm --prefix tests/types ci && npm --prefix tests/types test
   arm64:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang
+      - run: sudo apt-get update && sudo apt-get install -y gdb zstd clang strace
+      - name: Install the pinned Zig and Aro frontend
+        run: |
+          python3 -m pip --disable-pip-version-check install --target "$RUNNER_TEMP/zig" ziglang==0.15.2
+          echo "$RUNNER_TEMP/zig/ziglang" >> "$GITHUB_PATH"
+      - run: cargo test --locked -p aidbg-c
+      - run: cargo test --locked -p aidbg-engine shared_backends -- --ignored
       - run: bash tests/run.sh
   windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked -p aidbg-model -p aidbg-protocol -p aidbg-oxc -p aidbg-client
+      - run: cargo test --locked -p aidbg-model -p aidbg-protocol -p aidbg-client

@@ -20,7 +20,7 @@ impl Target {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .ok_or_else(|| {
-                error("no BTF file is loaded; use core_open with btf or call dbg.attachBtf")
+                error("no BTF file is loaded. Use core_open with btf.")
             })?
             .graph(name)
     }

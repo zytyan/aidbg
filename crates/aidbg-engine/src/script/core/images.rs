@@ -5,6 +5,28 @@ use std::{path::PathBuf, sync::Arc};
 
 const MAX_SHARED_IMAGES: usize = 32;
 
+impl Target {
+    pub(crate) fn c_relative(&self,filter:&str,rva:u64,size:usize)->Result<u64>{
+        let mut result=None;
+        for module in self.file_modules.iter().filter(|m|symbols::matches_module_path(&m.path(),filter)) {
+            let image=module.maps.first().and_then(|m|self.image_at(m.start))
+                .ok_or("core lacks the ELF image needed for @module+0xRVA")?;
+            let file=image.parse()?;
+            let layout=Layout::new(&file,module)?;
+            if result.is_some() || layout.instances.len()!=1 {
+                return Err(error(format!("expected one loaded instance of {filter:?}")));
+            }
+            let link=layout.elf_base.checked_add(rva).ok_or("C module RVA overflow")?;
+            let last=link.checked_add(size.saturating_sub(1) as u64).ok_or("C object end overflow")?;
+            if !modules::load_segments(&file).any(|s|s.contains(link) && s.contains(last)) {
+                return Err(error("C object is outside its load segment"));
+            }
+            result=Some(layout.instances[0].base.checked_add(rva).ok_or("C runtime address overflow")?);
+        }
+        result.ok_or_else(||error(format!("module {filter:?} is absent from the core")))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SharedImages {
     images: BTreeMap<PathBuf, Arc<SharedImage>>,

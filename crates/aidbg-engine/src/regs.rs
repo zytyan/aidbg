@@ -5,13 +5,22 @@ use nix::libc;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
-pub struct Registers([Option<u64>; 33], Option<u64>);
+pub struct Registers([Option<u64>; REGISTER_COUNT], Option<u64>);
+#[cfg(target_arch="x86_64")]
+const REGISTER_COUNT:usize=33;
+#[cfg(target_arch="aarch64")]
+const REGISTER_COUNT:usize=65;
+fn slot(r:Register)->usize {
+    #[cfg(target_arch="aarch64")]
+    if (64..96).contains(&r.0) { return 33+usize::from(r.0-64); }
+    if r.0<33 {usize::from(r.0)} else {REGISTER_COUNT}
+}
 
 pub(crate) const NT_ARM_PAC_MASK: u32 = 0x406;
 
 impl Registers {
     pub fn empty() -> Self {
-        Self([None; 33], None)
+        Self([None; REGISTER_COUNT], None)
     }
 
     pub(crate) fn instruction_pac_mask(&self) -> u64 {
@@ -24,14 +33,30 @@ impl Registers {
 
     pub fn get(&self, r: Register) -> Result<u64> {
         self.0
-            .get(usize::from(r.0))
+            .get(slot(r))
             .copied()
             .flatten()
             .ok_or_else(|| error(format!("DWARF register {} unavailable", r.0)))
     }
 
+    // DWARF scalar floating-point locations refer to the low lane of a
+    // vector register. Wider pieces still need a complete location.
+    pub(crate) fn read_float_lanes(&mut self,tid:i32)->Result<()> {
+        let bytes=fp_bytes(tid)?;
+        #[cfg(target_arch="x86_64")]
+        let (first,count,start)=(17,16,160);
+        #[cfg(target_arch="aarch64")]
+        let (first,count,start)=(64,32,0);
+        for index in 0..count {
+            let offset=start+16*index;
+            let data=bytes.get(offset..offset+8).ok_or("truncated floating-point register set")?;
+            self.set(Register(first+index as u16),Some(u64::from_le_bytes(data.try_into()?)));
+        }
+        Ok(())
+    }
+
     pub fn set(&mut self, r: Register, value: Option<u64>) {
-        if let Some(slot) = self.0.get_mut(usize::from(r.0)) {
+        if let Some(slot) = self.0.get_mut(slot(r)) {
             *slot = value;
         }
     }
@@ -128,7 +153,7 @@ pub fn read(tid: i32) -> Result<Snapshot> {
     if let Ok([_, instruction]) = regset::<2>(tid, NT_ARM_PAC_MASK as usize) {
         stack.set_instruction_pac_mask(instruction);
     }
-    for (slot, value) in stack.0.iter_mut().zip(raw) {
+    for (slot, value) in stack.0.iter_mut().take(33).zip(raw) {
         *slot = Some(value);
     }
     Ok(Snapshot {
@@ -202,6 +227,16 @@ const API_REGISTERS: &[(&str, usize)] = &[
     ("pc", 32),
     ("cpsr", 33),
 ];
+
+/// Resolve GDB spellings during C preparation, before requesting a stop.
+pub fn integer_name(name:&str)->Option<&'static str> {
+    let name=name.strip_prefix('$').unwrap_or(name);
+    #[cfg(target_arch="x86_64")]
+    let name=match name {"pc"=>"rip","sp"=>"rsp","fp"=>"rbp","eflags"=>"rflags",n=>n};
+    #[cfg(target_arch="aarch64")]
+    let name=match name {"lr"=>"x30","fp"=>"x29","pstate"=>"cpsr",n=>n};
+    API_REGISTERS.iter().find_map(|&(key,_)|(name==key).then_some(key))
+}
 
 pub(crate) fn general_from_bytes(raw: &[u8]) -> Result<BTreeMap<String, String>> {
     API_REGISTERS
@@ -287,7 +322,7 @@ pub(crate) fn api_write(tid: i32, values: &ApiRegisters) -> Result<()> {
     for (name, value) in values {
         if let Some(&(_, index)) = API_REGISTERS.iter().find(|(key, _)| key == name) {
             let ApiRegister::Word(address) = value else {
-                return Err(error("expected a bigint register"));
+                return Err(error("expected a 64-bit register value"));
             };
             raw[index] = address.0;
             general = true;
@@ -320,7 +355,7 @@ pub(crate) fn api_write(tid: i32, values: &ApiRegisters) -> Result<()> {
             .filter(|index| *index < count)
             .ok_or_else(|| error(format!("unknown register {name}")))?;
         let ApiRegister::Vector(bytes) = value else {
-            return Err(error("expected Uint8Array register"));
+            return Err(error("expected register bytes"));
         };
         let bytes: [u8; 16] = bytes.0.as_slice().try_into()?;
         let start = offset + slot * 16;

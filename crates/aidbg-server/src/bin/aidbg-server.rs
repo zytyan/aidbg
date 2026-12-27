@@ -168,13 +168,18 @@ impl Debugger for Service {
         request: Request<HeartbeatRequest>,
     ) -> std::result::Result<Response<HeartbeatReply>, Status> {
         let mut sessions = self.sessions.lock().map_err(internal)?;
-        Self::lease(
+        if request.get_ref().c_protocol != aidbg::C_PROTOCOL {
+            return Err(Status::failed_precondition("C scripting protocol mismatch. Upgrade the aidbg client and server together."));
+        }
+        let lease = Self::lease(
             &request,
             &mut sessions,
             Some(request.get_ref().create_session.unwrap_or(false)),
         )?;
+        if let Some(worker) = &lease.worker { worker.heartbeat(); }
         Ok(Response::new(HeartbeatReply {
             server_version: Some(aidbg::BUILD_VERSION.into()),
+            c_protocol: aidbg::C_PROTOCOL,
         }))
     }
     async fn run(&self, request: Request<RunProcessRequest>) -> Reply {
@@ -191,12 +196,15 @@ impl Debugger for Service {
         self.command(request, Command::Gdb)
             .await
     }
-    type ScriptRunStream =
+    async fn decide_signal(&self, request: Request<SignalRequest>) -> Reply {
+        self.command(request, Command::DecideSignal).await
+    }
+    type CRunStream =
         tokio_stream::wrappers::ReceiverStream<std::result::Result<ScriptFrame, Status>>;
-    async fn script_run(
+    async fn c_run(
         &self,
-        request: Request<RunScriptRequest>,
-    ) -> std::result::Result<Response<Self::ScriptRunStream>, Status> {
+        request: Request<CRunRequest>,
+    ) -> std::result::Result<Response<Self::CRunStream>, Status> {
         use script_frame::Body;
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let audit = if request.get_ref().audit_check {
@@ -208,7 +216,7 @@ impl Debugger for Service {
         } else {
             None
         };
-        let pending = self.enqueue(request, |args| Command::Script(args, audit))?;
+        let pending = self.enqueue(request, |args| Command::CRun(args, audit))?;
         tokio::spawn(async move {
             tokio::select! {
                 _ = tx.closed() => (),
@@ -223,35 +231,25 @@ impl Debugger for Service {
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
     async fn script_wait(&self, request: Request<WaitScriptRequest>) -> Reply {
-        self.command(request, |args| {
-            Command::ScriptWait(args.script_id, args.result_wait_ms)
-        })
-        .await
+        self.command(request, Command::ScriptWait).await
     }
     async fn shell(&self, request: Request<ShellRequest>) -> Reply {
         {
             let mut sessions = self.sessions.lock().map_err(internal)?;
             Self::command_lease(&request, &mut sessions)?;
         }
-        // Keep the ptrace worker free to dispatch callbacks while the command runs.
+        // Keep the ptrace worker free to process stops while the command runs.
         let result = aidbg::shell::run(request.get_ref()).await;
         self.command(request, |_| Command::Shell(result)).await
     }
     async fn core_open(&self, request: Request<OpenCoreRequest>) -> Reply {
         self.command(request, Command::Core).await
     }
-    async fn reply_to_ask(&self, request: Request<ReplyToAskRequest>) -> Reply {
-        self.command(request, |args| Command::Input(args.handler, Ok(args.data)))
-            .await
+    async fn script_cancel(&self, request: Request<CancelScriptRequest>) -> Reply {
+        self.command(request, |args| Command::ScriptCancel(args.script_id)).await
     }
-    async fn reject_ask(&self, request: Request<RejectAskRequest>) -> Reply {
-        self.command(request, |args| {
-            Command::Input(
-                args.handler,
-                Err(args.msg.unwrap_or_else(|| "input interrupted".into())),
-            )
-        })
-        .await
+    async fn c_clear(&self, request: Request<ClearCRequest>) -> Reply {
+        self.command(request, |_| Command::CClear).await
     }
     async fn snapshot(&self, request: Request<SessionSnapshotRequest>) -> Reply {
         self.command(request, Command::Snapshot).await

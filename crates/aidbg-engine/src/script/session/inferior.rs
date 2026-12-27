@@ -6,6 +6,7 @@ use nix::{
     unistd::Pid,
 };
 use std::time::Instant;
+use std::sync::{Arc, atomic::{AtomicBool,Ordering}};
 
 #[cfg(target_arch = "x86_64")]
 const SYSCALL: &[u8] = &[0x0f, 0x05];
@@ -13,12 +14,49 @@ const SYSCALL: &[u8] = &[0x0f, 0x05];
 const SYSCALL: &[u8] = &[0x01, 0, 0, 0xd4];
 const RETURN_OFFSET: u64 = 16;
 const NEXT_OFFSET: u64 = 32;
-const STACK_BYTES: u64 = 64 * 1024;
+
+mod native;
+pub(super) mod shared;
+pub use shared::{CStorage,CWindow};
+enum Deferred {
+    Syscall(libc::user_regs_struct),
+    Call(native::Call),
+}
+
+/// The caller was still finishing its previous timed syscall. A failure
+/// here cannot have transferred a script pointer to the requested callee.
+#[derive(Debug)]
+pub struct BeforeDispatch(String);
+impl std::fmt::Display for BeforeDispatch {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.0)}
+}
+impl std::error::Error for BeforeDispatch {}
+
+/// The original thread may first have to finish a timed syscall. These
+/// checks therefore travel with the call all the way to the actual resume.
+pub struct CDispatch {
+    pub cancel: Arc<AtomicBool>,
+    pub shutdown: Arc<AtomicBool>,
+    pub deadline: Instant,
+    pub started: Arc<AtomicBool>,
+    pub dependencies: Arc<super::target::CDependencies>,
+}
+impl CDispatch {
+    fn check(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            return Err(error("C_CANCELLED: target call cancelled before dispatch"));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(error("C_LIMIT: dispatch deadline expired"));
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Injection {
     tid: i32,
     syscall: bool,
-    deferred: Option<libc::user_regs_struct>,
+    deferred: Option<Deferred>,
     identity: u64,
     address: u64,
     name: Option<String>,
@@ -31,6 +69,7 @@ pub(super) struct Injection {
     vectors: Vec<u8>,
     stop: Stop,
     owner: crate::trace::control::Control,
+    observation:(u64,Instant),
     follow_fork: bool,
 }
 
@@ -79,8 +118,9 @@ pub struct Scratch {
 }
 
 impl Scratch {
+    pub(in crate::script::session) fn range(self)->std::ops::Range<u64>{self.code..self.code+self.size}
     pub fn next_stop(self) -> Option<u64> {
-        (self.next + 16 <= self.size - STACK_BYTES).then_some(self.code + self.next)
+        (self.next + 16 <= self.size).then_some(self.code + self.next)
     }
 
     pub fn retain_stop(&mut self, pad: u64) {
@@ -89,6 +129,16 @@ impl Scratch {
 }
 
 impl Live {
+    pub(super) fn protected_return(&self,_tid:i32)->Result<bool>{
+        #[cfg(target_arch="x86_64")]
+        let protected=crate::procfs::Status::read(&crate::procfs::task_path(&self.root,_tid))?
+            .field("x86_Thread_features").is_some_and(|s|s.split_whitespace().any(|v|v=="shstk"));
+        // Conservatively exclude GCS-capable hosts until the per-thread
+        // state of guarded control stacks can be queried on all kernels.
+        #[cfg(target_arch="aarch64")]
+        let protected=unsafe{libc::getauxval(libc::AT_HWCAP)} & (1<<32)!=0;
+        Ok(protected)
+    }
     fn vdso_syscall(&self) -> Result<u64> {
         let (_, map) = modules::map_entries(&self.root)?
             .into_iter()
@@ -116,7 +166,7 @@ impl Live {
             Some(stop @ (Stop::Interrupt | Stop::ExecBoundary | Stop::Step)) => Ok(stop),
             Some(stop @ (Stop::Breakpoint {..} | Stop::Software {..}))
                 if t.control.held() && t.control.handled => Ok(stop),
-            _ => Err(error("Thread has a pending target event. Let its callback run before injecting a call.")),
+            _ => Err(error("Thread has a pending target event. Wait for the pending event to finish before calling a function.")),
         }
     }
 
@@ -176,7 +226,7 @@ impl Live {
         Ok(())
     }
 
-    // Only the debugger's own mmap/mprotect/munmap operations use this
+    // Only setup and teardown of debugger-owned mappings use this
     // synchronous path. Public syscalls yield to the normal event loop.
     fn raw_syscall(&mut self,tid:i32,instruction:u64,number:u64,args:&[u64])->Result<u64> {
         let stop=self.injection_stop(tid)?;
@@ -200,7 +250,7 @@ impl Live {
             return Ok(());
         }
         if !self.auto_scratch {
-            return Err(error("scratchpad disabled. Call await dbg.prepareScratchPad() before this operation."));
+            return Err(error("scratchpad disabled. Calls require a target started or attached with scratchpad enabled."));
         }
         let tid = selected
             .or_else(|| self.tids().first().copied())
@@ -212,7 +262,7 @@ impl Live {
                 .ok()
                 .filter(|size| size.is_power_of_two())
                 .ok_or_else(|| error("could not determine page size"))?;
-            let size = page + STACK_BYTES;
+            let size = page;
             let code = syscall_ok(live.raw_syscall(
                 tid,
                 site,
@@ -261,22 +311,18 @@ impl Live {
         let Some(scratch) = self.scratch.take() else {
             return;
         };
+        // A retired return stub can still be referenced after detach.
+        if scratch.next > NEXT_OFFSET {return}
         let Some(tid) = self.tids().first().copied() else {
             return;
         };
         let _ = self.with_stopped(tid, |live| {
             let site = live.vdso_syscall()?;
-            // Retired return stubs may still be referenced after detach.
-            let keep = if scratch.next > NEXT_OFFSET {
-                scratch.size - STACK_BYTES
-            } else {
-                0
-            };
             live.raw_syscall(
                 tid,
                 site,
                 libc::SYS_munmap as u64,
-                &[scratch.code + keep, scratch.size - keep],
+                &[scratch.code, scratch.size],
             )?;
             Ok(())
         });
@@ -407,7 +453,7 @@ impl Live {
             return Err(error("Cannot start a target call during a step, pending fatal signal or fork transition"));
         }
         if self.trace.threads.iter().any(|(&other,t)|other != tid && t.control.held()) {
-            return Err(error("A target call cannot hold other threads paused. Use withPauseThis on the calling thread."));
+            return Err(error("A target call cannot hold other threads paused. Use c_run with tid and no group pause."));
         }
         Ok(())
     }
@@ -415,8 +461,7 @@ impl Live {
     // A nested wait (even one in libc) can overwrite the kernel's one
     // restart_block. Let the original wait finish before borrowing that
     // thread. Other threads and the session event loop remain runnable.
-    fn dispatch_injection(&mut self,tid:i32,general:&libc::user_regs_struct,
-        working:libc::user_regs_struct, syscall:Option<u64>)->Result<Option<libc::user_regs_struct>> {
+    fn defer_injection(&mut self,tid:i32,general:&libc::user_regs_struct,syscall:Option<u64>)->Result<bool> {
         #[cfg(target_arch="aarch64")]
         let (nr,pc)=(general.regs[8],general.pc);
         #[cfg(target_arch="x86_64")]
@@ -426,20 +471,15 @@ impl Live {
             ptrace::setregs(Pid::from_raw(tid),*general)?;
             self.syscall_boundary(tid,true,Instant::now()+DEADLINE)?;
             self.trace.step_syscall(tid)?;
-            return Ok(Some(working))
+            return Ok(true);
         }
-        self.dispatch_now(tid,working,syscall.is_some())?;
-        Ok(None)
+        Ok(false)
     }
 
-    fn dispatch_now(&mut self,tid:i32,working:libc::user_regs_struct,syscall:bool)->Result<()> {
+    fn dispatch_syscall(&mut self,tid:i32,working:libc::user_regs_struct)->Result<()> {
         ptrace::setregs(Pid::from_raw(tid),working)?;
-        if syscall {
-            self.syscall_boundary(tid,true,Instant::now()+DEADLINE)?;
-            self.trace.step_syscall(tid)
-        } else {
-            self.trace.resume(tid)
-        }
+        self.syscall_boundary(tid,true,Instant::now()+DEADLINE)?;
+        self.trace.step_syscall(tid)
     }
 
     pub(super) fn start_syscall(&mut self,tid:i32,number:u64,args:&[u64])->Result<()> {
@@ -448,7 +488,7 @@ impl Live {
         // only one saved caller. C calls have a dedicated fork return pad.
         if matches!(number as libc::c_long,libc::SYS_clone|libc::SYS_clone3)
             || cfg!(target_arch="x86_64") && matches!(number,57|58) {
-            return Err(error("Use evalAllowTargetCalls with a C wrapper for process creation."));
+            return Err(error("Use a declared C wrapper function with c_run and a verified tid."));
         }
         if args.len()>6 {return Err(error("Linux syscalls accept at most six arguments"));}
         let site=match self.scratch { Some(pad)=>pad.code, None=>self.vdso_syscall()? };
@@ -458,7 +498,11 @@ impl Live {
             let mut working=general;
             set_syscall(&mut working,site,number,args);
             breakpoint::disarm(tid)?;
-            let deferred=match live.dispatch_injection(tid,&general,working,Some(number)) {
+            let deferred=match live.defer_injection(tid,&general,Some(number)).and_then(|wait|{
+                if wait {return Ok(Some(Deferred::Syscall(working)))}
+                live.dispatch_syscall(tid,working)?;
+                Ok(None)
+            }) {
                 Ok(deferred)=>deferred,
                 Err(e)=>{
                     live.restore_inferior(tid,general,stop,None)?;
@@ -471,18 +515,18 @@ impl Live {
                 start:Instant::now(),audit:crate::audit::current_call(),sp:0,caller:site,
                 returns:String::new(), general,vectors:Vec::new(),stop,
                 owner:std::mem::take(&mut thread.control),
+                observation:thread.observation,
                 follow_fork:std::mem::take(&mut live.trace.follow_fork),
             });
             Ok(())
         })
     }
 
-    pub(super) fn start_call(&mut self, tid: i32, args: &CallArgs, name:Option<&str>) -> Result<()> {
+    pub(super) fn start_call(&mut self, tid: i32, args: &CallArgs, name:Option<&str>, permit:Option<CDispatch>) -> Result<()> {
         self.validate_caller(tid)?;
         let address = args.address.0;
-        if !modules::is_executable_address(&self.root, address)? {
-            return Err(error("C function address is not executable"));
-        }
+        let mapping=modules::private_code_mapping(&self.root,address,true)?
+            .ok_or("C function address is not executable or not a private mapping")?;
         let arguments = &args.args;
         if arguments.len() > 128 {
             return Err(error("too many C arguments"));
@@ -523,63 +567,31 @@ impl Live {
         self.with_stopped(tid, |live| {
             let stop=live.injection_stop(tid)?;
             let general=live.save_caller(tid,stop)?;
-            let mut vectors = regs::read_vectors(tid)?;
-            let caller = scratch.code + RETURN_OFFSET;
-            let top = (scratch.code + scratch.size - (stack.len() * 8) as u64) & !15;
-            let sp = top - if cfg!(target_arch = "x86_64") { 8 } else { 0 };
-            let program = (|| -> Result<_> {
-                if cfg!(target_arch = "x86_64") {
-                    live.trace.write_memory(sp, &caller.to_le_bytes())?;
+            let mut vectors=vec![];
+            let caller=scratch.code+RETURN_OFFSET;
+            let args=native::Call{mapping,int,fp,stack,variadic,permit};
+            let dispatch=live.defer_injection(tid,&general,None).and_then(|wait|{
+                if wait {return Ok((Some(Deferred::Call(args)),0))}
+                let top=live.dispatch_native(tid,general,address,caller,args,&mut vectors)?;
+                Ok((None,top))
+            });
+            let (deferred,top)=match dispatch{
+                Ok(result)=>result,
+                Err(issue)=>{
+                    live.restore_inferior(tid,general,stop,(!vectors.is_empty()).then_some(&mut vectors))?;
+                    return Err(issue)
                 }
-                let bytes: Vec<_> = stack.into_iter().flat_map(u64::to_le_bytes).collect();
-                if !bytes.is_empty() {
-                    live.trace.write_memory(top, &bytes)?;
-                }
-                if !fp.is_empty() {
-                    let mut working = vectors.clone();
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        *working
-                            .get_mut(512)
-                            .ok_or_else(|| error("short XSAVE header"))? |= 2;
-                    }
-                    for (slot, word) in vector_slice(&mut working, fp.len() * 16)?
-                        .as_chunks_mut::<16>()
-                        .0
-                        .iter_mut()
-                        .zip(&fp)
-                    {
-                        slot.fill(0);
-                        slot[..8].copy_from_slice(&word.to_le_bytes());
-                    }
-                    regs::set_vectors(tid, &mut working)?;
-                }
-                let mut working = general;
-                set_call(
-                    &mut working,
-                    address,
-                    sp,
-                    caller,
-                    &int,
-                    if variadic { fp.len() } else { 0 },
-                );
-                live.dispatch_injection(tid,&general,working,None)
-            })();
-            if let Err(issue) = program {
-                live.restore_inferior(tid, general, stop, Some(&mut vectors))?;
-                return Err(issue);
-            }
+            };
             let thread = live.trace.threads.get_mut(&tid).unwrap();
-            live.trace.call_return=Some((tid,caller));
             live.injection = Some(Injection {
-                tid, syscall:false, deferred:program?, identity:thread.identity, address, name:name.map(str::to_owned), start:Instant::now(),
+                tid, syscall:false, deferred, identity:thread.identity, address, name:name.map(str::to_owned), start:Instant::now(),
                 audit:crate::audit::current_call(), sp:top, caller, returns:returns.into(), general, vectors, stop,
                 owner:std::mem::take(&mut thread.control),
+                observation:thread.observation,
                 // The restore point belongs to this process. Never detach
                 // the caller to follow a fork while the call is outstanding.
                 follow_fork:std::mem::take(&mut live.trace.follow_fork),
             });
-            crate::audit::record(||crate::audit::Event::ExprCall{tid,address,state:"dispatch"});
             Ok(())
         })
     }
@@ -589,6 +601,7 @@ impl Live {
     pub(super) fn poll_call(&mut self) -> Result<bool> {
         let Some(call) = &self.injection else { return Ok(false) };
         let tid = call.tid;
+        let waiting=call.deferred.is_some();
         let gone = self.trace.exec_observed() ||
             self.trace.threads.get(&tid).is_none_or(|t| t.identity != call.identity);
         let mut fault=None;
@@ -596,16 +609,31 @@ impl Live {
             let Some(stop)=self.trace.threads[&tid].stop else { return Ok(false) };
             if call.deferred.is_some() {
                 if !matches!(stop,Stop::Syscall) || super::syscalls::is_entry(tid)? {return Ok(false)}
+                let general=ptrace::getregs(Pid::from_raw(tid))?;
                 let call=self.injection.as_mut().unwrap();
-                call.general=ptrace::getregs(Pid::from_raw(tid))?;
-                let working=call.deferred.take().unwrap();
-                let syscall=call.syscall;
-                if matches!(return_word(&call.general) as i64,-512 | -513 | -514 | -516) {
+                call.general=general;
+                let deferred=call.deferred.take().unwrap();
+                let (address,caller)=(call.address,call.caller);
+                if matches!(return_word(&general) as i64,-512 | -513 | -514 | -516) {
                     fault=Some(error("Caller wait was interrupted before injection."));
                 } else {
-                    match self.dispatch_now(tid,working,syscall) {
-                        Ok(())=>return Ok(false),
-                        Err(e)=>fault=Some(e),
+                    let mut vectors=vec![];
+                    let dispatched=match deferred {
+                        Deferred::Syscall(working)=>self.dispatch_syscall(tid,working).map(|()|0),
+                        Deferred::Call(args)=>{
+                            if self.has_steps() || self.fatal_pending() || self.trace.awaiting_fork()
+                                || self.trace.threads.iter().any(|(&id,t)|id!=tid && t.control.held()) {
+                                Err(error("Target control changed before dispatch. Function not started."))
+                            }else{
+                                self.dispatch_native(tid,general,address,caller,args,&mut vectors)
+                            }
+                        }
+                    };
+                    let call=self.injection.as_mut().unwrap();
+                    call.vectors=vectors;
+                    match dispatched {
+                        Ok(top)=>{call.sp=top;return Ok(false)}
+                        Err(e)=>fault=Some(e)
                     }
                 }
             } else if let Stop::Delivery(sig @ (Signal::SIGSEGV|Signal::SIGBUS|Signal::SIGILL|Signal::SIGFPE))=stop
@@ -616,19 +644,24 @@ impl Live {
                 if !matches!(stop,Stop::Syscall) || super::syscalls::is_entry(tid)? {return Ok(false)}
             } else if !matches!(stop,Stop::Delivery(Signal::SIGTRAP))
                 || crate::software_breakpoint::trap_address(tid) != Some(call.caller)
-                || !matches!(ptrace::getsiginfo(Pid::from_raw(tid))?.si_code,libc::SI_KERNEL | libc::TRAP_BRKPT)
-                || regs::read(tid)?.stack.get(regs::SP)? != call.sp { return Ok(false); }
+                || !matches!(ptrace::getsiginfo(Pid::from_raw(tid))?.si_code,libc::SI_KERNEL | libc::TRAP_BRKPT) {
+                return Ok(false);
+            } else if regs::read(tid)?.stack.get(regs::SP)? != call.sp {
+                fault=Some(error("C_NATIVE_STACK: unexpected SP at the private return trap. Result unknown. Do not retry."));
+            }
         }
         self.trace.call_return=None;
         let mut call = self.injection.take().unwrap();
         self.trace.follow_fork = call.follow_fork;
         let _scope = crate::audit::enter(call.audit.take());
         let address = call.address;
-        let result = if gone {
+        let result = if gone && waiting {
+            Err(error("Target thread exited or executed a new image before dispatch."))
+        } else if gone {
             Err(error("Target thread exited or executed a new image during a call. Result unknown. Do not retry."))
         } else {
             let result = match fault {Some(e)=>Err(e),None=>call.result()};
-            // An async callback may have removed the caller's breakpoint
+            // Point cleanup may have removed the caller's breakpoint
             // while its original, already rewound PC was saved.
             if let Stop::Software { address } = call.stop && !self.trace.has_patch(address) {
                 call.stop = Stop::Interrupt;
@@ -636,13 +669,15 @@ impl Live {
             let thread = self.trace.threads.get_mut(&tid).unwrap();
             thread.stop = Some(Stop::Interrupt);
             thread.control = call.owner;
+            thread.observation = call.observation;
             let held = thread.control.held();
-            self.restore_inferior(tid,call.general,call.stop,(!call.syscall).then_some(&mut call.vectors))
+            self.restore_inferior(tid,call.general,call.stop,(!call.vectors.is_empty()).then_some(&mut call.vectors))
                 .and_then(|_| if held { Ok(()) } else { self.resume(tid) })
                 .and(result)
         };
+        let result=result.map_err(|e|if waiting {Box::new(BeforeDispatch(e.to_string())) as Box<dyn std::error::Error+Send+Sync>}else{e});
         crate::audit::record(||crate::audit::Event::ExprCall{tid,address,
-            state:if result.is_ok() {"returned"} else {"result_unknown"}});
+            state:if result.is_ok() {"returned"} else if waiting {"not_started"} else {"result_unknown"}});
         crate::audit::record(||crate::audit::Event::CallDuration{tid,address,elapsed_us:call.start.elapsed().as_micros() as u64});
         self.call_result = Some(result);
         Ok(true)

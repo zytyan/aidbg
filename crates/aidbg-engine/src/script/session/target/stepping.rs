@@ -4,7 +4,7 @@ impl Live {
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }
         if !self.held(tid) {
             return Err(error(
-                "thread is not controlled by the debugger. Use await dbg.thread(tid).withPauseThis(async t => { await t.stepi(); }) in a script.",
+                "thread is not controlled by the debugger. Use a paused thread in the interactive debugger. For sampling use c_run with aidbg_wait and aidbg_hit.",
             ));
         }
         let deadline = args.deadline.unwrap_or_else(|| Instant::now() + DEADLINE);
@@ -13,7 +13,7 @@ impl Live {
         self.verify()?;
         self.identity(tid)?;
         // Interactive GDB drives the same task to completion. Only its peer
-        // scheduling and the all-stop result differ from a script callback.
+        // scheduling and the all-stop result differ from a temporary event stop.
         let result = (|| {
             if args.all_stop {
                 for peer in self.tids().into_iter().filter(|other| *other != tid) {
@@ -25,7 +25,7 @@ impl Live {
             self.start_step(0, request)?;
             let result = (|| loop {
                 if Instant::now() >= deadline { return Err(error("step deadline exceeded")); }
-                if let Some(done) = self.poll_steps(&BTreeSet::new())?.pop() {
+                if let Some(done) = self.poll_steps()?.pop() {
                     return done.error.map_or(Ok(()), |e| Err(error(e)));
                 }
                 if let Some(peer) = self.check_step_peers(tid, true)? {
@@ -50,7 +50,7 @@ impl Live {
                 None => None,
             };
             if let Some(stopped) = event
-                && !self.in_callback(stopped)
+                && !self.owns_event_stop(stopped)
             {
                 // The session tick will publish this stop into its normal event queue.
                 return Ok(api::StepResult::Interrupted {
@@ -121,7 +121,7 @@ impl Live {
             .threads
             .iter()
             .filter_map(|(&peer, t)| {
-                if peer == tid || self.paused(peer) || self.in_callback(peer) {
+                if peer == tid || self.paused(peer) || self.owns_event_stop(peer) {
                     None
                 } else {
                     t.stop.map(|stop| (peer, stop, t.newborn))

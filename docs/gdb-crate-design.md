@@ -1,5 +1,7 @@
 # `aidbg-gdb` 原生 GDB 兼容层设计文档
 
+> 本文保留旧版本的 GDB 设计和验证范围。当前 GDB 直接走 Rust 命令层，已移除 TS 绑定和回调。当前入口见[C 脚本指南](extended-c.md)，实现和实测分别见[纯 C 设计](c-script-design.md)和[验证记录](c-script-validation.md)。
+
 > 以下为原生命令层能力。MCP `gdb` 禁止步进，脚本 `fmt.gdb` 仅在回调明确控制选中线程时开放下文列出的步进命令。两个入口都预检整批命令，禁止中断和新建断点。Web 人工调试保留原有权限。
 
 ## 从输入到执行计划
@@ -91,7 +93,7 @@ await dbg.withPauseSome([a, b], async threads => {
 
 信号必须显式处置。立即丢弃用 `hit.discardSignal()`，立即投递并单步用 `await hit.deliverSignalAndStep()`。投递可能令目标退出。`hit.setDecisionForCallbackEnd(...)` 登记的决定等回调结束时生效。三种选择共享一次消费额度，立即处置后才能在回调中继续步进。
 
-[QuickJS 补丁](../vendor/rquickjs-sys/AIDBG.md) 只传递 64 位编号，0 表示无绑定。Promise 按注册回调时的上下文捕获编号，每个作业退出时恢复上层编号。异步生成器拒绝跨上下文推进。[服务端](../crates/aidbg-server/src/script/session/async_context.rs) 在进入、步进和续执行时核验回调、目标代次与线程身份。回调结束、超时、线程退出和目标切换都会撤销权限。即使同一 TID 再次暂停，旧任务也不能借用新停点。
+QuickJS 补丁（旧版 `AIDBG.md`） 只传递 64 位编号，0 表示无绑定。Promise 按注册回调时的上下文捕获编号，每个作业退出时恢复上层编号。异步生成器拒绝跨上下文推进。服务端（旧版 `async_context.rs`） 在进入、步进和续执行时核验回调、目标代次与线程身份。回调结束、超时、线程退出和目标切换都会撤销权限。即使同一 TID 再次暂停，旧任务也不能借用新停点。
 
 ### 共享 TS 执行路径
 

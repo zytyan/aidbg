@@ -1,0 +1,89 @@
+//! Embedded C frontend and target-independent bytecode. A compilation owns
+//! its tree, constants and positions. Only the session may read or call a target.
+mod frontend;
+mod module;
+mod bytecode;
+mod numeric;
+mod output;
+mod compiler;
+mod vm;
+pub use vm::{Bindings,Execution,External,Memory,Shared,Statistics,Step};
+pub use bytecode::{Control,PauseScope};
+pub use compiler::Compiler;
+pub use module::{Abi,Definitions,Function,Import,Program};
+pub use output::Stream;
+use std::{fmt, time::Duration};
+pub use frontend::{Types, TypeName, Shape, Scalar, Field, Qualifiers};
+
+pub const SOURCE_LIMIT: usize = 64 * 1024;
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub code: &'static str,
+    /// Byte offset in the decoded C source.
+    pub position: u32,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(code: &'static str, position: u32, message: impl Into<String>) -> Self {
+        Self { code, position, message:message.into() }
+    }
+    fn unsupported(position:u32, message:impl Into<String>)->Self {
+        Self::new("C_UNSUPPORTED",position,message)
+    }
+    fn internal(message:impl Into<String>)->Self {
+        Self::new("C_BYTECODE",0,message)
+    }
+    fn limit(message:impl Into<String>)->Self {
+        Self::new("C_LIMIT",0,message)
+    }
+    pub fn detail(&self, src:&str) -> String {
+        let offset = src.floor_char_boundary(self.position as usize);
+        // Aro already includes original locations, notes and excerpts.
+        if self.code=="C_CHECK" && self.message.starts_with("eval.c:") {
+            if self.message.contains("initializer for aggregate with no elements") {
+                return format!("{}\nFor positional initialization, declare the full struct in C first. With a debug type, set the fields you need by name, e.g. `struct Item x; x.id = 1;`",self.message);
+            }
+            if src[offset..].starts_with("namespace") && self.message.contains("type specifier missing") {
+                return format!("{}\nOmit C++ namespace blocks. Use the actual variable name with an existing qualified type, e.g. `extern demo::Node ports[343];`",self.message);
+            }
+            // In a copied C++ prototype, "const Name *" before a struct
+            // declaration otherwise gets only implicit-int and ') expected'.
+            if self.message.contains("type specifier missing") || self.message.contains("unknown type name") {
+                let name=src[offset..].split(|c:char| !c.is_ascii_alphanumeric() && c!='_').next().unwrap_or("");
+                if !name.is_empty() && name.len()<=128 {
+                    let words=src.split_whitespace();
+                    if words.clone().zip(words.skip(1)).any(|(a,b)|a=="struct" &&
+                        b.strip_prefix(name).is_some_and(|suffix|suffix.is_empty() || suffix.starts_with('{'))) {
+                        return format!("{}\nIn C, put the struct definition before the prototype and write 'struct {name}' throughout, or define 'typedef struct {{ ... }} {name};' first.",self.message);
+                    }
+                }
+            }
+            return self.message.clone();
+        }
+        let line = src[..offset].bytes().filter(|c| *c == b'\n').count()+1;
+        let col = src[..offset].rsplit('\n').next().unwrap_or("").encode_utf16().count()+1;
+        format!("eval.c:{line}:{col}: {}",self.message)
+    }
+    pub fn diagnostic(&self,src:&str)->String {
+        format!("{} at {}",self.code,self.detail(src))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        write!(f,"{}: {}",self.code,self.message)
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Arch { X86_64, Aarch64 }
+#[derive(Clone,Copy,Debug,Default)]
+pub struct Timings {
+    pub parse:Duration, pub lower:Duration, pub optimize:Duration, pub emit:Duration,
+    /// Included in parse time. Never incremented by an executing program.
+    pub types:Duration, pub queries:u32, pub names:u32, pub fields:u32, pub alignments:u32,
+}

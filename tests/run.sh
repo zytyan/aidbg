@@ -21,7 +21,6 @@ flags=(-Wall -Wextra -Werror -g -O0 -fno-omit-frame-pointer -pthread)
   -fasynchronous-unwind-tables -rdynamic tests/session_fixture.c -ldl -o "$fixtures/stripped-fixture"
 objcopy --only-keep-debug "$fixtures/stripped-fixture" "$fixtures/manual.debug"
 strip --strip-all "$fixtures/stripped-fixture"
-"${CC:-gcc}" -O0 -fno-pic -DAIDBG_LINK_OBJECT -c tests/session_link.c -o "$fixtures/link.o"
 "${CC:-gcc}" -O0 -g -shared -fPIC tests/session_link.c -o "$fixtures/session-test.so"
 targets=("$fixtures/gcc-fixture")
 cpp_targets=(--cpp-types "$fixtures/libstdcxx-fixture")
@@ -38,16 +37,21 @@ if command -v clang >/dev/null; then
   targets+=("$fixtures/clang-fixture")
 fi
 if [[ $# == 0 || ${1:-} == --lease ]]; then
+  "${CXX:-g++}" -Wall -Wextra -Werror -std=c++17 -g -O1 -pthread -fno-omit-frame-pointer \
+    -Wl,--export-dynamic tests/extended_c.cc -o "$fixtures/extended-c"
+  checks=(--gdb)
+  if command -v strace >/dev/null; then checks+=(--trace); fi
+  python3 tests/extended_c.py "$binaries" "$fixtures/extended-c" "${checks[@]}"
   "${CC:-gcc}" "${flags[@]}" -gdwarf-4 tests/inferior.c -o "$fixtures/inferior"
   python3 tests/inferior.py "$binaries" "$fixtures/inferior"
   python3 tests/source_step.py "$binaries"
   python3 tests/async_timing.py "$binaries" "$fixtures/gcc-fixture"
   python3 tests/audit.py "$binaries" "$fixtures/gcc-fixture"
-  python3 tests/qjs_bench/check_plans.py "$binaries"
+  python3 tests/extended_c_bench.py "$binaries" "$fixtures/extended-c" "$fixtures/times.jsonl" --rounds 1 --arrays 2 --hits 4 --paired
   AIDBG_TEST_BIN_DIR="$binaries" python3 tests/web.py
 fi
 python3 tests/session.py "$binaries/aidbg" "$binaries/aidbg-server" \
-  "${targets[@]}" "${cpp_targets[@]}" --object "$fixtures/link.o" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \
+  "${targets[@]}" "${cpp_targets[@]}" --cases "$fixtures/cases" --library "$fixtures/session-test.so" \
   --stripped "$fixtures/stripped-fixture" --debug-image "$fixtures/manual.debug" "$@"
 
 if [[ ${AIDBG_TEST_EXPRESSIONS:-0} == 1 ]]; then

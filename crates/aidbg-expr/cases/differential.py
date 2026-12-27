@@ -2,6 +2,7 @@
 from collections import Counter
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -51,17 +52,23 @@ def report(directory):
     aidbg=rows(directory/'aidbg.tsv')
     counts=Counter()
     failures=[]
+    unbound=set()
     with (directory/'comparison.tsv').open('w') as out:
         for row in (HERE/'observed.tsv').read_text().splitlines()[1:]:
             ident,_,_,_,_,cmd=row.split('\t')
             status=classify(ident,cmd,native[ident],aidbg[ident])
             counts[status]+=1
+            if status=="unbound convenience variable":unbound.add(ident)
             out.write('\t'.join([ident,status,cmd,native[ident],aidbg[ident]])+'\n')
             if status in ('unexpected rejection','unexpected success','value mismatch'):
                 failures.append((ident,status,native[ident][:100],aidbg[ident][:100]))
     print("485 read-only historical probes",dict(counts))
     assert not failures, failures
-    assert counts["value"]>=120 and counts["unbound convenience variable"]==8
+    # On AArch64 GDB treats the two x86-only registers as unassigned
+    # convenience variables. Check the exact exceptions on each architecture.
+    expected={"M230","M267","M300","M302","M304","M305","M414","M415"}
+    if platform.machine()=="aarch64":expected.update(("M069","M075"))
+    assert counts["value"]>=120 and unbound==expected,unbound^expected
 
 def main(directory):
     directory.mkdir(exist_ok=True,parents=True)

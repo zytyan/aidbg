@@ -235,6 +235,15 @@ pub fn report(path:PathBuf)->Result<()> {
     let mut check_errors=0;
     let mut failed=0;
     let mut writes=0;
+    let mut c_compiles=0;
+    let mut c_completed=0;
+    let mut c_dispatched=0;
+    let mut c_returned=0;
+    let mut c_unknown=0;
+    let mut c_hits=0;
+    let mut c_delivered=0;
+    let mut c_released=0;
+    let mut c_failures=Vec::new();
     let mut callbacks=0;
     let mut reply_error=None;
     let mut errors=BTreeMap::new();
@@ -271,6 +280,21 @@ pub fn report(path:PathBuf)->Result<()> {
             Some("gap")=>{gaps+=1;impact.gap();}
             Some("engine")=>match data["event"].as_str(){
                 Some("script") if data["state"]=="failed"=>failed+=1,
+                Some("c_compile")=>c_compiles+=1,
+                Some("c_failure") if c_failures.len()<20=>c_failures.push((n,data["script"].clone(),data["stage"].clone(),data["message"].clone())),
+                Some("c_execution") if data["state"]=="completed"=>c_completed+=1,
+                Some("c_hit")=>match data["state"].as_str(){
+                    Some("observed")=>c_hits+=1,
+                    Some("delivered")=>c_delivered+=1,
+                    Some("released")=>c_released+=1,
+                    _=>{}
+                }
+                Some("c_call")=>match data["state"].as_str(){
+                    Some("dispatch")=>c_dispatched+=1,
+                    Some("returned")=>c_returned+=1,
+                    Some("unknown")=>c_unknown+=1,
+                    _=>{}
+                }
                 Some("callback") if data["state"]=="begin"=>callbacks+=1,
                 Some("callback_error")=>{
                     let key=(data["session_id"].as_u64(),data["probe"].as_u64(),data["tid"].as_i64());
@@ -289,10 +313,19 @@ pub fn report(path:PathBuf)->Result<()> {
         }
     }
     println!("MCP calls {calls}, scripts {scripts}, check errors {check_errors}, failed scripts {failed}");
+    if c_compiles>0 || c_completed>0 || c_dispatched>0 || !c_failures.is_empty() {
+        println!("C plans {c_compiles}, completed programs {c_completed}");
+        println!("C hits observed {c_hits}, delivered {c_delivered}, released {c_released}");
+        println!("C native calls dispatched {c_dispatched}, returned {c_returned}, unknown {c_unknown}");
+        if c_unknown>0 {println!("HIGH Unknown native call result. Verify side effects before any new invocation.")}
+        for (n,script,stage,message) in c_failures {
+            println!("C program {script} failed during {stage}, record {n}  {message}");
+        }
+    }
     if errors.is_empty() && let Some((n,file,line,message))=reply_error {
         println!("Callback events {callbacks}, callback error count unknown");
         println!("HIGH callback error in raw reply, record {n}, {file}:{line}: {message}");
-    } else {
+    } else if callbacks>0 || !errors.is_empty() {
         println!("Callback events {callbacks}, recorded callback errors {}",errors.values().map(|e|e.0).sum::<usize>());
     }
     for ((session,probe,tid),(count,first,message)) in errors {
@@ -300,7 +333,8 @@ pub fn report(path:PathBuf)->Result<()> {
         println!("HIGH callback error x{count}, session {}, {probe}, TID {}, first record {first}: {message}",
             session.unwrap_or_default(),tid.unwrap_or_default());
     }
-    println!("Memory writes {writes}, input waits holding a thread {holds}");
+    println!("Memory writes {writes}");
+    if holds>0 {println!("Input waits holding a thread {holds}")}
     let unpaired = impact.report();
     for (n,tid,reason,detail) in exits {println!("PID {tid} exited ({reason} {detail}), record {n}");}
     println!("Unpaired stops {unpaired}, gaps {gaps}, end marker {ended}");

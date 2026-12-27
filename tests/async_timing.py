@@ -11,8 +11,9 @@ import time
 from pathlib import Path
 
 from server_fixture import wait_for_socket
-from session import Client, logs
+from session import Client, assert_rc
 
+import signal
 
 def entry_pc(pid):
     proc = Path(f"/proc/{pid}")
@@ -29,184 +30,70 @@ def entry_pc(pid):
     raise AssertionError("missing ELF interpreter mapping")
 
 
-def check_expression_cache(client):
-    # The loop must keep reading the live slot and array at each
-    # iteration, but bind packet just once. Rebinding a pointer at
-    # the same AST node must also change the field offset/stride.
-    cached = client.script("""
-        await dbg.withPauseAll(async () => {
-            await fmt.gdb("set $i=0; while $i<3; p packet.tail[$i]; set $i=$i+1; end");
-            await fmt.gdb("set $i=0; set $p=&packet; set $a=&packet.tail[0]; " +
-                "while $i<2; p $p->length; p $a[1]; set $p=&global_context; " +
-                "set $a=&context_data[0]; set $i=$i+1; end");
-        });
-    """, result_wait_ms=5000)
-    printed = [r["value"]["text"] for r in cached["output"] if r["value"]["kind"] == "fmt"]
-    assert printed == ["4", "9", "15", "3", "9", "2", "2"], cached
-    # The repeated JS expression receives new imports, then a
-    # separate pause. There must be two bindings, not one or six.
-    repeated = client.script("""
-        const t = dbg.thread(dbg.pid);
-        for (let n=0; n<2; n++) {
-            await t.withPauseThis(async () => {
-                for (let i=2; i>=0; i--)
-                    console.log((await t.eval("packet.tail[$i]", {locals:{i}})).value);
-            });
-        }
-    """, result_wait_ms=5000)
-    assert logs(repeated) == [[15], [9], [4]] * 2, repeated
-    refreshed = client.script("""
-        const addr = (await dbg.requireSymbol("packet")).address;
-        await dbg.thread(dbg.pid).withPauseThis(async t => {
-            const length = async () => Number((await t.eval("packet.length")).value);
-            const original = await length();
-            try {
-                dbg.memory.writeUint32(addr, 72);
-                console.log(original, await length());
-            } finally { dbg.memory.writeUint32(addr, original); }
-            const key = dbg.arch === "x86_64" ? "rax" : "x0";
-            const saved = Reflect.get(await t.readRegisters(), key);
-            const read = async () => (await t.eval("$"+key+" == 42")).value;
-            try {
-                await t.writeRegisters({[key]:41n});
-                const first = await read();
-                await t.writeRegisters({[key]:42n});
-                console.log(first, await read());
-            } finally { await t.writeRegisters({[key]:saved}); }
-            const pc = (await t.eval("$pc")).text;
-            await t.stepi();
-            console.log(pc !== (await t.eval("$pc")).text);
-        });
-    """, result_wait_ms=5000)
-    assert logs(refreshed) == [[3, 72], [0, 1], [True]], refreshed
-    return cached, repeated
-
-
 def check(bin_dir, fixture):
-    with tempfile.TemporaryDirectory() as tmp:
-        socket = Path(tmp) / "timing.sock"
-        with tempfile.TemporaryFile(mode="w+") as log:
-            server = subprocess.Popen(
-                [bin_dir / "aidbg-server", "--socket", socket, "--state-dir", tmp],
-                env={**os.environ, "AIDBG_REQUEST_TIMING": "1"},
-                stderr=log,
-            )
-            client = None
-            try:
-                wait_for_socket(server, socket)
-                client = Client(
-                    str(bin_dir / "aidbg"), str(socket), os.urandom(20).hex()
-                )
-                launched = client.tool(
-                    "run", path=str(fixture.resolve()), arg=["child"]
-                )
-                pid = launched["result"]["pid"]
-                assert launched["paused_threads"] == [pid] and not launched["signals"], launched
-                assert launched["result"]["reason"] == "exec" and launched["result"]["scratchpad"], launched
-                frame = client.script("console.log(String((await dbg.thread(dbg.pid).backtrace(1))[0].pc));")
-                assert int(logs(frame)[0][0]) == entry_pc(pid), frame
-                # Timers run on the session loop, outside the JS promise queue.
-                # A cold file lookup must yield even for this small fixture.
-                layout = client.script(f"""
-                    let fired = false;
-                    setTimeout(() => {{ fired = true; }}, 0);
-                    const T = await dbg.loadDwarfTypes({json.dumps(str(fixture.resolve()))}).fromDwarf("Spec03Packet");
-                    console.log(fired, T.offsetOf("ipv4"));
-                """, result_wait_ms=5000)
-                assert logs(layout) == [[True, 4]], layout
-                print("Verified session timer progress during a DWARF file lookup")
-                cached, repeated = check_expression_cache(client)
-                reply = client.tool(
-                    "script_run",
-                    src='await dbg.waitExit(60); await dbg.ask({kind:"test"},3000);',
-                    result_wait_ms=0,
-                )
-                script_id = reply["result"]["script_id"]
-                for _ in range(200):
-                    inputs = client.tool("status")["waiting_inputs"]
-                    if inputs:
-                        break
-                    time.sleep(0.01)
-                assert len(inputs) == 1, inputs
-                client.tool("reply_to_ask", handler=inputs[0]["handler"], data="ok")
-                client.tool("script_wait", script_id=script_id, result_wait_ms=1000)
-                client.script("await dbg.kill();")
-                client.tool("run", path=str(fixture.resolve()), arg=["attach-threads"], pause=False)
-                try:
-                    partial = client.script("""
-                        const end = Date.now() + 2000;
-                        while (dbg.threads().length < 2 && Date.now() < end) await sleep(5);
-                        if (dbg.threads().length !== 2) throw Error("worker missing");
-                        await dbg.thread(dbg.pid).withPauseThis(async t => {
-                            for (let i=0; i<3; i++) console.log((await t.eval("packet.length")).value);
-                        });
-                        await dbg.withPauseAll(async threads => {
-                            const [a,b] = threads;
-                            const x = (await a.eval("$sp")).text;
-                            const y = (await b.eval("$sp")).text;
-                            console.log(x !== y, x === (await a.eval("$sp")).text);
-                        });
-                    """, result_wait_ms=5000)
-                    assert logs(partial) == [[3], [3], [3], [True, True]], partial
-                    assert not partial["paused_threads"], partial
-                finally:
-                    client.script("await dbg.kill();")
-            finally:
-                try:
-                    if client:
-                        client.close()
-                finally:
-                    server.terminate()
-                    server.wait(timeout=10)
-            log.seek(0)
-            marker = "aidbg request timing "
-            rows = [
-                json.loads(line[len(marker) :])
-                for line in log
-                if line.startswith(marker)
-            ]
-            launch = next(row for row in rows if row["operation"] == "run")
-            assert {"launch_to_exec", "exec_exit", "scratchpad"} <= launch["phases_ns"].keys(), launch
-            assert not launch["counts"].get("scratchpad_retry"), launch
-            assert sum(launch["phases_ns"].values()) == launch["worker_ns"], launch
-            print("Verified first-attempt scratchpad setup at the initial entry PC")
-            def counts(reply):
-                return next(r["counts"] for r in rows if r["operation"] == "script_run"
-                            and r["script_id"] == reply["result"]["script_id"])
-            assert counts(cached).get("expression_bind") == 4, counts(cached)
-            assert counts(cached).get("expression_load_hit", 0) >= 2, counts(cached)
-            assert counts(repeated).get("expression_bind") == 2, counts(repeated)
-            assert counts(repeated).get("expression_load_hit", 0) >= 4, counts(repeated)
-            # A running peer can unload or remap an image. Bypass cached addresses.
-            assert counts(partial).get("expression_bind") == 3, counts(partial)
-            print("Verified GDB and eval location reuse, changed imports, thread and pause invalidation")
-            run = next(
-                row
-                for row in rows
-                if row["operation"] == "script_run" and row["script_id"] == script_id
-            )
-            waits = [
-                row
-                for row in rows
-                if row["operation"] == "script_async_wait"
-                and row["request_id"] == run["request_id"]
-            ]
-            assert [(w["phase"], w["outcome"]) for w in waits] == [
-                ("event", "timeout"),
-                ("input", "input"),
-            ], waits
-            assert (
-                all(w["script_id"] == script_id for w in waits)
-                and waits[0]["elapsed_ns"] >= 50_000_000
-            ), waits
-            print(
-                "Verified event and input wall time use the submitting script's request ID"
-            )
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile(mode="w+") as log:
+        socket=Path(tmp)/"timing.sock"
+        server=subprocess.Popen([bin_dir/"aidbg-server","--socket",socket,"--state-dir",tmp],
+                                env={**os.environ,"AIDBG_REQUEST_TIMING":"1"},stderr=log)
+        client=fd=None
+        try:
+            wait_for_socket(server,socket)
+            client=Client(bin_dir/"aidbg",str(socket),os.urandom(20).hex())
+            launched=client.tool("run",path=str(fixture.resolve()))
+            pid=launched["result"]["pid"]
+            fd=os.pidfd_open(pid)
+            assert launched["paused_threads"]==[pid] and not launched["signals"],launched
+            assert launched["result"]["reason"]=="exec" and launched["result"]["scratchpad"],launched
+            assert int(client.gdb("p/x $pc"),16)==entry_pc(pid)
+            code="""#include <aidbg.h>
+            int main(void) {
+                if (aidbg_wait(2000)) {
+                    if (aidbg_hit("fixture_stop")) return aidbg_tid();
+                }
+                return -1;
+            }"""
+            ready=client.c(code,until="armed")
+            assert ready["status"]=="armed",ready
+            sid=ready["script_id"]
+            first=client.wait(sid,result_wait_ms=50)
+            assert first["wait_timeout"] and not first["terminal"],first
+            lookup="extern struct Packet packet; int main(void) { return packet.payload.octets[0]; }"
+            pending=client.c(lookup,result_wait_ms=0)
+            assert_rc(client.wait(pending["script_id"]),0x78)
+            assert client.tool("status")["paused_threads"]==[pid]
+            assert "C_TARGET_BUSY" in client.gdb("p/x $pc",error=True)
+            client.gdb("continue")
+            result=client.wait(sid,result_wait_ms=2500)
+            assert_rc(result,pid)
+            assert result["hits"]["delivered"]==1
+            client.gdb("detach")
+        finally:
+            if fd is not None:
+                try: signal.pidfd_send_signal(fd,signal.SIGKILL)
+                except ProcessLookupError: pass
+                os.close(fd)
+            if client:client.close()
+            server.terminate()
+            server.wait(6)
+        log.seek(0)
+        prefix="aidbg request timing "
+        rows=[json.loads(row[len(prefix):]) for row in log if row.startswith(prefix)]
+        for row in rows:
+            if "worker_ns" in row: assert sum(row["phases_ns"].values())==row["worker_ns"],row
+        for script in (sid,pending["script_id"]):
+            trace=[r for r in rows if r.get("script_id")==script]
+            submitted,=[r for r in trace if r["operation"]=="c_run"]
+            settled,=[r for r in trace if r["operation"]=="c_program"]
+            assert submitted["request_id"]==settled["request_id"] and settled["outcome"]=="completed",trace
+            assert all(r["request_id"]!=settled["request_id"] for r in trace if r["operation"]=="script_wait")
+            if script==sid:
+                assert settled["elapsed_ns"]>=50_000_000 and submitted["worker_ns"]<settled["elapsed_ns"],trace
+        print("Original entry PC, background deadlines and C program timing linked to the submitting request")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bin_dir", type=Path)
-    parser.add_argument("fixture", type=Path)
-    args = parser.parse_args()
-    check(args.bin_dir.resolve(), args.fixture)
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries",type=Path)
+    parser.add_argument("fixture",type=Path)
+    args=parser.parse_args()
+    check(args.binaries,args.fixture)

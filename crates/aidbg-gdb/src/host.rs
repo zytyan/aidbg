@@ -17,11 +17,6 @@ pub trait GdbHost {
     /// Cache bindings only within one synchronous, read-only execution.
     fn cache_expressions(&mut self, _enabled: bool) {}
     fn read_batch(&mut self, _enabled: bool) -> Result<()> { Ok(()) }
-    /// A script must own a live stop and select a member before stepping.
-    fn script_steps(&self) -> bool { false }
-    fn script_tid(&self) -> Option<i32> { None }
-    fn can_bind_thread(&self, _tid:i32) -> bool { false }
-    fn bind_thread(&mut self, _tid:i32) {}
     /// The host may restrict commands by their resolved root name. Checked
     /// during preflight, before evaluating arguments or executing any command.
     fn disabled_command(&self, _name: &str) -> Option<String> { None }

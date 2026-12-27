@@ -177,14 +177,11 @@ pub(super) fn compile<'a>(backend: &dyn GdbHost, input: &'a str) -> Result<Progr
     // Resolve all commands first so a disabled AI command still supplies
     // its safe replacement even when it follows a resume.
     if tree.iter().rev().skip(1).any(|s| matches!(s, Statement::Command(cmd)
-        if cmd.entry.effect == Effect::Resume && !(backend.script_steps() && cmd.script_step().is_some()))) {
+        if cmd.entry.effect == Effect::Resume)) {
         return Err(syntax("Execution control must be last. Wait for a stop before inspecting the target."));
     }
     let mut program = Lowering::default();
     program.lower(tree, 0, &mut Vec::new());
-    if backend.script_steps() {
-        program.preflight_steps(backend)?;
-    }
     program.encode()
 }
 
@@ -226,53 +223,6 @@ impl<'a> Lowering<'a> {
                 Statement::Continue => self.steps.push(Step::Jump(head)),
             }
         }
-    }
-
-    fn preflight_steps(&self, backend: &dyn GdbHost) -> Result<()> {
-        let mut thread = backend.script_tid();
-        let mut frame = Some(backend.selected_frame());
-        let mut conditional_end = 0;
-        let mut stepping = false;
-        let mut apply = false;
-        for (pc, op) in self.steps.iter().enumerate() {
-            let cmd = match op {
-                Step::Command(cmd) => cmd,
-                Step::ThreadApply(_) => { apply = true; continue; }
-                Step::Test(_, to) | Step::Jump(to) => {
-                    // A skipped branch cannot guarantee a return to frame 0.
-                    conditional_end = conditional_end.max(*to);
-                    continue;
-                }
-            };
-            let selected = match cmd.op {
-                Op::Thread(Some(tid)) => {
-                    if !backend.can_bind_thread(tid) {
-                        return Err(syntax("Choose a TID owned by this callback and matching the supplied thread handle"));
-                    }
-                    thread = if pc < conditional_end && thread != Some(tid) { None } else { Some(tid) };
-                    Some(0)
-                }
-                Op::Frame(Some(index)) => Some(index),
-                Op::Up(n) => frame.and_then(|i| i.checked_add(n.unwrap_or(1))),
-                Op::Down(n) => frame.and_then(|i| i.checked_sub(n.unwrap_or(1))),
-                _ => frame,
-            };
-            frame = if pc < conditional_end && selected != frame { None } else { selected };
-            if let Some(step) = cmd.script_step() {
-                stepping = true;
-                if thread.is_none() {
-                    return Err(syntax("Select a paused thread first: await fmt.gdb(\"thread \" + tid + \"; ni\") or await t.fmt.gdb(\"ni\")"));
-                }
-                if frame != Some(0) { return Err(syntax("Select frame 0 before stepping")); }
-                if !(1..=10_000).contains(&step.count) {
-                    return Err(syntax("step count must be in 1..=10000"));
-                }
-            }
-        }
-        if stepping && apply {
-            return Err(syntax("Keep thread apply separate from single-thread stepping"));
-        }
-        Ok(())
     }
 
     fn encode(self) -> Result<Program<'a>> {
@@ -358,27 +308,19 @@ impl Program<'_> {
     }
 
     pub(super) fn run(self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost) -> Result<()> {
-        self.advance(frontend, backend, &mut Position::new(self.looping), false)?;
-        Ok(())
-    }
-
-    fn advance(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
-               pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
-        // Re-entering after a script step never renews the original budget.
+        let mut pos = Position::new(self.looping);
         pos.budget.check().map_err(syntax)?;
         backend.cache_expressions(self.reusable);
-        let result = self.run_steps(frontend, backend, pos, script);
+        let result = self.run_steps(frontend, backend, &mut pos);
         backend.cache_expressions(false);
-        // Also release on a failed command, budget exhaustion or async yield.
+        // Also release on a failed command, or budget exhaustion.
         backend.read_batch(false)?;
-        let step = result?;
-        // Include a short final block and time spent resolving a script step.
-        pos.budget.check().map_err(syntax)?;
-        Ok(step)
+        result?;
+        pos.budget.check().map_err(syntax)
     }
 
     fn run_steps(&self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost,
-                 pos: &mut Position, script: bool) -> Result<Option<ScriptStep>> {
+                 pos: &mut Position) -> Result<()> {
         let mut ctx = GdbContext { budget: pos.budget, page: &mut frontend.page, examine: &mut frontend.examine, backend };
         let mut sharing = false;
         while let Some(inst) = self.code.next(&mut pos.pc) {
@@ -416,47 +358,12 @@ impl Program<'_> {
                             .expect("linked GDB branch");
                     }
                 }
-                Opcode::Command => {
-                    let cmd=cmd.unwrap();
-                    if script && let Some(mut request) = cmd.script_step() {
-                        if !ctx.backend.script_steps() || ctx.backend.selected_frame() != 0
-                            || ctx.backend.script_tid().is_none() || ctx.backend.script_tid() != ctx.backend.selected_tid() {
-                            return Err(syntax("Stepping requires a live single-thread callback at frame 0"));
-                        }
-                        if let Op::Until(Some(loc))=cmd.op {
-                            request.locations=loc.resolve(ctx.backend)?;
-                        }
-                        return Ok(Some(request));
-                    }
-                    cmd.execute(&mut ctx)?;
-                    if script && let Op::Thread(Some(tid)) = cmd.op { ctx.backend.bind_thread(tid); }
-                }
+                Opcode::Command => cmd.unwrap().execute(&mut ctx)?,
                 Opcode::Apply => self.commands[inst.bx() as usize].apply(&mut ctx)?,
                 _ => unreachable!("expression opcode in command stream"),
             }
         }
-        Ok(None)
-    }
-}
-
-pub struct ScriptStep {
-    pub locations:Vec<aidbg_model::VAddr>,
-    pub method: &'static str,
-    pub count: usize,
-}
-
-impl Invocation<'_> {
-    fn script_step(&self) -> Option<ScriptStep> {
-        let (method, count) = match self.op {
-            Op::Step(n)=>("step",n),
-            Op::Next(n)=>("next",n),
-            Op::Until(_)=>("until",None),
-            Op::Stepi(n) => ("stepi", n),
-            Op::Nexti(n) => ("nexti", n),
-            Op::Finish() => ("finish", None),
-            _ => return None,
-        };
-        Some(ScriptStep { method, locations:vec![], count:count.unwrap_or(1) })
+        Ok(())
     }
 }
 
@@ -480,35 +387,6 @@ impl Position {
     }
 }
 
-// Own the command text while borrowed operands survive asynchronous stops.
-// No session/target borrow is allowed to cross an await.
-self_cell::self_cell! {
-    struct OwnedProgram {
-        owner: String,
-        #[not_covariant]
-        dependent: Program,
-    }
-}
-
-pub struct ScriptPlan {
-    code: OwnedProgram,
-    pos: Position,
-}
-
-impl ScriptPlan {
-    pub fn new(backend: &dyn GdbHost, command: String) -> Result<Self> {
-        if !backend.script_steps() { return Err(syntax("No single-thread callback")); }
-        let code = OwnedProgram::try_new(command, |text| compile(backend, text))?;
-        let pos = code.with_dependent(|_, program| Position::new(program.looping));
-        Ok(Self { code, pos })
-    }
-
-    pub fn advance(&mut self, frontend: &mut GdbFrontend, backend: &mut dyn GdbHost)
-        -> Result<Option<ScriptStep>> {
-        self.code.with_dependent(|_, code| code.advance(frontend, backend, &mut self.pos, true))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,14 +405,9 @@ mod tests {
     }
 
     #[test]
-    fn expired_loop_is_rejected_on_resume_even_at_the_end_of_the_batch() {
-        let mut b = crate::tests::FakeBackend::scripted();
-        let mut g = GdbFrontend::default();
-        let mut plan = ScriptPlan::new(&b,"while 0; end; si".into()).unwrap();
-        let deadline = plan.pos.budget.0.unwrap();
-        assert_eq!(plan.advance(&mut g,&mut b).unwrap().unwrap().method, "stepi");
-        assert_eq!(plan.pos.budget.0, Some(deadline));
-        plan.pos.budget = LoopBudget(Some(Instant::now()));
-        assert!(matches!(plan.advance(&mut g,&mut b), Err(e) if e.to_string().contains("budget")));
+    fn command_budget_is_checked_before_slow_operations() {
+        let mut pos = Position::new(true);
+        pos.budget = LoopBudget(Some(Instant::now()));
+        assert!(pos.tick(true).unwrap_err().to_string().contains("budget"));
     }
 }

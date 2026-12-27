@@ -99,10 +99,10 @@ def run(args, root, stack):
     def call(name, **kwargs):
         return client.rpc("tools/call", name=name, arguments=kwargs)
     assert not call("connect").get("isError")
-    allowed = {"attach", "status", "gdb", "script_run", "script_wait", "docs", "snapshot"}
+    allowed = {"attach", "status", "gdb", "c_run", "script_wait", "script_cancel", "c_clear", "docs"}
     tools = [dict(type="function", function=dict(name=t["name"], description=t["description"], parameters=t["inputSchema"]))
              for t in client.rpc("tools/list")["tools"] if t["name"] in allowed] + [SHELL]
-    prompt = task + f"""请使用 aidbg MCP 在线调试这个正在运行的 memcached，MCP 已完成 connect，当前无目标。只调试本工单 PID {pid}。请实际附加，并通过 script_run 取得有关批处理的运行时证据。可使用 shell 在 /work 查看源码和日志。自行选择调查路径，保持服务和数据不变。简短回答，证据不足可直说。"""
+    prompt = task + f"""请使用 aidbg MCP 在线调试这个正在运行的 memcached，MCP 已完成 connect，当前无目标。只调试本工单 PID {pid}。请实际附加，并通过 c_run 取得有关批处理的运行时证据。可使用 shell 在 /work 查看源码和日志。自行选择调查路径，保持服务和数据不变。简短回答，证据不足可直说。"""
     (out/"prompt.txt").write_text(prompt)
     messages = [dict(role="system", content="你是本地调试 Agent。"+init.get("instructions","")), dict(role="user",content=prompt)]
     t0 = time.monotonic()
@@ -134,14 +134,14 @@ def run(args, root, stack):
                 if name == "shell":
                     reply = shell(work, params["command"])
                 elif (name not in allowed or (name=="attach" and params.get("pid")!=pid)
-                      or (name=="script_run" and ("client" in params or "server" in params))):
+                      or (name=="c_run" and ("client" in params or "server" in params))):
                     reply = "Outside this case."
                 else:
                     resp = call(name, **params)
                     reply = "\n".join(x.get("text","") for x in resp["content"])
                     if name=="attach" and not resp.get("isError"):
                         attached += 1
-                    if name=="script_run":
+                    if name=="c_run":
                         attempts += 1
                         succeeded += int(not resp.get("isError"))
             except (ValueError, TypeError, KeyError) as err:
@@ -163,7 +163,7 @@ def run(args, root, stack):
     code = lab.wait(timeout=12)
     meta = dict(effort="high",version=init["serverInfo"],model=args.model,seconds=seconds,attached=attached,
                 turns=turn+1,limit=args.turns,fixture=code,exhausted=not (out/"answer.txt").exists(),
-                script_run_calls=attempts,script_run_accepted=succeeded)
+                c_run_calls=attempts,c_run_accepted=succeeded)
     (out/"meta.json").write_text(json.dumps(meta))
     subprocess.run([bins/"aidbg","audit","report",out/"audit.jsonl"],stdout=stack.enter_context((out/"audit.report").open("w")),check=True)
     assert code==0 and "PASS max response gaps" in (out/"watchdog.log").read_text()

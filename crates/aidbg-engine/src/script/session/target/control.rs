@@ -27,6 +27,11 @@ pub(super) struct ControlCleanup {
     pub(super) tasks: BTreeMap<(i32, u64), script_step::StepTask>,
     pub(super) sites: BTreeSet<u64>,
     pub(super) hardware: BTreeSet<(i32, u64)>,
+    // Keep a failed release until the same thread has resumed, exited, or
+    // acquired its own independent stop. Never resume a reused TID.
+    releases: BTreeMap<(i32, u64), bool>,
+    #[cfg(test)]
+    pub(super) fail_release: bool,
     pub(super) last_error: Option<String>,
     retry_at: Option<Instant>,
     #[cfg(test)]
@@ -37,7 +42,7 @@ pub(super) struct ControlCleanup {
 
 impl ControlCleanup {
     fn pending(&self) -> bool {
-        !self.tasks.is_empty() || !self.sites.is_empty() || !self.hardware.is_empty()
+        !self.tasks.is_empty() || !self.sites.is_empty() || !self.hardware.is_empty() || !self.releases.is_empty()
     }
 }
 
@@ -45,7 +50,7 @@ impl Live {
     pub(super) fn recovering_thread(&self, tid: i32) -> bool {
         self.cleanup.pending() && self.trace.threads.get(&tid).is_some_and(|t| {
             let key = (tid, t.identity);
-            self.cleanup.tasks.contains_key(&key) || self.cleanup.hardware.contains(&key)
+            self.cleanup.tasks.contains_key(&key) || self.cleanup.hardware.contains(&key) || self.cleanup.releases.contains_key(&key)
         })
     }
 
@@ -54,7 +59,14 @@ impl Live {
     }
 
     pub(super) fn retry_cleanup(&mut self) -> Result<()> {
-        let result = self.retry_step_cleanup().and(self.restore_hardware());
+        let mut result = self.retry_step_cleanup().and(self.restore_hardware());
+        for ((tid, identity), allow_step) in std::mem::take(&mut self.cleanup.releases) {
+            if self.recovering_thread(tid) {
+                self.cleanup.releases.insert((tid, identity), allow_step);
+            } else {
+                result = result.and(self.release_interrupt(tid, identity, allow_step));
+            }
+        }
         self.cleanup.last_error = result.as_ref().err().map(ToString::to_string);
         self.cleanup.retry_at = self.cleanup.pending().then(|| Instant::now() + Duration::from_millis(50));
         result
@@ -64,8 +76,8 @@ impl Live {
         self.trace.threads.get(&tid).is_some_and(|t| t.control.paused())
     }
 
-    pub(super) fn in_callback(&self, tid: i32) -> bool {
-        self.trace.threads.get(&tid).is_some_and(|t| t.control.callback())
+    pub(super) fn owns_event_stop(&self, tid: i32) -> bool {
+        self.trace.threads.get(&tid).is_some_and(|t| t.control.has_event())
     }
 
     pub(super) fn held(&self, tid: i32) -> bool {
@@ -74,10 +86,6 @@ impl Live {
 
     pub(super) fn handled(&self, tid: i32) -> bool {
         self.trace.threads.get(&tid).is_some_and(|t| t.control.handled)
-    }
-
-    pub(super) fn suppressed(&self, tid: i32) -> bool {
-        self.trace.threads.get(&tid).is_some_and(|t| t.control.suppressed())
     }
 
     pub(super) fn hold(&mut self, tid:i32, reason: Hold) {
@@ -95,13 +103,30 @@ impl Live {
     // A new event always belongs to dispatch. Never consume a signal or a
     // breakpoint on behalf of a read, even if it raced our interrupt.
     pub(super) fn release_interrupt(&mut self, tid: i32, identity: u64, allow_step: bool) -> Result<()> {
+        // PTRACE_INTERRUPT may succeed just before cancellation or timeout.
+        // Keep the cleanup obligation until waitpid confirms the stop (or
+        // exit). Otherwise a task could report restored while a stop is due.
+        if self.trace.threads.get(&tid).is_some_and(|thread|
+            thread.identity==identity && thread.requested && thread.stop.is_none()) {
+            self.cleanup.releases.insert((tid,identity),allow_step);
+            return Ok(());
+        }
         if let Some(thread) = self.trace.threads.get(&tid)
             && thread.identity == identity && !thread.control.held()
             && !self.steps.contains_key(&tid) && !self.recovering_thread(tid)
             && (matches!(thread.stop, Some(Stop::Interrupt))
                 || allow_step && matches!(thread.stop, Some(Stop::Step)))
         {
-            self.resume(tid)?;
+            #[cfg(test)]
+            if std::mem::take(&mut self.cleanup.fail_release) {
+                self.cleanup.releases.insert((tid, identity), allow_step);
+                return Err(error("injected release failure"));
+            }
+            if let Err(issue) = self.resume(tid) {
+                self.cleanup.releases.insert((tid, identity), allow_step);
+                self.cleanup.last_error = Some(issue.to_string());
+                return Err(issue);
+            }
         }
         Ok(())
     }
@@ -137,7 +162,9 @@ impl Live {
         self.release_interrupt(stop.tid, stop.identity, false)
     }
 
-    pub fn pause_scope(&mut self, id: u64, selected: Option<Vec<i32>>, deadline: Instant) -> Result<ScopedPause> {
+    pub fn pause_scope(&mut self, id:u64, selected:Option<Vec<i32>>, deadline:Instant,
+                       check:&impl Fn()->Result<()>) -> Result<ScopedPause> {
+        check()?;
         self.verify()?;
         let previous = self.stopped_before();
         let acquire = (|| {
@@ -148,25 +175,28 @@ impl Live {
                     }
                     let identities = tids.iter().map(|&tid| self.identity(tid)).collect::<Result<Vec<_>>>()?;
                     for (&tid, identity) in tids.iter().zip(identities) {
-                        self.trace.stop_thread(tid, deadline)?;
+                        self.trace.stop_thread_checked(tid, deadline,check)?;
                         if self.identity(tid)? != identity { return Err(error("Thread changed while pausing")); }
                     }
                     tids
                 }
-                None => { self.trace.freeze(deadline)?; self.tids() }
+                None => { self.trace.freeze_checked(deadline,check)?; self.tids() }
             };
+            check()?;
+            if tids.is_empty() {return Err(error("no live threads to pause"));}
             if Instant::now() >= deadline { return Err(error("PAUSE_TIMEOUT")); }
             let mut identities = Vec::with_capacity(tids.len());
             for &tid in &tids {
                 identities.push(self.identity(tid)?);
                 let thread = &self.trace.threads[&tid];
-                if thread.control.callback() || thread.control.scope.is_some() || self.steps.contains_key(&tid) || self.recovering_thread(tid) {
-                    return Err(error("thread is controlled by a callback"));
+                if thread.control.has_event() || thread.control.scope.is_some() || self.steps.contains_key(&tid) || self.recovering_thread(tid) {
+                    return Err(error("thread has another stop owner"));
                 }
                 if !thread.control.paused() && !matches!(thread.stop, Some(Stop::Interrupt | Stop::Step)) {
                     return Err(error("thread has a pending target event"));
                 }
             }
+            check()?;
             for tid in &tids { self.trace.threads.get_mut(tid).unwrap().control.scope = Some(id); }
             Ok(ScopedPause { tids, id, identities })
         })();
@@ -189,5 +219,69 @@ impl Live {
             result = result.and(cleanup.and_then(|()| self.release_interrupt(tid,identity,true)));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_between_interrupt_and_wait_keeps_the_release_obligation() {
+        use std::io::{Read, Write};
+        let mut child=ready_child();
+        let tid=child.id() as i32;
+        let mut live=Live::attach(tid).unwrap();
+        live.resume_initial().unwrap();
+        let deadline=Instant::now()+DEADLINE;
+        let count=std::cell::Cell::new(0);
+        let result=live.pause_scope(1,Some(vec![tid]),deadline,&|| {
+            count.set(count.get()+1);
+            if count.get()==3 {Err(error("cancel after interrupt"))}else{Ok(())}
+        });
+        assert_eq!(result.err().unwrap().to_string(),"cancel after interrupt");
+        assert!(live.trace.threads[&tid].requested);
+        assert!(live.recovering_thread(tid));
+        live.retry_cleanup().unwrap();
+        assert!(live.recovering_thread(tid));
+        while live.trace.threads[&tid].requested {
+            live.trace.poll().unwrap();
+            assert!(Instant::now()<deadline);
+            std::thread::yield_now();
+        }
+        assert!(!live.thread_running(tid));
+        live.retry_cleanup().unwrap();
+        assert!(live.thread_running(tid) && live.cleanup_deadline().is_none());
+        live.close().unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"C").unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let mut byte=[0];
+        child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
+        assert_eq!(byte,*b"C");
+    }
+
+    #[test]
+    fn failed_pause_release_is_retried_without_reacquiring() {
+        use std::io::{Read, Write};
+        let mut child = ready_child();
+        let tid = child.id() as i32;
+        let mut live = Live::attach(tid).unwrap();
+        live.resume_initial().unwrap();
+        let scope = live.pause_scope(1, Some(vec![tid]), Instant::now() + DEADLINE,&|| Ok(())).unwrap();
+        live.cleanup.fail_release = true;
+        assert!(live.release_scope(scope).is_err());
+        assert!(live.recovering_thread(tid) && !live.thread_running(tid));
+        assert!(live.cleanup_deadline().is_some());
+        live.retry_cleanup().unwrap();
+        assert!(live.thread_running(tid) && live.cleanup_deadline().is_none());
+        live.retry_cleanup().unwrap();
+        live.close().unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"S").unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        let mut byte = [0];
+        child.stdout.as_mut().unwrap().read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"S");
     }
 }

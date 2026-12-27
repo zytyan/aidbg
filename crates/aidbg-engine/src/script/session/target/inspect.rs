@@ -1,5 +1,9 @@
 use super::*;
 impl Target {
+    pub fn memory_epoch(&self) -> u64 {
+        match self { Self::Live(live) => live.trace.memory_epoch.get(), Self::Core(_) => 0 }
+    }
+
     pub fn search_pattern(&self,pattern:&[u8],start:u64,end:u64,mut check:impl FnMut(usize)->Result<()>)->Result<Vec<aidbg_model::VAddr>>{
         match self {
             Self::Core(core)=>core.search_pattern(pattern,start,end,|at,out|{
@@ -49,12 +53,21 @@ impl Target {
     }
 
     pub fn read_prefix(&self, address: u64, length: usize) -> Result<Vec<u8>> {
+        self.read_partial(address, length, false)
+    }
+
+    pub fn read_window(&self, address: u64, length: usize) -> Result<Vec<u8>> {
+        self.read_partial(address, length, true)
+    }
+
+    fn read_partial(&self, address: u64, length: usize, one_transfer: bool) -> Result<Vec<u8>> {
         Self::check_read_range(address, length)?;
         let mut bytes = vec![0; length];
         let count = match self {
             Self::Live(live) => {
                 live.require_traced()?;
-                live.trace.read_prefix(address, &mut bytes)?
+                if one_transfer { live.trace.read_window(address, &mut bytes)? }
+                else { live.trace.read_prefix(address, &mut bytes)? }
             }
             Self::Core(core) => core.read_prefix(address, &mut bytes)?,
         };
@@ -100,7 +113,7 @@ impl Target {
     }
     pub fn named_symbol(&self, name: &str) -> Result<api::SymbolInfo> {
         self.with_symbol_lookup(|lookup| lookup.unique(name))?.ok_or_else(|| {
-            error(format!("symbol {name:?} was not found in loaded modules. Use fmt.modules(), then try a full C++ signature or module!symbol. For a library that has yet to load, use dbg.pendingBreakpoint(name, callback, {{module}})."))
+            error(format!("symbol {name:?} was not found in loaded modules. Use info sharedlibrary and try a full C++ signature or module!symbol after the library has loaded."))
         })
     }
 
@@ -271,6 +284,7 @@ impl Target {
                 variadic,
             },
             Some(name),
+            None,
         )
     }
 

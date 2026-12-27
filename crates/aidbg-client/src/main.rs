@@ -1,4 +1,4 @@
-mod script_types;
+mod help;
 use aidbg_protocol as aidbg;
 mod presentation;
 use aidbg::{Result, rpc::*, script_source};
@@ -16,8 +16,7 @@ use tonic::{Code, Request, Status, metadata::AsciiMetadataValue};
 mod mcp_text;
 mod audit;
 
-const API_URI: &str = "aidbg://debugger.d.ts";
-const NODE_API_URI: &str = "aidbg://node.d.ts";
+const API_URI: &str = "aidbg://c";
 const DEFAULT_SCRIPT_WAIT_MS: u32 = 90_000;
 
 const START_SERVER: &str =
@@ -149,7 +148,7 @@ struct AttachArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DocsArgs {
-    /// Omit for the Quick Start. Use guide for worked examples and the topic index, all for declarations.
+    /// Omit for Quick Start. Use c for the language reference and guide for examples.
     section: Option<String>,
 }
 
@@ -161,23 +160,32 @@ struct GdbArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ScriptArgs {
-    /// Inline TypeScript module source. Supply exactly one of src, client, or server.
+struct CArgs {
+    /// Inline UTF-8 C (up to 64 KiB). Supply one of src, client, server.
     src: Option<String>,
-    /// Path to a UTF-8 .ts file on the MCP client. Relative paths use the client's working directory.
+    /// A UTF-8 .c file on the MCP client. Relative to the client working directory.
     client: Option<PathBuf>,
-    /// Path to a UTF-8 .ts file on the debugger server. The server checks and runs it. Relative paths use the server's working directory.
+    /// A UTF-8 .c file on the debugger server. Relative to the server working directory.
     server: Option<String>,
-    /// Wait after checking and submitting the script, from 0 to 300000 ms. Defaults to 90000. A timeout leaves it running.
+    /// Actual Linux TID for target calls and shared storage. Also filters aidbg_wait. Omit to observe all threads. Write the pause scope in C.
+    tid: Option<i32>,
+    /// done waits for completion. armed waits for the first aidbg_wait group to be installed or the program to end.
+    until: Option<String>,
+    /// How long to wait for a reply. 0 returns a script_id immediately. Timeout leaves execution running.
     result_wait_ms: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScriptWaitArgs {
     script_id: u64,
-    /// Completion wait in milliseconds, up to 300000. Defaults to 90000.
+    /// Fetch records after this sequence. Start at 0 or reuse the previous next. Omit to wait for completion and read from the beginning.
+    after: Option<u64>,
+    /// Wait up to this many milliseconds. Use 0 to poll.
     result_wait_ms: Option<u32>,
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CancelArgs { script_id: u64 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CoreArgs {
@@ -186,18 +194,6 @@ struct CoreArgs {
     debug_symbols: Option<String>,
     /// Optional raw BTF or ELF .BTF from the kernel that produced the core. Absolute server path.
     btf: Option<String>,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct InputArgs {
-    handler: String,
-    data: String,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct InterruptArgs {
-    handler: String,
-    msg: Option<String>,
 }
 #[derive(Clone, Default)]
 struct Mcp {
@@ -334,7 +330,7 @@ impl rmcp::ServerHandler for Mcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(rmcp::model::Implementation::new("aidbg", aidbg::BUILD_VERSION))
-            .with_instructions(script_types::QUICK_START)
+            .with_instructions(help::QUICK_START)
     }
 
     async fn list_tools(
@@ -349,18 +345,22 @@ impl rmcp::ServerHandler for Mcp {
                     .chain(Connection::router().list_all())
                     .map(|mut tool| {
                         let schema = Arc::make_mut(&mut tool.input_schema);
-                        if matches!(tool.name.as_ref(), "script_run" | "script_wait") {
+                        if matches!(tool.name.as_ref(), "c_run" | "script_wait") {
                             let wait = &mut schema.get_mut("properties").unwrap()["result_wait_ms"];
                             wait["maximum"] = json!(300_000);
                             wait["default"] = json!(DEFAULT_SCRIPT_WAIT_MS);
                         }
                         if tool.name == "docs" {
                             schema.get_mut("properties").unwrap()["section"] = json!({
-                                "type": "string", "enum": script_types::sections(),
-                                "description": "Omit for Quick Start. Use guide for examples and all for declarations."
+                                "type": "string", "enum": help::sections(),
+                                "description": "Omit for Quick Start. Use c for the language reference and guide for examples."
                             });
                         }
-                        if tool.name == "script_run" {
+                        if tool.name == "c_run" {
+                            let props = schema.get_mut("properties").unwrap();
+                            props["until"]["enum"]=json!(["done","armed"]);
+                            props["until"]["default"]=json!("done");
+                            props["tid"]["minimum"]=json!(1);
                             let sources = ["src", "client", "server"].map(|key| json!({
                                 "required":[key], "properties":{(key):{"type":"string"}}
                             }));
@@ -386,10 +386,8 @@ impl rmcp::ServerHandler for Mcp {
         _: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> std::result::Result<rmcp::model::ListResourcesResult, rmcp::ErrorData> {
         Ok(rmcp::model::ListResourcesResult::with_all_items(vec![
-            rmcp::model::Resource::new(API_URI, "aidbg TypeScript API")
-                .with_mime_type("text/plain"),
-            rmcp::model::Resource::new(NODE_API_URI, "aidbg file and path module APIs")
-                .with_mime_type("text/plain"),
+            rmcp::model::Resource::new(API_URI, "aidbg extended C reference")
+                .with_mime_type("text/markdown"),
         ]))
     }
 
@@ -399,8 +397,7 @@ impl rmcp::ServerHandler for Mcp {
         _: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> std::result::Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
         let text = match request.uri.as_str() {
-            API_URI => script_types::DEBUGGER_DECLARATIONS,
-            NODE_API_URI => script_types::NODE_DECLARATIONS,
+            API_URI => help::C_GUIDE,
             _ => return Err(rmcp::ErrorData::invalid_params("unknown resource", None)),
         };
         Ok(
@@ -451,12 +448,12 @@ impl rmcp::ServerHandler for Mcp {
             let hint = match name.as_ref() {
                 "docs" if args.keys().any(|k| k != "section")
                     || args.get("section").is_some_and(|s| !s.is_string()) => {
-                    Some(format!("docs accepts only an optional section. {}", script_types::section_index()))
+                    Some(format!("docs accepts only an optional section. {}", help::section_index()))
                 }
-                "script_run" => args.keys().find(|k| !matches!(k.as_str(), "src"|"client"|"server"|"result_wait_ms"))
+                "c_run" => args.keys().find(|k| !matches!(k.as_str(), "src"|"client"|"server"|"result_wait_ms"|"tid"|"until"))
                     .map(|key| {
                         let key = &key[..key.floor_char_boundary(128.min(key.len()))];
-                        format!(r#"unknown field `{key}`. Use script_run({{src: "console.log(dbg.pid)", result_wait_ms: 1000}}). For a file use client or server instead of src."#)
+                        format!(r#"unknown field `{key}`. Use c_run({{src: "int main(void){{return 42;}}"}}). For a file use client or server instead of src."#)
                     }),
                 _ => None,
             };
@@ -466,13 +463,13 @@ impl rmcp::ServerHandler for Mcp {
             }
         }
         if name == "attach" && request.arguments.as_ref().is_some_and(|args| args.contains_key("pause")) {
-            let hint = "attach has no pause option. Use attach({pid}) to leave the service running. For a short stop use await dbg.thread(tid).withPauseThis(t => t.backtrace(8)).";
+            let hint = "Use attach({pid}) to keep the service running. For one short stop, use aidbg_pause(one(tid), 50) { aidbg_bt(6); } inside c_run.";
             return Ok(if structured { mcp_text::document_error(error_document(hint)) } else { mcp_text::error(hint) }.into());
         }
         if !Self::router().has_route(&name) && !Connection::router().has_route(&name) {
             return Err(rmcp::ErrorData::invalid_params(
                 format!(
-                    "Unknown aidbg tool {name:?}. Discover tool names and arguments with tools/list. Use gdb for debugger commands, script_run for TypeScript, or docs for API examples."
+                    "Unknown aidbg tool {name:?}. Discover tool names and arguments with tools/list. Use gdb for debugger commands, c_run for C, or docs for API examples."
                 ),
                 None,
             ));
@@ -572,7 +569,7 @@ impl rmcp::ServerHandler for Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Quick Start: docs({}). Examples: docs({section: \"guide\"}). Symbols and memory: docs({section: \"debugger\"}). All declarations: docs({section: \"all\"})."
+        description = "Quick Start with docs({}). Use section c for C syntax, DWARF, target_local, wait, pause and calling functions. Use guide for worked examples, core_dump for offline inspection or all for the full guide."
     )]
     async fn docs(&self, Parameters(args): Parameters<DocsArgs>) -> CallToolResult {
         #[derive(serde::Serialize, Default)]
@@ -581,27 +578,14 @@ impl Mcp {
             full_api: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             section: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            declarations: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            modules: Option<&'static str>,
         }
         let mut doc = Docs {
             full_api: API_URI,
             ..Default::default()
         };
         match args.section.as_deref() {
-            None => doc.text = script_types::QUICK_START.into(),
-            Some("all") => {
-                let declarations = script_types::declarations();
-                doc.text = format!(
-                    "{declarations}\n\n{}\n\nFull API: {API_URI}",
-                    script_types::NODE_DECLARATIONS
-                );
-                doc.declarations = Some(declarations.to_string());
-                doc.modules = Some(script_types::NODE_DECLARATIONS);
-            }
-            Some(name) => match script_types::section(name) {
+            None => doc.text = help::QUICK_START.into(),
+            Some(name) => match help::section(name) {
                 Some(text) => {
                     doc.section = Some(name);
                     doc.text = text.to_string();
@@ -610,7 +594,7 @@ impl Mcp {
                     let name = &name[..name.floor_char_boundary(128.min(name.len()))];
                     let error = format!("Unknown docs section {name:?}.");
                     let mut report = error_document(&error);
-                    report["text"] = format!("{error}\n\n{}", script_types::section_index()).into();
+                    report["text"] = format!("{error}\n\n{}", help::section_index()).into();
                     return mcp_text::document_error(report);
                 }
             },
@@ -746,20 +730,20 @@ fn summarize_mcp_call(
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
             (format!("gdb: {}", cmd.trim()), Some(cmd.to_owned()))
         }
-        "script_run" => {
+        "c_run" => {
             if let Some(src) = args.get("src").and_then(Value::as_str) {
                 let first = src
                     .lines()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("inline script")
                     .trim();
-                (format!("script_run: {first}"), Some(src.to_owned()))
+                (format!("c_run: {first}"), Some(src.to_owned()))
             } else if let Some(path) = args.get("client").and_then(Value::as_str) {
-                (format!("script_run client:{path}"), None)
+                (format!("c_run client:{path}"), None)
             } else if let Some(path) = args.get("server").and_then(Value::as_str) {
-                (format!("script_run server:{path}"), None)
+                (format!("c_run server:{path}"), None)
             } else {
-                ("script_run".into(), None)
+                ("c_run".into(), None)
             }
         }
         "run" => (
@@ -783,21 +767,7 @@ fn summarize_mcp_call(
             ),
             None,
         ),
-        "reply_to_ask" => (
-            format!(
-                "reply_to_ask {} → {}",
-                args.get("handler").and_then(Value::as_str).unwrap_or(""),
-                args.get("data").and_then(Value::as_str).unwrap_or("")
-            ),
-            None,
-        ),
-        "reject_ask" => (
-            format!(
-                "reject_ask {}",
-                args.get("handler").and_then(Value::as_str).unwrap_or("")
-            ),
-            None,
-        ),
+        "script_wait" | "script_cancel" => (format!("{name} #{}",args.get("script_id").and_then(Value::as_u64).unwrap_or_default()),None),
         _ => (name.to_owned(), None),
     }
 }
@@ -965,7 +935,7 @@ async fn serve_web(cfg: web::WebConfig, initial_connect: ConnectArgs) -> Result<
             .client
             .clone()
             .status(conn.request(HeartbeatRequest {
-                create_session: None,
+                create_session: None, c_protocol: aidbg::C_PROTOCOL,
             }))
             .await
         && let Ok(reply) = aidbg_protocol::reply::SessionReply::decode(resp.into_inner())

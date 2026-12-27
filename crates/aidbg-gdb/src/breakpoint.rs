@@ -38,7 +38,7 @@ pub(crate) fn cmd_clear(ctx: &mut GdbContext<'_>, arg: Option<LocationSpec<'_>>)
     let mut ids = Vec::new();
     if let Some(loc) = arg {
         let mut at = loc.resolve(ctx.backend)?;
-        // TS symbol breakpoints are exact ELF entries, even when a GDB
+        // An address breakpoint can be at the raw entry even when the
         // function linespec skips the prologue.
         if let LocationSpec::Function(name)=loc {at.push(ctx.backend.resolve_address(name)?);}
         ids.extend(sites.into_iter().filter(|(_, address)| at.contains(address)).map(|(id, _)| id));

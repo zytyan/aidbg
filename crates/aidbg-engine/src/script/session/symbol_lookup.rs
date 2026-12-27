@@ -125,7 +125,7 @@ fn unique_symbol_row(
     let first = rows.next();
     if rows.next().is_some() {
         return Err(error(format!(
-            "symbol {name:?} is ambiguous. List candidates with await fmt.symbols({{pattern: {name:?}, all: true}}). Use Namespace::function(args), module!symbol, or the candidate address."
+            "symbol {name:?} is ambiguous. List candidates with info functions or info variables. Use Namespace::function(args), module!symbol, or the candidate address."
         )));
     }
     Ok(first)

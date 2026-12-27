@@ -16,7 +16,7 @@ struct Frame {
     identity: Option<u64>,
     frame: u32,
     namespace: Arc<cdef::Namespace>,
-    // Lazy expression types and self-contained JS exports are different views.
+    // Lazy expression types and persistent GDB variables are different views.
     roots: [Roots; 2],
     images: Option<symbols::inspect::ExpressionImages>,
     registers: Option<regs::Registers>,

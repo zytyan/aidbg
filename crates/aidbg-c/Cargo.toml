@@ -1,0 +1,21 @@
+[package]
+name = "aidbg-c"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aidbg-expr = { path = "../aidbg-expr" }
+cranelift-codegen = { version = "=0.139.1", default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = { version = "=0.139.1", default-features = false, features = ["std"] }
+target-lexicon = "0.13"
+
+[build-dependencies]
+sha2 = "=0.11.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

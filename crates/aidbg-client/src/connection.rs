@@ -24,6 +24,7 @@ pub(super) async fn heartbeat(
 ) -> std::result::Result<Option<String>, Status> {
     let mut request = Request::new(HeartbeatRequest {
         create_session: Some(create_session),
+        c_protocol: aidbg_protocol::C_PROTOCOL,
     });
     request
         .metadata_mut()
@@ -33,7 +34,11 @@ pub(super) async fn heartbeat(
     let response = tokio::time::timeout(timeout, client.clone().heartbeat(request))
         .await
         .map_err(|_| Status::deadline_exceeded("Debugger heartbeat timed out"))??;
-    Ok(response.into_inner().server_version)
+    let response = response.into_inner();
+    if response.c_protocol != aidbg_protocol::C_PROTOCOL {
+        return Err(Status::failed_precondition("C scripting protocol mismatch. Upgrade the aidbg client and server together."));
+    }
+    Ok(response.server_version)
 }
 
 impl Connection {
@@ -158,29 +163,85 @@ impl Connection {
 }
 
 impl Connection {
-    pub(super) async fn submit_script(
+    pub(super) async fn submit_c(
         &self,
-        mut request: RunScriptRequest,
+        mut request: CRunRequest,
+    ) -> std::result::Result<tonic::Response<ToolReply>, Status> {
+        let mut bytes=[0u8;16];
+        getrandom::fill(&mut bytes).map_err(|_|Status::internal("cannot create a C request identity"))?;
+        let id:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
+        request.request_id=id.clone();
+        match self.submit_once(request).await {
+            Err(e) if matches!(e.code(),Code::Cancelled|Code::Unavailable|Code::Unknown|Code::DeadlineExceeded|Code::Internal)=>{
+                // A missing RPC response says nothing about target effects.
+                // Only observe the original task, even for a server-side file.
+                // The channel may see the cut before the peer is accepting
+                // connections again. Retry only read-only recovery, never
+                // submit_once. Keep the whole recovery within one deadline.
+                let recovery=async {
+                    for delay in [0,40,120,350,750] {
+                        if delay!=0 {tokio::time::sleep(Duration::from_millis(delay)).await}
+                        match self.find_task(&id).await {
+                            Ok(reply)=>return Some(reply),
+                            Err(status) if matches!(status.code(),Code::Unavailable|Code::Unknown|
+                                Code::Internal|Code::Cancelled|Code::DeadlineExceeded)=>continue,
+                            _=>break,
+                        }
+                    }
+                    None
+                };
+                if let Ok(Some(reply))=tokio::time::timeout(Duration::from_secs(3),recovery).await{return Ok(reply)}
+                Err(Status::new(e.code(),format!("C result unknown for request_id={id}. Check status and use script_wait with the original script_id. Do not repeat side effects. {}",e.message())))
+            }
+            other=>other,
+        }
+    }
+
+    async fn find_task(&self,id:&str)->std::result::Result<tonic::Response<ToolReply>, Status> {
+        self.verify(true).await?;
+        let status=self.client.clone().status(self.request(HeartbeatRequest::default())).await?.into_inner();
+        let tasks:Value=serde_json::from_slice(&status.c_tasks_json).map_err(|_|Status::internal("missing C task list"))?;
+        let script_id=["active","recent"].into_iter().filter_map(|k|tasks[k].as_array()).flatten()
+            .find(|t|t["request_id"]==id).and_then(|t|t["script_id"].as_u64())
+            .ok_or_else(||Status::not_found("C submission missing or expired"))?;
+        self.client.clone().script_wait(self.request(WaitScriptRequest{script_id,result_wait_ms:0,after:None})).await
+    }
+
+    async fn submit_once(
+        &self,
+        mut request: CRunRequest,
     ) -> std::result::Result<tonic::Response<ToolReply>, Status> {
         use script_frame::Body;
         request.audit_check = self.feed.is_some();
-        let mut frames = self.client.clone().script_run(self.request(request)).await
+        let mut frames = self.client.clone().c_run(self.request(request)).await
             .map_err(|err| if err.code() == Code::Unimplemented {
-                Status::unimplemented("This server does not support server-side script checks. Use matching aidbg and aidbg-server builds.")
+                Status::unimplemented("This server does not support the C scripting protocol. Use matching aidbg and aidbg-server builds.")
             } else { err })?
             .into_inner();
+        let call = tools::REQUEST.try_with(|r| r.call).ok().flatten().or_else(web::call_id);
+        let mut record_check = self.feed.clone().map(|feed| move |record: ScriptAudit| {
+            feed.log.data("source", json!({"session_id":feed.session,"call":call,
+                "script":record.id,"src":record.src}));
+            let result = serde_json::from_slice::<Value>(&record.result_json).ok();
+            feed.log.data("check", json!({"session_id":feed.session,"call":call,
+                "script":record.id,"result":result}));
+        });
         while let Some(frame) = frames.message().await? {
             match frame.body {
-                Some(Body::Reply(reply)) => return Ok(tonic::Response::new(*reply)),
-                Some(Body::Audit(record)) => {
-                    if let Some(feed) = &self.feed {
-                        let call = tools::REQUEST.try_with(|r| r.call).ok().flatten().or_else(web::call_id);
-                        feed.log.data("source", json!({"session_id":feed.session,"call":call,
-                            "script":record.id,"src":record.src,"globals":record.globals}));
-                        let result = serde_json::from_slice::<Value>(&record.result_json).ok();
-                        feed.log.data("check", json!({"session_id":feed.session,"call":call,
-                            "script":record.id,"result":result}));
+                Some(Body::Reply(reply)) => {
+                    // A zero-wait submission can return before the compiler.
+                    // Keep reading its optional audit frame without delaying the caller.
+                    if let Some(record) = record_check.take() {
+                        tokio::spawn(async move {
+                            if let Ok(Some(ScriptFrame{body:Some(Body::Audit(row))})) = frames.message().await {
+                                record(row);
+                            }
+                        });
                     }
+                    return Ok(tonic::Response::new(*reply))
+                }
+                Some(Body::Audit(row)) => {
+                    if let Some(record) = record_check.take() {record(row)}
                 }
                 None => return Err(Status::internal("empty script frame")),
             }
