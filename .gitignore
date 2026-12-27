@@ -1,3 +1,5 @@
 /target/
 /artifacts/
+# Local replay kit for the retired TypeScript help experiments.
+/tests/help-eval/
 __pycache__/
