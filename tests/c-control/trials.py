@@ -30,11 +30,11 @@ def smoke_calls(init,case,fixture):
     if case not in FAULTS:
         return m.smoke_calls(init,case,fixture)
     src={
-        "table":r'''extern struct Circuit lines[73]; extern struct Limit racks[7];
-            int main(void){for(int i=0;i<73;++i){const struct Circuit *p=&lines[i]; if(!p->active)continue;
-            const struct Limit *l=&racks[p->rack]; int x=(p->raw-l->zero)*(1<<p->scale);
-            if(x>l->upper)printf("index=%d rack=%u raw=%d scale=%u zero=%d x=%d limit=%d\n",
-            i,p->rack,p->raw,p->scale,l->zero,x,l->upper);}return 0;}''',
+        "table":r'''extern Circuit lines[73]; extern Limit racks[7];
+            int main(void){for(int i=0;i<73;++i){const Circuit *p=&lines[i]; if(!p->active)continue;
+            Limit l=racks[p->rack]; int x=(p->raw-l.zero)*(1<<p->scale);
+            if(x>l.upper)printf("index=%d rack=%u raw=%d scale=%u zero=%d x=%d limit=%d\n",
+            i,p->rack,p->raw,p->scale,l.zero,x,l.upper);}return 0;}''',
         "trim":r'''typedef struct{int bias; unsigned factor;} Factory;
             extern struct Channel channels[11];extern int factory_read(unsigned,Factory *);
             int main(void){for(int i=0;i<11;i++)if(channels[i].number==64){
@@ -54,19 +54,21 @@ def smoke_calls(init,case,fixture):
             return 1;
         }''',
         "cadence":r'''int main(void) {
+            unsigned tags[4];
             int seen = 0;
             while (aidbg_wait(1500)) {
                 if (aidbg_hit("decide")) {
                     target_local group;
                     if (group != 13) continue;
                     target_local tag;
-                    printf("tag=%u\n",tag);
-                    if (++seen == 4) return 0;
+                    tags[seen++]=tag;
+                    if (seen == 4) break;
                 }
             }
-            return 1;
+            for (int i=0;i<seen;i++) printf("tag=%u\n",tags[i]);
+            return seen!=4;
         }''',
-        "tariff":r'''typedef struct{int rate,bonus;} Tariff;
+        "tariff":r'''struct Tariff {int rate,bonus;};
         extern int current_tariff(unsigned,Tariff *);
         int main(void) {
             Tariff f={0};

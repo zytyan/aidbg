@@ -63,7 +63,7 @@ fn compile(s:&str,defs:&Definitions)->Result<Arc<Program>> {
 fn bind(host:&mut Host,p:Arc<Program>,defs:&mut Definitions)->Result<Execution> {
     let mut next=defs.extend(&p,PAGE)?;
     let imports=p.imports.iter().map(|i|(!next.script_object(i).unwrap()).then_some(External{address:REMOTE,batch:true,volatile:false})).collect();
-    let shared=next.requires_thread(&p)?.then_some(Shared{
+    let shared=(next.storage(&p)?==Storage::Shared).then_some(Shared{
         start:STACK-4096,end:STACK+16384,stack:STACK,statics:STACK+8192,capacity:PAGE,
     });
     let vm=Execution::start(p,&mut next,&Bindings{shared,imports},host)?;
@@ -102,6 +102,15 @@ fn ordinary_and_volatile() {
         "#);
         assert_eq!(run(&mut h,&src).unwrap(),39066);
         assert_eq!(h.out,b"sum=39066\n");
+        // Updating a private local must not invalidate the target read
+        // window or coalesce accesses explicitly marked volatile.
+        let local=src.replace("unsigned sum=0;", "unsigned totals[2]={0};")
+            .replace("sum+=", "totals[i%2]+=")
+            .replace("printf(", "unsigned sum=totals[0]+totals[1]; printf(");
+        let mut temp=Host::default();
+        assert_eq!(run(&mut temp,&local).unwrap(),39066);
+        assert_eq!(temp.reads,h.reads);
+        assert!(temp.shared.iter().all(|b|*b==0));
         if qualifier.is_empty() {
             assert_eq!(h.reads,[(0,5488)]);
             h.short=true;
@@ -188,6 +197,90 @@ fn resume_rechecks_values_and_preserves_frame() {
     vm.resume(1).unwrap();
     assert_eq!(finish(&mut vm,&mut h).unwrap(),82);
     assert!(vm.resume(1).is_err());
+}
+
+#[test]
+fn private_storage_is_per_execution_even_with_a_full_shared_page() {
+    let mut h=Host::default();
+    let d=Definitions::default();
+    let full=compile("char pad[4096];",&d).unwrap();
+    let mut d=d.extend(&full,PAGE).unwrap();
+    let p=compile(r#"
+        #include <string.h>
+        struct Counts { unsigned n:3; unsigned other:5; };
+        int main(void){
+            Counts a[2]={{1,7}};
+            Counts *ptrs[2]={a,a+1};
+            const char *msg=ptrs[0]->n ? "yes" : "no";
+            memcpy(a+1,a,sizeof(*a));
+            ptrs[1]->n+=2;
+            printf("%s",msg);
+            return a[0].n+ptrs[1]->n+ptrs[1]->other;
+        }
+    "#,&d).unwrap();
+    assert!(!p.requires_thread() && p.shareable());
+    assert_eq!(d.storage(&p).unwrap(),Storage::Private);
+    assert!(d.same(&d.extend(&p,PAGE).unwrap()));
+    let bindings=Bindings{shared:Some(Shared{
+        start:STACK-4096,end:STACK+16384,stack:STACK,statics:STACK+8192,capacity:PAGE,
+    }),imports:vec![]};
+    h.shared.fill(0x5a);
+    let mut first=Execution::start(p.clone(),&mut d,&bindings,&mut h).unwrap();
+    let mut second=Execution::start(p,&mut d,&Bindings::default(),&mut h).unwrap();
+    for vm in [&mut first,&mut second] {
+        assert_eq!(finish(vm,&mut h).unwrap(),11);
+        assert_eq!((vm.stats.shared_read,vm.stats.shared_written,vm.stats.remote_reads),(0,0,0));
+    }
+    assert_eq!(h.out,b"yesyes");
+    let raw=compile(&format!("int main(){{char x[8]; return *(char*){STACK}ULL;}}"),&d).unwrap();
+    let mut vm=Execution::start(raw,&mut d,&bindings,&mut h).unwrap();
+    assert_eq!(finish(&mut vm,&mut h).unwrap_err().code,"C_BOUNDS");
+    assert_eq!(run(&mut h,r#"int main(){char *p="no"; *p='x'; return 0;}"#).unwrap_err().code,"C_WRITE_DENIED");
+    assert!(h.shared.iter().all(|&b|b==0x5a) && h.reads.is_empty());
+}
+
+#[test]
+fn a_caller_and_a_shared_address_are_separate_requirements() {
+    let mut d=Definitions::default();
+    for (src,storage,thread) in [
+        ("extern unsigned v; int main(){return v;}",Storage::None,false),
+        ("extern int f(void); int main(){return f();}",Storage::None,true),
+        ("int main(){int x=4;int *p=&x;return ++*p;}",Storage::Private,false),
+        ("int main(){static int n=2;return ++n;}",Storage::Shared,false),
+        ("extern int f(int *); int main(){int x=0;return f(&x);}",Storage::Shared,true),
+    ] {
+        let p=compile(src,&d).unwrap();
+        assert_eq!(d.storage(&p).unwrap(),storage,"{src}");
+        assert_eq!(p.requires_thread(),thread,"{src}");
+    }
+    let decl=compile("const char *saved; int count(void){static int n;return ++n;}",&d).unwrap();
+    d=d.extend(&decl,PAGE).unwrap();
+    let write=compile(r#"extern const char *saved;int main(){saved="kept";return count();}"#,&d).unwrap();
+    assert_eq!(d.storage(&write).unwrap(),Storage::Shared);
+    let mut h=Host::default();
+    let mut vm=bind(&mut h,write,&mut d).unwrap();
+    assert_eq!(finish(&mut vm,&mut h).unwrap(),1);
+    let read=compile("extern const char *saved;int main(){puts(saved);return saved[1];}",&d).unwrap();
+    let mut vm=bind(&mut h,read,&mut d).unwrap();
+    assert_eq!(finish(&mut vm,&mut h).unwrap(),b'e' as i32);
+    assert_eq!(h.out,b"kept\n");
+    for (body,err) in [("return saved[5];","C_BOUNDS"),("((char *)saved)[0]='x';","C_WRITE_DENIED")] {
+        let p=compile(&format!("extern const char *saved;int main(){{{body}}}"),&d).unwrap();
+        let mut vm=bind(&mut h,p,&mut d).unwrap();
+        assert_eq!(finish(&mut vm,&mut h).unwrap_err().code,err);
+    }
+    let call=compile("extern const char *saved; extern int consume(const char *);int main(){return consume(saved);}",&d).unwrap();
+    let mut vm=bind(&mut h,call,&mut d).unwrap();
+    let Step::Call{values,..}=vm.advance(&mut h,Duration::from_secs(1)).unwrap() else{panic!()};
+    let offset=(values[0]-STACK) as usize;
+    assert_eq!(&h.shared[offset..offset+5],b"kept\0");
+    vm.resume(0).unwrap();
+    assert_eq!(finish(&mut vm,&mut h).unwrap(),0);
+    d.clear();
+    let stale=compile(&format!("int main(){{static int x;return x+*(char*){}ULL;}}",values[0]),&d).unwrap();
+    let mut vm=bind(&mut h,stale,&mut d).unwrap();
+    assert_eq!(finish(&mut vm,&mut h).unwrap_err().code,"C_BOUNDS");
+    assert!(h.reads.is_empty());
 }
 
 #[test]
@@ -643,6 +736,12 @@ fn copied_prototype_mentions_struct_tag() {
     let err=compile(source,&Definitions::default()).err().unwrap();
     let note=err.detail(source);
     assert!(note.contains("struct OptIf") && note.contains("before the prototype"),"{note}");
+    for (body,tip) in [("Pair p{1,2};","Pair p = {1, 2};"),
+                       ("const Pair &p = items[0];","const Item *p = &items[i];")] {
+        let src=format!("struct Pair {{int a,b;}}; extern Pair items[2]; int main(){{ {body} return 0; }}");
+        let err=compile(&src,&Definitions::default()).unwrap_err();
+        assert!(err.detail(&src).contains(tip),"{err}");
+    }
 }
 
 #[test]
@@ -705,11 +804,40 @@ fn flush_is_local_and_requires_a_recognized_stream() {
 }
 
 #[test]
+fn bare_struct_names_respect_c_scopes() {
+    let mut h=Host::default();
+    assert_eq!(run(&mut h,r#"
+        struct Link { int n; Link *next; };
+        int get(const Link *p) { return p->n; }
+        int main(void) {
+            Link pair[2]={{7,0},{8,0}};
+            struct Link *p=(Link *)&pair[0];
+            p->next=&pair[1];
+            int sum=get(p)+get(p->next);
+            { int Link=4; struct Link other={2,0}; sum+=Link+other.n; }
+            return sum+sizeof(Link)==21+sizeof(struct Link);
+        }
+    "#).unwrap(),1);
+    assert_eq!(run(&mut h,r#"
+        struct Kind { int x; };
+        typedef unsigned char Kind;
+        int main(void) { Kind n=3; struct Kind obj={4}; return n+obj.x+sizeof(Kind); }
+    "#).unwrap(),8);
+    for src in ["struct A {int n;}; int main(){int A=4; A x; return 0;}",
+                "union A {int n;}; int main(){A x; return 0;}",
+                "enum A {N}; int main(){A x; return 0;}"] {
+        assert!(compile(src,&Definitions::default()).is_err(),"{src}");
+    }
+}
+
+#[test]
 fn qualified_types_work_in_declarations_and_expressions(){
     struct Lookup;
     impl Types for Lookup {
         fn lookup(&mut self,kind:TypeName,name:&str)->Result<Option<u32>>{
             Ok(match (kind,name) {
+                (TypeName::Struct,"Packet"|"Alias")=>Some(1),
+                (TypeName::Typedef,"Alias")=>Some(4),
                 (TypeName::Cpp,"app::Node")=>Some(1),
                 (TypeName::Cpp,"std::vector<app::Node>")=>Some(2),
                 (TypeName::Cpp,"std::pair<int,std::vector<app::Node>>")=>Some(3),
@@ -741,6 +869,11 @@ fn qualified_types_work_in_declarations_and_expressions(){
         let mut vm=bind(&mut h,p,&mut defs)?;
         finish(&mut vm,&mut h)
     };
+    assert_eq!(run(r#"extern Packet items[2]; int main(void){
+        const struct Packet *p=(Packet *)&items[0];
+        Packet copy=*p;
+        return copy.id+sizeof(Packet)+sizeof(Alias)+sizeof(struct Alias);
+    }"#).unwrap(),57);
     assert_eq!(run(r#"typedef app::Node NodeAlias; int main(void){
         extern const app::Node rows[3];
         const app::Node *p=(const app::Node*)&rows[0];

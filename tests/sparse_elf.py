@@ -158,6 +158,16 @@ def validate_core_scripts(client, directory, core):
         """
         reply = client.c(reader)
         assert reply["rc"] == size * 100 + 6, reply
+        local = client.c(f"""
+            int main(void) {{
+                const node *p = (const node *){hex(marker)}UL;
+                unsigned values[2] = {{sizeof(*p),p->flags}};
+                const char *label = values[1] ? "set" : "clear";
+                return values[0] * 100 + values[1] + (label[0] == 's');
+            }}
+        """)
+        assert local["rc"]==size*100+7 and local["role"]=="reader",local
+        assert local["map_us"]==local["shared_read"]==local["shared_written"]==0,local
 
     bad = directory / "malformed.btf"
     bad.write_bytes(raw.read_bytes()[:-1])

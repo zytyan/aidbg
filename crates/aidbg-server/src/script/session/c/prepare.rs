@@ -2,7 +2,7 @@
 //! This runs on the compiler thread before the session admits the program.
 use super::*;
 use target::{CDependencies,CResolver,CTypes,TypeSource,api::{Graph,Node},cdef::Namespace};
-use aidbg_c::{Abi,Arch,Compiler,Error,External,Field,Qualifiers,Shape,TypeName,Types};
+use aidbg_c::{Abi,Arch,Compiler,Error,External,Field,Qualifiers,Shape,Storage,TypeName,Types};
 use std::sync::atomic::AtomicU64;
 
 type Frames = BTreeMap<u64,Arc<target::CFramePlan>>;
@@ -24,7 +24,7 @@ pub(super) struct Plan {
     pub dependencies:Arc<CDependencies>,
     pub imports:Vec<Option<External>>,
     pub functions:Vec<u64>,
-    pub storage:bool,
+    pub shared:bool,
     pub namespace:Option<usize>,
     resolve_us:u64,
     scans:(u64,u64,u64),
@@ -125,18 +125,19 @@ impl Layouts<'_> {
             }
             owners.push(owner);
         }
-        let storage=p.needs_storage() || owners.iter().any(Option::is_some);
-        if !storage && let Some(position)=p.first_store() {
+        let storage=next.storage(&p)?;
+        let shared=storage==Storage::Shared;
+        if storage==Storage::None && let Some(position)=p.first_store() {
             return Err(Error::new("C_WRITE_DENIED",position,"Direct writes to target memory, including target malloc results, are disabled. Use a local like `unsigned value = 37;` and pass &value. Wait for asynchronous use to finish before leaving its scope."));
         }
-        if storage || !p.functions.is_empty() {
+        if shared || p.requires_thread() {
             let position=p.functions.first().map_or(0,|f|f.position);
             if matches!(self.source,Some(TypeSource::Core(_))){
-                return Err(Error::new("C_CORE_READ_ONLY",position,"Core targets support reads and computation only. Target calls and shared C storage require a live thread."));
+                return Err(Error::new("C_CORE_READ_ONLY",position,"Core targets support reads and computation with ordinary locals. Target calls and persistent C objects need a live process."));
             }
-            if !thread {
+            if p.requires_thread() && !thread {
                 return Err(Error::new("C_THREAD_REQUIRED",position,
-                    "Target calls and shared objects require c_run({src,tid}). Use info threads to select a live thread. No call dispatched."));
+                    "Target function calls require c_run({src,tid}). Use info threads to select the calling thread. No call dispatched."));
             }
         }
         let mut functions=vec![];
@@ -155,7 +156,7 @@ impl Layouts<'_> {
         if (waits || pauses) && !matches!(self.source,Some(TypeSource::Live{..})) {
             return Err(Error::new("C_LIVE_REQUIRED",0,"aidbg_wait and aidbg_pause need a live target"));
         }
-        let role=if !p.shareable() || storage || pauses || !defs.same(&next) { Role::Exclusive }
+        let role=if !p.shareable() || shared || pauses || !defs.same(&next) { Role::Exclusive }
             else if waits {Role::Observer} else {Role::Reader};
         if matches!(self.source,Some(TypeSource::Core(_))) && role!=Role::Reader {
             return Err(Error::new("C_CORE_READ_ONLY",0,"core files support independent read-only programs"));
@@ -211,7 +212,7 @@ impl Layouts<'_> {
         let resolve_us=resolve.elapsed().as_micros() as u64;
         let namespace=(p.timings.queries>0 || !functions.is_empty()).then(||namespace.revision());
         let frames=std::mem::take(&mut self.frames);
-        Ok((Plan{code:Arc::new(p),dependencies:Arc::new(dependencies),imports,functions,storage,resolve_us,scans,namespace,
+        Ok((Plan{code:Arc::new(p),dependencies:Arc::new(dependencies),imports,functions,shared,resolve_us,scans,namespace,
             sites,frames,entry_registers,role,waits},next))
     }
 }

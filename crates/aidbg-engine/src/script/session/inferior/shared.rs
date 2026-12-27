@@ -1,5 +1,5 @@
 //! A single shared reservation belongs to a live address space. Only the
-//! setup pathname crosses ptrace. All C addresses are *target* addresses.
+//! setup pathname crosses ptrace. Shared objects have target addresses.
 //! No Rust reference into this mapping survives an access, let alone a call.
 use super::{Live,DEADLINE};
 use crate::{Result,audit::{self,Event},error,modules};
@@ -278,8 +278,14 @@ impl Live {
         if m.isolated{return Err(error("C_SHARED_UNAVAILABLE: isolated after an uncertain call or cleanup. Do not reuse these pointers."))}
         m.check(&self.root,m.remote)
     }
-    pub fn prepare_c_storage(&mut self,tid:i32,deadline:Option<Instant>)->Result<CStorage>{
-        self.validate_caller(tid)?;
+    // Mapping and unmapping are process operations. Borrow a safe stop
+    // only under the freeze, never as the caller for a user function.
+    fn mapping_thread(&self)->Result<i32>{
+        self.tids().into_iter().find(|&tid|self.injection_stop(tid).is_ok())
+            .ok_or_else(||error("no safe thread for C mapping"))
+    }
+    pub fn prepare_c_storage(&mut self,deadline:Option<Instant>)->Result<CStorage>{
+        self.check_c_control(true)?;
         if self.c_mapping.is_some(){
             self.verify_c_storage()?;
             return Ok(self.mapping()?.layout())
@@ -294,6 +300,7 @@ impl Live {
         let mut failures=vec![];
         for (backend,named) in [("memfd",false),("shm",true)] {
             let at=Instant::now();
+            let mut tid=self.pid;
             let attempt=(||->Result<CStorage>{
                 let mut backing=Backing::create(named,len).map_err(|e|Capability("create or reserve",e))?;
                 let mut mapping=Mapping::new(&backing.file,page,backend).map_err(|e|Capability("local mapping",e))?;
@@ -302,6 +309,7 @@ impl Live {
                 // No other thread can reuse our descriptor or fork between
                 // opening the backing and installing MADV_DONTFORK.
                 self.with_frozen_until(deadline,|live|{
+                    tid=live.mapping_thread()?;
                     live.validate_caller(tid)?;
                     let site=live.vdso_syscall()?;
                     let mut setup=Setup{live,tid,site,deadline,temporary:None,fd:None,reservation:None,size:len as u64};
@@ -362,7 +370,7 @@ impl Live {
         }
         let release=if m.isolated{Err(error("a native call did not settle"))}else{
             self.with_frozen(|live|{
-                let tid=live.tids().into_iter().find(|&tid|live.injection_stop(tid).is_ok()).ok_or("no safe cleanup thread")?;
+                let tid=live.mapping_thread()?;
                 let site=live.vdso_syscall()?;
                 m.check(&live.root,m.remote)?;
                 status("munmap",live.raw_syscall(tid,site,libc::SYS_munmap as u64,&[m.remote,size as u64])?)?;
@@ -398,11 +406,16 @@ mod tests{
             };
             check()?;
             let mut live=Live::attach(pid)?;
+            // Initial attach owns its stop. Setup cannot borrow it or
+            // silently resume it on behalf of the storage request.
+            assert!(live.prepare_c_storage(None).unwrap_err().to_string().contains("C_CONTROL_BUSY"));
+            live.resume_initial()?;
+            check()?;
             let maps=||fs::read_to_string(format!("/proc/{pid}/maps"));
             let descriptors=||fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count();
             let before=maps()?;
             let count=descriptors();
-            let result=live.prepare_c_storage(pid,None);
+            let result=live.prepare_c_storage(None);
             assert_eq!(descriptors(),count,"{deny}");
             if want.is_empty(){
                 let message=result.unwrap_err().to_string();
@@ -412,7 +425,7 @@ mod tests{
             }else{
                 let storage=result?;
                 assert_eq!(live.mapping()?.backend,want);
-                assert_eq!(live.prepare_c_storage(pid,None)?.stack,storage.stack);
+                assert_eq!(live.prepare_c_storage(None)?.stack,storage.stack);
                 let pattern=0x0102_0304_0506_0708u64.to_ne_bytes();
                 let mut out=[0u8;8];
                 let cancel=Arc::new(AtomicBool::new(false));

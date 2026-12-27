@@ -148,9 +148,9 @@ fn denied()->Error{Error::new("C_BOUNDS",0,"shared storage was not granted to th
 fn live(s:&State)->Result<&target::Live>{
     match &s.target{Some(Target::Live(t))=>Ok(t),_=>Err(error("C_SHARED_UNAVAILABLE: needs a live target"))}
 }
-pub(super) fn prepare(s:&mut State,tid:i32)->Result<Shared>{
+pub(super) fn prepare(s:&mut State)->Result<Shared>{
     let deadline=None;
-    let m=s.target_mut()?.live()?.prepare_c_storage(tid,deadline)?;
+    let m=s.target_mut()?.live()?.prepare_c_storage(deadline)?;
     Ok(layout(m))
 }
 fn layout(m:aidbg_engine::script::session::inferior::CStorage)->Shared {

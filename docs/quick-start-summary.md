@@ -24,7 +24,7 @@ int main(void) {
 }
 ```
 
-DWARF supplies fields, bit offsets and layout. Use `extern struct Packet packet;` for C tags or `extern Port ports[343];` for a typedef. For GDB use `gdb({command:"p packet.id; ptype packet"})`, `gdb({command:"info threads"})`, `gdb({command:"thread apply all bt"})`. Request a stack or frame only when needed, as it can briefly stop threads.
+DWARF supplies layouts. Both `extern Packet packet;` and `extern struct Packet packet;` work. Reads, local arrays and struct copies need no `tid`. For GDB use `gdb({command:"p packet.id; ptype packet"})`, `gdb({command:"info threads"})`, `gdb({command:"thread apply all bt"})`. Request a stack or frame only when needed, as it can briefly stop threads.
 
 ## Catch a function entry
 

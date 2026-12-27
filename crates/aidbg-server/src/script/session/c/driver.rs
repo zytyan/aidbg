@@ -68,23 +68,23 @@ impl Task {
             if let Target::Live(live)=target {
                 if live.cleanup_deadline().is_some(){return Err(error("C_TARGET_BUSY: recovery pending"))}
                 if plan.role!=Role::Reader {
-                    live.check_c_control(plan.waits || !plan.code.requires_thread() && !plan.storage)?;
+                    live.check_c_control(plan.waits || !plan.code.requires_thread() && !plan.shared)?;
                 }
             }
         }
         let p=&plan.code;
         if p.has_main(){
             self.jobs.start(s.wake.clone())?;
-            let shared=if plan.storage {
+            let shared=if plan.shared {
                 let start=Instant::now();
                 self.guard(s)?;
-                let m=storage::prepare(s,self.tid.ok_or("C_THREAD_REQUIRED")?)?;
+                let m=storage::prepare(s)?;
                 self.map_us=start.elapsed().as_micros() as u64;
                 Some(m)
             }else{storage::reservation(s)};
             self.reader=s.target.as_ref().map(Target::c_reader).transpose()?;
             let bindings=aidbg_c::Bindings{shared,imports:plan.imports.clone()};
-            if plan.storage {self.window=Some(s.target_mut()?.live()?.c_window(self.cancel.clone())?)}
+            if plan.shared {self.window=Some(s.target_mut()?.live()?.c_window(self.cancel.clone())?)}
             let store=self.window.as_ref();
             let mut memory=storage::Memory{reader:self.reader.as_ref(),store,output:&mut self.output,
                 gate:None,epoch:0,cancel:&self.cancel,deadline:None};
@@ -111,7 +111,7 @@ impl Task {
         let deadline=self.scope.work_deadline();
         let budget=deadline.map_or(Duration::from_millis(1),|d|d.saturating_duration_since(Instant::now()).min(Duration::from_micros(500)));
         let epoch=s.target.as_ref().map_or(0,Target::memory_epoch);
-        if plan.storage {storage::verify(s)?}
+        if plan.shared {storage::verify(s)?}
         // Slices never borrow the trace owner. Even the exclusive task only
         // receives a checked view of its local side of shared storage.
         let window=self.window.clone();
@@ -386,7 +386,7 @@ impl State {
                 task.failure=Some(("failed","calling",message.clone()));
                 task.cancel.store(true,Ordering::Release);
                 self.c.quarantined=Some(message);
-                if task.plan.as_ref().is_some_and(|p|p.storage) && let Some(Target::Live(live))=&mut self.target{live.quarantine_c_storage()}
+                if task.plan.as_ref().is_some_and(|p|p.shared) && let Some(Target::Live(live))=&mut self.target{live.quarantine_c_storage()}
             }
         }
         Ok(())

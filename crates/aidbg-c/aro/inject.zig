@@ -247,6 +247,8 @@ pub fn lookup(p: *Parser, tok: u32, kind: Symbols.Kind) Error!?Symbols.Symbol {
         cached.value_ptr.* = if (try query(op,0,name)) |f| f.id else null;
     const id = cached.value_ptr.* orelse {
         if (full != null) return error.FatalError;
+        // Match the parser's bare struct names, keeping real typedefs first.
+        if (kind == .typedef) return lookup(p, tok, .@"struct");
         return null;
     };
     return .{ .name = try Str.intern(p.comp, spelling), .ty = try resolve(p,id,0,name), .tok = tok, .kind = kind, .val = .{} };

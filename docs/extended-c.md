@@ -23,7 +23,7 @@ int main(void) {
 }
 ```
 
-- `extern struct Node root;`, `extern Port ports[343];` and `extern demo::Node ports[343];` use target debug types. Use `gdb({command:"ptype ports"})` when unsure. For a missing layout, provide ordinary C declarations before their first use.
+- Use `extern Node root;` or `extern struct Node root;` for a DWARF struct. You can also write `struct Pair { int a, b; };` then `Pair pair = {1, 2};`. Ordinary C names take precedence. Use `struct Pair` if a variable or typedef hides the tag. Use `gdb({command:"ptype ports"})` when unsure. For a missing layout, provide ordinary C declarations before their first use.
 - Reads may coalesce. Use `volatile` for every access that must read again. A running process can change between reads. A bulk read does not imply an atomic snapshot.
 - You can inspect a function-pointer field, compare it with zero or print its address. Use a named function with a verified prototype for a target call. Indirect calls are unsupported.
 - The VM checks accesses against the live process or captured core. An invalid address fails the task. Direct stores to target data are denied. You may update script variables and buffers. A native function can write real memory.
@@ -150,18 +150,19 @@ This example assumes the start failure retains no pointer and every return from 
 
 ```
 c_run({src:"unsigned sample_total = 0;"})
-c_run({tid:3142,src:"extern unsigned sample_total; int main(void){return ++sample_total;}"})
-c_run({tid:3142,src:"extern unsigned sample_total; int main(void){return ++sample_total;}"})
+c_run({src:"extern unsigned sample_total; int main(void){return ++sample_total;}"})
+c_run({src:"extern unsigned sample_total; int main(void){return ++sample_total;}"})
 ```
 
-With a suitable thread the last two results are 1 and 2. Without `main` a translation unit registers definitions and returns `rc:null`. Give globals unique names. Reuse one with a compatible `extern`. Keep reusable types and helpers in a definition-only unit. Helpers and ordinary declarations in a program with `main` are local to that submission. An explicitly defined global or `static` uses persistent storage. A new submission creates a new translation unit. Put a helper with a block `static` in a definition-only unit to reuse its state.
+On a live target the last two results are 1 and 2. Script storage needs no `tid`. Without `main` a translation unit registers definitions and returns `rc:null`. Give globals unique names. Reuse one with a compatible `extern`. Keep reusable types and helpers in a definition-only unit. Helpers and ordinary declarations in a program with `main` are local to that submission. An explicitly defined global or `static` uses persistent storage. A new submission creates a new translation unit. Put a helper with a block `static` in a definition-only unit to reuse its state.
 
 `c_clear({})` removes the current target's script definitions and persistent objects when idle. First verify the target has finished using their addresses. This has no effect on target heap allocations.
 
 ## Storage, execution and limits
 
-- The compiler uses Aro and Cranelift to produce checked VM bytecode. Ordinary scalar temporaries need no target stack. Addressable script locals use a bounded shared page, typically 4096 bytes. The compiler checks peak simultaneous lifetimes and the VM verifies accesses. Use smaller chunks, limit array lifetimes or read an `extern` array directly. Globals, statics and target-facing string literals use a separate page.
-- Calls and access to shared objects require `tid`, a live target and a working scratchpad. Core inspection is read-only. Avoid addressable scratch arrays when reading a core.
+- For reads, core inspection and observation, use ordinary locals such as `int counts[4] = {0};`, `Packet copy = packet;` and `const char *label = ok ? "ok" : "error";`. The VM keeps temporary data private. These operations need no target mapping or `tid`.
+- Only target function calls require `tid`. Supplying it also restricts `aidbg_wait` to that thread. Calls and access to persistent objects need a live target. To give C objects stable target addresses, these programs use shared pages when needed. First setup can briefly pause the process and needs scratchpad support.
+- Addressable locals share a stack budget of one page per execution, typically 4096 bytes. Aro and Cranelift produce checked VM bytecode. The compiler checks peak simultaneous lifetimes and the VM checks access bounds. Limit array lifetimes or read an `extern` array directly. Globals, statics and target-visible string literals use a separate persistent page.
 - Built-ins include `printf`, `fprintf`, `puts`, `fputs`, `putchar`, `fflush` and the memory functions `memset`, `memcpy`, `memmove` and `memcmp`. Memory functions accept up to 64 KiB per operation. Use `memmove` for overlap. Other declared library functions may require calls into the target.
 - Include selected LP64 declarations from `aidbg.h`, `stdio.h`, `stdint.h`, `stddef.h`, `stdbool.h`, `stdalign.h`, `inttypes.h`, `limits.h`, `stdlib.h`, `string.h`, `math.h` and `unistd.h`. Supply missing declarations directly. Source is UTF-8, at most 64 KiB. Use exactly one of `src`, `client` and `server`. File names end in `.c`.
 - A task has a 30 s deadline. The interpreter also limits instruction count, execution time, transfer volume and output (1 MiB). Choose a short observation window and print a summary. `C_CAPTURE_OVERRUN` means a burst exceeded queue capacity. Inspect `hits.observed`, `delivered` and `discarded` before drawing conclusions.

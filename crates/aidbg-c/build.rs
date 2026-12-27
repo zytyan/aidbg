@@ -44,6 +44,9 @@ fn patch(root: &Path) {
         r#"if (@import("inject.zig").qualified(name_tok)) return @import("inject.zig").lookup(p, name_tok, .typedef);
     const prev = s.lookup(name, .vars) orelse s.lookup(name, .tags) orelse
         return if (no_type_yet) null else @import("inject.zig").lookup(p, name_tok, .typedef);"#);
+    // Aro already resolves a struct tag as a type for error recovery. Keep
+    // that resolution (including ordinary-name shadowing) as a C extension.
+    edit(&mut syms, "            try p.errStr(.must_use_struct, name_tok, p.tokSlice(name_tok));\n", "");
     edit(&mut syms,
         "const prev = (if (next_tok_id == .semicolon) s.get(name, .tags) else s.lookup(name, .tags)) orelse return null;",
         r#"const prev = (if (next_tok_id == .semicolon) s.get(name, .tags) else s.lookup(name, .tags)) orelse

@@ -28,7 +28,7 @@ int main(void) {
 }
 ```
 
-Use the target name and type directly. DWARF resolves C tags, typedefs and qualified C++ types. If the declaration is unavailable, write the exact struct before `extern`. A read from a running process may see changes. Use `volatile` for reads that must be repeated.
+Use the target name and type directly. DWARF resolves C tags, typedefs and qualified C++ types. Use `extern Packet packet;` or `extern struct Packet packet;`. Local arrays, struct copies and string literals work without `tid`, including on a core. If the declaration is unavailable, write the exact struct before `extern`. A read from a running process may see changes. Use `volatile` for reads that must be repeated.
 
 ## GDB inspection
 
@@ -83,7 +83,7 @@ int main(void) {
 3. During the wait you may submit one independent reader, for example `c_run({src:"extern unsigned target_word; int main(void){return target_word;}"})`. Keep the two task IDs and cursors separate. Work pauses for hit handling and restoration.
 4. `script_wait({script_id:41,result_wait_ms:1000})` waits for completion. If finished, read all pages and check the sample count, `rc` and cleanup. For an early exit use `script_cancel({script_id:41})`, then observe that ID until cleanup is confirmed.
 
-One independent reader and one observation can coexist. Calls, shared buffers, persistent objects, explicit pauses and publishing definitions require exclusive access for the whole task. A program that waits and **later** calls the target is exclusive from the start. `C_TARGET_BUSY` identifies the conflicting task. Use `status({})` and wait or cancel deliberately. Replacing the target, opening a core and changing debugger state also require idle ownership.
+One independent reader and one observation can coexist. Private local arrays and struct copies work in either task. Calls, persistent objects, explicit pauses and publishing definitions require exclusive access for the whole task. A program that waits and **later** calls the target is exclusive from the start. `C_TARGET_BUSY` identifies the conflicting task. Use `status({})` and wait or cancel deliberately. Replacing the target, opening a core and changing debugger state also require idle ownership.
 
 ## Results and retries
 

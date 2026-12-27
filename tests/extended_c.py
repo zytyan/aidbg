@@ -278,6 +278,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="aidbg-ext-") as tmp:
         root=Path(tmp)
         try:
+            if not args.abi:
+                with tempfile.TemporaryDirectory(prefix="aidbg-private-") as trial:
+                    with session(bins,executable,Path(trial),scratch=False) as (c,app):
+                        check_private(c,app)
             with session(bins,executable,root) as (c,app):
                 check_abi(c,app)
                 if not args.abi:
@@ -302,6 +306,51 @@ def main():
                     for f in (root/"events.jsonl",root/"resumed.jsonl"):
                         if f.exists(): out.write(f.read_bytes())
 
+def check_private(c,app):
+    count=app.send()[2]
+    # A copy, a local array and conditional strings all used to demand a
+    # mapping. Neither a reader nor an all-thread observer needs one.
+    src=r'''#include <stdio.h>
+        extern Packet packet;
+        int main(void){
+            Packet copy=packet;
+            unsigned ids[2]={copy.id,copy.port->next->id};
+            printf("%s %u\n",ids[0]>100 ? "above" : "ok",ids[0]);
+            return ids[0]+ids[1];
+        }'''
+    watch=c.c('''#include <aidbg.h>
+        int main(void) {
+            unsigned seq[2]={0};
+            int n=0;
+            while (aidbg_wait(4000)) {
+                if (aidbg_hit("check_site")) {
+                    target_local sequence;
+                    seq[n++]=sequence;
+                    if (n==2) return seq[0]+seq[1];
+                }
+            }
+            return -1;
+        }''',until="armed")
+    assert watch["status"]=="armed" and watch["role"]=="observer",watch
+    reader=c.c(src)
+    assert_rc(reader,165)
+    assert reader["role"]=="reader" and output(reader)=="above 123\n",reader
+    app.send(b"B")
+    result=c.wait(watch["script_id"])
+    assert_rc(result,3)
+    assert result["hits"]["delivered"]==2,result
+    for page in [reader,result]:
+        assert page["tid"] is None and page["map_us"]==page["shared_read"]==page["shared_written"]==0,page
+        assert not page["calls"]["dispatched"] and page["restored"],page
+    c.eval("int main(){char x[8]={0};return *x;}",0,thread=False)
+    c.eval(src,165,"above 123\n",thread=True)
+    c.rejects("int main(){static int keep=1;return keep;}","C_SHARED_UNAVAILABLE")
+    c.rejects(FILENAME,"C_THREAD_REQUIRED")
+    assert not app.maps() and app.send()[2]==count
+    app.progress()
+    print("Private reader and all-thread observer ran together without a scratchpad or mapping")
+
+
 def check_debug_init(c,app):
     start=app.send()[2]
     c.eval('''extern demo::Node ports[343]; int main(){
@@ -313,7 +362,7 @@ def check_debug_init(c,app):
     c.eval('int main(){struct OptIf p={15u,1u,0xffffffffu};return p.package_type+p.panel_port+(p.lane_bit_map==~0u);}',17)
     c.eval('int main(){struct OptIf p; p.package_type=15; p.panel_port=1; return p.package_type+p.panel_port;}',16)
     c.eval("int main(){struct Packet p={'A',42,0};return p.tag+p.id;}",107)
-    c.eval("int main(){static struct OptIf p={.panel_port=2}; return p.panel_port;}",2)
+    c.eval("int main(){static OptIf p={.panel_port=2}; return p.panel_port;}",2,thread=False)
     c.eval("int main(){return ((struct OptIf){.lane_bit_map=10,.package_type=1}).lane_bit_map;}",10)
     c.eval("int plus(const demo::Node *p){return p->id+1;} extern demo::Node ports[343]; int main(){return plus(ports);}",38,thread=False)
     c.eval("int plus(const demo::Node *p){return p->id+1;}",None,thread=False)
@@ -330,8 +379,8 @@ def check_debug_init(c,app):
             return rc;
         }''',0,"present=1")
     assert app.send()[2]==start+1
-    c.eval("typedef struct {unsigned z, a; } LocalPair;",None,thread=False)
-    c.eval('int main(){LocalPair pair={7,2};return pair.z+pair.a*10;}',27)
+    c.eval("struct LocalPair {unsigned z, a; };",None,thread=False)
+    c.eval('int main(){LocalPair pair={7,2};return pair.z+pair.a*10;}',27,thread=False)
     print("DWARF positional initialization, named writes and one native call passed")
 
 
@@ -363,10 +412,42 @@ def check_live(c,app):
     c.eval("extern struct Packet packet; int main(){return packet.id + packet.port->next->id;}",165,thread=False)
     c.eval(f"extern unsigned located@{app.executable.name}+0x{app.word-app.base:x}; int main(){{return located;}}",91,thread=False)
     assert not app.maps()
+    # First use of persistent storage may set up a process mapping. No
+    # thread filter or caller is implied. Subsequent readers stay private.
+    c.eval("unsigned first_total=38;",None,thread=False)
+    assert not app.maps()
+    watch=c.c('''#include <aidbg.h>
+        extern unsigned first_total;
+        int main(void) {
+            int first=0;
+            while (aidbg_wait(4000)) {
+                if (aidbg_hit("check_site")) {
+                    target_local sequence;
+                    first_total+=sequence;
+                    if (first) return first==aidbg_tid() ? -2 : first_total;
+                    first=aidbg_tid();
+                }
+            }
+            return -1;
+        }''',until="armed")
+    assert watch["status"]=="armed" and watch["role"]=="exclusive" and watch["tid"] is None,watch
+    assert len(app.maps())==5
+    # Both senders are created after the first mapping and probe setup.
+    app.send(b"B")
+    page=c.wait(watch["script_id"])
+    assert_rc(page,41)
+    assert page["hits"]["delivered"]==2 and page["shared_written"]>0,page
+    assert page["restored"] and not page["calls"]["dispatched"] and page["tid"] is None,page
+    read=c.c('extern Packet packet; int main(){Packet p=packet; return p.id;}')
+    assert_rc(read,123)
+    assert read["role"]=="reader" and read["shared_read"]==read["shared_written"]==read["map_us"]==0,read
+    c.eval("extern unsigned first_total; int main(){return ++first_total;}",42,thread=False)
+    c.tool("c_clear")
     c.eval(FILENAME,0,"filename=optics.xml\n")
     c.eval(FILENAME.replace("extern int", 'extern "C" int'),0,"filename=optics.xml\n")
     c.eval("#include <string.h>\n"+FILENAME.replace("char name[64] = {0};","char name[64]; memset(name, 0, sizeof name);"),0,"filename=optics.xml\n")
     c.eval(OPTICAL,0,"present=1\n")
+    c.eval(OPTICAL.replace("typedef struct {","struct OptIf {").replace("} OptIf;","};"),0,"present=1\n")
     c.eval(ASYNC,0,"value=45\n")
     c.eval("extern Port *find_port(unsigned);int main(){return find_port(0)->next->id;}",42)
     c.eval('extern int take_literal(const char*);int main(){return take_literal("aidbg");}',1)
@@ -384,7 +465,7 @@ def check_controls(c,app):
         ("C_MAIN_SIGNATURE","int main(int x){return x;}",False),
         ("C_THREAD_REQUIRED",FILENAME,False),
         ("C_THREAD_REQUIRED",ABI,False),
-        ("C_THREAD_REQUIRED","int main(){char x[8]={0};return *x;}",False),
+        ("C_WRITE_DENIED","extern unsigned target_word; int main(){int x[2]={0}; target_word=x[0];}",False),
         ("C_GLOBAL_EXISTS","unsigned target_word=999;",False),
         ("C_WRITE_DENIED","extern unsigned target_word; int main(){target_word=7;}",False),
         ("C_WRITE_DENIED","#include <string.h>\nextern unsigned target_word; int main(){memset(&target_word,0,sizeof target_word);}",True),
@@ -753,21 +834,32 @@ def check_definitions(c,app):
     count=app.send()[2]
     c.eval("unsigned aidbg_samples=10;",None,thread=False)
     increment="extern unsigned aidbg_samples; int main(){return ++aidbg_samples;}"
-    c.eval(increment,11)
-    c.eval(increment,12)
+    c.eval(increment,11,thread=False)
+    c.eval(increment,12,thread=False)
     c.rejects("unsigned rejected=1;unsigned aidbg_samples=3;","C_GLOBAL_EXISTS")
     c.rejects("extern int aidbg_samples;int main(){return ++aidbg_samples;}","C_DECLARATION",thread=True)
     c.eval("unsigned rejected=2;",None,thread=False)
     c.eval("unsigned hits=4; static int total=3; int extra(void){return ++total;}",None,thread=False)
-    c.eval("int main(){return extra();}",4)
-    c.eval("int main(){return extra();}",5)
+    c.eval("int main(){return extra();}",4,thread=False)
+    c.eval("int main(){return extra();}",5,thread=False)
     # Release the retained pointer in the target before clearing its storage.
     c.eval("extern unsigned hits; extern void retain(unsigned *); int main(){retain(&hits);}",0)
+    c.eval("extern unsigned hits; int main(){return hits;}",4,thread=False)
     c.eval("extern unsigned use_retained(void); int main(){return use_retained();}",5)
     c.eval("extern unsigned hits; extern void retain(unsigned *); int main(){retain(0);return hits;}",5)
+    # The string can only be reached via the saved pointer in the next
+    # submission. Readers with no such grant cannot access the reservation.
+    c.eval('const char *saved_label; int main(){saved_label="aidbg";}',0,thread=False)
+    c.eval("extern const char *saved_label; int main(){return puts(saved_label)<0;}",0,"aidbg\n",thread=False)
+    c.rejects("extern const char *saved_label; int main(){((char *)saved_label)[0]=0;}","C_WRITE_DENIED")
+    c.eval("extern const char *saved_label; extern int take_literal(const char *); int main(){return take_literal(saved_label);}",1)
+    address=app.send()[-1]
+    assert address>0
+    c.rejects(f"int main(){{char data[4];return *(char*){address}UL;}}","C_BOUNDS")
     c.tool("c_clear")
+    c.rejects(f"int main(){{return *(char*){address}UL;}}","C_BOUNDS")
     c.eval("unsigned aidbg_samples=20;",None,thread=False)
-    c.eval(increment,21)
+    c.eval(increment,21,thread=False)
     bad=c.c("int main(){return extra();}",tid=app.pid,invalid=True)
     assert not bad["calls"]["dispatched"]
     c.tool("c_clear")

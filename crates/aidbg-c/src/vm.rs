@@ -1,7 +1,7 @@
 //! Resumable, single-owner interpreter. Remote addresses are always numbers.
 //! Only the embedding session may touch mappings or dispatch a native function.
 use crate::{Abi,Definitions,Error,Program,Result,Stream,
-    bytecode::{Access,Action,Bulk,Instruction},module::{Key,Region},numeric};
+    bytecode::{Access,Action,Bulk,Instruction},module::Key,numeric};
 use std::{collections::BTreeSet,sync::Arc,time::{Duration,Instant}};
 
 const WINDOW:usize=65536;
@@ -90,6 +90,8 @@ impl Register {
 #[derive(Debug,Clone,Copy)]
 pub(crate) struct Bound {
     base:u64,
+    size:usize,
+    constant:bool,
     local:bool,
     active:bool,
     generation:u32,
@@ -99,17 +101,18 @@ pub(crate) struct Bound {
 }
 
 impl Bound {
-    pub fn remote(base:u64,stride:usize,batch:bool,volatile:bool)->Self {
-        Self{base,local:false,active:true,generation:0,stride,batch,volatile}
+    pub fn remote(base:u64,size:usize,stride:usize,batch:bool,volatile:bool)->Self {
+        Self{base,size,constant:true,local:false,active:true,generation:0,stride,batch,volatile}
     }
-    pub fn local(base:u64,active:bool)->Self {
-        Self{base,local:true,active,generation:0,stride:0,batch:false,volatile:false}
+    pub fn local(base:u64,size:usize,active:bool,constant:bool)->Self {
+        Self{base,size,constant,local:true,active,generation:0,stride:0,batch:false,volatile:false}
     }
 }
 
 pub(crate) struct Layout {
     pub objects:Vec<Bound>,
     pub initialize:BTreeSet<Key>,
+    pub private:Vec<u8>,
 }
 
 struct Cache { start:u64, bytes:Vec<u8>, epoch:u64, stride:usize, width:usize }
@@ -126,7 +129,9 @@ impl Cache {
 }
 
 // Non-canonical on x86-64, outside Linux user memory on AArch64. A
-// synthetic address alone never grants access, including after a cast.
+// synthetic address never exposes a host pointer. Private C storage and
+// read-only frame captures use separate ranges and lifetime checks.
+pub(crate) const PRIVATE_BASE:u64 = 0xfffd_0000_0000_0000;
 const SNAPSHOT_BASE:u64 = 0xfffe_0000_0000_0000;
 struct Capture { generation:u32, bytes:Vec<u8> }
 fn snapshot_base(generation:u32)->u64 {SNAPSHOT_BASE+(u64::from(generation)<<17)}
@@ -141,6 +146,8 @@ pub struct Execution {
     generation:u32,
     objects:Vec<Bound>,
     shared:Option<Shared>,
+    private:Vec<u8>,
+    private_transfer:u64,
     cache:Option<Cache>,
     done:bool,
 }
@@ -157,6 +164,7 @@ impl Execution {
         let regs=vec![Register::default();program.code.registers];
         if let Some(s)=bindings.shared {next.initialize(&layout,s.statics,mem)?;}
         Ok(Self{program,regs,pc:0,pending:None,objects:layout.objects,shared:bindings.shared,
+            private:layout.private,private_transfer:0,
             cache:None,expected_capture:None,captures:vec![],generation:0,done:false,stats:Statistics::default()})
     }
     pub fn resume_capture(&mut self,bytes:Vec<u8>)->Result<()> {
@@ -207,15 +215,19 @@ impl Execution {
             }
             if b.local {return Ok(Some(i));}
         }
-        if let Some(s)=self.shared && addr<s.end && end>s.start {
+        // Integer round trips and pointer fields loaded from C objects can
+        // lose provenance. Never let either reserved range fall through to
+        // target reads, even in a reader with no shared-memory grant.
+        let private=addr>=PRIVATE_BASE || end>PRIVATE_BASE;
+        if private || self.shared.is_some_and(|s|addr<s.end && end>s.start) {
             if ptr.object.is_none() {
                 for (i,b) in self.objects.iter().enumerate() {
-                    if b.local && b.active && addr>=b.base && end<=range(b.base,self.program.objects[i].size)? {
+                    if b.local && b.active && addr>=b.base && end<=range(b.base,b.size)? {
                         return Ok(Some(i));
                     }
                 }
             }
-            return Err(bounds("shared C storage"));
+            return Err(bounds(if private {"private C storage"} else {"shared C storage"}));
         }
         if addr==0 && n>0 {return Err(Error::new("C_READ",0,"null pointer"));}
         Ok(None)
@@ -269,6 +281,31 @@ impl Execution {
         Ok(())
     }
 
+    fn private_slice(&mut self,addr:u64,n:usize)->Result<&mut [u8]> {
+        let off=addr.checked_sub(PRIVATE_BASE).ok_or_else(address_error)? as usize;
+        self.private_transfer+=n as u64;
+        self.private.get_mut(off..off.checked_add(n).ok_or_else(address_error)?)
+            .ok_or_else(||bounds("private C storage"))
+    }
+    fn read_local(&mut self,addr:u64,out:&mut [u8],mem:&mut impl Memory)->Result<()> {
+        if addr>=PRIVATE_BASE {
+            out.copy_from_slice(self.private_slice(addr,out.len())?);
+        } else {
+            mem.read_shared(addr,out)?;
+            self.stats.shared_read+=out.len() as u64;
+        }
+        Ok(())
+    }
+    fn write_local(&mut self,addr:u64,data:&[u8],mem:&mut impl Memory)->Result<()> {
+        if addr>=PRIVATE_BASE {
+            self.private_slice(addr,data.len())?.copy_from_slice(data);
+        } else {
+            mem.write_shared(addr,data)?;
+            self.stats.shared_written+=data.len() as u64;
+            self.cache=None;
+        }
+        Ok(())
+    }
     fn read(&mut self,ptr:Register,addr:u64,a:Access,mem:&mut impl Memory)->Result<u64> {
         let n=a.bytes as usize;
         let mut value=[0u8;8];
@@ -276,8 +313,7 @@ impl Execution {
         if ptr.capture.is_some() {
             value[..n].copy_from_slice(&self.snapshot(ptr,addr,n)?[..n]);
         } else if self.check(ptr,addr,n)?.is_some() {
-            mem.read_shared(addr,&mut value[..n])?;
-            self.stats.shared_read+=n as u64;
+            self.read_local(addr,&mut value[..n],mem)?;
         } else if !a.volatile && let Some(id)=ptr.object
             && self.objects[id as usize].batch {
             let i=id as usize;
@@ -301,20 +337,16 @@ impl Execution {
         let Some(i)=self.check(ptr,addr,n)? else {
             return Err(Error::new("C_WRITE_DENIED",0,"direct writes to target objects are not supported"));
         };
-        if self.program.objects[i].constant && !matches!(self.program.objects[i].region,Region::Frame(_)) {
+        if self.objects[i].constant {
             return Err(Error::new("C_WRITE_DENIED",0,"constant C object"));
         }
         let mut data=word.to_le_bytes();
         if a.shift!=0 || a.bits!=8*a.bytes {
-            mem.read_shared(addr,&mut data[..n])?;
-            self.stats.shared_read+=n as u64;
+            self.read_local(addr,&mut data[..n],mem)?;
             crate::module::set_bits(&mut data[..n],a.shift as usize,a.bits as usize,word)
                 .ok_or_else(||bounds("bit field"))?;
         }
-        mem.write_shared(addr,&data[..n])?;
-        self.stats.shared_written+=n as u64;
-        self.cache=None;
-        Ok(())
+        self.write_local(addr,&data[..n],mem)
     }
 
     fn string(&mut self,ptr:Register,precision:Option<usize>,mem:&mut impl Memory)->Result<Vec<u8>> {
@@ -332,14 +364,13 @@ impl Execution {
             let mut n=(limit-bytes.len()).min(64).min(4096-(addr as usize % 4096));
             if let Some(i)=local.or_else(||ptr.object.map(|x|x as usize)) {
                 let object=self.objects[i];
-                let length=self.program.objects[i].size;
+                let length=object.size;
                 if length!=0 {n=n.min((range(object.base,length)?-addr) as usize);}
                 if object.volatile {n=1;}
             }
             let chunk=if local.is_some() {
                 let mut tmp=vec![0;n];
-                mem.read_shared(addr,&mut tmp)?;
-                self.stats.shared_read+=n as u64;
+                self.read_local(addr,&mut tmp,mem)?;
                 tmp
             } else {
                 self.remote(addr,n,mem)?
@@ -361,8 +392,7 @@ impl Execution {
         if ptr.capture.is_some() {return Ok(self.snapshot(ptr,ptr.word,n)?[..n].to_vec());}
         if self.check(ptr,ptr.word,n)?.is_some() {
             let mut bytes=vec![0;n];
-            mem.read_shared(ptr.word,&mut bytes)?;
-            self.stats.shared_read+=n as u64;
+            self.read_local(ptr.word,&mut bytes,mem)?;
             return Ok(bytes);
         }
         self.remote(ptr.word,n,mem)
@@ -382,7 +412,7 @@ impl Execution {
         let Some(i)=self.check(dst,dst.word,n)? else {
             return Err(Error::new("C_WRITE_DENIED",0,"memory operations can only write script-owned objects"));
         };
-        if self.program.objects[i].constant && !matches!(self.program.objects[i].region,Region::Frame(_)) {
+        if self.objects[i].constant {
             return Err(Error::new("C_WRITE_DENIED",0,"constant C object"));
         }
         let bytes=if matches!(op,Bulk::Fill) {vec![src.word as u8;n]}else{
@@ -391,9 +421,7 @@ impl Execution {
             }
             self.block_read(src,n,lit[1].as_deref(),mem)?
         };
-        mem.write_shared(dst.word,&bytes)?;
-        self.stats.shared_written+=n as u64;
-        self.cache=None;
+        self.write_local(dst.word,&bytes,mem)?;
         Ok(dst)
     }
 
@@ -412,8 +440,9 @@ impl Execution {
                 b.active=true;
                 let size=self.program.objects[*i].size;
                 // Never expose bytes from a previous activation through a local.
-                mem.write_shared(b.base,&vec![0;size])?;
-                self.stats.shared_written+=size as u64;
+                let base=b.base;
+                if base>=PRIVATE_BASE {self.private_slice(base,size)?.fill(0);}
+                else {self.write_local(base,&vec![0;size],mem)?;}
                 0
             }
             Action::DropCapture=>{
@@ -426,8 +455,7 @@ impl Execution {
                 if !object.local || !object.active || data.len()!=self.program.objects[*i].size {
                     return Err(bounds(&self.program.objects[*i].name));
                 }
-                mem.write_shared(object.base,data)?;
-                self.stats.shared_written+=data.len() as u64;
+                self.write_local(object.base,data,mem)?;
                 0
             }
             Action::Offset{stride,negative,signed}=>return self.offset(arg(0),arg(1).word,*stride,*negative,*signed),
@@ -489,7 +517,7 @@ impl Execution {
             if self.stats.instructions.is_multiple_of(128) {
                 let elapsed=start.elapsed();
                 if self.stats.instructions>=MAX_INSTRUCTIONS || self.stats.elapsed+elapsed>=Duration::from_secs(2)
-                    || self.stats.remote_bytes+self.stats.shared_read+self.stats.shared_written>MAX_TRANSFER {
+                    || self.stats.remote_bytes+self.stats.shared_read+self.stats.shared_written+self.private_transfer>MAX_TRANSFER {
                     return Err(Error::limit("C execution budget exhausted"));
                 }
                 if self.stats.instructions>=slice_end || elapsed>=budget {return Ok(Step::Yield);}

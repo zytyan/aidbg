@@ -322,6 +322,15 @@ def validate_native_gdb(client, fixture, owned):
 def validate_sources(client,directory):
     result=client.c("int main(void){return 42;}")
     assert_rc(result,42)
+    local=client.c("""struct Pair { int a, b; };
+        int main(void) {
+            Pair p={10,7};
+            Pair *q=&p;
+            int data[2]={q->a,p.b};
+            return data[0]+data[1];
+        }""")
+    assert_rc(local,17)
+    assert local["role"]=="reader" and local["map_us"]==local["shared_read"]==local["shared_written"]==0,local
     code='#include <stdio.h>\nint main(void){puts("hello"); return 7;}'
     for source in ["client","server"]:
         file=directory/f"hello-{source}.c"

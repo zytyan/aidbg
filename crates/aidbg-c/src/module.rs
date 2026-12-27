@@ -87,6 +87,7 @@ struct Definition {
     ty:String,
     linkage:Linkage,
     align:usize,
+    constant:bool,
     initial:Arc<[u8]>,
     position:u32,
 }
@@ -172,7 +173,7 @@ impl Unit {
             let mut initial=vec![0;size];
             if n.child()!=0 {static_init(t,n.child(),n.ty,&mut initial)?;}
             u.definitions.push(Definition{
-                key:(u.id,id),name:n.name().into(),linkage,ty:n.detail.clone(),align:n.ty.align as usize,initial:initial.into(),position:n.pos,
+                key:(u.id,id),name:n.name().into(),linkage,ty:n.detail.clone(),align:n.ty.align as usize,constant:n.ty.constant(),initial:initial.into(),position:n.pos,
             });
         }
         Ok(u)
@@ -287,19 +288,21 @@ pub struct Program {
 }
 impl Program {
     pub fn shareable(&self)->bool {
-        self.has_main() && self.unit.definitions.is_empty() && self.literals.is_empty() && !self.requires_thread()
-    }
-    pub fn needs_storage(&self)->bool {
-        self.objects.iter().any(|o| !matches!(o.region,Region::External(_)))
+        self.has_main() && self.unit.definitions.is_empty() && !self.requires_thread()
     }
     pub fn has_main(&self)->bool { self.unit.main.is_some() }
     pub fn id(&self)->u64 { self.unit.id }
     pub fn definitions(&self)->impl Iterator<Item=(&str,u32)> {self.unit.global_names()}
     pub fn instructions(&self)->usize {self.code.instructions.len()}
     pub fn requires_thread(&self)->bool {
-        !self.functions.is_empty() || self.objects.iter().any(|o| !matches!(o.region,Region::External(_)))
+        !self.functions.is_empty()
     }
 }
+
+/// Where an invocation's addressable C objects live. Target externs are
+/// resolved separately and never become writable through a storage grant.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Storage { None, Private, Shared }
 
 #[derive(Clone,Debug)]
 struct Slot { def:Definition, offset:usize, initialized:bool }
@@ -358,20 +361,25 @@ impl Definitions {
         }
         let unit=&p.unit;
         if self.0.published.contains(&unit.id) {return Ok(self.clone());}
-        // An entry unit is ephemeral. Only explicit storage survives main.
-        if p.has_main() && unit.definitions.is_empty() && p.literals.is_empty() {return Ok(self.clone())}
-        if unit.definitions.is_empty() && p.literals.is_empty()
+        let mut next=self.clone();
+        for d in &unit.definitions {Self::add_slot(Arc::make_mut(&mut next.0),d,cap)?;}
+        // A reader's string literals are part of the execution, not the
+        // session. Check imports against the new definitions as well, in
+        // case an inlined helper references a global defined by this unit.
+        let publish_literals=!p.literals.is_empty() && next.storage(p)?==Storage::Shared;
+        if p.has_main() && unit.definitions.is_empty() && !publish_literals {return Ok(next)}
+        if unit.definitions.is_empty() && !publish_literals
             && unit.types.iter().all(|d|self.0.declarations.contains(d))
             && unit.prototypes.keys().all(|name|self.0.prototypes.contains_key(name))
             && unit.functions.len()==usize::from(p.has_main()) {
-            return Ok(self.clone());
+            return Ok(next);
         }
-        let mut next=self.clone();
         let table=Arc::make_mut(&mut next.0);
-        for d in &unit.definitions {Self::add_slot(table,d,cap)?;}
-        for (&key,initial) in &p.literals {
-            Self::add_slot(table,&Definition{key,name:"string literal".into(),ty:"const char[]".into(),initial:initial.clone(),
-                linkage:Linkage::Private,align:1,position:0},cap)?;
+        if publish_literals {
+            for (&key,initial) in &p.literals {
+                Self::add_slot(table,&Definition{key,name:"string literal".into(),ty:"const char[]".into(),initial:initial.clone(),
+                    linkage:Linkage::Private,align:1,constant:true,position:0},cap)?;
+            }
         }
         for (name,&id) in &unit.functions {
             if p.has_main() || unit.tree[id].bits&4!=0 {continue;}
@@ -381,7 +389,7 @@ impl Definitions {
             }
             table.helpers.insert(name.clone(),(unit.clone(),id));
         }
-        for d in &unit.types {
+        for d in unit.types.iter().filter(|_|!p.has_main() || !unit.definitions.is_empty()) {
             if table.declarations.insert(d.clone()) {
                 table.prelude.push_str(d);
                 table.prelude.push('\n');
@@ -397,7 +405,7 @@ impl Definitions {
         if table.prelude.len()>4*crate::SOURCE_LIMIT || table.helpers.len()>512 {
             return Err(Error::limit("C declaration environment full"));
         }
-        if !unit.definitions.is_empty() || !p.literals.is_empty() || unit.functions.len()>usize::from(p.has_main()) {
+        if !unit.definitions.is_empty() || publish_literals || unit.functions.len()>usize::from(p.has_main()) {
             table.published.insert(unit.id);
         }
         Ok(next)
@@ -418,12 +426,22 @@ impl Definitions {
         }
         Ok(Some(slot))
     }
-    pub fn requires_thread(&self,p:&Program)->Result<bool> {
-        if p.requires_thread() {return Ok(true);}
-        for import in &p.imports {
-            if self.script_object(import)? {return Ok(true);}
+    /// Choose one address space for the entire invocation, including inlined
+    /// helpers. Only calls and persistent state can retain a pointer outside
+    /// the VM. Do not let an existing target mapping influence this choice.
+    pub fn storage(&self,p:&Program)->Result<Storage> {
+        let mut storage=Storage::None;
+        for o in &p.objects {
+            match o.region {
+                Region::External(i) if !self.script_object(&p.imports[i])?=>continue,
+                Region::Frame(_)=>{},
+                Region::Static(key) if p.literals.contains_key(&key)=>{},
+                _=>return Ok(Storage::Shared),
+            }
+            if p.requires_thread() {return Ok(Storage::Shared)}
+            storage=Storage::Private;
         }
-        Ok(false)
+        Ok(storage)
     }
 }
 
@@ -441,13 +459,20 @@ pub(crate) fn callee(t:&Tree,node:&Node)->Option<Id> {
 
 impl Definitions {
     pub(crate) fn addresses(&self,p:&Program,bindings:&crate::Bindings)->Result<crate::vm::Layout> {
-        use crate::vm::Bound;
+        use crate::vm::{Bound,PRIVATE_BASE};
         let mut objects=Vec::with_capacity(p.objects.len());
         let mut initialize=BTreeSet::new();
-        let shared=||bindings.shared.ok_or_else(||Error::new("C_THREAD_REQUIRED",0,"shared C storage requires c_run({src, tid})"));
-        if let Some(s)=bindings.shared && (s.capacity<p.stack_bytes || s.capacity<self.0.used) {
-            return Err(Error::new("C_STACK_OVERFLOW",0,"layout no longer fits the mapped pages"));
-        }
+        let mut private=Vec::new();
+        let shared=if self.storage(p)?==Storage::Shared {
+            let s=bindings.shared.ok_or_else(||Error::new("C_SHARED_UNAVAILABLE",0,"shared C storage was not provisioned"))?;
+            if s.capacity<p.stack_bytes || s.capacity<self.0.used {
+                return Err(Error::new("C_STACK_OVERFLOW",0,"layout no longer fits the mapped pages"));
+            }
+            Some(s)
+        } else {
+            private.resize(p.stack_bytes,0);
+            None
+        };
         for o in &p.objects {
             let data=match o.region {
                 Region::External(i)=>{
@@ -463,24 +488,45 @@ impl Definitions {
                         }
                         let ext=bindings.imports.get(i).copied().flatten().ok_or_else(||Error::new("C_BIND",import.position,format!("unresolved extern {}",o.name)))?;
                         let batch=ext.batch && import.batchable && !ext.volatile;
-                        objects.push(Bound::remote(ext.address,import.stride,batch,ext.volatile||import.volatile));
+                        objects.push(Bound::remote(ext.address,o.size,import.stride,batch,ext.volatile||import.volatile));
                         continue;
                     }
                 }
                 Region::Frame(off)=>{
-                    let address=shared()?.stack.checked_add(off as u64).ok_or_else(||Error::limit("shared address overflow"))?;
-                    objects.push(Bound::local(address,false));
+                    let stack=shared.map_or(PRIVATE_BASE,|s|s.stack);
+                    let address=stack.checked_add(off as u64).ok_or_else(||Error::limit("stack address overflow"))?;
+                    objects.push(Bound::local(address,o.size,false,false));
+                    continue;
+                }
+                Region::Static(key) if shared.is_none()=>{
+                    let bytes=p.literals.get(&key).ok_or_else(||Error::internal("missing private literal"))?;
+                    if bytes.len()!=o.size {return Err(Error::internal("invalid literal layout"))}
+                    if private.len()-p.stack_bytes+bytes.len()>crate::SOURCE_LIMIT {
+                        return Err(Error::limit("private string literals exceed 64 KiB"));
+                    }
+                    objects.push(Bound::local(PRIVATE_BASE+private.len() as u64,o.size,true,true));
+                    private.extend_from_slice(bytes);
                     continue;
                 }
                 Region::Static(key)=>Some(self.0.slots.get(&key).ok_or_else(||Error::new("C_PROGRAM_STALE",0,"static storage cleared"))?),
             };
             if let Some(slot)=data {
-                let address=shared()?.statics.checked_add(slot.offset as u64).ok_or_else(||Error::limit("static address overflow"))?;
+                let s=shared.ok_or_else(||Error::internal("missing static storage"))?;
+                let address=s.statics.checked_add(slot.offset as u64).ok_or_else(||Error::limit("static address overflow"))?;
                 if !slot.initialized { initialize.insert(slot.def.key); }
-                objects.push(Bound::local(address,true));
+                objects.push(Bound::local(address,o.size,true,o.constant || slot.def.constant));
             }
         }
-        Ok(crate::vm::Layout{objects,initialize})
+        // A persisted pointer may be the only reference to its pointee in
+        // the next unit. Keep the bounds and qualifiers of initialized slots
+        // available only to executions granted access to the shared page.
+        if let Some(s)=shared {
+            for slot in self.0.slots.values().filter(|slot|slot.initialized) {
+                let address=s.statics.checked_add(slot.offset as u64).ok_or_else(||Error::limit("static address overflow"))?;
+                objects.push(Bound::local(address,slot.def.initial.len(),true,slot.def.constant));
+            }
+        }
+        Ok(crate::vm::Layout{objects,initialize,private})
     }
 
     pub(crate) fn initialize(&mut self,layout:&crate::vm::Layout,base:u64,mem:&mut impl crate::Memory)->Result<()> {

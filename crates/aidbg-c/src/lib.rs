@@ -10,7 +10,7 @@ mod vm;
 pub use vm::{Bindings,Execution,External,Memory,Shared,Statistics,Step};
 pub use bytecode::{Control,PauseScope};
 pub use compiler::Compiler;
-pub use module::{Abi,Definitions,Function,Import,Program};
+pub use module::{Abi,Definitions,Function,Import,Program,Storage};
 pub use output::Stream;
 use std::{fmt, time::Duration};
 pub use frontend::{Types, TypeName, Shape, Scalar, Field, Qualifiers};
@@ -43,6 +43,13 @@ impl Error {
         let offset = src.floor_char_boundary(self.position as usize);
         // Aro already includes original locations, notes and excerpts.
         if self.code=="C_CHECK" && self.message.starts_with("eval.c:") {
+            let first=self.message.lines().next().unwrap_or_default();
+            if first.contains("expected ';', found '{'") {
+                return format!("{}\nFor a C initializer, put '=' before the braces, e.g. 'Pair p = {{1, 2}};'.",self.message);
+            }
+            if first.contains("expected ';', found '&'") {
+                return format!("{}\nFor a C++ reference, use a C pointer 'const Item *p = &items[i];' and 'p->field', or copy 'Item x = items[i];' and read 'x.field'.",self.message);
+            }
             if self.message.contains("initializer for aggregate with no elements") {
                 return format!("{}\nFor positional initialization, declare the full struct in C first. With a debug type, set the fields you need by name, e.g. `struct Item x; x.id = 1;`",self.message);
             }
@@ -57,7 +64,7 @@ impl Error {
                     let words=src.split_whitespace();
                     if words.clone().zip(words.skip(1)).any(|(a,b)|a=="struct" &&
                         b.strip_prefix(name).is_some_and(|suffix|suffix.is_empty() || suffix.starts_with('{'))) {
-                        return format!("{}\nIn C, put the struct definition before the prototype and write 'struct {name}' throughout, or define 'typedef struct {{ ... }} {name};' first.",self.message);
+                        return format!("{}\nPut 'struct {name} {{ ... }};' before the prototype. Then use '{name} *' or 'struct {name} *'.",self.message);
                     }
                 }
             }

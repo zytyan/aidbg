@@ -79,7 +79,7 @@ c_run({src:"extern unsigned target_word; int main(void){return target_word;}"})
 gdb({command:"p target_word; info threads"})
 ```
 
-`rc` 是 `main` 的有符号 32 位返回值。用 `printf` 输出大整数、指针和多项结果。DWARF 提供目标类型和布局。命名空间类型可写 `extern demo::Node ports[343];`，已知模块相对位置时可写 `extern unsigned word@libxxx.so+0x1234;`。普通数组循环由执行器自动合并读取，必须逐次取值的字段用 `volatile`。
+`rc` 是 `main` 的有符号 32 位返回值。用 `printf` 输出大整数、指针和多项结果。DWARF 提供目标类型和布局。引用结构体时可以省略 `struct`，例如 `extern Packet packet;`。脚本自己声明 `struct Pair { int a, b; };` 后也能直接写 `Pair p;`。命名空间类型可写 `extern demo::Node ports[343];`，已知模块相对位置时可写 `extern unsigned word@libxxx.so+0x1234;`。普通数组循环由执行器自动合并读取，必须逐次取值的字段用 `volatile`。
 
 ## 等待多个入口
 
@@ -144,7 +144,9 @@ int main(void) {
 }
 ```
 
-可取地址的 C 局部对象使用一页共享栈。编译器按同时存活的对象检查峰值，VM 检查访问边界。全局和静态对象使用独立持久区。目标函数使用所选线程的原栈，可能阻塞或改变业务状态。若函数异步使用 `&value`，应在离开作用域前通过业务接口等待完成。VM 对野指针的检查不能保护真实目标函数内部的访问。
+读取、观察和分析 core 时，局部数组、结构体副本和字符串可以保存在 VM 内，不用传 `tid`，也不用创建目标映射。这些私有对象的地址只在本次执行的有效作用域内可用。访问持久对象同样无需 `tid`。只有调用目标函数才必须指定 `tid`，传入它也会限制 `aidbg_wait` 的命中线程。
+
+有目标调用或持久状态时，按需使用共享栈和独立的全局、静态对象区。首次映射可能短暂停顿。可取地址的局部对象共用一页栈预算，编译器按同时存活的对象检查峰值，VM 检查访问边界。目标函数使用所选线程的原栈，可能阻塞或改变业务状态。若函数异步使用 `&value`，应在离开作用域前通过业务接口等待完成。VM 对野指针的检查不能保护真实目标函数内部的访问。
 
 更多示例见[调试流程](docs/quick-start.md)、[扩展 C](docs/extended-c.md)、[离线 core](docs/core-workflow.md)和[纯 C 脚本设计](docs/c-script-design.md)。
 

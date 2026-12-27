@@ -167,7 +167,7 @@ struct CArgs {
     client: Option<PathBuf>,
     /// A UTF-8 .c file on the debugger server. Relative to the server working directory.
     server: Option<String>,
-    /// Actual Linux TID for target calls and shared storage. Also filters aidbg_wait. Omit to observe all threads. Write the pause scope in C.
+    /// Linux TID required for target function calls. Also filters aidbg_wait. Omit for reads, script storage and all-thread observation. Write the pause scope in C.
     tid: Option<i32>,
     /// done waits for completion. armed waits for the first aidbg_wait group to be installed or the program to end.
     until: Option<String>,
