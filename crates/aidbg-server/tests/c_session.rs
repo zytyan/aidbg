@@ -584,16 +584,23 @@ async fn c_locations_and_aliases()->Result<()>{
     let w=Worker::start(dir.path().into(),"c-locations".into())?;
     request(&w,Command::Attach(pid,None)).await?;
     let before=f.heartbeat()?;
-    let lookup=r#"#include <aidbg.h>
-int main(void){return aidbg_gdb("info address check_site");}"#;
-    let r=request(&w,run(lookup,None)).await?;
+    // A landing instruction such as endbr64 can precede the first statement.
+    // Check the line breakpoint against DWARF and the other forms against the symbol.
+    let line=include_str!("../../../tests/extended_c.cc").lines().position(|s|s.contains(r#""r"(item), "r"(sequence)"#)).unwrap()+1;
+    let lookup=format!(r#"#include <aidbg.h>
+int main(void){{return aidbg_gdb("info address check_site; info line extended_c.cc:{line}");}}"#);
+    let r=request(&w,run(&lookup,None)).await?;
     rc(&r,0);
     let output=stdout(&r);
-    let pc=output.split_whitespace().find_map(|s|u64::from_str_radix(s.strip_prefix("0x")?,16).ok()).unwrap();
+    let address=|prefix:&str|output.lines().find_map(|s|{
+        let hex=s.strip_prefix(prefix)?.split_whitespace().next()?;
+        u64::from_str_radix(hex,16).ok()
+    }).unwrap_or_else(||panic!("missing {prefix} in {output}"));
+    let pc=address("check_site at 0x");
+    let line_pc=address(&format!("extended_c.cc:{line} at 0x"));
     let maps=std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
     let row=maps.lines().find(|s|s.ends_with("/meter")).unwrap();
     let base=u64::from_str_radix(row.split_once('-').unwrap().0,16)?;
-    let line=include_str!("../../../tests/extended_c.cc").lines().position(|s|s.contains(r#""r"(item), "r"(sequence)"#)).unwrap()+1;
     // Check rejections before deliberately consuming the stop budget.
     for (body,expected) in [
         (r#"aidbg_wait(500){aidbg_breakpoint("check_site"){} aidbg_software_breakpoint("meter!check_site"){}}"#.into(),"C_SITE_ALIAS"),
@@ -610,9 +617,14 @@ int main(void){return aidbg_gdb("info address check_site");}"#;
         assert!(r["error"].as_str().unwrap().contains(expected),"{expected} {src}\n{r}");
         assert_eq!(r["restored"],true,"{r}");
     }
-    for loc in [format!("\"extended_c.cc:{line}\""), format!("\"meter+0x{:x}\"",pc-base),format!("0x{pc:x}UL"),format!("\"*0x{pc:x}\"")]{
+    for (loc,expected) in [
+        (format!("\"extended_c.cc:{line}\""),line_pc),
+        (format!("\"meter+0x{:x}\"",pc-base),pc),
+        (format!("0x{pc:x}UL"),pc),
+        (format!("\"*0x{pc:x}\""),pc),
+    ]{
         let code=format!(r#"#include <aidbg.h>
-int main(void){{aidbg_breakpoint({loc},1500){{return aidbg_reg("pc")==0x{pc:x}UL;}}return -1;}}"#);
+int main(void){{aidbg_breakpoint({loc},1500){{return aidbg_reg("pc")==0x{expected:x}UL;}}return -1;}}"#);
         rc(&observe(&w,&mut f,&code,b"h").await?,1);
     }
     w.shutdown();

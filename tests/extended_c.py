@@ -160,9 +160,9 @@ class Fixture:
         assert len(self.status)==6 and self.status[3]==91, self.status
         return self.status
 
-    def progress(self):
+    def progress(self, interval=.025):
         start = self.send()[1]
-        time.sleep(.025)
+        time.sleep(interval)
         assert self.send()[1]>start, ("worker stopped",self.status)
 
     def maps(self):
@@ -586,6 +586,22 @@ def check_event_examples(c,app,reference):
     page=c.c('#include <aidbg.h>\nint main(void){return aidbg_gdb("info signals 10");}')
     assert_rc(page,0)
     assert output(page).strip() in signal and not page["pauses"]["new_stops"],page
+    # These standalone examples share the session's 100 ms/s stop budget.
+    # Start a fresh window after the quick start and leave room for a full
+    # 50 ms hit, including on slow runners. Never retry a failed example.
+    app.progress(1.0)
+    spent_us=0
+    def check_progress(page):
+        nonlocal spent_us
+        hits,pauses=page["hits"],page["pauses"]
+        spent_us+=hits["total_us"]+hits["filtered_us"]+hits["return_internal_us"]
+        spent_us+=pauses["install_us"]+pauses["remove_us"]+pauses["total_us"]
+        if spent_us>=40_000:
+            app.progress(1.0)
+            spent_us=0
+        else:
+            app.progress()
+
     # Execute the single-statement recipes copied from the MCP instructions.
     reg="w0" if platform.machine()=="aarch64" else "eax"
     for op,site,trigger,fields in [
@@ -604,7 +620,7 @@ def check_event_examples(c,app,reference):
         page=c.wait(armed["script_id"])
         assert_rc(page,0)
         assert all(s in output(page) for s in fields) and page["restored"],page
-        app.progress()
+        check_progress(page)
     blocks=re.findall(r'```c\n(.*?)```',c.text("docs",section="c"),re.S)
     def example(key):
         [src]=[s for s in blocks if key in s]
@@ -632,7 +648,9 @@ def check_event_examples(c,app,reference):
         page=c.wait(armed["script_id"])
         assert_rc(page,rc)
         assert expected in output(page) and page["hits"]["delivered"]==1 and page["restored"],page
-        app.progress()
+        check_progress(page)
+    if spent_us:
+        app.progress(1.0)
     print("C guide metadata, threads, caller, software point, watch, return, signal and syscall examples passed")
 
 def check_breakpoint_scopes(c,app):
