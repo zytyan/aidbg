@@ -31,6 +31,45 @@ pub struct Entry {
     pathname: Option<String>,
 }
 
+/// Per-observation pairs, including an explicit marker for filtered entries.
+/// A thread first observed on exit has no reliable number or arguments.
+#[derive(Default)]
+pub(super) struct Selected {
+    entries:BTreeMap<i32,(u64,Option<Entry>)>,
+    pub unpaired:u64,
+}
+impl Selected {
+    pub fn observe(&mut self,tid:i32,identity:u64,owner:u32,filters:&BTreeMap<u64,u8>)->Result<Option<StopEvent>>{
+        let (info,len)=syscall_info(tid)?;
+        let key=|number|filters.get(&number).copied().unwrap_or(0);
+        match info.op{
+            1 if len>=80=>{
+                let phase=key(info.data[0]);
+                let entry=(phase!=0).then(||read_entry(tid,&info));
+                let row=entry.as_ref().and_then(|e|self.row(tid,owner,e,None,phase));
+                if self.entries.insert(tid,(identity,entry)).is_some(){self.unpaired+=1;}
+                Ok(row)
+            }
+            2 if len>=33=>{
+                let Some((_,entry))=self.entries.remove(&tid).filter(|(i,_)|*i==identity) else{
+                    self.unpaired+=1;
+                    return Ok(None)
+                };
+                let result=Some((info.data[0] as i64,info.data[1].to_ne_bytes()[0]!=0));
+                Ok(entry.as_ref().and_then(|e|self.row(tid,owner,e,result,key(e.number))))
+            }
+            _=>Err(error("C_SYSCALL: kernel did not identify a syscall entry or exit")),
+        }
+    }
+    fn row(&self,tid:i32,owner:u32,entry:&Entry,result:Option<(i64,bool)>,phase:u8)->Option<StopEvent>{
+        let catch=Catch{id:owner.into(),entry:phase&1!=0,exit:phase&2!=0};
+        rows(tid,entry,result,[Some(&catch),None]).pop()
+    }
+    pub fn pending(&self,filters:&BTreeMap<u64,u8>)->u64{
+        self.entries.values().filter(|(_,e)|e.as_ref().is_some_and(|e|filters[&e.number]&2!=0)).count() as u64
+    }
+}
+
 // Linux UAPI for PTRACE_GET_SYSCALL_INFO. libc exposes this only for glibc.
 #[repr(C)]
 #[derive(Default)]

@@ -109,7 +109,10 @@ pub(crate) struct Unit {
 }
 
 const RESERVED:&[&str]=&["aidbg_breakpoint","aidbg_wait","aidbg_pause","aidbg_tid","aidbg_reg","aidbg_thread","aidbg_bt",
-    "target_local","printf","fprintf","puts","fputs","putchar","fflush","stdout","stderr"];
+    "target_local","aidbg_gdb","aidbg_monotonic_ms","aidbg_sleep_ms",
+    "aidbg_iter","aidbg_frames","aidbg_threads","aidbg_frame","aidbg_software_breakpoint","aidbg_watchpoint",
+    "target_signal","aidbg_catch_syscall","aidbg_watch_info","aidbg_siginfo","aidbg_syscall_info","aidbg_return",
+    "printf","fprintf","puts","fputs","putchar","fflush","stdout","stderr"];
 impl Unit {
     pub fn create(tree:Tree,capacity:usize)->Result<Self> {
         let mut u=Self{

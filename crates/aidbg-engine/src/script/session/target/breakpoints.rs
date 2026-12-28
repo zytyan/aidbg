@@ -16,7 +16,7 @@ impl Live {
             return vec![];
         };
         let identity = thread.identity;
-        self.points
+        let mut slots=self.points
             .iter()
             .filter(|(_, point)| {
                 point.active
@@ -24,7 +24,9 @@ impl Live {
                     && point.thread.is_none_or(|thread| thread == (tid, identity))
             })
             .map(|(&id, &point)| (id, point))
-            .collect()
+            .collect();
+        self.c_return_slots(tid,identity,&mut slots);
+        slots
     }
 
     pub fn program(&mut self, tid: i32) -> Result<()> {
@@ -692,6 +694,8 @@ impl Live {
         // A successful exec invalidates breakpoints and the scratch mapping.
         if self.trace.exec_observed() {
             self.trace.clear_patches();
+            self.clear_c_syscalls();
+            self.c_group=None;
             self.cleanup = Default::default();
             self.step_sites.clear();
             self.inline_stops.clear();
@@ -776,11 +780,13 @@ impl Live {
             };
             if let Some(number) = delivery_number(stop) && !self.handled(tid) {
                 let action = self.delivery(tid, number);
-                if action == Delivery::Forward {
+                let observed=self.c_signal_owner(tid,number).is_some();
+                if action == Delivery::Forward && !observed {
                     self.resume(tid)?;
                     continue;
                 }
                 self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
+                if observed{self.trace.threads.get_mut(&tid).unwrap().control.begin_event();}
                 events.push(self.signal_event(tid, number));
                 match action {
                     Delivery::HoldThread => { self.hold(tid,Hold::Signal); }
@@ -788,7 +794,7 @@ impl Live {
                         self.hold_fault(tid)?;
                         return Ok(events);
                     }
-                    Delivery::Forward => unreachable!(),
+                    Delivery::Forward => (),
                 }
                 continue;
             }
@@ -799,10 +805,12 @@ impl Live {
                 self.resume(tid)?;
                 continue;
             }
+            let mut internal=None;
             if !self.handled(tid) {
+                let observed=self.trace.threads[&tid].observation.1;
                 let identity = self.identity(tid)?;
                 let mut handled = true;
-                let new_events: Vec<_> = match stop {
+                let mut new_events: Vec<_> = match stop {
                     Stop::Software { address, .. } => self
                         .points
                         .iter()
@@ -827,8 +835,16 @@ impl Live {
                                 self.trace.threads.get(&tid).and_then(|thread| thread.stop),
                                 Some(Stop::Step)
                             );
+                        // The signal or breakpoint replacing the watch step has
+                        // a different observation token. Dispatch it normally
+                        // next tick, without claiming or resuming it here.
+                        if !handled && self.c_group.is_some(){
+                            self.c_watch_interrupted();
+                            continue;
+                        }
                         hits
                     }
+                    Stop::Syscall if self.c_group.is_some()=>self.c_syscall_stop(tid,identity)?,
                     Stop::Syscall => {
                         let catches = [
                             self.syscall_catches.get(&Some(tid)),
@@ -850,6 +866,9 @@ impl Live {
                 };
                 if handled {
                     self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
+                    if self.c_group.is_some() && matches!(stop, Stop::Breakpoint{..}|Stop::Software{..}){
+                        self.route_returns(tid,identity,&mut new_events);
+                    }
                 }
                 if !new_events.is_empty() {
                     if matches!(stop, Stop::Software { .. }) {
@@ -859,9 +878,11 @@ impl Live {
                     self.trace.threads.get_mut(&tid).unwrap().control.begin_event();
                     continue;
                 }
+                if self.c_group.is_some(){internal=Some(observed);}
             }
-            if !self.paused(tid) {
+            if !self.paused(tid) && !self.recovering_thread(tid) {
                 self.resume(tid)?;
+                if let Some(observed)=internal{self.c_internal_stop(stop,observed);}
             }
         }
         Ok(events)

@@ -1,7 +1,7 @@
 //! Session-local C task admission and lifecycle. The ptrace worker alone
 //! commits compiled plans, changes the target and settles cleanup obligations.
 use super::*;
-use aidbg_c::{Control,PauseScope,Definitions,Program,Step};
+use aidbg_c::{Control,Info,Location,Site,BreakKind,PauseScope,Definitions,Program,Step};
 use aidbg_engine::script::session::inferior::{CWindow,BeforeDispatch,CallValue,scalar_width};
 use aidbg_model::{Bytes,VAddr};
 use crate::audit::{self,Event};
@@ -13,6 +13,7 @@ mod storage;
 use prepare::{Plan,Compiled};
 pub(super) use journal::Until;
 use control::Scope;
+pub(super) use control::Cause;
 
 const CHECKS:usize=4;
 const CLIENT_GRACE:Duration=Duration::from_secs(6);

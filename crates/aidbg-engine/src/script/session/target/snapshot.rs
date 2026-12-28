@@ -638,7 +638,7 @@ impl Live {
     }
 }
 impl LiveSymbols<'_> {
-    fn frame_values(
+    pub(super) fn frame_values(
         &self,
         memory: &dyn crate::unwind::UnwindMemory,
         registers: regs::Registers,

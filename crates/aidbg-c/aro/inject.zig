@@ -25,12 +25,13 @@ threadlocal var records: std.AutoHashMapUnmanaged(*const Type.Record, Pending) =
 threadlocal var names: std.StringHashMapUnmanaged(?u32) = .empty;
 threadlocal var cpp: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 pub threadlocal var bindings: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-pub const Scope = enum { pause_one, pause_some, pause_all, member, bp_group, bp_single, bp_site };
-pub const Block = struct { kind: Scope, entry: []const u8 = "" };
+pub const Scope = enum { pause_one, pause_some, pause_all, member, bp_group, bp_single, bp_site, iter_threads, iter_frames, select_frame };
+pub const Block = struct { kind: Scope, entry: []const u8 = "", op: []const u8 = "" };
 pub threadlocal var blocks: std.AutoHashMapUnmanaged(Tree.NodeIndex, Block) = .empty;
 pub threadlocal var locals: std.AutoHashMapUnmanaged(u32, u64) = .empty;
 pub threadlocal var site: []const u8 = "";
-pub const Failure = enum { local, control, probe };
+pub threadlocal var selected_frame: bool = false;
+pub const Failure = enum { local, control, probe, iter, frame };
 pub threadlocal var failure: ?Failure = null;
 pub threadlocal var bad_offset: u32 = 0;
 pub threadlocal var failed_alignment = false;
@@ -50,6 +51,7 @@ pub fn reset(ctx: ?*anyopaque) void {
     blocks = .empty;
     locals = .empty;
     site = "";
+    selected_frame = false;
     failure = null;
     bad_offset = 0;
     failed_alignment = false;
@@ -134,7 +136,7 @@ pub fn frameType(p: *Parser, tok: u32) Error!Type {
         try names_buf.appendSlice(p.gpa,p.tokSlice(i+1));
     }
     bad_offset = p.pp.tokens.get(tok).loc.byte_offset;
-    const fact = try query(8,bad_offset,names_buf.items) orelse return error.FatalError;
+    const fact = try query(if (selected_frame) 9 else 8,bad_offset,names_buf.items) orelse return error.FatalError;
     var ty = try resolve(p,fact.id,0,"");
     ty.qual.@"const" = true;
     try locals.put(p.gpa,tok,fact.offset);

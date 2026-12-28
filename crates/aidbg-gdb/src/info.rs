@@ -1,4 +1,9 @@
 use crate::*;
+pub(crate) fn cmd_signals(ctx:&mut GdbContext<'_>,arg:Option<Expr<'_>>)->Result<()>{
+    let report=ctx.backend.signal_info(arg.map(|a|a.0))?;
+    ctx.backend.emit(report.trim_end());
+    Ok(())
+}
 pub(crate) fn cmd_threads(ctx: &mut GdbContext<'_>) -> Result<()> {
     let threads = ctx.backend.threads()?;
     let selected = ctx.backend.selected_tid();

@@ -59,7 +59,44 @@ pub(super) fn delivery_number(stop: Stop) -> Option<i32> {
     }
 }
 
+pub fn parse_signal(name:&str)->Result<i32>{
+    let upper=name.trim().to_ascii_uppercase();
+    let short=upper.strip_prefix("SIG").unwrap_or(&upper);
+    if let Ok(n @ 1..=64)=short.parse::<i32>() {return Ok(n)}
+    if let Ok(sig)=format!("SIG{short}").parse::<Signal>(){return Ok(sig as i32)}
+    Err(error("Use a Linux signal name or number from 1 to 64, e.g. info signals SIGUSR1"))
+}
+
 impl Live {
+    /// Report a snapshot, without opening a delivery stop or recording a
+    /// decision. Re-evaluate the policy with the actual TID at delivery.
+    pub fn signal_info(&self,filter:Option<&str>)->Result<String>{
+        use std::fmt::Write;
+        let only=filter.map(parse_signal).transpose()?;
+        self.verify()?;
+        let status=procfs::Status::read(&self.root)?;
+        let ignored=status.field("SigIgn");
+        let caught=status.field("SigCgt");
+        let mut text=String::from("Signal      No  Disposition  aidbg on delivery\n");
+        for n in 1..=64 {
+            if only.is_some_and(|v|v!=n){continue}
+            let name=Signal::try_from(n).map_or_else(|_|format!("SIG{n}"),|s|s.to_string());
+            let action=disposition(ignored,caught,n);
+            let label=match action{
+                Disposition::Caught=>"caught",Disposition::Ignored=>"ignored",
+                Disposition::Default=>"default",Disposition::Unknown=>"unknown",
+            };
+            let mode=match policy(n,||action){
+                Delivery::Forward if n==libc::SIGKILL=>"kernel only",
+                Delivery::Forward=>"forward",
+                Delivery::HoldThread=>"hold thread",
+                Delivery::HoldProcess=>"hold process",
+            };
+            writeln!(text,"{name:<11} {n:>2}  {label:<12} {mode}")?;
+        }
+        Ok(text)
+    }
+
     pub(super) fn delivery(&self, tid: i32, number: i32) -> Delivery {
         let action=self.default_delivery(tid, number);
         crate::audit::record(||crate::audit::Event::Signal{tid,number,policy:match action {
@@ -124,6 +161,13 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_queries_accept_linux_names_and_numbers(){
+        for name in ["SIGUSR1","usr1","10"]{assert_eq!(parse_signal(name).unwrap(),libc::SIGUSR1)}
+        assert_eq!(parse_signal("64").unwrap(),64);
+        for name in ["SIG","0","65","SIGUNKNOWN","1 2"]{assert!(parse_signal(name).is_err())}
+    }
 
     #[test]
     fn status_masks_use_one_based_signal_numbers() {

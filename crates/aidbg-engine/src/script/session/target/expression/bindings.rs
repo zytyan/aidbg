@@ -95,19 +95,50 @@ impl Bindings {
         let tree = bind_read(t, expr, &mut types)?;
         types.prepare(t, a.tid, &tree.root);
         let need = types.needs_stop(&tree);
-        let (sample, _) = t.read_scope(a.tid, a.frame, self, types, need, |r| {
-            r.capture(&tree.root,true)
-        })?;
-        self.remember(t, sample)
+        match t.read_scope(a.tid, a.frame, self, types, need, |r| r.capture(&tree.root,true)) {
+            Ok((sample, _)) => self.remember(t, sample),
+            Err(e) if e.is::<variables::MissingVariable>() => {
+                let name = match &tree.root.kind {
+                    Kind::Unary(op,x) if op=="&" => &x.kind,
+                    other => other,
+                };
+                let Kind::Name(name) = name else { return Err(e) };
+                let name = name.strip_prefix("::").unwrap_or(name);
+                let (address, ty, prefix) = match t.type_source().resolve_symbol(
+                    &t.c_types(), name, aidbg_model::TypeOrigin::Function
+                ) {
+                    Ok(f) => {
+                        let prefix = format!("{{{}}} ", layout(&f.graph,false));
+                        (f.address, ptr(f.graph), prefix)
+                    }
+                    Err(_) => {
+                        let Ok(sym) = t.named_symbol(name) else { return Err(e) };
+                        if sym.kind.as_deref() != Some("text") { return Err(e) }
+                        (sym.address, ptr(Graph::simple(Node::Void)), String::new())
+                    }
+                };
+                // Keep a pointer in history. Neither print nor a later p/x $
+                // should fetch bytes from the entry point or call the function.
+                let value = Val::immediate(ty, N::Pointer(address.0));
+                let mut result = value.finish(t)?;
+                result.text = format!("{prefix}{address:#x} <{name}>");
+                self.push_history(value);
+                Ok(result)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn remember(&mut self, target: &Target, sample: capture::Sample) -> Result<Evaluation> {
         let result = sample.render(target,true)?;
         let snapshot = sample.history(&result)?;
+        self.push_history(snapshot);
+        Ok(result)
+    }
+    fn push_history(&mut self, snapshot: Val) {
         if self.history.len() == 64 { self.history.pop_front(); }
         self.history.push_back(snapshot);
         self.last += 1;
-        Ok(result)
     }
     pub fn history(&self, t: &Target, center: Option<usize>) -> Result<String> {
         let first = self.last + 1 - self.history.len() as u64;

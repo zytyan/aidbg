@@ -7,11 +7,14 @@ cargo build --locked --release --bins
 python3 tests/c-control/build.py
 out=$(mktemp -d)
 python3 tests/c-control/trials.py target/release target/c-control/fixture "$out/run" \
-  --engine smoke --cases table trim ingress cadence combined quote tariff
+  --engine smoke --cases table trim ingress cadence combined quote tariff \
+  layout writer software caller returned delivery opened
 python3 tests/c-control/summarize.py "$out/run"
 ```
 
 `ingress` 和 `quote` 直接运行[设计文档](../../docs/c-script-design.md)与[语言指南](../../docs/extended-c.md)里的单点示例。`combined` 运行设计文档里的双入口示例，按业务顺序核对样本与被过滤的命中，确认只安装了一组断点。
+
+`layout` 核对类型布局和参数名。`writer`、`software`、`caller`、`returned`、`delivery` 和 `opened` 分别观察写入、软件断点、调用者局部变量、函数返回、信号投递与文件打开。由夹具产生业务活动，独立检查命中次数、任务输出、主动调用记录及脱离后的心跳。
 
 每个任务独立启动可重建的进程和会话。Linux 环境需要 bubblewrap、可用的用户命名空间和调试本机子进程的权限。固定动作的 `smoke` 只验证夹具、回包、动作记录和业务心跳。实测模型时分别使用 `--engine ds` 和 `--engine qwen`，为每轮选择新的输出目录。`ds` 从标准输入读密钥，使用 DeepSeek Flash Low 并开启思考。`qwen` 使用本地服务，端口默认 18089。检查运行记录中的模型、思考档位、调用、命中和清理状态，再判断定位质量。
 

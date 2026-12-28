@@ -2,6 +2,7 @@
 //! validates the mapped instances before using prepared addresses.
 use super::*;
 use modules::{Backing,Mapping};
+mod queries;
 
 pub struct CAddress {
     pub address:u64,
@@ -28,6 +29,17 @@ fn executable(entries:&[(Backing,Mapping)])->impl Iterator<Item=&(Backing,Mappin
 }
 
 impl CDependencies {
+    /// Combine the program's static imports and this group's evaluated
+    /// operands on the checker. Both must refer to the same target and code
+    /// images. A hit can then validate all ranges against one fresh maps read.
+    pub fn with_program(mut self,program:&Self)->Result<Self>{
+        if self.live.is_none() || self.live!=program.live || self.executable!=program.executable{
+            return Err(error("C_PROGRAM_STALE: target or executable mappings changed before arming"))
+        }
+        self.ranges.extend_from_slice(&program.ranges);
+        Ok(self)
+    }
+
     pub fn validate(&self,target:&Target)->Result<()> {
         self.validate_hit(target,false)
     }
@@ -85,20 +97,37 @@ impl<'a> CResolver<'a> {
 
     pub fn finish(self)->CDependencies {self.dependencies}
 
-    fn rows(&self,name:&str)->Result<Vec<api::SymbolInfo>> {
-        let lookup=match self.source {
+    fn lookup(&self)->Result<SymbolLookup<'_>> {
+        Ok(match self.source {
             TypeSource::Live{pid,extra,..}=>SymbolLookup::Live(*pid,extra),
             TypeSource::Core(core)=>SymbolLookup::Core(core),
             TypeSource::File(_)=>return Err(error("c_run needs a process or core")),
-        };
-        lookup.rows(name,SymbolMatch::Exact,None,2)
+        })
+    }
+    fn rows(&self,name:&str,data:bool)->Result<Vec<api::SymbolInfo>> {
+        let (module,name)=qualified_name(name);
+        let lookup=self.lookup()?;
+        let raw=lookup.rows(name,SymbolMatch::Exact,module,2)?;
+        if !data || !raw.is_empty(){return Ok(raw)}
+        // On the supported Itanium C++ ABI targets an unqualified file
+        // static uses _ZL<length><identifier>. Check that exact spelling
+        // before demangling, so each fresh script definition does not
+        // need the full C++ name index of every loaded library.
+        let local=format!("_ZL{}{name}",name.len());
+        let named=lookup.rows(&local,SymbolMatch::Exact,module,2)?;
+        if named.iter().all(|r|r.demangled_name.as_deref()==Some(name)){
+            Ok(named)
+        }else{Ok(vec![])}
     }
 
-    pub fn occupied(&self,name:&str)->Result<bool>{Ok(!self.rows(name)?.is_empty())}
+    pub fn occupied(&self,name:&str)->Result<bool>{Ok(!self.rows(name,true)?.is_empty())}
 
     fn unique(&self,name:&str,kind:&str)->Result<api::SymbolInfo>{
-        let mut rows=self.rows(name)?;
-        if rows.is_empty(){return Err(error(format!("no {kind} symbol {name:?} in the current target")))}
+        let mut rows=self.rows(name,kind=="data")?;
+        if rows.is_empty(){
+            let list=if kind=="data"{"info variables"}else{"info functions"};
+            return Err(error(format!("no {kind} symbol {name:?} in the current target. Try {list} {name} or info address {name}")))
+        }
         if rows.len()!=1{return Err(error(format!("ambiguous {kind} symbol {name:?}. Inspect the loaded modules and use a unique symbol or an explicit object @module+0xRVA")))}
         let row=rows.pop().unwrap();
         if row.kind.as_deref()!=Some(kind) {
@@ -182,8 +211,69 @@ impl<'a> CResolver<'a> {
     }
 
     pub fn site(&mut self,name:&str)->Result<u64> {
-        let row=self.unique(name,"text")?;
-        Ok(self.range(row.address.0,1,true)?.address)
+        let name=name.trim();
+        let raw=name.strip_prefix('*').unwrap_or(name);
+        let address=if raw.starts_with("0x") || raw.starts_with("0X") || raw.bytes().all(|c|c.is_ascii_digit()) {
+            aidbg_model::VAddr::parse_hex_or_dec(raw)?.0
+        }else if let Some((module,rva))=raw.rsplit_once("+0x") {
+            self.relative(module,u64::from_str_radix(rva,16)?,1)?
+        }else if let Some((file,line))=name.rsplit_once(':')
+            && !file.ends_with(':') && let Ok(line)=line.parse::<u64>() {
+            match self.source.line_sites(file,line)?.as_slice() {
+                []=>return Err(error(format!("no executable line at {name:?}. Check info line {name}"))),
+                [(_,pc)]=>*pc,
+                rows=>return Err(error(format!("ambiguous source location {name:?} has {} addresses. Use a full path or a specific PC from info line {name}",rows.len()))),
+            }
+        }else{
+            let row=self.lookup()?.unique(name)?.ok_or_else(||error(format!("no text symbol {name:?} in the current target. Try info functions NAME or module!function")))?;
+            if row.kind.as_deref()!=Some("text"){return Err(error(format!("{name:?} is not a text symbol")))}
+            row.address.0
+        };
+        if cfg!(target_arch="aarch64") && address%4!=0{return Err(error("instruction address must be 4-byte aligned on AArch64"))}
+        Ok(self.range(address,1,true)?.address)
+    }
+
+    pub fn return_entry(&mut self,address:u64)->Result<()> {
+        let TypeSource::Live{pid,..}=self.source else{return Err(error("expected a live target"))};
+        if !matches!(symbols::symbol_at(*pid,address)?,Some(api::AddressMatch::Symbol(sym))
+            if sym.address.0==address && sym.kind.as_deref()==Some("text")){
+            return Err(error("C_RETURN: aidbg_return requires an exact function entry. Use aidbg_breakpoint for an interior PC."))
+        }
+        self.probe(address,Kind::Hardware)
+    }
+
+    /// Check raw operands on the read worker, before interrupting a thread.
+    /// The whole group revalidates the recorded mappings under stop ownership.
+    pub fn probe(&mut self,address:u64,kind:Kind)->Result<()> {
+        if let Kind::Watch{length,..}=kind {
+            self.range(address,length,false)?;
+            return Ok(())
+        }
+        let TypeSource::Live{#[cfg(target_arch="x86_64")]pid,root,..}=self.source else{return Err(error("expected a live target"))};
+        if cfg!(target_arch="aarch64") && !address.is_multiple_of(4){return Err(error("instruction address must be 4-byte aligned on AArch64"))}
+        self.range(address,if cfg!(target_arch="aarch64"){4}else{1},true)?;
+        if kind!=Kind::Software{return Ok(())}
+        if modules::private_code_mapping(root,address,true)?.is_none(){
+            return Err(error("software breakpoints require a private executable mapping"))
+        }
+        // A byte in the middle of an x86 instruction can be executable but
+        // patching it changes the instruction's operands. Validate the path
+        // from a known entry. A hardware execution point never patches text.
+        #[cfg(target_arch="x86_64")]
+        {
+            let invalid=||error(format!("cannot verify an instruction boundary at 0x{address:x}. Use aidbg_breakpoint at a known PC or a named entry"));
+            let Some(api::AddressMatch::Symbol(sym))=symbols::symbol_at(*pid,address)? else{return Err(invalid())};
+            if sym.kind.as_deref()!=Some("text") || sym.r#match.as_deref()==Some("nearest"){return Err(invalid())}
+            let n=address.checked_sub(sym.address.0).filter(|n|*n<=64*1024).ok_or_else(invalid)? as usize;
+            if n>0 {
+                let mut bytes=vec![0;n];
+                if crate::trace::read_process_memory(*pid,sym.address.0,&mut bytes)?!=n{return Err(invalid())}
+                let (decoder,_)=disassembly::decoder(regs::ARCH)?;
+                let decoded=decoder.disasm_all(&bytes,sym.address.0)?;
+                if decoded.iter().map(|i|i.bytes().len()).sum::<usize>()!=n{return Err(invalid())}
+            }
+        }
+        Ok(())
     }
 
     pub fn function(&mut self,name:&str,namespace:&cdef::Namespace)->Result<(u64,Vec<api::Graph>)>{
@@ -203,5 +293,33 @@ impl<'a> CResolver<'a> {
             signatures.push(g);
         }
         Ok((address,signatures))
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn group_requires_the_program_images_and_both_sets_of_ranges(){
+        let map=|inode,start,perms:&str|{
+            (Backing{major:1,minor:0,inode,path:b"/fixture".to_vec()},
+             Mapping{start,end:start+4096,offset:0,perms:perms.to_owned()})
+        };
+        let code=map(1,4096,"r-xp");
+        let data=map(1,8192,"rw-p");
+        let watch=map(2,12288,"rw-p");
+        let make=|pid,i:&(Backing,Mapping)|CDependencies{
+            live:Some((pid,9)),executable:vec![code.clone()],
+            ranges:vec![(i.0.clone(),i.1.clone(),i.1.start,i.1.start+3)],
+        };
+        let program=make(33,&data);
+        assert!(make(34,&watch).with_program(&program).is_err());
+        let mut stale=make(33,&watch);
+        stale.executable[0].0.inode+=1;
+        assert!(stale.with_program(&program).is_err());
+        let both=make(33,&watch).with_program(&program).unwrap();
+        both.validate_maps(&[code.clone(),data.clone(),watch.clone()]).unwrap();
+        assert!(both.validate_maps(&[code.clone(),data]).is_err());
+        assert!(both.validate_maps(&[code,watch]).is_err());
     }
 }

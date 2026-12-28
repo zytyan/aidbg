@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 from statistics import median
-from trials import score
+from trials import EVENTS, score
 
 OBSERVATIONS={"table","trim","ingress","cadence","combined","quote","tariff"}
 GENERAL={"array","file","struct","async","breakpoint","timeout"}
@@ -52,7 +52,7 @@ def metric(row):
 
 def show(data):
     print("set arm n answered live errors clean submissions peak_med growth_med wall_med_ms total_hits longest_us")
-    for name,cases in [("faults",OBSERVATIONS),("common",GENERAL),("transfer",TRANSFER)]:
+    for name,cases in [("faults",OBSERVATIONS),("common",GENERAL),("events",EVENTS),("transfer",TRANSFER)]:
         for arm in sorted(set(r["arm"] for r in data)):
             rr=[r for r in data if r["arm"]==arm and r["case"] in cases]
             if not rr:continue

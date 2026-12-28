@@ -147,10 +147,11 @@ pub fn label(target: &Target, at: aidbg_model::VAddr) -> Result<Option<Label>> {
     let Some(row) = target.symbol_at(at.0)? else {
         return Ok(None);
     };
-    let (name, module, offset) = match row {
-        AddressMatch::Module { module, offset, .. } => (module.path, true, offset),
+    let (name, module, offset, code_end) = match row {
+        AddressMatch::Module { module, offset, .. } => (module.path, true, offset, None),
         AddressMatch::Symbol(s) if s.r#match.as_deref() != Some("nearest") => {
-            (s.demangled_name.unwrap_or(s.name), false, s.offset)
+            let end = function_range(&s, s.address.0).ok().flatten().map(aidbg_model::VAddr);
+            (s.demangled_name.unwrap_or(s.name), false, s.offset, end)
         }
         _ => return Ok(None),
     };
@@ -158,5 +159,6 @@ pub fn label(target: &Target, at: aidbg_model::VAddr) -> Result<Option<Label>> {
         name,
         module,
         offset: offset.map_or(0, |o| o.0),
+        code_end,
     }))
 }

@@ -3,6 +3,17 @@ use crate::symbols::inspect::{ExpressionImages, Place, VariableBinding, offline:
 use crate::unwind::UnwindMemory;
 use aidbg_model::VAddr;
 
+// Only a missing variable permits GDB print to try a function of the same
+// name. An unreadable, ambiguous or optimized-out variable still shadows it.
+#[derive(Debug)]
+pub(super) struct MissingVariable(pub(super) String);
+impl std::fmt::Display for MissingVariable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for MissingVariable {}
+
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 1024 || name.contains('\0') {
         return Err(error("expected a variable name of 1 to 1024 bytes"));
@@ -81,9 +92,9 @@ impl TypeSource {
             Self::File(_) => unreachable!(),
         }
         found.ok_or_else(|| {
-            error(format!(
+            MissingVariable(format!(
                 "no DWARF global {qualified:?}. Check info address for a symbol, or info locals and info args for a stopped frame."
-            ))
+            )).into()
         })
     }
 }
@@ -136,7 +147,15 @@ fn snapshot(
 pub struct CFrame {
     entry:std::sync::OnceLock<Vec<u8>>,
     captured:Arc<CapturedThread>,
+    regs:regs::Registers,
     original:std::sync::OnceLock<std::result::Result<(DwarfImage,crate::unwind::OfflineFrame),String>>,
+}
+pub struct CStackFrame {
+    pub row:aidbg_model::Frame,
+    pub frame:Arc<CFrame>,
+}
+impl CStackFrame {
+    pub fn registers(&self)->api::Registers {self.frame.regs.unwound(self.row.pc.0)}
 }
 impl Live {
     pub fn capture_c_registers(&self,tid:i32,floating:bool,deadline:Instant)->Result<regs::Registers> {
@@ -151,23 +170,26 @@ impl Live {
         let regs=self.capture_c_registers(tid,floating,deadline)?;
         let red_zone=if cfg!(target_arch="x86_64"){128}else{0};
         let captured=CapturedThread::capture_stack(self,regs,128*1024,deadline,red_zone);
-        Ok(Arc::new(CFrame{entry:Default::default(),captured:Arc::new(captured),original:Default::default()}))
+        Ok(Arc::new(CFrame{entry:Default::default(),regs,captured:Arc::new(captured),original:Default::default()}))
     }
-    pub fn c_backtrace(&self,frame:Arc<CFrame>,limit:usize,deadline:Instant)->Query<(usize,String)>{
+    pub fn c_stack(&self,top:Arc<CFrame>,limit:usize,detail:StackDetail,deadline:Instant)->Query<Vec<CStackFrame>>{
         self.symbol_query(move |symbols|{
-            use std::fmt::Write;
-            let captured=frame.captured.as_ref();
-            let mut loaded=symbols.frame_images()?;
-            let mut stack=loaded.images.walk_prefix(
-                captured,captured.regs,&loaded.modules,symbols.root,loaded.executable.as_ref(),
-                deadline,crate::unwind::WalkLimit::Frames(limit),|_,_|{},
-            );
-            loaded.images.symbolize_names(&mut stack,Some(deadline));
-            let mut text=String::new();
-            for (i,f) in stack.frames.iter().enumerate(){
-                writeln!(text,"#{i} {} {}",f.pc,f.function.as_deref().unwrap_or("??"))?;
-            }
-            Ok((stack.frames.len(),text))
+            let mut images=symbols.frame_images()?;
+            let (rows,issue)=symbols.unwind_rows(top.captured.as_ref(),top.regs,limit,deadline,&mut images,detail)?;
+            if rows.is_empty(){return Err(error(issue.unwrap_or_else(||"no frames in capture".into())))}
+            Ok(rows.into_iter().enumerate().map(|(i,(row,data))|{
+                let frame=if i==0 {top.clone()}else{Arc::new(CFrame{
+                    entry:Default::default(),regs:data.registers,captured:top.captured.clone(),original:Default::default(),
+                })};
+                CStackFrame{row,frame}
+            }).collect())
+        })
+    }
+    pub fn c_frame_values(&self,frame:Arc<CFrame>,deadline:Instant)->Query<aidbg_model::Frame>{
+        self.symbol_query(move |symbols|{
+            let mut row=aidbg_model::Frame::default();
+            symbols.frame_values(frame.captured.as_ref(),frame.regs,deadline)?.apply(&mut row);
+            Ok(row)
         })
     }
     pub fn c_local(&self,frame:Arc<CFrame>,plan:Arc<CFramePlan>,deadline:Instant)->Query<Vec<u8>> {
@@ -176,8 +198,9 @@ impl Live {
         if !plan.entry_code().is_empty() {
             let code=frame.entry.get_or_init(||{
                 let mut code=vec![0;64];
-                let size=frame.captured.regs.get(regs::PC).ok().and_then(|pc|
-                    crate::trace::read_process_memory(self.pid,pc,&mut code).ok()).unwrap_or(0);
+                // Compare the actual instructions even at a patched software site.
+                let size=frame.regs.get(regs::PC).ok().and_then(|pc|
+                    self.trace.read_code_prefix(pc,&mut code).ok()).unwrap_or(0);
                 code.truncate(size);
                 code
             });
@@ -188,7 +211,7 @@ impl Live {
         let types=self.c_types.clone();
         self.symbol_query(move |symbols|{
             let memory=frame.captured.as_ref();
-            let regs=memory.regs;
+            let regs=frame.regs;
             let pc=regs.get(regs::PC)?;
             let original=frame.original.get_or_init(||symbols::inspect::stopped_dwarf(symbols.root,memory,regs)
                 .map_err(|e|e.to_string()));

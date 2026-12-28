@@ -42,9 +42,7 @@ impl m::ModuleView for Target {
     fn debug_names(&mut self, sources: bool, pattern: &str) -> m::Result<Vec<String>> {
         let re = regex::Regex::new(pattern).map_err(|err| m::ModelError::new(m::ErrorKind::InvalidInput, err.to_string()))?;
         if !sources {
-            use crate::symbols::inspect::type_graph::TypeNameMatch;
-            return Ok(self.type_source().type_graphs(pattern, TypeNameMatch::Regex, false, 0, 513, None)
-                .map_err(backend)?.into_iter().map(|(name, graph)| format!("{name} ({})", graph.module.display())).collect());
+            return self.type_source().matching_type_names(&re,513).map_err(backend);
         }
         let mut files = std::collections::BTreeSet::new();
         match self {

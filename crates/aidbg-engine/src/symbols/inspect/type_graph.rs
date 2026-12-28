@@ -405,6 +405,7 @@ impl Graph {
             .map(|v| 96 + v.capacity() * std::mem::size_of::<LocationId>()).sum::<usize>();
         bytes += (self.info.refs.len() + self.info.members.len()) * 80;
         bytes += self.info.aliases.values().map(|s| 96 + s.capacity()).sum::<usize>();
+        bytes += self.info.parameter_names.values().map(|s| 96 + s.capacity()).sum::<usize>();
         bytes += self.info.fields.iter().map(|((_, k), v)| 144 + k.capacity() + v.len()).sum::<usize>();
         for ((_, key), methods) in &self.info.methods {
             bytes += 128 + key.capacity() + methods.capacity() * 40;
@@ -855,6 +856,9 @@ pub(crate) struct ExprInfo {
     pub snapshot_root: Option<usize>,
     deferred: BTreeMap<usize, Vec<LocationId>>,
     pub aliases: BTreeMap<usize,String>,
+    // Debugger display metadata. A parameter name does not affect ABI or
+    // structural type identity.
+    pub parameter_names:BTreeMap<(usize,usize),String>,
     pub fields: BTreeMap<(usize,String),Arc<str>>,
     pub refs: BTreeSet<usize>,
     pub members: BTreeMap<usize,(usize,usize)>,
@@ -864,6 +868,7 @@ impl ExprInfo {
     fn truncate(&mut self,n:usize){
         self.fields.retain(|(i,_),_|*i<n);
         self.aliases.retain(|&i,_|i<n);
+        self.parameter_names.retain(|(i,_),_|*i<n);
         self.refs.retain(|&i|i<n);
         self.members.retain(|&i,_|i<n);
         self.methods.retain(|(i,_),_|*i<n);
@@ -1002,7 +1007,17 @@ impl Builder<'_, '_> {
             gimli::DW_TAG_pointer_type
             | gimli::DW_TAG_reference_type
             | gimli::DW_TAG_rvalue_reference_type => {
-                let element = of(&entry)
+                let target=of(&entry);
+                // Port * and Node * can share one aggregate. Keep the
+                // pointee spelling on the specific pointer DIE so ptype,
+                // function prototypes and info scope agree.
+                if tag==gimli::DW_TAG_pointer_type && let Some(target)=target
+                    && let Ok(pointee)=self.unit.entry(target)
+                    && pointee.tag()==gimli::DW_TAG_typedef
+                    && let Ok(Some(alias))=name(self.dwarf,self.unit,&pointee){
+                    self.info.aliases.entry(id).or_insert_with(||format!("{alias} *"));
+                }
+                let element = target
                     .map(|offset| self.pointee(offset, depth + 1))
                     .transpose()?
                     .unwrap_or(0);
@@ -1280,6 +1295,9 @@ impl Builder<'_, '_> {
                         continue;
                     }
                     if child.tag() == gimli::DW_TAG_formal_parameter {
+                        if depth==0 && let Ok(Some(s))=name(self.dwarf,self.unit,child){
+                            self.info.parameter_names.insert((id,args.len()),s);
+                        }
                         args.push(self.entry(typedef_target(self.unit, child)?, depth + 1)?);
                     } else if child.tag() == gimli::DW_TAG_unspecified_parameters {
                         variadic = true;

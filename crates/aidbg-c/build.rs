@@ -39,6 +39,7 @@ fn replace_body(s: &mut String, name: &str, body: &str) {
 fn patch(root: &Path) {
     let dir = &root.join("aro");
     let mut syms = source(dir, "SymbolStack.zig", "25da0a117baa39178bc7165bd713268f2fc832f4ef147e8dc2a7dab6554345df");
+    edit(&mut syms,"fn lookup(s: *SymbolStack,","pub fn lookup(s: *SymbolStack,");
     edit(&mut syms,
         "const prev = s.lookup(name, .vars) orelse s.lookup(name, .tags) orelse return null;",
         r#"if (@import("inject.zig").qualified(name_tok)) return @import("inject.zig").lookup(p, name_tok, .typedef);
@@ -152,6 +153,23 @@ fn compoundLiteralTail(p: *Parser, l_paren: TokenIndex, tag: Tree.Tag, ty: Type)
     fs::write(dir.join("Diagnostics.zig"),diagnostics).unwrap();
     fs::copy("aro/inject.zig",dir.join("inject.zig")).unwrap();
     fs::copy("aro/headers.zig",dir.join("headers.zig")).unwrap();
+    // Use the exact same ABI numbers as the event decoder. Never include
+    // syscall headers from the machine running the cross compiler.
+    let mut syscalls=String::from("#ifndef __AIDBG_SYSCALL_H\n#define __AIDBG_SYSCALL_H\n");
+    for arch in ["aarch64","x86_64"]{
+        let path=format!("../aidbg-engine/src/script/session/syscalls-{arch}.tsv");
+        println!("cargo:rerun-if-changed={path}");
+        syscalls.push_str(&format!("#ifdef __{arch}__\n"));
+        for line in fs::read_to_string(path).unwrap().lines().filter(|l|!l.starts_with('#')){
+            let mut fields=line.split('\t');
+            let nr=fields.next().unwrap().parse::<u32>().unwrap();
+            let name=fields.next().unwrap();
+            syscalls.push_str(&format!("#define SYS_{name} {nr}\n"));
+        }
+        syscalls.push_str("#endif\n");
+    }
+    syscalls.push_str("#endif\n");
+    fs::write(dir.join("syscall.h"),syscalls).unwrap();
     let main = root.join("aro.zig");
     let mut text = fs::read_to_string(&main).unwrap();
     text.push_str("\npub const inject = @import(\"aro/inject.zig\");\n");

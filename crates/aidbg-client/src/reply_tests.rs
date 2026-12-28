@@ -155,6 +155,20 @@ fn c_diagnostics_survive_both_reply_formats() {
 }
 
 #[test]
+fn c_event_summary_includes_unmatched_and_retained_stops() {
+    let page=document(json!({"result":{
+        "script_id":5,"phase":"completed","terminal":true,"restored":true,"rc":0,
+        "hits":{"returns":0,"return_entries":1,"unreturned":1,"retained_signals":1,
+                "syscall_stops":20,"unpaired_syscalls":3,"filtered_us":144,"watch_pc":"after_access"}
+    }}));
+    let reply=Presentation::default().render(page,"c_run",None,false,None);
+    let text=&reply.content[0].as_text().unwrap().text;
+    for expected in ["returns 0/1","1 unmatched","20 syscall stops","3 unpaired","144 µs filtered","Check status","after the access","previous sample"]{
+        assert!(text.contains(expected),"{text}");
+    }
+}
+
+#[test]
 fn followups_use_the_result_cursor_and_preserve_stream_order() {
     let make=||document(json!({"result":{
         "script_id":3,"phase":"completed","terminal":true,"more":true,"next":7,"rc":2,

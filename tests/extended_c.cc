@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -62,6 +63,20 @@ extern "C" char __executable_start[];
 API void on_signal(int) { handled = 1; }
 API void check_site(Port *item, unsigned sequence) {
     asm volatile("" :: "r"(item), "r"(sequence) : "memory");
+}
+API unsigned dispatch_check(Port *item, unsigned sequence) {
+    volatile unsigned caller_key=item->id+5;
+    check_site(item,sequence);
+    return caller_key;
+}
+API unsigned recursive_check(unsigned depth) {
+    if (!depth) return 39;
+    volatile unsigned prev = recursive_check(depth-1);
+    return prev+1;
+}
+API unsigned delayed_check() {
+    usleep(300000);
+    return 42;
 }
 API int on_stack(int a, int b, int c, int d, int e, int f,
                  int g, int h, int i, int j, int k, int l) {
@@ -284,6 +299,22 @@ int main(int argc, char **argv) {
             check_site(&ports[sequence%343],sequence);
             completed_checks = ++sequence;
         }
+        if (cmd=='k') {
+            completed_checks = dispatch_check(&ports[0],sequence);
+        }
+        if (cmd=='r') completed_checks=recursive_check(3);
+        if (cmd=='d') completed_checks=delayed_check();
+        if (cmd=='u') {
+            handled=0;
+            raise(SIGUSR1);
+            completed_checks=handled;
+        }
+        if (cmd=='y') completed_checks=running_tid();
+        if (cmd=='o') {
+            int fd=(int)syscall(SYS_openat,AT_FDCWD,"/dev/null",O_RDONLY,0);
+            if (fd<0 || close(fd)) _exit(18);
+        }
+        if (cmd=='U') raise(SIGUSR2);
         if (cmd=='B' || cmd=='H') {
             // These threads are created after the observer is armed. Force a
             // close race without depending on the order of Linux TIDs.

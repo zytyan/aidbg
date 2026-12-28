@@ -11,6 +11,14 @@ pub enum Arch {
     X86_64,
     Aarch64,
 }
+impl Arch {
+    pub fn gdb_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "i386:x86-64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetInfo {
     pub kind: TargetKind,

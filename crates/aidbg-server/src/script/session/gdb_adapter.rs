@@ -5,7 +5,7 @@ fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
 }
 fn ai_command_error(name: &str) -> Option<String> {
     let sample = match name {
-        "break" | "tbreak" | "hbreak" => r#"Use c_run with a low-frequency function name. The probe is removed on exit or timeout.
+        "break" | "tbreak" | "hbreak" => r#"In c_run use a function, "file.c:42", "module!function", "module+0x1234" or a target address. Hardware is the default. Use aidbg_software_breakpoint explicitly to patch code temporarily. The probe is removed on exit or timeout.
 #include <aidbg.h>
 int main(void) {
     aidbg_breakpoint("target_fn",1000) {
@@ -20,7 +20,22 @@ int main(void) {
     aidbg_pause(one(123), 50) { aidbg_bt(6); }
     return 0;
 }"#,
-        "step" | "stepi" | "next" | "nexti" | "finish" | "until" =>
+        "watch"|"rwatch"|"awatch"=>r#"Use c_run with a target object. AIDBG_WRITE catches writes, including same-value stores. Use AIDBG_ACCESS for reads and writes or AIDBG_READ on AArch64.
+#include <aidbg.h>
+extern unsigned count;
+int main(void) {
+    aidbg_watchpoint(&count, sizeof count, AIDBG_WRITE, 1000) {
+        const aidbg_watch_t *w=aidbg_watch_info();
+        printf("tid=%d reported_pc=%lx before=%lu after=%lu\n", aidbg_tid(), w->pc, w->before, w->after);
+        aidbg_bt(4);
+        return 0;
+    }
+    return 1;
+}"#,
+        "catch"|"tcatch"=>r#"Use c_run with <aidbg.h> and <signal.h> or <sys/syscall.h>. Inside main write target_signal(SIGUSR1,1000) { const aidbg_siginfo_t *s=aidbg_siginfo(); printf("tid=%d signal=%d sender=%d\n",aidbg_tid(),s->si_signo,s->has_sender?s->si_pid:-1); return 0; } or aidbg_catch_syscall(SYS_openat,AIDBG_EXIT,500) { const aidbg_syscall_t *s=aidbg_syscall_info(); printf("%s rc=%ld failed=%d\n",s->pathname,s->result,s->failed); return 0; }. Check info signals SIGUSR1 for the current delivery policy. Prefer a specific tid for syscall tracing."#,
+        "handle"|"signal"=>return Some("Use info signals SIGUSR1 to inspect delivery. Observe a delivery in c_run with target_signal(SIGUSR1,1000) { return aidbg_siginfo()->si_signo; } inside main. Include <aidbg.h> and <signal.h>. This preserves the current policy. Check status for held signals.".into()),
+        "finish"=>r#"To observe a future return use c_run with <aidbg.h> and aidbg_return("work",1500) { printf("%lu\n",aidbg_reg("rax")); return 0; } inside main. For an integer result on AArch64 use x0. The invocation must enter during the window."#,
+        "step" | "stepi" | "next" | "nexti" | "until" =>
             "Use disassemble to inspect code, or c_run with aidbg_breakpoint to observe a function entry.",
         _ => return None,
     };
@@ -125,6 +140,20 @@ impl GdbHost for SessionGdbAdapter<'_> {
         self.vars.history(self.target.as_ref().ok_or_else(no_target).map_err(backend)?, center).map_err(backend)
     }
     fn automatic(&mut self, key:&str, value:u64, width:usize) { self.vars.automatic(key,value,width); }
+    fn signal_info(&mut self,filter:Option<&str>)->g::Result<String>{
+        let Target::Live(live)=self.target().map_err(backend)? else {
+            return Err(g::Error::Backend("Signal information requires a live process".into()))
+        };
+        let mut text=live.signal_info(filter).map_err(backend)?;
+        if !self.interactive && let Some(name)=filter {
+            let n=aidbg_engine::script::session::target::parse_signal(name).map_err(backend)?;
+            if n!=nix::libc::SIGKILL{
+                let operand=nix::sys::signal::Signal::try_from(n).map_or_else(|_|n.to_string(),|sig|sig.to_string());
+                text.push_str(&format!(r#"Observe delivery without changing this policy in c_run. Include <aidbg.h> and inside main use target_signal({operand},1000) {{ const aidbg_siginfo_t *s=aidbg_siginfo(); printf("tid=%d signal=%d sender=%d\n",aidbg_tid(),s->si_signo,s->has_sender?s->si_pid:-1); return 0; }}"#));
+            }
+        }
+        Ok(text)
+    }
     fn proc_info(&mut self, what:g::ProcQuery) -> g::Result<String> {
         use g::ProcQuery::*;
         use std::{fs,io::Read};

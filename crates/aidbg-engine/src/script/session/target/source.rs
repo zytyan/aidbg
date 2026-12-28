@@ -24,30 +24,41 @@ impl Live {
         relocated(&image,link,pc,deadline)
     }
 
-    fn line_sites(&self,file:&Path,line:u64,deadline:Instant)->Result<Vec<(u64,u64)>>{
-        self.verify()?;
+}
+
+impl TypeSource {
+    pub(super) fn line_sites(&self,file:&str,line:u64)->Result<Vec<(u64,u64)>>{
+        if file.is_empty() || file.len()>4096 || line==0 {return Err(error("expected a source path and a positive line number"))}
+        let deadline=Instant::now()+DEADLINE;
+        let file=Path::new(file);
+        let mut rows=match self {
+            Self::Live{root,start,dwarf,..}=>{
+                if procfs::start_ticks(root)?!=*start{return Err(error("debugger target changed"))}
+                live_sites(root,dwarf,file,line,deadline)?
+            }
+            Self::Core(core)=>core.executable_lines(file,line,deadline)?,
+            Self::File(_)=>return Err(error("source location requires a process or core")),
+        };
+        rows.sort_unstable();
+        rows.dedup();
+        if let Some(&(first,_))=rows.first(){rows.retain(|&(n,_)|n==first);}
+        Ok(rows)
+    }
+}
+fn live_sites(root:&Path,dwarf:&[super::super::dwarf::AttachedDwarf],file:&Path,line:u64,deadline:Instant)->Result<Vec<(u64,u64)>>{
         let mut rows=Vec::new();
-        for attached in &self.dwarf {
+        for attached in dwarf {
             for (n,link) in attached.image.executable_lines(file,line,deadline)? {
                 if let Some(pc)=attached.runtime_address(link) {rows.push((n,pc))}
             }
         }
-        if rows.is_empty(){rows=symbols::inspect::executable_lines(&self.root,file,line,deadline)?;}
+        if rows.is_empty(){rows=symbols::inspect::executable_lines(root,file,line,deadline)?;}
         Ok(rows)
-    }
 }
 
 impl Target {
     pub fn inspect_line_locations(&mut self,file:&str,line:u64)->Result<Vec<VAddr>>{
-        if file.is_empty() || file.len()>4096 || line==0 {return Err(error("expected a source path and a positive line number"))}
-        let deadline=Instant::now()+DEADLINE;
-        let mut rows=match self {
-            Target::Live(live)=>live.line_sites(Path::new(file),line,deadline)?,
-            Target::Core(core)=>core.executable_lines(Path::new(file),line,deadline)?,
-        };
-        rows.sort_unstable();
-        rows.dedup();
-        let Some(&(first,_))=rows.first() else {return Ok(vec![])};
-        Ok(rows.into_iter().take_while(|(n,_)|*n==first).map(|(_,pc)|VAddr(pc)).collect())
+        if let Self::Live(live)=self {live.verify()?;}
+        Ok(self.type_source().line_sites(file,line)?.into_iter().map(|(_,pc)|VAddr(pc)).collect())
     }
 }

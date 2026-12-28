@@ -53,6 +53,8 @@ pub struct Label {
     pub name: String,
     pub offset: u64,
     pub module: bool,
+    /// Exclusive end of a containing text symbol of known size.
+    pub code_end: Option<crate::VAddr>,
 }
 
 pub struct DisasRequest {

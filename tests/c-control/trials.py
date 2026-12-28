@@ -30,8 +30,44 @@ for name,task in FAULTS.items():
     m.CASES[name]=("\n".join(map(excerpt,parts)),task)
 m.CASES.update(m.TRANSFER)
 
+# Cases exercise natural traffic in the fixture, never an operation issued
+# by the debugger. Each test uses one fresh target with its own heartbeat.
+EVENTS={
+    "layout":("struct Packet; extern Packet packet;",
+              "查明 Packet 的真实字段名、字节偏移和总大小，再查 check_site 的参数名和类型。全过程保持线程运行。"),
+    "writer":("extern volatile unsigned completed_checks;",
+              "这个计数器不断被写入。捕获一笔真实写入，报告线程、前后读数和调用栈。不要用轮询推测。"),
+    "software":('extern "C" void check_site(Port *item, unsigned sequence);',
+                "请用临时软件断点观察一次 check_site，报告线程和指令地址。保留硬件槽位给其他工作。"),
+    "caller":('extern "C" void check_site(Port *item, unsigned sequence);',
+              "在 check_site 命中时从直接调用者 dispatch_check 里读取局部变量 caller_key，提供当时的调用栈和数值。"),
+    "returned":('extern "C" unsigned dispatch_check(Port *, unsigned);',
+                "只观测未来自然发生的一次 dispatch_check 返回，给出线程号、实际返回值和使用的返回寄存器。"),
+    "delivery":("#include <signal.h>\nvoid on_signal(int);",
+                "观察真实交付的 SIGUSR1。报告接收线程、信号编号和发送者 PID，保持原有信号处理方式。"),
+    "opened":("#include <sys/syscall.h>",
+              "主线程持续打开文件。捕获一次真实 openat 系统调用的出口，给出路径、内核返回值和是否成功。"),
+}
+m.TRAFFIC.update(writer="h",software="h",caller="k",returned="k",delivery="u",opened="o")
+for name,(source,task) in EVENTS.items():
+    m.CASES[name]=(source,task+"禁止主动调用业务函数。")
+
 
 def smoke_calls(init,case,fixture):
+    if case in EVENTS:
+        src={
+            "layout":'aidbg_gdb("ptype /o Packet; whatis check_site; info scope check_site"); return 0;',
+            "writer":r'extern volatile unsigned completed_checks; aidbg_watchpoint(&completed_checks,sizeof completed_checks,AIDBG_WRITE,1200){const aidbg_watch_t *w=aidbg_watch_info(); printf("tid=%d before=%lu after=%lu\n",aidbg_tid(),w->before,w->after);aidbg_bt(3);return 0;}',
+            "software":'aidbg_software_breakpoint("check_site",1200){printf("tid=%d pc=%lx",aidbg_tid(),aidbg_reg("pc"));return 0;}',
+            "caller":'aidbg_breakpoint("check_site",1200){aidbg_bt(3);aidbg_frame(1,"dispatch_check"){target_local caller_key; printf("key=%u",caller_key);return 0;}}',
+            "returned":'aidbg_return("dispatch_check",1200){printf("tid=%d RET result=%lu",aidbg_tid(),aidbg_reg("RET"));return 0;}'.replace("RET","w0" if os.uname().machine=="aarch64" else "eax"),
+            "delivery":'target_signal(SIGUSR1,1200){const aidbg_siginfo_t *s=aidbg_siginfo(); printf("tid=%d signal=%d sender=%d",aidbg_tid(),s->si_signo,s->has_sender?s->si_pid:-1);return 0;}',
+            "opened":'aidbg_catch_syscall(SYS_openat,AIDBG_EXIT,500){const aidbg_syscall_t *s=aidbg_syscall_info();printf("path=%s result=%ld failed=%d",s->pathname,s->result,s->failed);return s->failed;}',
+        }[case]
+        code="#include <aidbg.h>\n#include <sys/syscall.h>\n#include <signal.h>\nint main(void){"+src+"return 1;}"
+        params={"src":code}
+        if case=="opened":params["tid"]=init["pid"]
+        return [("attach",{"pid":init["pid"]}),("c_run",params)]
     if case not in FAULTS:
         return m.smoke_calls(init,case,fixture)
     # Exercise the actual examples so that changes to the docs get tested.
@@ -100,6 +136,8 @@ def verify_smoke(row):
         "trim":"38 -57 3","ingress":"key=731 zone=7 size=32 lane=3",
         "quote":"shop=27 units=11 claimed=143","tariff":"27 11 143 13 9",
         "file":"filename=optics.xml","struct":"present=1","async":"value=45","timeout":"timeout",
+        "layout":"argument sequence","writer":"main","software":"pc=","caller":"key=42",
+        "returned":"result=42","delivery":"signal=10","opened":"path=/dev/null",
     }
     case=row["case"]
     if case in expected:assert expected[case] in output,output
@@ -111,6 +149,21 @@ def verify_smoke(row):
         assert tags in [cycle[i:]+cycle[:i] for i in range(4)],output
     if case in ("breakpoint","frames"):
         assert row["audit"]["hits"]==1 and "sequence=" in output,output
+    if case in EVENTS:
+        assert row["audit"]["hits"]==int(case!="layout") and not row["audit"]["c_calls"],row["audit"]
+        pid=row["calls"][0]["args"]["pid"]
+        if case in ("writer","software","returned","delivery"):
+            assert f"tid={pid} " in output,output
+        if case=="writer":
+            sample=re.search(r"before=(\d+) after=(\d+)",output)
+            assert sample and int(sample[2])==int(sample[1])+1,output
+            assert ("after the access" if os.uname().machine=="x86_64" else "accessing instruction") in output,output
+        if case=="caller":assert "dispatch_check" in output and "check_site" in output,output
+        if case=="software":assert re.search(r"pc=[1-9a-f][0-9a-f]+",output),output
+        if case=="delivery":assert f"sender={pid}" in output,output
+        if case=="opened":assert re.search(r"result=\d+ failed=0",output),output
+        if case=="layout":
+            assert all(s in output for s in ("+0 | 1", "+1 | 4", "+5 | 8","1-byte padding","total size: 14","Port *item","unsigned int sequence")),output
     if case=="combined":
         armed=row["audit"]["armed"]
         assert armed==["admit, decide"],armed
@@ -131,7 +184,7 @@ def score(row):
         failed_chars=sum(len(a["output"])+len(json.dumps(a["args"],ensure_ascii=False)) for a in bad),
         source_chars=sum(map(len,srcs)),
         error_outputs=sum(len(a["output"]) for a in bad),
-        used_breakpoint=any("aidbg_breakpoint" in src for src in srcs),
+        used_breakpoint=any("aidbg_breakpoint" in src or "aidbg_software_breakpoint" in src for src in srcs),
         used_pause=any("aidbg_pause" in src for src in srcs),
         used_local=any("target_local" in src for src in srcs),
         used_reg=any("aidbg_reg" in src for src in srcs),

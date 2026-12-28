@@ -109,6 +109,7 @@ ROOT {
 }
 INFO {
     "threads" [Query] InfoThreads() => info::cmd_threads,"List threads";
+    "signals" [Query] InfoSignals(arg: Option<Expr<'a>>) => info::cmd_signals,"[SIGNAL]  Show process dispositions and debugger delivery policy";
     "symbol" [Query] InfoSymbol(addr:Expr<'a>) => info::cmd_symbol,"ADDR";
     "system" [Query] InfoSystem() => info::cmd_info_system, "system";
     "target" [Query] InfoTarget() => info::cmd_info_target, "target";
@@ -159,6 +160,7 @@ UNSET {
 }
 SHOW {
     "args" [Query] ShowArgs() => info::launch_args, "Arguments used at launch";
+    "architecture" [Query] ShowArchitecture() => set_show::architecture, "Show the architecture of the current target";
     "pagination" [Query] ShowPagination() => set_show::pagination, "Show pagination mode";
     "confirm" [Query] ShowConfirm() => set_show::confirm, "Show confirmation mode";
     "may-call-functions" [Query] ShowMayCallFunctions() => set_show::calls, "Show permission to call target functions";

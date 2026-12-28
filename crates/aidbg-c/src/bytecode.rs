@@ -44,12 +44,46 @@ pub(crate) enum Action {
     Flush(Option<crate::Stream>),
 }
 
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Location { Name(String), Address, StringPointer }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum BreakKind { Hardware, Software, Return }
+/// Each arm consumes its own operands once on entry to Wait. A named
+/// location is resolved by the checker. Only the ordinal crosses a hit.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Site {
+    Break{kind:BreakKind,location:Location},
+    Watch,
+    Signal,
+    Syscall,
+}
+impl Site {
+    pub fn operands(&self)->usize{
+        match self {
+            Self::Break{location:Location::Name(_),..}=>0,
+            Self::Break{..}|Self::Signal=>1,
+            Self::Syscall=>2,
+            Self::Watch=>3,
+        }
+    }
+    pub fn info(&self)->Option<Info>{
+        match self{Self::Signal=>Some(Info::Signal),Self::Syscall=>Some(Info::Syscall),Self::Watch=>Some(Info::Watch),_=>None}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Info { Signal, Syscall, Watch, Thread, Frame }
+impl Info {
+    pub fn size(self)->u32 {
+        match self {Self::Signal=>40,Self::Watch=>56,Self::Syscall=>400,Self::Thread=>72,Self::Frame=>1056}
+    }
+}
+
 /// Synchronous debugger operations, never inferior calls. A stop has one
 /// lexical owner. Next releases an iteration but keeps the same deadline.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Control {
-    Wait{symbols:Vec<String>},
-    Hit(String),
+    Wait{sites:Vec<Site>},
+    Hit(u32),
     Pause(PauseScope),
     Select,
     Unselect,
@@ -59,6 +93,22 @@ pub enum Control {
     Reg(String),
     Capture{name:String,key:u64,size:u32},
     Backtrace,
+    Gdb(String),
+    ShowThreads,
+    ShowSignals(Option<String>),
+    ShowVariables{arguments:bool},
+    ShowRegisters(Vec<String>),
+    PrintRegister{name:String,hex:bool},
+    ShowTrace(u32),
+    Monotonic,
+    Sleep,
+    Threads,
+    Frames{names:bool,source:bool},
+    Item(Info),
+    Advance,
+    EndIter,
+    Frame(Option<String>),
+    Unframe,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PauseScope {One,Some,All}

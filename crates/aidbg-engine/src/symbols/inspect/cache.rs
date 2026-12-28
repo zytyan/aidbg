@@ -145,6 +145,12 @@ pub(super) fn c_unit(unit: &Unit<Reader<'_>>) -> Result<bool> {
     Ok(unit_language(unit.entries().next_dfs()?).is_some_and(is_c))
 }
 
+pub(super) fn cpp_unit(unit: &Unit<Reader<'_>>) -> Result<bool> {
+    Ok(unit_language(unit.entries().next_dfs()?).is_some_and(|lang| matches!(lang,
+        gimli::DW_LANG_C_plus_plus | gimli::DW_LANG_C_plus_plus_03 | gimli::DW_LANG_C_plus_plus_11
+        | gimli::DW_LANG_C_plus_plus_14 | gimli::DW_LANG_C_plus_plus_17 | gimli::DW_LANG_C_plus_plus_20)))
+}
+
 pub(super) fn unscoped_unit(root: Option<&Die<'_>>) -> bool {
     unit_language(root).is_some_and(|lang| is_c(lang) || matches!(lang,
         gimli::DW_LANG_Mips_Assembler | gimli::DW_LANG_SUN_Assembler | gimli::DW_LANG_ALTIUM_Assembler))

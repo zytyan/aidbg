@@ -6,7 +6,9 @@ use std::sync::mpsc;
 pub(super) enum Reply {
     Slice(Box<aidbg_c::Execution>,storage::Output,aidbg_c::Result<Step>),
     Capture(Result<Vec<u8>>),
-    Trace(Result<(usize,String)>),
+    Variables(Result<String>),
+    Group(Result<prepare::BoundGroup>),
+    Frames(Result<Vec<target::CStackFrame>>,control::Walk),
 }
 type Job=Box<dyn FnOnce()+Send>;
 #[derive(Default)]
@@ -49,6 +51,13 @@ impl Jobs {
 impl Task {
     pub fn resume(&mut self,word:u64)->Result<()> {
         Ok(self.vm.as_mut().ok_or("missing C frame")?.resume(word)?)
+    }
+    pub fn print_result(&mut self,text:&str,result:u64)->Result<()> {
+        let stats=&mut self.vm.as_mut().ok_or("missing C frame")?.stats;
+        stats.output_bytes+=text.len() as u64;
+        if stats.output_bytes>MAX_OUTPUT as u64{return Err(error("C_LIMIT: output exceeds 1 MiB"))}
+        self.output.write(aidbg_c::Stream::Out,text.as_bytes());
+        self.resume(result)
     }
     fn bind(&mut self,s:&mut State,compiled:Compiled)->Result<()>{
         let start=Instant::now();
@@ -150,18 +159,22 @@ impl Task {
             };
             self.jobs.receiver=None;
             match reply {
+                Reply::Group(result)=>{
+                    self.install(s,result?)?;
+                    return Ok(false)
+                }
+                Reply::Frames(result,action)=>{
+                    self.walked(result?,action)?;
+                    s.wake.notify();
+                    return Ok(false)
+                }
                 Reply::Capture(result)=>{
                     self.vm.as_mut().ok_or("missing C frame")?.resume_capture(result?)?;
                     s.wake.notify();
                     return Ok(false)
                 }
-                Reply::Trace(result)=>{
-                    let (count,text)=result?;
-                    let stats=&mut self.vm.as_mut().ok_or("missing C frame")?.stats;
-                    stats.output_bytes+=text.len() as u64;
-                    if stats.output_bytes>MAX_OUTPUT as u64{return Err(error("C_LIMIT: output exceeds 1 MiB"))}
-                    self.output.write(aidbg_c::Stream::Out,text.as_bytes());
-                    self.resume(count as u64)?;
+                Reply::Variables(result)=>{
+                    self.print_result(&result?,0)?;
                     s.wake.notify();
                     return Ok(false)
                 }
@@ -197,7 +210,7 @@ impl Task {
             }
         }
         if !self.scope.held(){self.output.collect(&mut self.journal,false)?}
-        if self.jobs.receiver.is_none() && self.native.is_none() && !self.scope.waiting(){s.wake.notify()}
+        if self.jobs.receiver.is_none() && self.native.is_none() && !self.scope.waiting() && self.scope.sleeping.is_none(){s.wake.notify()}
         Ok(false)
     }
 

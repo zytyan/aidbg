@@ -84,7 +84,8 @@ pub(crate) fn print(
         }
         Err(e) => return Err(e),
     };
-    if fmt.is_some() && !v.text.starts_with('{') {
+    // A printed function also starts with '{', but has a scalar address.
+    if fmt.is_some() && (v.int_value.is_some() || !v.text.starts_with('{')) {
         Ok(crate::examine::number(
             h,
             v.int_value.ok_or_else(overflow)?,

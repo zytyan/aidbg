@@ -14,6 +14,17 @@ impl Target {
         }
     }
 
+    pub(crate) fn has_btf(&self)->bool {
+        self.btf.read().unwrap_or_else(|e|e.into_inner()).is_some()
+    }
+
+    pub(crate) fn btf_names(&self,pattern:&regex::Regex,limit:usize)->Result<Vec<String>>{
+        match self.btf.read().unwrap_or_else(|e|e.into_inner()).as_ref(){
+            Some(btf)=>btf.names(pattern,limit),
+            None=>Ok(Vec::new()),
+        }
+    }
+
     pub fn btf_type(&self, name: &str) -> Result<Graph> {
         self.btf
             .read()

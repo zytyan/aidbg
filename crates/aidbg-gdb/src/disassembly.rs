@@ -15,9 +15,12 @@ fn symbol_label(text: &mut String, symbol: Option<&Label>) {
     } else {
         &label.name
     };
+    write_symbol(text, name, label.offset);
+}
+fn write_symbol(text: &mut String, name: &str, offset: u64) {
     write!(text, " <{name}").unwrap();
-    if label.offset != 0 {
-        write!(text, "+{:#x}", label.offset).unwrap();
+    if offset != 0 {
+        write!(text, "+{offset:#x}").unwrap();
     }
     text.push('>');
 }
@@ -81,6 +84,19 @@ pub fn listing<E>(
         Vec::new()
     };
     let mut symbols = BTreeMap::new();
+    // One optional lookup per x/i window. A missing symbol must not hide
+    // decodable bytes, and a nearby symbol cannot establish a code range.
+    let function = if mode == Mode::Examine
+        && let Some(first) = window.instructions.first()
+        && let Ok(Some(label)) = target(first.address)
+        && let Some(end) = label.code_end
+        && let Some(start) = first.address.0.checked_sub(label.offset)
+        && label.name.len() <= 128
+    {
+        Some((label.name, start..end.0))
+    } else {
+        None
+    };
     if (mode == Mode::Script || mode == Mode::Gdb && window.end.is_none())
         && let Some(first) = window.instructions.first()
     {
@@ -104,7 +120,11 @@ pub fn listing<E>(
         if mode == Mode::Mixed {
             source_rows.push((row.address, text.len()));
         }
-        write!(text, "{:#x}  ", row.address).unwrap();
+        write!(text, "{:#x}", row.address).unwrap();
+        if let Some((name, range)) = &function && range.contains(&row.address.0) {
+            write_symbol(&mut text, name, row.address.0 - range.start);
+        }
+        text.push_str("  ");
         if mode == Mode::Bytes {
             for (index, byte) in row.bytes.iter().enumerate() {
                 if index != 0 {
@@ -188,6 +208,13 @@ pub(crate) fn render(
         end,
         mode,
     })?;
+    if mode == Mode::Examine && window.instructions.is_empty() {
+        return Err(crate::Error::Backend(format!(
+            "No instruction decoded at {start:#x}. x/i needs an instruction boundary. \
+             Try disassemble {start:#x} to start at the containing function when symbols are available, \
+             or x/16xb {start:#x} to inspect the bytes."
+        )));
+    }
     let rows = listing(&|at| target.label(at), &window, mode)?;
     let text = if mode == Mode::Mixed {
         let sources =

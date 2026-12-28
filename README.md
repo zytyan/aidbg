@@ -61,7 +61,7 @@ aidbg web --listen 0.0.0.0:28765 --endpoint http://HOST:PORT --token YOUR_TOKEN
 | `attach` | 用 `attach({pid})` 附加并保持业务运行。`scratchpad:false` 禁用目标调用所需的准备。 |
 | `run` | `path` 是服务端程序的绝对路径，`arg` 是可选字符串数组。默认停在 exec，`pause:false` 直接运行。 |
 | `core_open` | `path` 是服务端上的 ELF core 或 zstd 压缩的 core，可指定 `executable`、`debug_symbols` 和与 core 匹配的 `btf` 文件。后台解压和建索引期间可用 `status` 查看当前目标，打开成功后才切换。 |
-| `gdb` | `command` 接受 GDB 命令，支持分号或换行分隔。使用 `p`、`ptype`、`info threads`、`thread apply all bt` 和 `disassemble /m`。 |
+| `gdb` | `command` 接受 GDB 命令，支持分号或换行分隔。用 `ptype /o Packet` 查布局，用 `whatis work` 和 `info scope work` 查函数原型、参数名及局部变量。支持 `p`、`info threads`、`thread apply all bt` 和 `disassemble /m`。 |
 | `c_run` | `src`、`client`、`server` 三选一。文件为 UTF-8 的 `.c`，源码上限 64 KiB。可传 `tid`、`until`、`result_wait_ms`。 |
 | `script_wait` | `script_id` 必填。不传 `after` 时等结束并从头读。传 `after:0` 开始增量读取，按本任务的 `next` 翻页。 |
 | `script_cancel` | 按 `script_id` 幂等取消。正在执行的目标调用需要先安全返回。 |
@@ -125,6 +125,18 @@ int main(void) {
 ```
 
 `continue` 和自然到达块尾都会释放本次命中并继续等待。`break` 离开最近的循环、`switch` 或观察块。退出观察、超时、取消或执行失败时由服务端撤点和清理。
+
+在 `main` 中用 `aidbg_gdb("ptype /o Packet; info scope check_site");` 直接输出类型与作用域。下面这些写法都放在包含 `<aidbg.h>` 的 C 脚本里。[C 指南](docs/extended-c.md)有可运行的完整示例。
+
+| 需要的证据 | 写法 |
+|---|---|
+| 运行中的线程 | `aidbg_iter(t in aidbg_threads()) { printf("%d %s\n",t.tid,t.name); }` |
+| 命中时的调用者 | `aidbg_iter(f in aidbg_frames(6)) { printf("%u %s\n",f.index,f.function); }`，确认函数后用 `aidbg_frame(1,"dispatch") { target_local key; }` |
+| 指定代码位置 | `aidbg_breakpoint("worker.c:42",1500)`，也接受 `"lib.so!work"`、`"lib.so+0x1234"`、字符串变量或目标地址。默认硬件，显式使用 `aidbg_software_breakpoint` 才会临时改写私有代码 |
+| 写入现场 | `aidbg_watchpoint(&count,sizeof count,AIDBG_WRITE,1000) { const aidbg_watch_t *w=aidbg_watch_info(); printf("%lu -> %lu\n",w->before,w->after); return 0; }`。x86-64 的 `before` 是上次采样值 |
+| 未来一次调用返回的 32 位整数 | `aidbg_return("work",1000) { return aidbg_reg("eax"); }`。AArch64 用 `w0` |
+| 信号交付 | 用 `info signals SIGUSR1` 查当前策略。包含 `<signal.h>` 后用 `target_signal(SIGUSR1,1000) { printf("tid=%d signal=%d\n",aidbg_tid(),aidbg_siginfo()->si_signo); return 0; }`。保留原有交付策略 |
+| 系统调用出口 | 包含 `<sys/syscall.h>` 后用 `aidbg_catch_syscall(SYS_openat,AIDBG_EXIT,500) { const aidbg_syscall_t *s=aidbg_syscall_info(); printf("%s rc=%ld\n",s->pathname,s->result); return 0; }`。优先限定 `tid` 和短窗口 |
 
 需要自行触发业务时，用 `c_run({src:...,until:"armed"})` 提交。
 

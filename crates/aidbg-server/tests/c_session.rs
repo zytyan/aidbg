@@ -68,20 +68,53 @@ async fn pure_c_submission_retry_and_file_identity()->Result<()>{
 struct Fixture {
     child:Child,
     out:BufReader<std::process::ChildStdout>,
+    _slot:tokio::sync::SemaphorePermit<'static>,
 }
 impl Fixture {
-    fn start(dir:&std::path::Path)->Result<Self>{
+    async fn start(dir:&std::path::Path)->Result<Self>{
+        Self::build(dir,"-O1").await
+    }
+    async fn build(dir:&std::path::Path,optimization:&str)->Result<Self>{
+        use std::{os::unix::fs::PermissionsExt,sync::OnceLock};
+        // These tests exercise real stop deadlines. Compile each variant
+        // once and serialize live fixtures, keeping each PID and image
+        // independent, including tests which modify private code pages.
+        static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(1);
+        static DEBUG:OnceLock<Vec<u8>>=OnceLock::new();
+        static OPTIMIZED:OnceLock<Vec<u8>>=OnceLock::new();
+        let slot=SLOTS.acquire().await?;
+        let cache=match optimization{"-O0"=>&DEBUG,"-O1"=>&OPTIMIZED,_=>unreachable!()};
+        let bytes=cache.get_or_init(||{
+            let temp=tempfile::tempdir().unwrap();
+            let path=temp.path().join("meter");
+            let status=Process::new("g++").args([optimization,"-g","-fno-omit-frame-pointer","-pthread","-std=c++17","../../tests/extended_c.cc","-o"])
+                .arg(&path).status().expect("compile meter");
+            assert!(status.success());
+            std::fs::read(path).unwrap()
+        });
         let exe=dir.join("meter");
-        let status=Process::new("g++").args(["-O1","-g","-fno-omit-frame-pointer","-pthread","-std=c++17","../../tests/extended_c.cc","-o"])
-            .arg(&exe).status()?;
-        assert!(status.success());
+        std::fs::write(&exe,bytes)?;
+        std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700))?;
         let mut child=Process::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let out=BufReader::new(child.stdout.take().unwrap());
-        let mut fixture=Fixture{child,out};
+        let mut fixture=Fixture{child,out,_slot:slot};
         assert!(fixture.line()?.starts_with("ready "));
         Ok(fixture)
     }
     fn line(&mut self)->Result<String>{
+        use std::os::fd::AsRawFd;
+        if self.out.buffer().is_empty(){
+            let mut fd=nix::libc::pollfd{fd:self.out.get_ref().as_raw_fd(),events:nix::libc::POLLIN,revents:0};
+            let limit=std::time::Instant::now()+Duration::from_secs(4);
+            loop {
+                let ms=limit.saturating_duration_since(std::time::Instant::now()).as_millis();
+                let n=unsafe{nix::libc::poll(&mut fd,1,ms as i32)};
+                if n>0{break}
+                if n==0 || ms==0{return Err("no fixture response in four seconds".into())}
+                let e=std::io::Error::last_os_error();
+                if e.kind()!=std::io::ErrorKind::Interrupted{return Err(e.into())}
+            }
+        }
         let mut line=String::new();
         if self.out.read_line(&mut line)?==0 {return Err("fixture exited".into())}
         Ok(line)
@@ -102,7 +135,7 @@ impl Drop for Fixture{
 #[tokio::test]
 async fn live_c_control_and_recovery()->Result<()>{
     let dir=tempfile::tempdir()?;
-    let mut f=Fixture::start(dir.path())?;
+    let mut f=Fixture::start(dir.path()).await?;
     let pid=f.child.id() as i32;
     let w=Worker::start(dir.path().into(),"c-live".into())?;
     request(&w,Command::Attach(pid,None)).await?;
@@ -180,5 +213,655 @@ int main(void) {
     assert!(f.heartbeat()?>before);
     f.send(b"q")?;
     assert!(f.child.wait()?.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_metadata_queries_are_read_only_and_ready_before_arming()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-queries".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let arch=if cfg!(target_arch="aarch64"){"aarch64"}else{"i386:x86-64"};
+    let query=w.request(Command::Gdb(GdbRequest{
+        command:"show architecture; p check_site; p/x $; p/x &check_site; x/3i dispatch_check".into(),interactive:false
+    }))?;
+    let g=tokio::time::timeout(Duration::from_secs(8),query.receive()).await??;
+    assert!(g.error.is_none() && g.paused_threads.is_empty(),"{:?}",g.error);
+    let rows=g.session_output.iter().map(|r|serde_json::from_slice::<Value>(&r.json)).collect::<std::result::Result<Vec<_>,_>>()?;
+    let lines=rows.iter().filter_map(|r|r["text"].as_str()).collect::<Vec<_>>();
+    assert!(lines.len()>=5 && lines[0].contains(arch),"{lines:?}");
+    assert!(lines[1].contains("void (Port *item, unsigned int sequence)") && lines[1].contains("<check_site>"),"{lines:?}");
+    assert!(lines[2].starts_with("0x") && lines[1].contains(lines[2].trim()),"{lines:?}");
+    assert_eq!(lines[2],lines[3]);
+    assert!(lines.join("\n").contains("<dispatch_check+0x"),"{lines:?}");
+    let src=r#"#include <aidbg.h>
+int main(void){
+    aidbg_gdb("ptype /o struct Packet; whatis check_site");
+    aidbg_gdb("whatis target_word; ptype ports[0]; whatis packet.port->id; ptype *packet.port");
+    aidbg_gdb("info scope check_site; show architecture");
+    aidbg_gdb("info signal SIGUSR1; info signals 12");
+    return aidbg_gdb("info address target_word; info functions ^check_site$; info types ^Packet$; info line check_site");
+}"#;
+    let r=request(&w,run(src,None)).await?;
+    rc(&r,0);
+    let text=stdout(&r);
+    assert!(text.contains(arch),"{text}");
+    assert!(text.contains("/* +1:0 | 4 */ unsigned int flags : 3;"),"{text}");
+    assert!(text.contains("/* +1:3 | 4 */ unsigned int ready : 5;"),"{text}");
+    assert!(text.contains("/* +13  1-byte padding */") && text.contains("/* +2  2-byte hole */"),"{text}");
+    for (sig,mode) in [("SIGUSR1","forward"),("SIGUSR2","hold process")] {
+        assert!(text.lines().any(|s|s.starts_with(sig) && s.ends_with(mode)),"{text}");
+    }
+    for expected in ["tag","id","Port * port","total size","target_word","check_site","extended_c.cc","void (Port *item, unsigned int sequence)","argument item","argument sequence","type = unsigned int","next"]{
+        assert!(text.contains(expected),"expected {expected} in {text}");
+    }
+    assert_eq!(r["pauses"]["new_stops"],0);
+    let bad=r#"#include <aidbg.h>
+int main(void){aidbg_breakpoint("check_site",500){aidbg_gdb("ptype Packet; continue");break;}return 0;}"#;
+    let r=request(&w,armed(bad)).await?;
+    assert_eq!(r["phase"],"failed","{r}");
+    assert!(r["error"].as_str().unwrap().contains("C_GDB"),"{r}");
+    assert_eq!(r["pauses"]["install_us"],0,"{r}");
+    for (cmd,hint) in [("p/x $unknown","C_REGISTER"),("x/1uw $sp; p $pc","aidbg_watch_info"),("info signals SIGINVALID","C_GDB")]{
+        let r=request(&w,armed(&bad.replace("ptype Packet; continue",cmd))).await?;
+        assert!(r["error"].as_str().unwrap().contains(hint),"{r}");
+        assert_eq!(r["pauses"]["install_us"],0,"{r}");
+    }
+    let good=bad.replace("ptype Packet; continue","ptype Packet");
+    let r=request(&w,armed(&good)).await?;
+    assert_eq!(r["status"],"armed","{r}");
+    f.send(b"h")?;
+    let observed=request(&w,wait(r["script_id"].as_u64().unwrap())).await?;
+    rc(&observed,0);
+    assert!(stdout(&observed).contains("total size"));
+    f.line()?;
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+async fn observe(w:&Worker,f:&mut Fixture,src:&str,trigger:&[u8])->Result<Value>{
+    let r=request(w,armed(src)).await?;
+    assert_eq!(r["status"],"armed","{src}\n{r}");
+    f.send(trigger)?;
+    let result=request(w,wait(r["script_id"].as_u64().unwrap())).await?;
+    for _ in trigger{f.line()?;}
+    Ok(result)
+}
+
+#[tokio::test]
+async fn c_thread_iteration_and_frame_queries()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-frames".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let running=r#"#include <aidbg.h>
+int main(void){
+    int n=0;
+    aidbg_iter(t in aidbg_threads()){ printf("%d %s\n",t.tid,t.name); ++n; }
+    aidbg_gdb("info threads");
+    return n;
+}"#;
+    let r=request(&w,run(running,None)).await?;
+    rc(&r,2);
+    assert!(stdout(&r).contains(&format!("TID {pid}")) && stdout(&r).contains("meter"),"{r}");
+    assert_eq!(r["pauses"]["new_stops"],0);
+    let group=r#"#include <aidbg.h>
+int main(void){
+    int n=0; aidbg_pause(all,100){
+        aidbg_iter(t in aidbg_threads()){
+            aidbg_thread(t.tid) {
+                if(aidbg_tid()!=t.tid || !t.stopped)return -1;
+                aidbg_iter(f in aidbg_frames(1)) { if(f.index || !f.pc || !f.sp)return -2; n++; }
+            }
+        }
+    }
+    return n;
+}"#;
+    rc(&request(&w,run(group,None)).await?,2);
+    let frame=r#"#include <aidbg.h>
+int main(void){
+    aidbg_breakpoint("meter!check_site",1500){
+        int count=0;
+        aidbg_iter(f in aidbg_frames(4)){
+            printf("frame #%u %s %s:%u\n",f.index,f.function,f.file,f.line);
+            if(f.index==0 && f.pc!=aidbg_reg("pc"))return -1;
+            count++;
+        }
+        if(count<2)return -2;
+        if(aidbg_bt(2)!=2)return -5;
+        if(aidbg_gdb("info registers pc sp; info args; whatis target_word; bt 2"))return -6;
+        aidbg_frame(1,"dispatch_check"){
+            target_local caller_key;
+            aidbg_gdb("info locals");
+            if(!aidbg_reg("sp"))return -3;
+            return caller_key;
+        }
+    }
+    return -4;
+}"#;
+    let r=observe(&w,&mut f,frame,b"k").await?;
+    rc(&r,42);
+    assert_eq!(stdout(&r).matches("#1 0x").count(),2,"{r}");
+    for field in ["caller_key","check_site","dispatch_check","Arguments","Locals","pc","sp"]{
+        assert!(stdout(&r).contains(field),"missing {field} in {r}");
+    }
+    let wrong=r#"#include <aidbg.h>
+int main(void){aidbg_breakpoint("check_site",1500){target_local caller_key; return caller_key;}return 1;}"#;
+    let r=request(&w,armed(wrong)).await?;
+    assert_eq!(r["phase"],"failed","{r}");
+    let message=r["error"].as_str().unwrap();
+    assert!(message.contains("info scope") && message.contains("aidbg_frame(1) { target_local caller_key; }"),"{message}");
+    assert_eq!(r["pauses"]["install_us"],0);
+    let mismatch=r#"#include <aidbg.h>
+int main(void){aidbg_breakpoint("check_site",1500){aidbg_frame(1,"on_stack"){return 0;}}return 1;}"#;
+    let r=observe(&w,&mut f,mismatch,b"k").await?;
+    assert!(r["error"].as_str().is_some_and(|v|v.contains("C_FRAME_MISMATCH")),"{r}");
+    assert_eq!(r["restored"],true);
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_software_prologue_preserves_incoming_arguments()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::build(dir.path(),"-O0").await?;
+    let w=Worker::start(dir.path().into(),"c-prologue".into())?;
+    request(&w,Command::Attach(f.child.id() as i32,None)).await?;
+    let before=f.heartbeat()?;
+    let src=r#"#include <aidbg.h>
+int main(void){
+    aidbg_software_breakpoint("check_site",1500){
+        target_local item;
+        target_local sequence;
+        return item->id+sequence;
+    }
+    return -1;
+}"#;
+    rc(&observe(&w,&mut f,src,b"h").await?,37);
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_watch_same_value_stores_and_read_access()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let w=Worker::start(dir.path().into(),"c-watch-access".into())?;
+    request(&w,Command::Attach(f.child.id() as i32,None)).await?;
+    let before=f.heartbeat()?;
+    f.send(b"k")?;
+    f.line()?;
+    // A second dispatch_check stores 42 again. A write watchpoint must
+    // still fire, regardless of the observed bytes comparing equal.
+    let write=r#"#include <aidbg.h>
+extern volatile unsigned completed_checks;
+int main(void){
+    aidbg_watchpoint(&completed_checks,4,AIDBG_WRITE,1500){
+        const aidbg_watch_t *w=aidbg_watch_info();
+        if(w->configured!=AIDBG_WRITE || w->access!=AIDBG_WRITE || !w->access_known)return -1;
+        return w->before==42 && w->after==42;
+    }
+    return -2;
+}"#;
+    let sample=observe(&w,&mut f,write,b"k").await?;
+    rc(&sample,1);
+    assert_eq!(sample["hits"]["watch_pc"],if cfg!(target_arch="x86_64"){"after_access"}else{"at_access"});
+    // The ordinary heartbeat response reads target_word. Read+write
+    // coverage alone cannot distinguish a read from a same-value store.
+    let access=r#"#include <aidbg.h>
+extern unsigned target_word;
+int main(void){
+    aidbg_watchpoint(&target_word,sizeof target_word,AIDBG_ACCESS,1500){
+        const aidbg_watch_t *w=aidbg_watch_info();
+        if(w->configured!=AIDBG_ACCESS || w->access_known)return -1;
+        return w->before==91 && w->after==91;
+    }
+    return -2;
+}"#;
+    rc(&observe(&w,&mut f,access,b".").await?,1);
+    let read=access.replace("AIDBG_ACCESS","AIDBG_READ").replace("|| w->access_known","|| !w->access_known || w->access!=AIDBG_READ");
+    if cfg!(target_arch="aarch64"){
+        rc(&observe(&w,&mut f,&read,b".").await?,1);
+    }else{
+        let r=request(&w,armed(&read)).await?;
+        assert!(r["error"].as_str().unwrap().contains("AIDBG_ACCESS"),"{r}");
+        assert_eq!(r["pauses"]["install_us"],0);
+    }
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[cfg(target_arch="x86_64")]
+#[tokio::test]
+async fn c_multiple_data_slots_share_one_stop()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let w=Worker::start(dir.path().into(),"c-watch-slots".into())?;
+    request(&w,Command::Attach(f.child.id() as i32,None)).await?;
+    let before=f.heartbeat()?;
+    let src=r#"#include <aidbg.h>
+extern volatile unsigned completed_checks;
+int main(void){
+    int n=0;
+    aidbg_wait(1500){
+        aidbg_watchpoint(&completed_checks,4,AIDBG_WRITE){n++;}
+        aidbg_watchpoint((char*)&completed_checks+1,1,AIDBG_WRITE){return n+41;}
+    }
+    return -1;
+}"#;
+    for (source,discarded) in [(src.to_owned(),0),(src.replace("n++;","return 42;"),1)]{
+        let v=observe(&w,&mut f,&source,b"h").await?;
+        rc(&v,42);
+        assert_eq!(v["hits"]["observed"],2,"{v}");
+        assert_eq!(v["hits"]["delivered"],2-discarded,"{v}");
+        assert_eq!(v["hits"]["discarded"],discarded,"{v}");
+    }
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_software_filter_replays_nonselected_threads()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-software-filter".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let src=r#"#include <aidbg.h>
+int main(void){
+    aidbg_software_breakpoint("check_site",2500){return aidbg_tid();}
+    return -1;
+}"#;
+    let r=request(&w,Command::CRun(CRunRequest{until:"armed".into(),..script(src,Some(pid))},None)).await?;
+    assert_eq!(r["status"],"armed","{r}");
+    // Two unselected threads cross the same patched instruction. The
+    // selected thread must still see its next hit and resume normally.
+    f.send(b"Bh")?;
+    let result=request(&w,wait(r["script_id"].as_u64().unwrap())).await?;
+    rc(&result,pid);
+    assert_eq!(result["hits"]["observed"],1);
+    f.line()?;
+    f.line()?;
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_mixed_software_watch_and_dynamic_locations()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-mixed".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let watch=r#"#include <aidbg.h>
+extern volatile unsigned completed_checks;
+int main(void){
+    unsigned n=0;
+    aidbg_wait(1500){
+        aidbg_breakpoint("ready"){return -1;}
+        aidbg_software_breakpoint("meter!check_site"){
+            target_local item;
+            n+=item->id;
+        }
+        aidbg_watchpoint(&completed_checks,sizeof completed_checks,AIDBG_WRITE){
+            if(aidbg_watch_info()->address!=(uintptr_t)&completed_checks)return -2;
+            if(aidbg_watch_info()->before || aidbg_watch_info()->length!=4)return -3;
+            if(aidbg_watch_info()->configured!=AIDBG_WRITE || !aidbg_watch_info()->access_known
+                || aidbg_watch_info()->access!=AIDBG_WRITE || !aidbg_watch_info()->pc)return -5;
+            return n+aidbg_watch_info()->after;
+        }
+    }
+    return -4;
+}"#;
+    let value=observe(&w,&mut f,watch,b"h").await?;
+    rc(&value,38);
+    assert_eq!(value["hits"]["delivered"],2);
+    let dynamic=r#"#include <aidbg.h>
+int main(void){
+    const char *name="check_site";
+    uintptr_t pc=0;
+    aidbg_breakpoint(name,1500){ pc=aidbg_reg("pc");break; }
+    printf("pc=%lx\n",pc);
+    aidbg_software_breakpoint(pc,1500){
+        if(aidbg_reg("pc")!=pc)return -1;
+        aidbg_gdb("p/x $pc; print/u $sp");
+        printf("%lu\n",aidbg_reg("sp"));
+        return 42;
+    }
+    return 0;
+}"#;
+    let r=request(&w,armed(dynamic)).await?;
+    assert_eq!(r["status"],"armed","{r}");
+    f.send(b"h")?;
+    f.line()?;
+    let id=r["script_id"].as_u64().unwrap();
+    let mut round=1;
+    for _ in 0..100{
+        let page=request(&w,Command::ScriptWait(WaitScriptRequest{script_id:id,result_wait_ms:0,after:None})).await?;
+        round=page["records"].as_array().unwrap().iter().filter(|v|v["kind"]=="armed").count();
+        if round==2 || page["phase"]=="failed"{break}
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if round==2{f.send(b"h")?;}
+    let r=request(&w,wait(id)).await?;
+    rc(&r,42);
+    let result=stdout(&r);
+    let values=result.lines().collect::<Vec<_>>();
+    assert_eq!(values.len(),4,"{result}");
+    assert_eq!(values[0].strip_prefix("pc="),values[1].strip_prefix("0x"));
+    assert_eq!(values[2],values[3]);
+    f.line()?;
+    let bad=r#"#include <aidbg.h>
+int main(void){aidbg_software_breakpoint("check_site",1000){return *(volatile int*)1;}return -1;}"#;
+    let r=observe(&w,&mut f,bad,b"h").await?;
+    assert_eq!(r["phase"],"failed","{r}");
+    assert_eq!(r["restored"],true,"{r}");
+    f.send(b"h")?;
+    f.line()?;
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_locations_and_aliases()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-locations".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let lookup=r#"#include <aidbg.h>
+int main(void){return aidbg_gdb("info address check_site");}"#;
+    let r=request(&w,run(lookup,None)).await?;
+    rc(&r,0);
+    let output=stdout(&r);
+    let pc=output.split_whitespace().find_map(|s|u64::from_str_radix(s.strip_prefix("0x")?,16).ok()).unwrap();
+    let maps=std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
+    let row=maps.lines().find(|s|s.ends_with("/meter")).unwrap();
+    let base=u64::from_str_radix(row.split_once('-').unwrap().0,16)?;
+    let line=include_str!("../../../tests/extended_c.cc").lines().position(|s|s.contains(r#""r"(item), "r"(sequence)"#)).unwrap()+1;
+    // Check rejections before deliberately consuming the stop budget.
+    for (body,expected) in [
+        (r#"aidbg_wait(500){aidbg_breakpoint("check_site"){} aidbg_software_breakpoint("meter!check_site"){}}"#.into(),"C_SITE_ALIAS"),
+        (format!(r#"aidbg_wait(500){{aidbg_breakpoint("check_site"){{}} aidbg_breakpoint(0x{pc:x}UL){{}}}}"#),"C_SITE_ALIAS"),
+        ("aidbg_breakpoint(0x10000,500){}".into(),"outside the target"),
+        ("aidbg_watchpoint(1,4,AIDBG_WRITE,500){}".into(),"C_WATCH"),
+        ("int local=1; aidbg_watchpoint(&local,4,AIDBG_WRITE,500){}".into(),"C_LOCATION_INVALID"),
+        (r#"aidbg_wait(500){target_signal(10){}target_signal(10){}}"#.into(),"C_SIGNAL"),
+        ("aidbg_wait(500){aidbg_catch_syscall(1,AIDBG_ENTRY){}aidbg_catch_syscall(1,AIDBG_BOTH){}}".into(),"C_SYSCALL"),
+    ]{
+        let src=format!("#include <aidbg.h>\nint main(void){{{body}return 0;}}");
+        let r=request(&w,armed(&src)).await?;
+        assert_eq!(r["phase"],"failed","{src}\n{r}");
+        assert!(r["error"].as_str().unwrap().contains(expected),"{expected} {src}\n{r}");
+        assert_eq!(r["restored"],true,"{r}");
+    }
+    for loc in [format!("\"extended_c.cc:{line}\""), format!("\"meter+0x{:x}\"",pc-base),format!("0x{pc:x}UL"),format!("\"*0x{pc:x}\"")]{
+        let code=format!(r#"#include <aidbg.h>
+int main(void){{aidbg_breakpoint({loc},1500){{return aidbg_reg("pc")==0x{pc:x}UL;}}return -1;}}"#);
+        rc(&observe(&w,&mut f,&code,b"h").await?,1);
+    }
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_software_install_rollback_cancellation_timeout_and_rearm()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-software-rollback".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    #[cfg(target_arch="x86_64")]
+    {
+        let slots=r#"#include <aidbg.h>
+int main(void){aidbg_wait(500){
+    aidbg_software_breakpoint("check_site"){}
+    aidbg_breakpoint("on_stack"){} aidbg_breakpoint("mix_fp"){}
+    aidbg_breakpoint("on_signal"){} aidbg_breakpoint("ready"){}
+    aidbg_breakpoint("dispatch_check"){}
+}return 0;}"#;
+        let r=request(&w,armed(slots)).await?;
+        assert!(r["error"].as_str().unwrap().contains("C_SLOTS"),"{r}");
+        assert_eq!(r["restored"],true);
+    }
+    let soft=r#"#include <aidbg.h>
+int main(void){aidbg_software_breakpoint("check_site",1200){return 42;}return 0;}"#;
+    let r=request(&w,armed(soft)).await?;
+    assert_eq!(r["status"],"armed","{r}");
+    let cancel=request(&w,Command::ScriptCancel(r["script_id"].as_u64().unwrap())).await?;
+    assert_eq!(cancel["restored"],true,"{cancel}");
+    rc(&request(&w,run(&soft.replace("1200","20"),None)).await?,0);
+    rc(&observe(&w,&mut f,soft,b"h").await?,42);
+    w.shutdown();
+    f.send(b"h")?;
+    f.line()?;
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_sleep_is_cancellable_without_a_target()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let w=Worker::start(dir.path().into(),"sleep".into())?;
+    let src="#include <aidbg.h>\nint main(){uint64_t start=aidbg_monotonic_ms();aidbg_sleep_ms(15);return aidbg_monotonic_ms()-start>=15;}";
+    rc(&request(&w,run(src,None)).await?,1);
+    let req=script(&src.replace("ms(15)","ms(5000)"),None);
+    let r=request(&w,Command::CRun(CRunRequest{result_wait_ms:30,..req},None)).await?;
+    let cancelled=request(&w,Command::ScriptCancel(r["script_id"].as_u64().unwrap())).await?;
+    assert_eq!(cancelled["phase"],"cancelled","{cancelled}");
+    assert_eq!(cancelled["restored"],true);
+    w.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_return_entry_recursion_and_timeout()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-return".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let reg=if cfg!(target_arch="x86_64"){"eax"}else{"w0"};
+    let one=r#"#include <aidbg.h>
+int main(void){
+    aidbg_return("dispatch_check",1500){return aidbg_reg("RET_REG");}
+    return -1;
+}"#.replace("RET_REG",reg);
+    let value=observe(&w,&mut f,&one,b"k").await?;
+    rc(&value,42);
+    assert_eq!(value["hits"]["return_entries"],1);
+    assert_eq!(value["hits"]["returns"],1);
+    assert!(value["hits"]["return_internal_us"].as_u64().unwrap()>0);
+    assert_eq!(value["hits"]["delivered"],1);
+    let recurse=r#"#include <aidbg.h>
+int main(void){
+    int entered=0,returned=0;
+    aidbg_wait(1500){
+        aidbg_breakpoint("recursive_check"){entered++;}
+        aidbg_return("recursive_check"){
+            if(entered!=4 || aidbg_reg("RET_REG")!=39+returned)return -2;
+            if(++returned==4)return 42;
+        }
+    }
+    return -1;
+}"#.replace("RET_REG",reg);
+    let value=observe(&w,&mut f,&recurse,b"r").await?;
+    rc(&value,42);
+    assert_eq!(value["hits"]["delivered"],8);
+    assert_eq!(value["hits"]["returns"],4);
+    assert_eq!(value["hits"]["unreturned"],0);
+    let slow=r#"#include <aidbg.h>
+int main(void){
+    aidbg_return("delayed_check",100){return -1;}
+    return 42;
+}"#;
+    let value=observe(&w,&mut f,slow,b"d").await?;
+    rc(&value,42);
+    assert_eq!(value["hits"]["return_entries"],1,"{value}");
+    assert_eq!(value["hits"]["unreturned"],1,"{value}");
+    assert_eq!(value["hits"]["delivered"],0,"{value}");
+    rc(&observe(&w,&mut f,&one,b"k").await?,42);
+    assert!(f.heartbeat()?>before);
+    w.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_filtered_syscall_limit_stops_tracing_and_releases_target()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-filter-budget".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let src=r#"#include <aidbg.h>
+#include <sys/syscall.h>
+int main(void){
+    aidbg_catch_syscall(SYS_openat,AIDBG_EXIT,4000){return -1;}
+    return 0;
+}"#;
+    let r=request(&w,Command::CRun(CRunRequest{until:"armed".into(),..script(src,Some(pid))},None)).await?;
+    assert_eq!(r["status"],"armed","{r}");
+    // read, gettid and write each stop twice. No openat is expected.
+    let bytes=[b'y';760];
+    f.send(&bytes)?;
+    for _ in bytes{f.line()?;}
+    let result=request(&w,wait(r["script_id"].as_u64().unwrap())).await?;
+    assert_eq!(result["phase"],"failed","{result}");
+    assert!(result["error"].as_str().unwrap().contains("C_LIMIT"),"{result}");
+    assert_eq!(result["restored"],true,"{result}");
+    assert_eq!(result["hits"]["observed"],0,"{result}");
+    assert!(result["hits"]["filtered_us"].as_u64().unwrap()>0,"{result}");
+    assert!((1..=4096).contains(&result["hits"]["syscall_stops"].as_u64().unwrap()));
+    assert!(f.heartbeat()?>before);
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_signal_delivery_and_paired_syscalls()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"events".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let signal=r#"#include <aidbg.h>
+int main(void){
+    target_signal(SIGUSR1,1200) {
+        const aidbg_siginfo_t *s=aidbg_siginfo();
+        if(s->si_signo!=SIGUSR1 || !s->has_sender || s->si_pid!=aidbg_tid()
+           || s->has_addr || s->retained)return -1;
+        return 42;
+    }
+    return -2;
+}"#;
+    rc(&observe(&w,&mut f,signal,b"u").await?,42);
+    let flag="extern volatile int handled; int main(void){return handled;}";
+    rc(&request(&w,run(flag,None)).await?,1);
+    let wide=request(&w,run(&flag.replace("int handled","long handled"),None)).await?;
+    assert!(wide["error"].as_str().unwrap().contains("symbol size"),"{wide}");
+    let hidden=request(&w,run("int handled;",Some(pid))).await?;
+    assert!(hidden["error"].as_str().unwrap().contains("C_GLOBAL_EXISTS"),"{hidden}");
+    let read="extern volatile unsigned completed_checks; int main(){return completed_checks;}";
+    rc(&request(&w,run(read,None)).await?,1);
+    let fail=signal.replace("return 42;","return *(volatile int *)1;");
+    let r=observe(&w,&mut f,&fail,b"u").await?;
+    assert_eq!(r["phase"],"failed","{r}");
+    assert_eq!(r["restored"],true,"{r}");
+    rc(&request(&w,run(read,None)).await?,1);
+    let syscalls=r#"#include <aidbg.h>
+#include <sys/syscall.h>
+#include <signal.h>
+int main(void){
+    int thread=0;
+    aidbg_wait(1500){
+        target_signal(SIGUSR1){return -5;}
+        aidbg_catch_syscall(SYS_gettid,AIDBG_ENTRY){
+            if(aidbg_syscall_info()->phase!=AIDBG_ENTRY)return -1;
+            thread=aidbg_tid();
+        }
+        aidbg_catch_syscall(SYS_gettid,AIDBG_EXIT){
+            const aidbg_syscall_t *s=aidbg_syscall_info();
+            printf("%s %ld %ld\n",s->name,s->number,s->result);
+            if(s->phase!=AIDBG_EXIT || s->number!=SYS_gettid || s->failed)return -2;
+            return s->result==thread && thread==aidbg_tid()?42:-3;
+        }
+    }
+    return -4;
+}"#;
+    let r=observe(&w,&mut f,syscalls,b"y").await?;
+    rc(&r,42);
+    assert_eq!(r["hits"]["delivered"],2,"{r}");
+    assert!(r["hits"]["syscall_stops"].as_u64().unwrap()>=2 && stdout(&r).contains("gettid"),"{r}");
+    rc(&request(&w,run(read,None)).await?,pid);
+    let both=r#"#include <aidbg.h>
+#include <sys/syscall.h>
+int main(){
+    int n=0;
+    aidbg_catch_syscall(SYS_gettid,AIDBG_BOTH,1500){
+        if(aidbg_syscall_info()->phase==AIDBG_ENTRY){n++;continue;}
+        return n;
+    }
+    return -1;
+}"#;
+    let r=request(&w,Command::CRun(CRunRequest{until:"armed".into(),..script(both,Some(pid))},None)).await?;
+    assert_eq!(r["status"],"armed","{r}");
+    f.send(b"y")?;
+    rc(&request(&w,wait(r["script_id"].as_u64().unwrap())).await?,1);
+    f.line()?;
+    let r=request(&w,armed(syscalls)).await?;
+    let result=request(&w,Command::ScriptCancel(r["script_id"].as_u64().unwrap())).await?;
+    assert_eq!(result["restored"],true,"{result}");
+    assert!(f.heartbeat()?>before);
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_signal_preserves_retained_fault_and_stop_identity()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"retained".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    let src=r#"#include <aidbg.h>
+#include <signal.h>
+int main(){int n=0; target_signal(SIGUSR2,1500){n=aidbg_siginfo()->si_signo;} return n;}"#;
+    let armed=request(&w,armed(src)).await?;
+    f.send(b"U")?;
+    let r=request(&w,wait(armed["script_id"].as_u64().unwrap())).await?;
+    rc(&r,nix::libc::SIGUSR2);
+    assert_eq!(r["hits"]["retained_signals"],1,"{r}");
+    let status=request(&w,Command::Status).await?;
+    assert!(status.as_str().unwrap().contains("SIGUSR2 (sequence 1)"),"{status}");
+    let discard=|sequence|Command::DecideSignal(SignalRequest{tid:pid,sequence,action:signal_request::Action::DiscardResume.into()});
+    assert!(request(&w,discard(99)).await.is_err());
+    request(&w,discard(1)).await?;
+    assert!(request(&w,discard(1)).await.is_err());
+    f.line()?;
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
     Ok(())
 }

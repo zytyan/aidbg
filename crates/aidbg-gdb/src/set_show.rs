@@ -1,4 +1,9 @@
 use crate::*;
+pub(crate) fn architecture(ctx: &mut GdbContext<'_>) -> Result<()> {
+    let arch = ctx.backend.view()?.target_info().arch.gdb_name();
+    ctx.backend.emit(&format!("The target architecture is \"{arch}\"."));
+    Ok(())
+}
 pub(crate) fn cmd_set_locking(_: &mut GdbContext<'_>, _: UnlockedScheduler) -> Result<()> {
     Ok(())
 }

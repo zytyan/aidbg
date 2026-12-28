@@ -56,10 +56,13 @@ class Client:
         for section, marker in [("guide","script_cancel"), ("c","target_local"), ("core_dump","BTF")]:
             text = self.text("docs",section=section)
             assert marker in text and text.strip() in docs["text"]
-        for example in ("c_run", "aidbg_breakpoint(", "aidbg_wait(", "aidbg_pause(one(", "aidbg_pause(some(", "aidbg_pause(all,", "aidbg_thread("):
+        for example in ("c_run", "aidbg_breakpoint(", "aidbg_wait(", "aidbg_pause(one(", "aidbg_pause(some(", "aidbg_pause(all,", "aidbg_thread(",
+                        "aidbg_watch_info()", "w->before", "w->after", "aidbg_siginfo()", "aidbg_syscall_info()"):
             assert example in self.basic_help, example
         for text in (docs["text"], reference, tools["c_run"]["description"]):
             assert "aidbg_breakpoint(" in text and "aidbg_wait(" in text and "aidbg_pause" in text
+            for op in ("aidbg_iter","aidbg_frame","aidbg_gdb","aidbg_software_breakpoint","aidbg_watchpoint","aidbg_return","target_signal","aidbg_catch_syscall"):
+                assert op in text,op
             assert "aidbg_hit" not in text and not re.search(r"\b(?:if|while)\s*\(\s*aidbg_wait",text)
         assert "script_run" not in docs["text"] and "TypeScript" not in docs["text"]
         unknown = self.rpc("tools/call", name="docs", arguments={"section": "invalid"})
@@ -245,6 +248,10 @@ def validate_native_gdb(client, fixture, owned):
     denied = client.tool("gdb", command=f"set $guard=1; thread {pid}; ni", error=True)
     assert "c_run" in denied["error"] and not denied["output"], denied
     assert gdb("p/x $pc; p $guard") == [pc[0], "0"]
+    for command,example in [("watch packet","aidbg_watchpoint"),("catch syscall openat","aidbg_catch_syscall"),
+                            ("catch signal SIGUSR1","target_signal"),("finish","aidbg_return"),("break fixture_stop","aidbg_software_breakpoint")]:
+        page=client.tool("gdb",command=command,error=True)
+        assert example in page["error"],page
     proc = gdb("info proc; info proc cmdline; info proc cwd; info proc exe; info proc status; info proc stat; info proc files; show args")
     assert f"process {pid}" in proc[0] and "frame-fields" in proc[1] and "cwd =" in proc[2], proc
     assert "exe =" in proc[3] and "Name:" in proc[4] and str(pid) in proc[5], proc

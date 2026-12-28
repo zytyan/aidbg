@@ -2,6 +2,7 @@ use super::*;
 impl Reader<'_> {
     fn bind(&mut self, name: &str) -> Result<Root> {
         if name.is_empty() || name.len() > 1024 { return Err(error("expected a variable name")) }
+        let missing = || variables::MissingVariable(format!("variable {name:?} not found in this frame"));
         let lazy = !self.types.export;
         let global = name.strip_prefix("::").unwrap_or(name);
         let namespace = self.target.c_types();
@@ -36,7 +37,7 @@ impl Reader<'_> {
                 if let Some(msg) = row.diagnostic { return Err(error(msg)); }
                 if manual && row.graph.is_none() { return resolve_global(self.target); }
                 return Ok(Root {
-                    graph: row.graph.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?,
+                    graph: row.graph.ok_or_else(missing)?,
                     binding: None, address: None,
                 });
             }
@@ -44,7 +45,7 @@ impl Reader<'_> {
         if manual && !binding.as_ref().is_some_and(|b| b.local()) {
             return resolve_global(self.target);
         }
-        let binding = binding.ok_or_else(|| error(format!("variable {name:?} not found in this frame")))?;
+        let binding = binding.ok_or_else(missing)?;
         Ok(Root { graph: namespace.prefer(binding.graph.clone()), binding: Some(binding), address: None })
     }
 

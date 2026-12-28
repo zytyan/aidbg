@@ -46,11 +46,25 @@ impl Presentation {
                 write!(heading,"  {} pause {} ms, {} blocks, {} new stops, {} µs total, {} µs max, {} outstanding",
                     scalar(&p["scope"]),p["timeout_ms"],p["entered"],p["new_stops"],p["total_us"],p["longest_us"],p["outstanding"]).unwrap()
             }
-            if result["hits"]["observed"].as_u64().unwrap_or_default()>0 {
-                let h=&result["hits"];
+            let h=&result["hits"];
+            if h["observed"].as_u64().unwrap_or_default()>0 {
                 write!(heading,"  hits {}/{} delivered, {} µs max",h["delivered"],h["observed"],h["longest_us"]).unwrap()
             }
+            match h["watch_pc"].as_str(){
+                Some("after_access")=>heading.push_str("  Watch PC points after the access. 'before' is the previous sample."),
+                Some("at_access")=>heading.push_str("  Watch PC identifies the accessing instruction."),
+                _=>{}
+            }
+            if h["return_entries"].as_u64().unwrap_or_default()>0{
+                write!(heading,"  returns {}/{} matched, {} unmatched",h["returns"],h["return_entries"],h["unreturned"]).unwrap()
+            }
+            if h["syscall_stops"].as_u64().unwrap_or_default()>0{
+                write!(heading,"  {} syscall stops, {} unpaired, {} µs filtered",h["syscall_stops"],h["unpaired_syscalls"],h["filtered_us"]).unwrap()
+            }
             if result["terminal"]==true && result["restored"]==true{heading.push_str("  cleanup complete")}
+            if h["retained_signals"].as_u64().unwrap_or_default()>0{
+                write!(heading,"  {} retained signal stops observed. Check status for pending signals.",h["retained_signals"]).unwrap()
+            }
             if status!=phase {write!(heading,"  {status}").unwrap()}
             if result["terminal"]!=true || result["more"]==true{write!(heading,"  next={}",result["next"]).unwrap()}
             blocks.push(heading);

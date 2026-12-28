@@ -30,6 +30,7 @@ pub(super) struct Plan {
     scans:(u64,u64,u64),
 
     pub sites:BTreeMap<String,u64>,
+    pub queries:BTreeMap<String,Arc<str>>,
     pub frames:Frames,
     pub entry_registers:BTreeMap<u64,target::CEntryRegister>,
     pub role:Role,
@@ -63,12 +64,21 @@ impl Types for Layouts<'_>{
     fn alignment(&mut self,ty:u32)->aidbg_c::Result<Option<u32>>{self.types.alignment(ty).map_err(type_error)}
     fn may_batch(&mut self,ty:u32)->bool{self.types.may_batch(ty)}
     fn frame_local(&mut self,name:&str,site:Option<&str>,siblings:&[&str])->aidbg_c::Result<(u32,u64)> {
+        self.local(name,site,siblings,false)
+    }
+    fn selected_local(&mut self,name:&str,function:Option<&str>,siblings:&[&str])->aidbg_c::Result<(u32,u64)> {
+        self.local(name,function,siblings,true)
+    }
+}
+impl Layouts<'_>{
+    fn local(&mut self,name:&str,site:Option<&str>,siblings:&[&str],selected:bool)->aidbg_c::Result<(u32,u64)> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let pc=site.map(|symbol| {
             let src=self.source.ok_or_else(||Error::new("C_BIND",0,"target_local needs a live process"))?;
             CResolver::new(src).and_then(|mut r|r.site(symbol)).map_err(at("C_BIND",0))
         }).transpose()?;
-        let (ty,plan)=self.types.frame_local(name,pc,siblings).map_err(at("C_FRAME_TYPE",0))?;
+        let (ty,plan)=if selected{self.types.selected_local(name,pc,siblings)}else{self.types.frame_local(name,pc,siblings)}
+            .map_err(at("C_FRAME_TYPE",0))?;
         let key=NEXT.fetch_add(1,Ordering::Relaxed);
         self.frames.insert(key,Arc::new(plan));
         Ok((ty,key))
@@ -144,34 +154,66 @@ impl Layouts<'_> {
         let mut imports=vec![];
         let mut dependencies=CDependencies::default();
         let mut sites=BTreeMap::new();
+        let mut queries=BTreeMap::new();
         let mut entry_registers=BTreeMap::new();
         let waits=p.controls().any(|(c,_)|matches!(c,Control::Wait{..}));
+        let metadata=p.controls().any(|(c,_)|matches!(c,Control::Gdb(_)));
         let pauses=p.controls().any(|(c,_)|matches!(c,Control::Pause(_)));
         for (op,pos) in p.controls(){
-            if let Control::Reg(name)=op && crate::regs::integer_name(name).is_none(){
-                return Err(Error::new("C_REGISTER",pos,format!("Unknown integer register {name:?} on {}. Use aidbg_reg(\"pc\") or check GDB info registers.",crate::regs::ARCH)));
+            if let Control::ShowSignals(filter)=op{
+                if !matches!(self.source,Some(TypeSource::Live{..})){
+                    return Err(Error::new("C_LIVE_REQUIRED",pos,"info signals needs a live target"));
+                }
+                if let Some(name)=filter{
+                    target::parse_signal(name).map_err(|e|Error::new("C_GDB",pos,e.to_string()))?;
+                }
+            }
+            let regs=match op{
+                Control::Reg(name)|Control::PrintRegister{name,..}=>std::slice::from_ref(name),
+                Control::ShowRegisters(v)=>v.as_slice(),_=>&[],
+            };
+            for name in regs {
+                if crate::regs::integer_part(name).is_none(){
+                    return Err(Error::new("C_REGISTER",pos,format!("Unknown integer register {name:?} on {}. Use aidbg_reg(\"pc\") or check GDB info registers.",crate::regs::ARCH)));
+                }
             }
         }
-        if armed && !waits {return Err(Error::new("C_NO_WAIT",0,"until=armed needs an aidbg_breakpoint or aidbg_wait block. Omit until for a normal program."))}
+        if armed && !waits {return Err(Error::new("C_NO_WAIT",0,"until=armed needs an event block such as aidbg_breakpoint or aidbg_wait. Omit until for a normal program."))}
         if (waits || pauses) && !matches!(self.source,Some(TypeSource::Live{..})) {
-            return Err(Error::new("C_LIVE_REQUIRED",0,"aidbg_breakpoint, aidbg_wait and aidbg_pause need a live target"));
+            return Err(Error::new("C_LIVE_REQUIRED",0,"Event blocks and aidbg_pause need a live target"));
         }
         let role=if !p.shareable() || shared || pauses || !defs.same(&next) { Role::Exclusive }
             else if waits {Role::Observer} else {Role::Reader};
         if matches!(self.source,Some(TypeSource::Core(_))) && role!=Role::Reader {
             return Err(Error::new("C_CORE_READ_ONLY",0,"core files support independent read-only programs"));
         }
-        if waits || !p.functions.is_empty() || owners.iter().any(Option::is_none) || p.definitions().next().is_some() || p.timings.queries>0 {
+        let frames_by_name=p.controls().any(|(c,_)|matches!(c,Control::Frame(Some(_))));
+        if waits || metadata || frames_by_name || !p.functions.is_empty() || owners.iter().any(Option::is_none) || p.definitions().next().is_some() || p.timings.queries>0 {
             let mut resolver=self.source.map(CResolver::new).transpose().map_err(at("C_BIND",0))?;
+            let mut query_bytes=0;
             for (op,pos) in p.controls() {
-                if let Control::Wait{symbols}=op {
+                if let Control::Gdb(query)=op && !queries.contains_key(query){
+                    if Instant::now()>=deadline || self.cancel.load(Ordering::Relaxed){return Err(Error::new("C_LIMIT",pos,"metadata query cancelled or timed out"))}
+                    let result=resolver.as_mut().ok_or_else(||Error::new("C_GDB",pos,"attach a process or open a core first"))?
+                        .prepare_query(query,namespace).map_err(at("C_GDB",pos))?;
+                    query_bytes+=result.len();
+                    if query_bytes>MAX_OUTPUT{return Err(Error::new("C_LIMIT",pos,"prepared query results exceed 1 MiB"))}
+                    queries.insert(query.clone(),Arc::<str>::from(result));
+                }
+                if let Control::Wait{sites:entries}=op {
                     let mut addresses=BTreeSet::new();
-                    for symbol in symbols {
+                    for entry in entries {
+                        let Site::Break{location:Location::Name(symbol),kind}=entry else{continue};
                         let address=resolver.as_mut().ok_or_else(||Error::new("C_BIND",pos,"no process"))?
                             .site(symbol).map_err(at("C_BIND",pos))?;
-                        if !addresses.insert(address){return Err(Error::new("C_SITE_ALIAS",pos,format!("{} aliases another entry in this wait",symbol)))}
+                        if !addresses.insert((address,*kind==BreakKind::Return)){return Err(Error::new("C_SITE_ALIAS",pos,format!("{} aliases another entry in this wait",symbol)))}
                         sites.insert(symbol.clone(),address);
                     }
+                }
+                if let Control::Frame(Some(name))=op{
+                    let address=resolver.as_mut().ok_or_else(||Error::new("C_BIND",pos,"no process"))?
+                        .site(name).map_err(at("C_BIND",pos))?;
+                    sites.insert(name.clone(),address);
                 }
             }
             if let Some(ref r)=resolver {
@@ -210,10 +252,10 @@ impl Layouts<'_> {
         } else {imports.resize(p.imports.len(),None)}
         let scans=self.types.take_scan_counts();
         let resolve_us=resolve.elapsed().as_micros() as u64;
-        let namespace=(p.timings.queries>0 || !functions.is_empty()).then(||namespace.revision());
+        let namespace=(metadata || p.timings.queries>0 || !functions.is_empty()).then(||namespace.revision());
         let frames=std::mem::take(&mut self.frames);
         Ok((Plan{code:Arc::new(p),dependencies:Arc::new(dependencies),imports,functions,shared,resolve_us,scans,namespace,
-            sites,frames,entry_registers,role,waits},next))
+            sites,queries,frames,entry_registers,role,waits},next))
     }
 }
 
@@ -228,5 +270,83 @@ impl Plan {
                 emit_us:t.emit.as_micros() as u64,resolve_us:plan.resolve_us,types_us:t.types.as_micros() as u64,
                 queries:t.queries,names:t.names,fields:t.fields,alignments:t.alignments,indexed_names,name_dies,member_dies,
                 stack:p.stack_bytes,ops:p.instructions()});
+    }
+}
+
+pub(super) struct BoundGroup{
+    pub symbols:Vec<String>,
+    pub entries:Vec<target::CProbe>,
+    pub bindings:CDependencies,
+    pub timeout:u64,
+    pub position:u32,
+}
+impl Plan {
+    /// Arguments have already run exactly once in the VM. Resolve any
+    /// computed locations off the trace owner and before the first stop.
+    pub fn group(&self,source:TypeSource,sites:Vec<Site>,args:Vec<u64>,position:u32)->Result<BoundGroup>{
+        use aidbg_engine::breakpoint::{Kind,WatchAccess};
+        use target::CProbe;
+        let mut r=CResolver::new(&source)?;
+        let mut symbols=vec![];
+        let mut entries=vec![];
+        let mut rest=&args[1..];
+        for site in sites{
+            let (values,next)=rest.split_at_checked(site.operands()).ok_or("missing event operands")?;
+            rest=next;
+            let (symbol,entry)=match site{
+                Site::Break{kind,location}=>{
+                    let (name,address)=match location {
+                        Location::Name(name)=>{
+                            let address=match self.sites.get(&name){Some(&pc)=>pc,None=>r.site(&name)?};
+                            (name,address)
+                        }
+                        Location::Address=>(format!("0x{:x}",values[0]),values[0]),
+                        Location::StringPointer=>return Err(error("C_BIND: invalid location string")),
+                    };
+                    if kind==BreakKind::Return{
+                        r.return_entry(address)?;
+                        (format!("return {name}"),CProbe::Return{entry:address})
+                    }else{
+                        let (symbol,kind)=if kind==BreakKind::Software{(format!("software {name}"),Kind::Software)}
+                            else{(name,Kind::Hardware)};
+                        r.probe(address,kind)?;
+                        (symbol,CProbe::Point{address,kind})
+                    }
+                }
+                Site::Watch=>{
+                    let [address,length,mode]=*values else{return Err(error("missing watchpoint operands"))};
+                    if !matches!(length,1|2|4|8) || !address.is_multiple_of(length){
+                        return Err(error("C_WATCH: watch 1, 2, 4 or 8 bytes at a naturally aligned target address"))
+                    }
+                    let access=match mode{
+                        1=>WatchAccess::Write,
+                        2 if cfg!(target_arch="aarch64")=>WatchAccess::Read,
+                        2=>return Err(error("C_WATCH: x86-64 cannot watch reads alone. Use AIDBG_ACCESS for reads and writes.")),
+                        3=>WatchAccess::ReadWrite,
+                        _=>return Err(error("C_WATCH: use AIDBG_WRITE, AIDBG_ACCESS or AIDBG_READ (AArch64)")),
+                    };
+                    let kind=Kind::Watch{length:length as usize,access};
+                    r.probe(address,kind)?;
+                    (format!("watch {} 0x{address:x}/{length}",access.name()),CProbe::Point{address,kind})
+                }
+                Site::Signal=>{
+                    let n=i32::try_from(values[0]).map_err(|_|error("C_SIGNAL: expected a Linux signal number"))?;
+                    (format!("signal {n}"),CProbe::Signal(n))
+                }
+                Site::Syscall=>{
+                    let [number,phase]=*values else{return Err(error("missing syscall operands"))};
+                    if number>i32::MAX as u64 || !(1..=3).contains(&phase){
+                        return Err(error("C_SYSCALL: use a syscall number from <sys/syscall.h> and AIDBG_ENTRY, AIDBG_EXIT or AIDBG_BOTH"))
+                    }
+                    let label=match phase{1=>"entry",2=>"exit",_=>"both"};
+                    (format!("syscall {number} {label}"),CProbe::Syscall{number,phase:phase as u8})
+                }
+            };
+            entries.push(entry);
+            symbols.push(symbol);
+        }
+        if !rest.is_empty(){return Err(error("unexpected event operands"))}
+        let bindings=r.finish().with_program(&self.dependencies)?;
+        Ok(BoundGroup{symbols,entries,bindings,timeout:args[0],position})
     }
 }

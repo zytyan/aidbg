@@ -51,6 +51,15 @@ impl Image {
 }
 impl CTypes<'_> {
     pub fn frame_local(&mut self,name:&str,site:Option<u64>,siblings:&[&str])->Result<(u32,CFramePlan)> {
+        self.frame_plan(name,site,None,siblings)
+    }
+    /// A caller is stopped at a call site, not its prologue. Restrict the
+    /// declarations to the requested function but resolve their locations
+    /// using the unwinder's actual lookup PC at execution time.
+    pub fn selected_local(&mut self,name:&str,function:Option<u64>,siblings:&[&str])->Result<(u32,CFramePlan)> {
+        self.frame_plan(name,None,function,siblings)
+    }
+    fn frame_plan(&mut self,name:&str,site:Option<u64>,function:Option<u64>,siblings:&[&str])->Result<(u32,CFramePlan)> {
         self.check()?;
         let Some(TypeSource::Live{root,dwarf,pid,..})=self.source else{return Err(error("C_LOCAL_SCOPE: target_local needs a live stopped frame"))};
         let mut plan=CFramePlan::new(name);
@@ -65,7 +74,12 @@ impl CTypes<'_> {
             }
             if !bound && let Some((image,link))=code_dwarf(root,pc)? {plan.entry(&image,link,deadline,(*pid,pc))?;}
         } else {
-            for image in self.load()? {
+            let selected=if let Some(pc)=function {
+                let attached=dwarf.iter().rev().find_map(|a|a.link_address(pc).map(|link|(a.image.clone(),link)));
+                Some(match attached{Some(v)=>v,None=>code_dwarf(root,pc)?.ok_or("no debug information for the selected function")?})
+            }else{None};
+            let images=match &selected{Some((image,_))=>std::slice::from_ref(image),None=>self.load()?};
+            for image in images {
                 let Some(names)=image.frame_names(name,deadline)? else{continue};
                 let Some(candidates)=names.0.get(name) else{continue};
                 let dwarf=image.data.borrow();
@@ -74,6 +88,15 @@ impl CTypes<'_> {
                     if !siblings.iter().all(|sibling|names.0.get(*sibling).is_some_and(|entries|
                         entries.iter().any(|other|v.unit==other.unit && v.owner==other.owner))) {continue}
                     let unit=dwarf.unit(dwarf.unit_header(v.unit)?)?;
+                    if let Some((_,entry))=&selected {
+                        let owner=unit.entry(v.owner)?;
+                        let mut ranges=dwarf.die_ranges(&unit,&owner)?;
+                        let mut matches=false;
+                        while let Some(range)=ranges.next()? {
+                            if (range.begin..range.end).contains(entry){matches=true;break}
+                        }
+                        if !matches{continue}
+                    }
                     let graph=image.variable_graph_at(&dwarf,&unit,v.ty,deadline,false)?;
                     plan.add(image,v.unit,v.declaration,v.ty,graph)?;
                 }

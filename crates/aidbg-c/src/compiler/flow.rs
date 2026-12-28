@@ -162,6 +162,8 @@ impl Lower<'_, '_> {
         if self.expanded>65_536 {return Err(Error::limit("C program too large"));}
         match n.tag() {
             "bp_group"|"bp_single"=>self.observe_stmt(n)?,
+            "iter_threads"|"iter_frames"=>self.iterator(n)?,
+            "select_frame"=>self.frame_stmt(n)?,
             "bp_site"=>return Err(Error::new("C_CONTROL",n.pos,"Use aidbg_breakpoint(\"work\",1500) { ... } for a standalone entry.")),
             "pause_one"|"pause_some"|"pause_all"|"member"=>self.pause_stmt(n)?,
             "target_local"=>self.local(n)?,

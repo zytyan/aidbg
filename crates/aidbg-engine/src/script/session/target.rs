@@ -1,17 +1,20 @@
 pub mod cdef;
 mod c_bind;
 mod c_control;
-pub use c_control::CStop;
+pub use c_control::{CProbe,CSignal,CStop,SyscallCounts,ReturnCounts};
 pub use c_bind::{CAddress,CDependencies,CResolver};
 pub use crate::symbols::inspect::type_graph::c::CTypes;
 pub use crate::symbols::inspect::{CEntryRegister,CFramePlan};
-pub use variables::CFrame;
+pub use variables::{CFrame,CStackFrame};
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Default)]
+pub enum StackDetail { #[default] Registers, Names, Lines, Full }
 mod memory_plan;
 pub use memory_plan::{ReadPlan,CReader};
 mod scratch_return;
 mod script_step;
 mod source;
 mod signal_policy;
+pub use signal_policy::parse_signal;
 use signal_policy::{Delivery, delivery_number};
 
 use super::super::{
@@ -267,6 +270,7 @@ pub struct Live {
     freeze_error: Option<String>,
 
     points: BTreeMap<u32, Point>,
+    c_group:Option<c_control::Group>,
     pending_points: BTreeMap<u32, PendingPoint>,
     loader_hook: Option<u64>,
 
@@ -306,6 +310,7 @@ pub struct StepCompletion {
 }
 
 pub enum Event {
+    CReturn {tid:i32,owner:u32,entry:u64,address:u64},
     Fork {
         parent: i32,
         old_threads: Vec<i32>,
@@ -338,6 +343,7 @@ pub enum Event {
 }
 
 pub struct WatchHit {
+    pub pc:Option<u64>,
     pub length: usize,
     pub before: Option<u64>,
     pub after: Option<u64>,
@@ -360,6 +366,7 @@ impl WatchHit {
             WatchAccess::ReadWrite => None,
         };
         Self {
+            pc:None,
             length,
             before,
             after,
@@ -520,6 +527,11 @@ impl LiveSymbols<'_> {
         deadline: Instant,
         loaded: &mut FrameImages,
     ) -> Result<CapturedStack> {
+        self.unwind_rows(memory,regs,limit,deadline,loaded,StackDetail::Full)
+    }
+
+    fn unwind_rows(&self,memory:&dyn crate::unwind::UnwindMemory,regs:regs::Registers,
+        limit:usize,deadline:Instant,loaded:&mut FrameImages,detail:StackDetail)->Result<CapturedStack> {
         let mut frame_registers = Vec::new();
         let unwind = crate::snapshot_timing::phase("unwind");
         if limit==0 {return Ok((vec![],None))}
@@ -530,26 +542,29 @@ impl LiveSymbols<'_> {
             self.root,
             loaded.executable.as_ref(),
             deadline,
-            crate::unwind::WalkLimit::Frames(limit),
+            if detail==StackDetail::Registers{crate::unwind::WalkLimit::Registers(limit)}
+            else{crate::unwind::WalkLimit::Frames(limit)},
             |_, registers| frame_registers.push(registers),
         );
         drop(unwind);
         let issue =
             (!stack.complete && stack.frames.len() < limit).then(|| stack.stop_reason.clone());
         debug_assert!(stack.frames.len()<=limit);
-        loaded.images.symbolize_until(
-            &mut stack,
-            deadline,
-            self.root,
-            &loaded.modules,
-            loaded.executable.as_ref(),
-        );
+        match detail{
+            StackDetail::Registers=>(),
+            StackDetail::Names=>loaded.images.symbolize_names(&mut stack,Some(deadline)),
+            StackDetail::Lines=>{
+                loaded.images.symbolize_names(&mut stack,Some(deadline));
+                loaded.images.symbolize_lines(&mut stack,deadline,self.root,&loaded.modules,loaded.executable.as_ref());
+            }
+            StackDetail::Full=>loaded.images.symbolize_until(&mut stack,deadline,self.root,&loaded.modules,loaded.executable.as_ref()),
+        }
         let rows = stack
             .frames
             .into_iter()
             .zip(frame_registers)
             .map(|(frame, registers)| {
-                let inline_frames = if Instant::now() < deadline {
+                let inline_frames = if detail==StackDetail::Full && Instant::now() < deadline {
                     self.dwarf
                         .iter()
                         .rev()
@@ -572,7 +587,7 @@ impl LiveSymbols<'_> {
                 let method = frame.method;
                 let pc = frame.pc.clone();
 
-                let source = (Instant::now() < deadline)
+                let source = (detail>=StackDetail::Lines && Instant::now() < deadline)
                     .then(|| self.attached_source(lookup_address).ok().flatten())
                     .flatten();
                 let mut row = crate::script::frame::from_site(
@@ -697,6 +712,16 @@ impl TypeSource {
             fs::canonicalize(file)?, None, |_,_| Ok(0),
         )?;
         Ok(Self::File(dwarf))
+    }
+
+    fn matching_type_names(&self,pattern:&regex::Regex,limit:usize)->Result<Vec<String>>{
+        use symbols::inspect::type_graph::TypeNameMatch;
+        let mut rows:Vec<_>=self.type_graphs(pattern.as_str(),TypeNameMatch::Regex,false,0,limit,None)?
+            .into_iter().map(|(name,g)|format!("{name} ({})",g.module.display())).collect();
+        if rows.len()<limit && let Self::Core(core)=self {
+            rows.extend(core.btf_names(pattern,limit-rows.len())?);
+        }
+        Ok(rows)
     }
 
     fn type_graphs(

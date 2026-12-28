@@ -218,6 +218,19 @@ impl Btf {
         self.lookup_graph(name)?.ok_or_else(|| error(format!("BTF type {name:?} was not found")))
     }
 
+    // Names alone are enough for "info types". Avoid expanding every
+    // matching graph in large kernel dumps.
+    pub(crate) fn names(&self,pattern:&regex::Regex,limit:usize)->Result<Vec<String>>{
+        let mut names=std::collections::BTreeSet::new();
+        for record in &self.records{
+            if names.len()==limit{break}
+            if record.name==0 || !matches!(record.kind,INT|STRUCT|UNION|ENUM|TYPEDEF|FLOAT|ENUM64){continue}
+            let name=self.name(record.name)?;
+            if pattern.is_match(name){names.insert(name);}
+        }
+        Ok(names.into_iter().map(|name|format!("{name} (BTF, {})",self.path.display())).collect())
+    }
+
     pub(crate) fn lookup_graph(&self, name: &str) -> Result<Option<Graph>> {
         let (kind, query) = match name.split_once(' ') {
             Some(("struct", name)) => (Some(STRUCT), name),

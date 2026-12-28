@@ -35,8 +35,10 @@ Use the target name and type directly. DWARF resolves C tags, typedefs and quali
 Run each line as a separate tool call. Replace the sample TID, symbol and addresses. GDB maintains its own selection and convenience variables within the session. C scripts select threads explicitly.
 
 ```
-gdb({command:"info files; info sharedlibrary"})
-gdb({command:"info functions check_site; ptype packet"})
+gdb({command:"show architecture; info files; info sharedlibrary"})
+gdb({command:"ptype /o Packet; whatis check_site; info scope check_site; info functions check_site"})
+gdb({command:"p check_site; x/6i check_site"})
+gdb({command:"info signals SIGUSR1"})
 gdb({command:"p packet; p/x &packet; x/16xb &packet"})
 gdb({command:"set $p=&packet; p $p->id"})
 gdb({command:"disassemble /m check_site"})
@@ -50,7 +52,8 @@ gdb({command:"help"})
 - Use `thread TID` with a Linux TID. A live stack or register inspection may briefly stop threads. Consecutive inspections need not see the same state. Use a bounded C block for a consistent stop.
 - For source use `list FUNCTION`, `info line FUNCTION` and `disassemble /m FUNCTION`. Use `info symbol ADDRESS` for an address. `x/16gx ADDRESS` reads 16 eight-byte words. `x/s ADDRESS` reads a string.
 - Use `set $i = 0` and `p ports[$i].id`. A failed command can leave earlier successful assignments in place. `p` and `whatis` inspect values and types. A standalone `call fn(args)` deliberately executes a real function on a suitable selected live thread with DWARF. Verify it can safely return. Prefer `c_run` for output buffers and explicit prototypes.
-- The MCP GDB tool limits execution controls. For an entry breakpoint use `aidbg_breakpoint("work", 1500) { ... }`. For a short interrupt use `aidbg_pause`. For target input, watch the relevant function and capture its argument. The C entry group supports resolved code entries only.
+- The MCP GDB tool limits execution controls. For an entry breakpoint use `aidbg_breakpoint("work", 1500) { ... }`. For a short interrupt use `aidbg_pause`. For a source location use `aidbg_breakpoint("worker.c:42",1500)`. To catch writes use `aidbg_watchpoint(&count,sizeof count,AIDBG_WRITE,1000) { const aidbg_watch_t *w=aidbg_watch_info(); printf("%lu -> %lu\n",w->before,w->after); return 0; }`. Use `docs({section:"c"})` for software breakpoints, returns, signal delivery and syscall entry or exit.
+- Inside C include `<aidbg.h>`. `aidbg_gdb("ptype /o Packet; info scope check_site");` prints prepared metadata. Use `aidbg_iter(t in aidbg_threads()) { printf("%d %s\n",t.tid,t.name); }` while running. In a hit or selected pause, use `aidbg_gdb("info args");`, `aidbg_gdb("info locals");` or `aidbg_iter(f in aidbg_frames(4)) { printf("%u %s\n",f.index,f.function); }`.
 - If a fatal signal is pending, inspect `status`, the stopped thread and its backtrace before deciding. Delivering the signal or detaching can terminate the target. Discarding it does not repair the faulting instruction.
 
 ## Observe events and keep state

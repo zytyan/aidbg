@@ -149,10 +149,12 @@ impl State {
     fn tick(&mut self)->Result<()>{
         let Some(Target::Live(live))=&mut self.target else{return Ok(())};
         live.drain_io()?;
-        let mut events=live.tick()?;
+        let result=live.tick();
+        live.charge_c_stops(|elapsed|self.c.charge_internal(elapsed));
+        let mut events=result?;
         if events.iter().any(|e|matches!(e,Event::Exit{process:true,..})){live.drain_io()?}
         events.sort_by_key(|e|match e{
-            Event::Breakpoint{tid,..}|Event::Syscall{tid,..}|Event::Signal{tid,..}=>live.c_stop(*tid).map_or(u64::MAX,|s|s.sequence),
+            Event::Breakpoint{tid,..}|Event::CReturn{tid,..}|Event::Syscall{tid,..}|Event::Signal{tid,..}=>live.c_stop(*tid).map_or(u64::MAX,|s|s.sequence),
             _=>0,
         });
         if let Some(result)=live.call_result.take(){
@@ -177,7 +179,7 @@ impl State {
                     let live=self.target_mut()?.live()?;
                     let stop=live.c_stop(tid).ok_or("breakpoint stop disappeared")?;
                     let Some((owner,hits))=live.point_hit(tid,id)? else{release.insert(tid);continue};
-                    if self.claim_c_hit(owner,stop,address){continue}
+                    if self.claim_c_hit(owner,stop,c::Cause::Point(address,watch.as_ref())){continue}
                     let mut row=StopEvent{
                         kind:if watch.is_some(){"watchpoint"}else{"breakpoint"}.into(),
                         reason:Some("breakpoint".into()),hit_count:Some(hits),tid:Some(tid),breakpoint_id:Some(owner),
@@ -190,8 +192,29 @@ impl State {
                     self.event(row);
                     release.insert(tid);
                 }
-                Event::Syscall{tid,row}=>{self.event(*row);release.insert(tid);}
+                Event::CReturn{tid,owner,entry,address}=>{
+                    if let Some(stop)=self.target_mut()?.live()?.c_stop(tid)
+                        && self.claim_c_hit(owner,stop,c::Cause::Return{entry,address}){continue}
+                    release.insert(tid);
+                }
+                Event::Syscall{tid,row}=>{
+                    if let Some(owner)=row.catch_id.and_then(|id|u32::try_from(id).ok())
+                        && let Some(stop)=self.target_mut()?.live()?.c_stop(tid)
+                        && self.claim_c_hit(owner,stop,c::Cause::Syscall(&row)){continue}
+                    self.event(*row);
+                    release.insert(tid);
+                }
                 Event::Signal{tid,number,fault}=>{
+                    let live=self.target_mut()?.live()?;
+                    let held=live.paused(tid);
+                    let claimed=if let Some(owner)=live.c_signal_owner(tid,number) && let Some(stop)=live.c_stop(tid){
+                        let sample=live.c_signal(tid,number,fault);
+                        self.claim_c_hit(owner,stop,c::Cause::Signal(sample))
+                    }else{false};
+                    if !held {
+                        if !claimed && let Some(stop)=self.target_mut()?.live()?.c_stop(tid){self.target_mut()?.live()?.finish_c_hit(stop)?;}
+                        continue
+                    }
                     let name=nix::sys::signal::Signal::try_from(number).map_or_else(|_|format!("SIG{number}"),|s|s.to_string());
                     let mut row=StopEvent{kind:"signal".into(),reason:Some("signal".into()),tid:Some(tid),
                         signal_number:Some(number),signal_name:Some(name),fault_address:fault.map(VAddr),
@@ -207,7 +230,7 @@ impl State {
                     }
                     if self.reported_signals.len()>=events::QUEUE_LIMIT{self.reported_signals.pop_front();self.dropped_signals+=1}
                     self.reported_signals.push_back(row);
-                    self.c.fault("C_SIGNAL: target signal retained. Inspect status before continuing.");
+                    if !claimed{self.c.fault("C_SIGNAL: target signal retained. Inspect status before continuing.");}
                 }
                 Event::Exit{tid,process,result}=>{
                     if process{self.invalidate_address_space()}else{self.shared.thread_exit(tid);self.c.retired(tid)}

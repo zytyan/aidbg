@@ -106,6 +106,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 mod address;
 mod format;
+pub use format::variables as format_variables;
 /// Narrow, stable SPI injected by the host debugger (`aidbg`).
 /// Keep the command layer independent of RPC, compilers and ptrace.
 mod host;
@@ -659,6 +660,31 @@ mod tests {
         assert!(g.execute(&mut h, "find/b 0x5000,+67108865,0").is_err());
     }
     #[test]
+    fn examine_limits_offsets_to_the_containing_function() {
+        use m::disassembly::{DisasWindow, Instruction, Label, Mode};
+        let window = DisasWindow {
+            instructions: (0x500e..0x5011).map(|pc| Instruction {
+                address: m::VAddr(pc), bytes: vec![0x90], mnemonic: "nop".into(),
+                op_str: String::new(), byte_source: "memory", references: vec![],
+            }).collect(),
+            next_addr: m::VAddr(0x5011), end: None, whole: false,
+        };
+        let lookups = std::cell::Cell::new(0);
+        let rows = disassembly::listing(&|pc| {
+            lookups.set(lookups.get() + 1);
+            assert_eq!(pc, m::VAddr(0x500e));
+            Ok::<_, ()>(Some(Label {
+                name: "work".into(), offset: 14, module: false, code_end: Some(m::VAddr(0x5010)),
+            }))
+        }, &window, Mode::Examine).unwrap();
+        assert_eq!(lookups.get(), 1);
+        assert!(rows.text.contains("0x500e <work+0xe>  nop"));
+        assert!(rows.text.contains("0x500f <work+0xf>  nop"));
+        assert!(rows.text.contains("0x5010  nop"));
+        let raw = disassembly::listing(&|_| Err(()), &window, Mode::Examine).unwrap();
+        assert_eq!(raw.text.matches("  nop").count(), 3);
+    }
+    #[test]
     fn live_and_core_disassembly() {
         for core in [false, true] {
             let mut h = FakeBackend {
@@ -666,6 +692,8 @@ mod tests {
                 ..Default::default()
             };
             let mut g = GdbFrontend::default();
+            g.execute(&mut h, "show architecture").unwrap();
+            assert!(h.output.last().unwrap().contains("i386:x86-64"));
             g.execute(&mut h, "disassemble main").unwrap();
             assert!(h.output.last().unwrap().contains("nop"));
             let (text, next) = examine::examine(&mut h, m::VAddr(0x5000), 1, 'i', 'b').unwrap();
@@ -852,8 +880,8 @@ mod tests {
             Error::AmbiguousCommand {
                 prefix: "s".into(),
                 path: vec!["info"],
-                total: 6,
-                shown: vec!["scope", "sharedlibrary", "source", "sources", "symbol", "system"],
+                total: 7,
+                shown: vec!["scope", "sharedlibrary", "signals", "source", "sources", "symbol", "system"],
             }
         );
         let err = gdb.execute(&mut backend, "info sy").unwrap_err();

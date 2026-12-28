@@ -23,6 +23,7 @@ impl Live {
             freeze_error: None,
 
             points: BTreeMap::new(),
+            c_group:None,
             pending_points: BTreeMap::new(),
             loader_hook: None,
 
@@ -409,7 +410,9 @@ impl Live {
                     .as_str()
                     .or_else(|| row["reason"].as_str())
                     .unwrap();
-                writeln!(text, "  Thread {}: {reason}", row["tid"]).unwrap();
+                write!(text, "  Thread {}: {reason}", row["tid"]).unwrap();
+                if let Some(sequence)=row.get("sequence"){write!(text," (sequence {sequence})").unwrap()}
+                text.push('\n');
             }
         }
         let grouped: BTreeSet<_> = self.points.iter()

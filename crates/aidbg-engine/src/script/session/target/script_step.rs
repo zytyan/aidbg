@@ -103,6 +103,14 @@ impl Live {
         }
     }
 
+    pub(super) fn c_return_site(&self,tid:i32,deadline:Instant)->Result<(u64,u64)>{
+        if let Some(dest)=self.entry_return(tid) && let Some(sp)=dest.sp{return Ok((dest.pc,sp))}
+        if let Ok((frames,true))=self.step_frames(tid,deadline,1) && let Some(frame)=frames.first(){
+            return Ok((frame.caller,frame.caller_sp))
+        }
+        Err(error("C_RETURN_UNAVAILABLE: cannot establish the caller PC and SP for this invocation"))
+    }
+
     pub fn start_step(&mut self, id: u64, args: api::StepArgs) -> Result<()> {
         self.require_idle_call()?;
         if self.fatal_pending() { return Err(error("resolve the pending fatal signal before stepping")); }

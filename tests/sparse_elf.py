@@ -168,6 +168,21 @@ def validate_core_scripts(client, directory, core):
         """)
         assert local["rc"]==size*100+7 and local["role"]=="reader",local
         assert local["map_us"]==local["shared_read"]==local["shared_written"]==0,local
+        query=client.c("""#include <aidbg.h>
+            int main(void) {
+                aidbg_iter(t in aidbg_threads()) { return 1; }
+                return aidbg_gdb("show architecture; info types ^node$; ptype /o struct node");
+            }""")
+        assert query["rc"]==0 and not query["pauses"]["new_stops"],query
+        layout="".join(r["text"] for r in query["records"] if r["kind"]=="stdout")
+        architecture=client.gdb("show architecture").strip()
+        expected="aarch64" if platform.machine()=="aarch64" else "i386:x86-64"
+        assert expected in architecture and architecture in layout,(architecture,layout)
+        assert "+8:0 | 4" in layout and f"total size: {size} bytes" in layout,layout
+        names=client.gdb("info types ^node$").strip()
+        assert "node (BTF," in names and names in layout,layout
+        gdb_layout=client.gdb("ptype /o struct node").strip()
+        assert gdb_layout and gdb_layout in layout,(gdb_layout,layout)
 
     bad = directory / "malformed.btf"
     bad.write_bytes(raw.read_bytes()[:-1])
@@ -180,9 +195,10 @@ def validate_core_scripts(client, directory, core):
     assert client.c(layout)["rc"]==24
     # Only readers can run against a core, including one with no saved threads.
     for source in ["int published = 1;", "extern int foo(void); int main(void){return foo();}",
-                   "#include <aidbg.h>\nint main(void){aidbg_pause(all,10){}return 0;}"]:
+                   "#include <aidbg.h>\nint main(void){aidbg_pause(all,10){}return 0;}",
+                   '#include <aidbg.h>\nint main(void){return aidbg_gdb("info signals SIGUSR1");}']:
         failed = client.c(source,invalid=True)
-        expected = "C_LIVE_REQUIRED" if "aidbg_pause" in source else "C_CORE_READ_ONLY"
+        expected = "C_LIVE_REQUIRED" if "aidbg_" in source else "C_CORE_READ_ONLY"
         assert expected in failed["error"] and failed["restored"],failed
     pending = client.c("int main(void){for(;;){}}",result_wait_ms=0)
     assert not pending["terminal"], pending
@@ -270,6 +286,8 @@ def validate(client, directory):
     code_core = directory / "code.core"
     nop = {"x86_64": b"\x90", "aarch64": bytes.fromhex("1f 20 03 d5")}[platform.machine()]
     instructions = nop * 1024
+    if platform.machine()=="x86_64":
+        instructions += b"\x06"  # Invalid in long mode.
     with code_core.open("wb") as file:
         file.write(elf_header(4, 1)
                    + program(1, 5, 0x1000, BASE, len(instructions), len(instructions)))
@@ -277,6 +295,11 @@ def validate(client, directory):
     client.tool("core_open", path=str(code_core))
     decoded=client.gdb(f"x/64i {hex(BASE)}")
     assert decoded.count("nop")==64,decoded
+    if platform.machine()=="x86_64":
+        bad=hex(BASE+1024)
+        reply=client.gdb(f"x/4i {bad}; x")
+        assert "instruction boundary" in reply and f"disassemble {bad}" in reply,reply
+        assert hex(BASE+64) in reply and "nop" in reply,reply
 
     empty = directory / "header-only.core"
     empty.write_bytes(elf_header(4, 0))

@@ -541,10 +541,47 @@ impl Execution {
                     let effect=&p.effects[index as usize];
                     let args=&code.args[args as usize..args as usize+effect.arity];
                     if let Action::Control(op)=&effect.action {
-                        let args=args.iter().map(|&r|regs[r as usize].word).collect();
-                        if let crate::Control::Capture{size,..}=op {self.expected_capture=Some(*size);}
+                        let mut op=op.clone();
+                        let mut words:Vec<_>=args.iter().map(|&r|regs[r as usize].word).collect();
+                        match &mut op {
+                            crate::Control::Capture{size,..}=>self.expected_capture=Some(*size),
+                            crate::Control::Item(kind)=>self.expected_capture=Some(kind.size()),
+                            crate::Control::Wait{sites}=>{
+                                use crate::{Location,Site};
+                                let mut at=1;
+                                // Read runtime strings with the same bounds and provenance
+                                // checks as %s. Never expose VM addresses to the tracer.
+                                let mut keep=vec![true;args.len()];
+                                for site in sites {
+                                    let count=site.operands();
+                                    match site {
+                                        Site::Break{location,..} if *location==Location::StringPointer=>{
+                                            let ptr=self.regs[args[at] as usize];
+                                            let name=self.string(ptr,Some(1025),mem)?;
+                                            let name=std::str::from_utf8(&name).ok().map(str::trim)
+                                                .filter(|s|!s.is_empty() && s.len()<=1024 && name.len()<=1024)
+                                                .ok_or_else(||Error::new("C_BIND",effect.position,"Expected a NUL-terminated UTF-8 location of at most 1024 bytes."))?;
+                                            *location=Location::Name(name.into());
+                                            keep[at]=false;
+                                        }
+                                        Site::Break{location:Location::Address,..}|Site::Watch=>{
+                                            let ptr=self.regs[args[at] as usize];
+                                            let size=if *site==Site::Watch{words[at+1]}else{1};
+                                            if !(1..=8).contains(&size) || self.check(ptr,ptr.word,size as usize)?.is_some(){
+                                                return Err(Error::new("C_LOCATION_INVALID",effect.position,"Use a target address. Hardware watchpoints cover 1, 2, 4 or 8 bytes of a target object."))
+                                            }
+                                        }
+                                        _=>{}
+                                    }
+                                    at+=count;
+                                }
+                                let mut keep=keep.into_iter();
+                                words.retain(|_|keep.next().unwrap());
+                            }
+                            _=>{}
+                        }
                         self.pending=Some((dst,Abi::UInt(8)));
-                        return Ok(Step::Control{op:op.clone(),args,position:effect.position});
+                        return Ok(Step::Control{op,args:words,position:effect.position});
                     }
                     if let Action::Native(i)=effect.action {
                         let call=&p.functions[i];

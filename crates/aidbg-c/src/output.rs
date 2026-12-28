@@ -87,8 +87,17 @@ impl Output {
             let allowed=match kind {
                 's'|'c'=>"-", 'p'|'u'=>"-0", 'd'|'i'=>"-0+ ", 'o'|'x'|'X'=>"-0#", _=>"-0+ #",
             };
-            if !valid || flags.chars().any(|c|!allowed.contains(c)) {
-                return Err(invalid(pos,format!("argument {actual} or flags {flags:?} do not match %{length}{kind}. Check the format or cast explicitly.")));
+            if !valid {
+                if ty.integer() && matches!(ty.size,4|8) && matches!(kind,'d'|'i'|'u'|'x'|'X'|'o') {
+                    let width=ty.size*8;
+                    let prefix=if width==64{"l"}else{""};
+                    let letter=match kind{'x'|'X'|'o'=>*kind,_ if ty.signed()=>'d',_=>'u'};
+                    return Err(invalid(pos,format!("printf value {actual} is a {width}-bit integer. Use %{prefix}{letter} for this width or explicitly cast the value to match %{length}{kind}.")));
+                }
+                return Err(invalid(pos,format!("argument {actual} does not match %{length}{kind}. Check the format or cast explicitly.")));
+            }
+            if flags.chars().any(|c|!allowed.contains(c)) {
+                return Err(invalid(pos,format!("flags {flags:?} do not match %{length}{kind}. Allowed flags are {allowed:?}.")));
             }
             let bytes=if *kind=='s' {literal(t,id).map(<[u8]>::to_vec)} else {None};
             if precision.is_none() && bytes.as_ref().is_some_and(|b|b.len()>4096 && !b[..=4096].contains(&0)) {

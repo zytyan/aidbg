@@ -19,6 +19,19 @@ fn slot(r:Register)->usize {
 pub(crate) const NT_ARM_PAC_MASK: u32 = 0x406;
 
 impl Registers {
+    /// Only return values actually recovered by CFI. In particular a
+    /// missing caller-saved register is not the current thread's register.
+    pub(crate) fn unwound(&self,pc:u64)->ApiRegisters {
+        #[cfg(target_arch="x86_64")]
+        let names=&["rax","rdx","rcx","rbx","rsi","rdi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15","rip"];
+        #[cfg(target_arch="aarch64")]
+        let names=&API_REGISTERS[..33].iter().map(|(name,_)|*name).collect::<Vec<_>>();
+        names.iter().enumerate().filter_map(|(i,&name)|{
+            let reg=Register(i as u16);
+            let word=if reg==PC{pc}else{self.get(reg).ok()?};
+            Some((name.to_string(),ApiRegister::Word(aidbg_model::VAddr(word))))
+        }).collect()
+    }
     pub fn empty() -> Self {
         Self([None; REGISTER_COUNT], None)
     }
@@ -228,14 +241,67 @@ const API_REGISTERS: &[(&str, usize)] = &[
     ("cpsr", 33),
 ];
 
-/// Resolve GDB spellings during C preparation, before requesting a stop.
-pub fn integer_name(name:&str)->Option<&'static str> {
+/// Resolve register slices before requesting a stop. The register snapshot
+/// always contains the full-width word. The C result is zero extended.
+pub struct IntegerPart {
+    pub name:&'static str,
+    shift:u8,
+    width:u8,
+}
+impl IntegerPart {
+    pub fn extract(&self,word:u64)->u64{(word>>self.shift) & (u64::MAX>>(64-self.width))}
+}
+pub fn integer_part(name:&str)->Option<IntegerPart> {
     let name=name.strip_prefix('$').unwrap_or(name);
     #[cfg(target_arch="x86_64")]
-    let name=match name {"pc"=>"rip","sp"=>"rsp","fp"=>"rbp","eflags"=>"rflags",n=>n};
+    {
+        for (word,dword,half,lo,hi) in [
+            ("rax","eax","ax","al","ah"),("rbx","ebx","bx","bl","bh"),
+            ("rcx","ecx","cx","cl","ch"),("rdx","edx","dx","dl","dh"),
+            ("rdi","edi","di","dil",""),("rsi","esi","si","sil",""),
+            ("rbp","ebp","bp","bpl",""),("rsp","esp","","spl",""),
+            ("rip","eip","ip","",""),("rflags","eflags","flags","",""),
+        ]{
+            if name.is_empty(){return None}
+            let (shift,width)=if name==dword{(0,32)}else if name==half{(0,16)}
+                else if name==lo{(0,8)}else if name==hi{(8,8)}else{continue};
+            return Some(IntegerPart{name:word,shift,width})
+        }
+        for (suffix,width) in [('d',32),('w',16),('b',8)]{
+            if let Some(base)=name.strip_suffix(suffix) && let Some(&(key,_))=API_REGISTERS[8..16].iter().find(|&&(k,_)|k==base){
+                return Some(IntegerPart{name:key,shift:0,width})
+            }
+        }
+    }
+    #[cfg(target_arch="x86_64")]
+    let name=match name {"pc"=>"rip","sp"=>"rsp","fp"=>"rbp",n=>n};
+    #[cfg(target_arch="aarch64")]
+    if let Some(n)=name.strip_prefix('w'){
+        let key=if n=="sp"{"sp"}else{API_REGISTERS.iter().find(|&&(key,_)|key.strip_prefix('x')==Some(n))?.0};
+        return Some(IntegerPart{name:key,shift:0,width:32})
+    }
     #[cfg(target_arch="aarch64")]
     let name=match name {"lr"=>"x30","fp"=>"x29","pstate"=>"cpsr",n=>n};
-    API_REGISTERS.iter().find_map(|&(key,_)|(name==key).then_some(key))
+    API_REGISTERS.iter().find_map(|&(key,_)|(name==key).then_some(IntegerPart{name:key,shift:0,width:64}))
+}
+
+#[test]
+fn c_register_parts(){
+    let read=|name|integer_part(name).unwrap().extract(0x88776655_44332211);
+    assert_eq!(read("$pc"),0x88776655_44332211);
+    assert!(integer_part("").is_none() && integer_part("bad").is_none());
+    #[cfg(target_arch="x86_64")]
+    {
+        for name in ["edi","$eax","r15d"] {assert_eq!(read(name),0x44332211)}
+        assert_eq!(read("ah"),0x22);
+        assert_eq!(read("r9w"),0x2211);
+        assert!(integer_part("r16b").is_none());
+    }
+    #[cfg(target_arch="aarch64")]
+    {
+        for name in ["w0","$w30","wsp"]{assert_eq!(read(name),0x44332211)}
+        assert!(integer_part("w31").is_none());
+    }
 }
 
 pub(crate) fn general_from_bytes(raw: &[u8]) -> Result<BTreeMap<String, String>> {

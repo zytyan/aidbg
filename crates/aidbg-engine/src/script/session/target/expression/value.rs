@@ -104,16 +104,72 @@ fn append_name(out: &mut String, g: &Graph, i: usize, depth: usize) {
     out.push_str(name);
 }
 
+// Only report whole unoccupied bytes in an ordered, complete record. The
+// declared storage type of a bitfield can be much larger than its live bits.
+fn layout_gaps(g: &Graph) -> Option<Vec<(usize,u64,u64)>> {
+    let Node::Aggregate{union:false,fields,bases,size,..} = node(g) else { return None };
+    if !bases.is_empty() || fields.first()?.offset != 0 { return None; }
+    let mut gaps = vec![];
+    let mut end = 0u64;
+    for (index,field) in fields.iter().enumerate() {
+        let (shift,width) = match field.bit {
+            Some(bits) => bits,
+            None => (0,(g.size_at(field.ty)? as u64).checked_mul(8)?),
+        };
+        let bit = field.offset.checked_mul(8)?.checked_add(shift)?;
+        if bit < end || width == 0 { return None; }
+        let next = end.div_ceil(8);
+        if bit/8 > next { gaps.push((index,next,bit/8-next)); }
+        end = bit.checked_add(width)?;
+    }
+    let next = end.div_ceil(8);
+    let tail = (*size as u64).checked_sub(next)?;
+    if tail > 0 { gaps.push((fields.len(),next,tail)); }
+    Some(gaps)
+}
+
 pub(super) fn layout(g: &Graph, full: bool) -> String {
     use std::fmt::Write;
+    if let Node::Function{args,returns,variadic}=node(g) {
+        let mut s=String::new();
+        append_name(&mut s,g,*returns,0);
+        s.push_str(" (");
+        for (i,&ty) in args.iter().enumerate(){
+            if i>0{s.push_str(", ")}
+            append_name(&mut s,g,ty,0);
+            if let Some(name)=g.info.parameter_names.get(&(g.root,i)){
+                if !s.ends_with('*'){s.push(' ')}
+                s.push_str(name);
+            }
+        }
+        if *variadic{
+            if !args.is_empty(){s.push_str(", ")}
+            s.push_str("...");
+        }
+        s.push(')');
+        return s
+    }
+    if full && let Node::Scalar{enumerators,..}=node(g) && !enumerators.is_empty(){
+        let items=enumerators.iter().map(|(name,value)|format!("{name} = {value}")).collect::<Vec<_>>();
+        return format!("enum {} {{ {} }}",typename(g),items.join(", "))
+    }
     let Node::Aggregate { fields, size, union, .. } = node(g) else { return typename(g) };
     if !full { return typename(g); }
     let mut s = String::with_capacity(64 + fields.len() * 40);
     s.push_str(if *union { "union " } else { "struct " });
     append_name(&mut s, g, g.root, 0);
-    s.push_str(" {");
-    for f in fields {
-        write!(s, "\n  /* +{} */ ", f.offset).unwrap();
+    s.push_str(" {\n  /* offset[:bit] | size (bytes) */");
+    let mut gaps = layout_gaps(g).unwrap_or_default().into_iter().peekable();
+    for (index,f) in fields.iter().enumerate() {
+        if let Some((_,offset,bytes)) = gaps.next_if(|gap| gap.0 == index) {
+            write!(s,"\n  /* +{offset}  {bytes}-byte hole */").unwrap();
+        }
+        write!(s, "\n  /* +{}", f.offset).unwrap();
+        if let Some((shift,_))=f.bit {write!(s,":{shift}").unwrap();}
+        match g.size_at(f.ty){
+            Some(n)=>write!(s," | {n} */ ").unwrap(),
+            None=>s.push_str(" | ? */ "),
+        }
         if !g.info.fields.is_empty()
             && let Some(alias) = g.info.fields.get(&(g.root, f.name.clone().unwrap_or_default())) {
             s.push_str(alias);
@@ -124,6 +180,9 @@ pub(super) fn layout(g: &Graph, full: bool) -> String {
         s.push_str(f.name.as_deref().unwrap_or("<anonymous>"));
         if let Some((_, n)) = f.bit { write!(s, " : {n}").unwrap(); }
         s.push(';');
+    }
+    if let Some((_,offset,bytes)) = gaps.next() {
+        write!(s,"\n  /* +{offset}  {bytes}-byte padding */").unwrap();
     }
     write!(s, "\n  /* total size: {size} bytes */\n}}").unwrap();
     s
@@ -416,6 +475,37 @@ pub(super) fn convert(g: &Graph, v: N) -> Result<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_counts_whole_gaps_but_does_not_infer_ambiguous_padding() {
+        use crate::symbols::inspect::type_graph::Member;
+        let record = |union, bases, offset, ty| {
+            let mut g=Graph::simple(Node::Aggregate{
+                name:Some("S".into()),union,size:8,align:4,bases,related:Default::default(),
+                fields:vec![
+                    Member{name:Some("a".into()),offset:0,ty:1,bit:Some((0,7))},
+                    Member{name:Some("b".into()),offset:0,ty:1,bit:Some((7,3))},
+                    Member{name:Some("c".into()),offset,ty:2,bit:None},
+                ],
+            });
+            g.nodes_mut().push(scalar_node("u32"));
+            g.nodes_mut().push(ty);
+            g
+        };
+        let word = || scalar_node("u16");
+        let g=record(false,vec![],4,word());
+        assert_eq!(layout_gaps(&g),Some(vec![(2,2,2),(3,6,2)]));
+        assert!(!layout(&g,false).contains("padding"));
+        for g in [
+            record(true,vec![],4,word()), record(false,vec![(0,1)],4,word()),
+            record(false,vec![],1,word()), record(false,vec![],7,word()),
+            record(false,vec![],4,Node::Void),
+        ] {
+            assert_eq!(layout_gaps(&g),None);
+            let text=layout(&g,true);
+            assert!(!text.contains("hole") && !text.contains("padding"),"{text}");
+        }
+    }
 
     #[test]
     fn numbers_share_types_but_keep_values_and_casts_local() {

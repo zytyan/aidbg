@@ -13,6 +13,9 @@ pub trait Types {
     fn frame_local(&mut self,name:&str,_site:Option<&str>,_siblings:&[&str])->Result<(u32,u64)> {
         Err(Error::new("C_LOCAL_NAME",0,format!("No debug type for {name}. Use target_local inside the corresponding aidbg_breakpoint or pause block.")))
     }
+    fn selected_local(&mut self,name:&str,function:Option<&str>,siblings:&[&str])->Result<(u32,u64)> {
+        self.frame_local(name,function,siblings)
+    }
     fn lookup(&mut self,kind:TypeName,name:&str)->Result<Option<u32>>;
     fn shape(&mut self,ty:u32)->Result<(Shape,Qualifiers)>;
     fn field(&mut self,record:u32,member:&str)->Result<Option<Field>>;
@@ -151,11 +154,13 @@ impl Parse<'_> {
                     "unknown record alignment, provide an explicit C layout"))?;
             }
             7 => f.flags=u32::from(self.types.may_batch(id)),
-            8 => {
+            8|9 => {
                 let mut fields=name.split('\0');
                 let site=fields.next().filter(|v| !v.is_empty());
                 let name=fields.next().ok_or_else(||Error::internal("missing local name"))?;
-                (f.id,f.offset)=self.types.frame_local(name,site,&fields.collect::<Vec<_>>()).map_err(|mut e|{e.position=id;e})?;
+                let siblings=fields.collect::<Vec<_>>();
+                let local=if op==9{self.types.selected_local(name,site,&siblings)}else{self.types.frame_local(name,site,&siblings)};
+                (f.id,f.offset)=local.map_err(|mut e|{e.position=id;e})?;
             }
             _=>return Err(Error::internal("unexpected Aro type query")),
         }

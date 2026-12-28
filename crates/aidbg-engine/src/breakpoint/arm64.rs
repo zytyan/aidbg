@@ -81,7 +81,8 @@ impl Bank {
     }
 }
 
-pub(super) fn program_raw(tid: i32, slots: &HardwareSlots) -> Result<()> {
+type Layout=Vec<(u64,u64)>;
+fn layout(slots:&HardwareSlots)->Result<(Layout,Layout)>{
     let mut exec = Vec::new();
     let mut watch = Vec::new();
     const EL0_ENABLE: u64 = (2 << 1) | 1;
@@ -107,6 +108,11 @@ pub(super) fn program_raw(tid: i32, slots: &HardwareSlots) -> Result<()> {
             Kind::Software => unreachable!(),
         }
     }
+    Ok((exec,watch))
+}
+
+pub(super) fn program_raw(tid: i32, slots: &HardwareSlots) -> Result<()> {
+    let (exec,watch)=layout(slots)?;
     let exec_bank = Bank::read(tid, EXEC)?;
     let watch_bank = Bank::read(tid, WATCH)?;
     if exec.len() > exec_bank.capacity {
@@ -133,15 +139,20 @@ pub(super) fn prepare_resume(_: i32, _: bool) -> Result<()> {
 }
 
 
-pub(super) fn check_execution(tid:i32,sites:&[u64])->Result<usize>{
-    let exec=Bank::read(tid,EXEC)?;
-    let watch=Bank::read(tid,WATCH)?;
-    if (0..watch.capacity).any(|i| watch.words[2+2*i]&1!=0){return Err(error("hardware watchpoint bank occupied"))}
-    for i in 0..exec.capacity {
-        let enabled=exec.words[2+2*i]&1!=0;
-        if enabled!=sites.get(i).is_some() || enabled && exec.words[1+2*i]!=sites[i] {
-            return Err(error(format!("thread {tid} debug slot {i} has an unexpected owner or address")))
+pub(super) fn check_bank(tid:i32,sites:&HardwareSlots,installed:bool)->Result<()>{
+    let (exec,watch)=layout(sites)?;
+    for (note,kind,requested) in [(EXEC,"execution",exec),(WATCH,"watch",watch)]{
+        let bank=Bank::read(tid,note)?;
+        if requested.len()>bank.capacity{
+            return Err(error(format!("C_SLOTS: thread {tid} has {} {kind} slots for {} requested sites. Reduce the group or choose aidbg_software_breakpoint for code.",bank.capacity,requested.len())))
+        }
+        for i in 0..bank.capacity {
+            let ctrl=bank.words[2+2*i];
+            let mismatch=if installed && let Some(&(address,mode))=requested.get(i){
+                bank.words[1+2*i]!=address || ctrl&0x1fff!=mode
+            }else{ctrl&1!=0};
+            if mismatch{return Err(error(format!("thread {tid} {kind} slot {i} has an unexpected owner or configuration")))}
         }
     }
-    Ok(exec.capacity)
+    Ok(())
 }

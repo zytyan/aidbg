@@ -67,18 +67,39 @@ int main(void) {
 }"""
 
 
+TYPE_QUERIES=("ptype /o Packet", "ptype /o demo::Node", "whatis check_site", "whatis packet.port->id", "info scope check_site")
+
+def packet_evidence(text):
+    # GDB shows the declared storage type's byte size even for bitfields.
+    fields=re.findall(r"/\*\s*\+?(\d+)(?::\s*(\d+))?\s*\|\s*(\d+)\s*\*/\s*([^;{}\n]+);",text)
+    layout=[(int(off),int(bit) if bit else None,int(size),re.sub(r"\s+|demo::","",decl))
+            for off,bit,size,decl in fields]
+    sizes=re.findall(r"total size(?: \(bytes\))?:\s*(\d+)",text)
+    assert "1-byte padding" in text and "2-byte hole" in text,text
+    assert sizes and re.search(r"void\s*\(Port\s*\*\s*(?:item)?,\s*unsigned int(?: sequence)?\)",text),text
+    assert re.search(r"(?m)^(?:type = )?unsigned int\s*$",text),text
+    for arg in ("item","sequence"):
+        assert re.search(rf"(?:argument|Symbol) {arg}\b",text),text
+    return layout,list(map(int,sizes))
+
 def native_gdb(executable):
     if not shutil.which("gdb"):
         print("No native gdb on this test host")
         return
     args = ["gdb", "-q", "-nx", "-batch"]
-    for command in ("set debuginfod enabled off", "set confirm off", "b ready", "run",
+    for command in ("set debuginfod enabled off", "set confirm off",
+                    *TYPE_QUERIES, "show architecture", "p check_site", "x/3i dispatch_check",
+                    "b ready", "run",
                     "p "+ON_STACK, "p mix_fp(1,2,3,4,5,6,7,8,9,10)", "p calls", "continue"):
         args += ["-ex", command]
     out = subprocess.run(args+[executable], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, timeout=20, text=True)
-    assert out.returncode == 0 and "$1 = 650" in out.stdout and "$2 = 55" in out.stdout and "$3 = 1" in out.stdout, out.stdout
+    assert out.returncode == 0 and "$2 = 650" in out.stdout and "$3 = 55" in out.stdout and "$4 = 1" in out.stdout, out.stdout
+    assert re.search(r"\$1 = \{void \(.+\)\} 0x[0-9a-f]+ <check_site",out.stdout),out.stdout
+    assert ("aarch64" if platform.machine()=="aarch64" else "i386:x86-64") in out.stdout,out.stdout
+    assert re.search(r"<dispatch_check[^>]*\+\d+>",out.stdout),out.stdout
     print(platform.machine(), "native GDB confirmed stack range, alignment, 12 integers and 10 FP arguments")
+    return packet_evidence(out.stdout)
 
 
 class API(Client):
@@ -274,7 +295,7 @@ def main():
     parser.add_argument("--trace",action="store_true")
     args=parser.parse_args()
     bins,executable=args.binaries.resolve(),args.executable.resolve()
-    if args.gdb: native_gdb(executable)
+    reference=native_gdb(executable) if args.gdb else None
     with tempfile.TemporaryDirectory(prefix="aidbg-ext-") as tmp:
         root=Path(tmp)
         try:
@@ -290,6 +311,7 @@ def main():
                     check_debug_init(c,app)
                     check_controls(c,app)
                     check_workflow(c,app)
+                    check_event_examples(c,app,reference)
                     check_breakpoint_scopes(c,app)
                     check_safety(c,app)
                     check_output(c,app)
@@ -484,7 +506,7 @@ def check_workflow(c,app):
     intro=c.instructions
     assert "c_run" in intro and "script_run" not in intro
     blocks=re.findall(r'```c\n(.*?)```',intro,re.S)
-    assert len(blocks)==4, intro
+    assert len(blocks)==5, intro
     c.eval("extern unsigned target_word; int main(void){return target_word;}",91,thread=False)
     c.eval(blocks[0],0,"ready=229\n",thread=False)
     before=app.send()[0]
@@ -496,10 +518,28 @@ def check_workflow(c,app):
     app.send(b"h")
     got=c.wait(sid)
     assert_rc(got,0)
-    assert f"tid={app.pid} seq={before} id=" in output(got),got
+    assert f"tid={app.pid} seq={before} id=" in output(got) and "timeout" not in output(got),got
     assert c.wait(sid)==got
-    c.eval(blocks[2].replace("3142",str(app.pid)),0,thread=False)
-    c.eval(blocks[3],0,"result=42 value=42\n")
+    wrong_width=blocks[2].replace("before=%lu after=%lu","before=%u after=%u")
+    refused=c.c(wrong_width,until="armed",invalid=True)
+    assert "Use %lu" in refused["error"] and refused["pauses"]["install_us"]==0,refused
+    before=app.send()[0]
+    watch=c.c(blocks[2],until="armed")
+    assert watch["status"]=="armed",watch
+    app.send(b"h")
+    sample=c.wait(watch["script_id"])
+    assert_rc(sample,0)
+    assert f"before={before} after={before+1}" in output(sample) and "timeout" not in output(sample),sample
+    for block in blocks[1:3]:
+        # A quiet service should follow only the timeout branch.
+        src=re.sub(r", (3000|1000)\) \{", ", 75) {",block)
+        armed=c.c(src,until="armed")
+        assert armed["status"]=="armed",armed
+        page=c.wait(armed["script_id"])
+        assert_rc(page,1)
+        assert output(page)=="timeout\n" and page["restored"] and not page["hits"]["delivered"],page
+    c.eval(blocks[3].replace("3142",str(app.pid)),0,thread=False)
+    c.eval(blocks[4],0,"result=42 value=42\n")
     for section,count in [("guide",2),("c",3)]:
         text=c.text("docs",section=section)
         [src]=[s for s in re.findall(r'```c\n(.*?)```',text,re.S) if "aidbg_wait(" in s]
@@ -512,6 +552,88 @@ def check_workflow(c,app):
         assert page["hits"]["delivered"]==count and page["restored"] and not page["active"],page
     app.progress()
     print("Quick Start samples, live wait, independent reader and replay passed")
+
+def check_event_examples(c,app,reference):
+    commands="; ".join(TYPE_QUERIES)
+    expected=([(0,None,1,"chartag"),(1,None,4,"unsignedintid"),(5,None,8,"Port*port"),
+               (0,None,1,"unsignedcharkind"),(1,0,4,"unsignedintflags:3"),(1,3,4,"unsignedintready:5"),
+               (4,None,4,"unsignedintid"),(8,None,8,"Node*next")],[14,16])
+    if reference is not None: assert reference==expected,reference
+    via_tool=c.gdb(commands)
+    assert packet_evidence(via_tool)==expected,via_tool
+    arch="aarch64" if platform.machine()=="aarch64" else "i386:x86-64"
+    assert arch in c.gdb("show architecture; info threads")
+    printed=c.gdb("ptype /o Packet; whatis packet; p sizeof(Packet); info scope check_site; p check_site")
+    match=re.search(r"\{void \(Port \*item, unsigned int sequence\)\} (0x[0-9a-f]+) <check_site>",printed)
+    assert match and c.gdb("p/x $").strip()==match[1],printed
+    assert match[1] in c.gdb("info address check_site")
+    assert c.gdb("p/x &check_site").strip()==match[1]
+    code=c.gdb("x/3i dispatch_check")
+    rows=re.findall(r"(0x[0-9a-f]+) <dispatch_check(?:\+(0x[0-9a-f]+))?>",code)
+    assert len(rows)==3 and not rows[0][1],code
+    for address,offset in rows[1:]:
+        assert int(address,16)-int(rows[0][0],16)==int(offset,16),code
+        assert f"dispatch_check+{offset}" in c.gdb(f"info symbol {address}"),code
+    page=c.c('#include <aidbg.h>\nint main(void){return aidbg_gdb("'+commands+'");}')
+    assert_rc(page,0)
+    assert packet_evidence(output(page))==expected,page
+    assert not page["pauses"]["new_stops"] and not page["calls"]["dispatched"],page
+    signals=c.gdb("info signals")
+    assert re.search(r"SIGUSR1\s+10\s+caught\s+forward",signals),signals
+    assert re.search(r"SIGKILL\s+9\s+default\s+kernel only",signals),signals
+    signal=c.gdb("info signal SIGUSR1")
+    assert "target_signal(SIGUSR1," in signal and "SIGUSR2" not in signal,signal
+    page=c.c('#include <aidbg.h>\nint main(void){return aidbg_gdb("info signals 10");}')
+    assert_rc(page,0)
+    assert output(page).strip() in signal and not page["pauses"]["new_stops"],page
+    # Execute the single-statement recipes copied from the MCP instructions.
+    reg="w0" if platform.machine()=="aarch64" else "eax"
+    for op,site,trigger,fields in [
+        ("aidbg_software_breakpoint","check_site",b"h",(f"tid={app.pid} pc=",)),
+        ("aidbg_return","dispatch_check",b"k",(f"tid={app.pid} {reg}=42",)),
+        ("target_signal","",b"u",("signo=10",f"sender={app.pid}")),
+        ("aidbg_catch_syscall","",b"o",("/dev/null rc=","failed=0")),
+    ]:
+        [recipe]=[s for s in c.instructions.split("`") if s.startswith(op+"(")]
+        body=recipe.replace('"work"',f'"{site}"').replace('eax',reg)
+        include="#include <sys/syscall.h>\n" if op=="aidbg_catch_syscall" else ""
+        src="#include <aidbg.h>\n"+include+"int main(void){"+body+" return 1;}"
+        armed=c.c(src,until="armed",tid=app.pid)
+        assert armed["status"]=="armed",armed
+        app.send(trigger)
+        page=c.wait(armed["script_id"])
+        assert_rc(page,0)
+        assert all(s in output(page) for s in fields) and page["restored"],page
+        app.progress()
+    blocks=re.findall(r'```c\n(.*?)```',c.text("docs",section="c"),re.S)
+    def example(key):
+        [src]=[s for s in blocks if key in s]
+        return src
+    for key,fields in [
+        ('aidbg_gdb("ptype /o Packet',("total size","tag","port","unsigned int","argument item","argument sequence")),
+        ("aidbg_iter(t in aidbg_threads()", (f"tid={app.pid} ",)),
+    ]:
+        page=c.c(example(key))
+        assert_rc(page,0)
+        assert not page["pauses"]["new_stops"] and all(f in output(page) for f in fields),page
+    for key,trigger,rc,expected in [
+        ("aidbg_software_breakpoint(site",b"h",0,"pc="),
+        ("aidbg_frame(1,",b"k",42,"caller_key"),
+        ("aidbg_watchpoint(",b"h",0," -> "),
+        ("aidbg_return(",b"k",42,""),
+        ("target_signal(",b"u",0,"signal=10"),
+        ("aidbg_catch_syscall(",b"o",0,"openat /dev/null"),
+    ]:
+        src=example(key)
+        if platform.machine()=="aarch64": src=src.replace('aidbg_reg("eax")','aidbg_reg("w0")')
+        armed=c.c(src,until="armed",tid=app.pid)
+        assert armed["status"]=="armed",armed
+        app.send(trigger)
+        page=c.wait(armed["script_id"])
+        assert_rc(page,rc)
+        assert expected in output(page) and page["hits"]["delivered"]==1 and page["restored"],page
+        app.progress()
+    print("C guide metadata, threads, caller, software point, watch, return, signal and syscall examples passed")
 
 def check_breakpoint_scopes(c,app):
     header="#include <aidbg.h>\n"

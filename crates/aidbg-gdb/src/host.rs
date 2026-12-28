@@ -41,6 +41,9 @@ pub trait GdbHost {
     fn proc_info(&mut self, _what:ProcQuery) -> Result<String> {
         Err(error("Process information unavailable"))
     }
+    fn signal_info(&mut self, _filter:Option<&str>)->Result<String>{
+        Err(error("Signal information requires a live process"))
+    }
     fn binding_names(&self) -> Vec<String> { vec![] }
     fn check_binding(&self,_key:&str)->Result<()>{Ok(())}
     fn assign(&mut self,_key:&str,_s:&Prepared<'_>,_budget:LoopBudget)->Result<()>{Err(syntax("bindings unavailable"))}

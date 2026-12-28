@@ -283,6 +283,7 @@ const Lower = struct {
                 if (inject.blocks.get(i)) |block| {
                     node.tag = Bytes.of(@tagName(block.kind));
                     node.text = Bytes.of(block.entry);
+                    node.detail = Bytes.of(block.op);
                 }
                 const rec = if (n.tag == .struct_init_expr or n.tag == .struct_init_expr_two) ty.getRecord() else null;
                 var kids: std.ArrayList(u32) = .empty;
@@ -316,6 +317,12 @@ const Lower = struct {
                     else => "convert",
                 });
                 if (data.cast.kind != .null_to_pointer) return self.push(node,&.{try self.lower(data.cast.operand)});
+            },
+            .builtin_call_expr_one, .builtin_call_expr => {
+                const name = t.tokSlice(if (n.tag == .builtin_call_expr_one) data.decl.name else @intFromEnum(t.data[data.range.start]));
+                if (std.mem.eql(u8, name, "__builtin_return_address") or std.mem.eql(u8, name, "__builtin_frame_address"))
+                    return self.fail(pos,"C_UNSUPPORTED: inside a hit use aidbg_reg(\"pc\") for the current PC and aidbg_iter(f in aidbg_frames(2)) for caller PC and SP. In a write observation use aidbg_watch_info()->pc.");
+                return self.fail(pos,try std.fmt.allocPrint(self.alloc,"C_UNSUPPORTED: builtin {s} is unavailable in the debugger VM",.{name}));
             },
             else => return self.fail(pos,try std.fmt.allocPrint(self.alloc,"C_UNSUPPORTED: {s}",.{@tagName(n.tag)})),
         }
@@ -426,7 +433,9 @@ export fn aidbg_c_parse(ctx: *anyopaque, src: Bytes, prelude: Bytes, arm64: bool
     parse(scratch.allocator(),ctx,src.data[0..src.len],prelude.data[0..prelude.len],arm64) catch |err| {
         const detail = if (inject.failure) |reason| switch (reason) {
             .local => "C_LOCAL_DECL: Inside a stopped frame write target_local name; without a type, initializer or frame number.",
-            .probe => "C_CONTROL: Use aidbg_breakpoint(\"work\", 1500) { ... } with a literal function name and an integer timeout. In aidbg_wait(1500) { aidbg_breakpoint(\"work\") { ... } } put the timeout on the group only.",
+            .probe => "C_CONTROL: Use aidbg_breakpoint(\"work\", 1500) { ... } or aidbg_breakpoint(pc, 1500) { ... }. In aidbg_wait(1500) { aidbg_breakpoint(\"work\") { ... } } put the timeout on the group only. Other entries include aidbg_return(\"work\"), aidbg_software_breakpoint(\"file.c:42\"), aidbg_watchpoint(&x, sizeof x, AIDBG_WRITE), target_signal(SIGUSR1), aidbg_catch_syscall(SYS_read, AIDBG_ENTRY).",
+            .iter => "C_CONTROL: Include <aidbg.h>. Use aidbg_iter(t in aidbg_threads()) { ... } or, in a stopped thread, aidbg_iter(f in aidbg_frames(8)) { ... }.",
+            .frame => "C_CONTROL: Choose a stopped frame with aidbg_frame(1) { ... } or aidbg_frame(1, \"caller\") { target_local name; ... }.",
             .control => "C_CONTROL: Use aidbg_pause(one(tid), 50) { ... }, aidbg_pause(some(a, b), 50) { ... } or aidbg_pause(all, 50) { ... }. Choose a member with aidbg_thread(tid) { ... }.",
         } else if (inject.failed_initializer)
             "C_UNSUPPORTED: for this initializer declare the full struct in C first or set the fields by name. Debug types support ordered, named scalar fields."

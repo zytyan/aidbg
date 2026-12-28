@@ -66,7 +66,11 @@ enum Statement<'a> {
 }
 
 fn lookup(backend: &dyn GdbHost, cursor: &mut Cursor<'_>) -> Result<(&'static CommandEntry, Vec<&'static str>)> {
-    let (entry, path) = GdbFrontend::lookup(ROOT, cursor)?;
+    let (entry, path) = GdbFrontend::lookup(ROOT, cursor).map_err(|err|{
+        if let Error::UnknownCommand{path,token,..}=&err && path.is_empty()
+            && let Some(message)=backend.disabled_command(token){return Error::Backend(message)}
+        err
+    })?;
     if let Some(message) = backend.disabled_command(path[0]) {
         return Err(Error::Backend(message));
     }

@@ -599,7 +599,12 @@ impl Images {
         live: Option<(&Path, &[Module], Option<&Metadata>)>,
     ) {
         self.symbolize_names(stack,deadline);
-        self.symbolize_sources(stack,deadline,live);
+        self.symbolize_sources(stack,deadline,live,true);
+    }
+
+    pub(crate) fn symbolize_lines(&self,stack:&mut Stack,deadline:Instant,root:&Path,
+        modules:&[Module],executable:Option<&Metadata>) {
+        self.symbolize_sources(stack,Some(deadline),Some((root,modules,executable)),false);
     }
 
     // C backtraces need only PC and function. Reading line tables, variables
@@ -651,6 +656,7 @@ impl Images {
         stack: &mut Stack,
         deadline: Option<Instant>,
         live: Option<(&Path, &[Module], Option<&Metadata>)>,
+        inline:bool,
     ) {
         let mut loaded = BTreeMap::new();
         for frame in &mut stack.frames {
@@ -672,7 +678,7 @@ impl Images {
                     frame.file = Some(source.file);
                     frame.line = source.line;
                 }
-                if let Some(deadline) = deadline
+                if inline && let Some(deadline) = deadline
                     && Instant::now() < deadline
                 {
                     frame.inline_frames = images
@@ -711,7 +717,7 @@ impl Images {
                 frame.file = Some(source.file);
                 frame.line = source.line;
             }
-            if let Some(deadline) = deadline
+            if inline && let Some(deadline) = deadline
                 && Instant::now() < deadline
             {
                 let _phase = crate::snapshot_timing::phase("dwarf_inline");

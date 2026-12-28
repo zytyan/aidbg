@@ -49,7 +49,7 @@ impl Kind {
 
 type HardwareSlots = [Option<(u64, Kind)>; SLOTS];
 
-pub(crate) fn session_program(tid: i32, slots: &[Option<(u64, Kind)>]) -> Result<()> {
+fn hardware_layout(slots:&[Option<(u64,Kind)>])->Result<HardwareSlots>{
     let mut hardware = [None; SLOTS];
     if slots.len() > hardware.len() {
         return Err(error("hardware breakpoint slots exhausted"));
@@ -71,13 +71,19 @@ pub(crate) fn session_program(tid: i32, slots: &[Option<(u64, Kind)>]) -> Result
         }
     }
     hardware[..slots.len()].copy_from_slice(slots);
-    hardware::program_raw(tid, &hardware)
+    Ok(hardware)
 }
 
-/// Verify that the bank contains only the specified execution points.
-/// C group acquisition starts from an empty, verified bank.
-pub(crate) fn check_execution(tid:i32,sites:&[u64])->Result<usize>{
-    hardware::check_execution(tid,sites)
+pub(crate) fn session_program(tid: i32, slots: &[Option<(u64, Kind)>]) -> Result<()> {
+    hardware::program_raw(tid,&hardware_layout(slots)?)
+}
+
+/// Before publishing a group check both capacity and existing ownership.
+/// Afterwards verify the exact addresses, widths and access modes written.
+pub(crate) fn check_bank(tid:i32,sites:&[(u64,Kind)],installed:bool)->Result<()>{
+    let slots:Vec<_>=sites.iter().copied().map(Some).collect();
+    if sites.len()>SLOTS{return Err(error(format!("C_SLOTS: thread {tid} has {SLOTS} shared hardware slots for {} requested sites. Use fewer sites or explicitly choose aidbg_software_breakpoint for code.",sites.len())))}
+    hardware::check_bank(tid,&hardware_layout(&slots)?,installed)
 }
 
 pub(crate) fn session_prepare_resume(tid: i32, execution: bool) -> Result<()> {
@@ -109,18 +115,25 @@ mod hardware {
         Ok(())
     }
 
-    pub(super) fn check_execution(tid:i32,sites:&[u64])->Result<usize>{
+    fn mode(kind:Kind)->u64 {
+        let Kind::Watch{length,access}=kind else{return 0};
+        let width=match length{1=>0,2=>1,4=>3,8=>2,_=>unreachable!()};
+        (if access==super::WatchAccess::ReadWrite{3}else{1}) | (width<<2)
+    }
+
+    pub(super) fn check_bank(tid:i32,sites:&HardwareSlots,installed:bool)->Result<()>{
+
         let pid=Pid::from_raw(tid);
         let control=ptrace::read_user(pid,debug_offset(7) as ptrace::AddressType)? as u64;
-        for slot in 0..super::SLOTS {
+        for (slot,site) in sites.iter().enumerate() {
             let active=control>>(slot*2)&3;
-            let mismatch=if let Some(&address)=sites.get(slot){
-                active!=1 || control>>(16+slot*4)&15!=0 ||
+            let mismatch=if installed && let Some((address,kind))=*site{
+                active!=1 || control>>(16+slot*4)&15!=mode(kind) ||
                     ptrace::read_user(pid,debug_offset(slot) as ptrace::AddressType)? as u64!=address
             }else{active!=0};
             if mismatch {return Err(crate::error(format!("thread {tid} debug slot {slot} has an unexpected owner or address")))}
         }
-        Ok(super::SLOTS)
+        Ok(())
     }
     pub(super) fn triggered(tid: i32) -> Result<u64> {
         // The low four status bits identify the triggered debug registers.
@@ -148,21 +161,7 @@ mod hardware {
                     debug_register(tid, index, address)?;
                 }
                 control |= 1 << (2 * index); // Local enable.
-                if let Kind::Watch { length, access } = kind {
-                    let width = match length {
-                        1 => 0,
-                        2 => 1,
-                        4 => 3,
-                        8 => 2,
-                        _ => unreachable!(),
-                    };
-                    control |= ((if access == super::WatchAccess::ReadWrite {
-                        3
-                    } else {
-                        1
-                    }) | (width << 2))
-                        << (16 + 4 * index);
-                }
+                control |= mode(kind) << (16 + 4 * index);
             }
         }
         debug_register(tid, 6, 0xffff_0ff0)?;

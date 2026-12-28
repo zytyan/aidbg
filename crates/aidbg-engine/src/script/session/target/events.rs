@@ -44,6 +44,14 @@ impl Live {
                 }
             })
             .collect();
+        // Save the PC before stepping a watched access on ARM. On x86
+        // the CPU has already executed the instruction at this point.
+        if self.c_group.is_some() && hits.iter().any(|hit|matches!(hit,Event::Breakpoint{watch:Some(_),..})){
+            let pc=regs::pc_sp(tid).ok().map(|(pc,_)|pc);
+            for hit in &mut hits{
+                if let Event::Breakpoint{watch:Some(w),..}=hit{w.pc=pc;}
+            }
+        }
         let step = cfg!(target_arch = "aarch64")
             && hits
                 .iter()

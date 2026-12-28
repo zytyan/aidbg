@@ -85,6 +85,11 @@ impl Types {
     fn lookup(&mut self, t: &Target, s: &str, suggest: bool) -> Result<Graph> {
         let namespace = t.c_types();
         if let Some(graph) = namespace.get(s) { return Ok(graph); }
+        // A core may include both BTF and DWARF. Use the same ambiguity
+        // checks as the C frontend before accepting either source.
+        if let Target::Core(core)=t && core.has_btf(){
+            return t.type_source().lookup_type(s,suggest,true).map(|g|namespace.prefer(g))
+        }
         use symbols::inspect::type_graph::TypeNameMatch;
         if !self.export && qualified_name(s).0.is_none() {
             let _phase = crate::snapshot_timing::phase("expression_type");
@@ -356,6 +361,59 @@ fn return_type(g: Graph) -> Result<Graph> {
     Ok(at(g, returns))
 }
 fn lookup_type(t: &Target, s: &str, suggest: bool, types: &mut Types) -> Result<Graph> {
+    named_type(s, &mut |name| types.lookup(t, name, suggest))
+}
+
+/// Layout-only lookup from an immutable compilation snapshot. It never
+/// falls back to evaluating an expression on an implicitly selected thread.
+pub(super) fn prepared_type(source:&TypeSource, namespace:&cdef::Namespace, name:&str, full:bool)->Result<String> {
+    use symbols::inspect::type_graph::TypeNameMatch;
+    let ty=named_type(name,&mut |s|{
+        if let Some(g)=namespace.get(s){return Ok(g)}
+        if let TypeSource::Core(core)=source && core.has_btf(){
+            return source.resolve_auto_type(s).map(|g|namespace.prefer(g))
+        }
+        let (module,pattern)=qualified_name(s);
+        let mut rows=source.type_graphs(pattern,TypeNameMatch::Expression,true,0,5,module)?;
+        if rows.len()==1 {return Ok(namespace.prefer(rows.pop().unwrap().1))}
+        source.resolve_auto_type(s).map(|g|namespace.prefer(g))
+    });
+    let graph=match ty{
+        Ok(g)=>g,
+        Err(issue)=>{
+            let Ok(expr)=aidbg_expr::parse(name) else{return Err(issue)};
+            let global=|s:&str|->Result<Graph>{
+                if let Some(g)=namespace.declared(aidbg_model::TypeOrigin::Global,s){return Ok(g)}
+                Ok(namespace.prefer(source.resolve_global(s)?.graph))
+            };
+            if let Kind::Name(s)=&expr.kind{
+                global(s).map_err(|_|issue)?
+            }else{metadata_expression(&expr,&global,Instant::now()+DEADLINE)?}
+        }
+    };
+    Ok(layout(&graph,full))
+}
+
+// Resolve only the type of a path from a global. Index values and pointer
+// contents never require a target read, even for null or invalid pointers.
+fn metadata_expression(e:&Expr,global:&dyn Fn(&str)->Result<Graph>,deadline:Instant)->Result<Graph>{
+    let base=|x:&Expr|metadata_expression(x,global,deadline);
+    match &e.kind{
+        Kind::Name(name)=>global(name),
+        Kind::Member(x,arrow,key)=>{
+            let g=base(x)?;
+            let g=if *arrow{element(g)?.expand(deadline)?}else{g};
+            let (_,id,_)=lookup::field(&g,g.root,key,0)?.ok_or_else(||error(format!("{} has no member {key:?}",typename(&g))))?;
+            Ok(at(g,id))
+        }
+        Kind::Index(x,i) if matches!(i.kind,Kind::Literal(_))=>element(base(x)?)?.expand(deadline),
+        Kind::Unary(op,x) if op=="*"=>element(base(x)?)?.expand(deadline),
+        Kind::Unary(op,x) if op=="&"=>Ok(ptr(base(x)?)),
+        _=>Err(error("Use a type, function, global or field path such as ptype ports[0]. Use the gdb tool for other expressions.")),
+    }
+}
+
+fn named_type(s:&str, lookup:&mut dyn FnMut(&str)->Result<Graph>)->Result<Graph>{
     if s.len() > 1024 || s.matches('*').count() > 32 {
         return Err(error("type name exceeds limit"));
     }
@@ -366,7 +424,7 @@ fn lookup_type(t: &Target, s: &str, suggest: bool, types: &mut Types) -> Result<
         .trim_end_matches('&')
         .trim();
     if let Some(base) = s.strip_suffix('*') {
-        return Ok(ptr(lookup_type(t, base, suggest, types)?));
+        return Ok(ptr(named_type(base,lookup)?));
     }
     let name = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let k = match name.as_str() {
@@ -390,7 +448,7 @@ fn lookup_type(t: &Target, s: &str, suggest: bool, types: &mut Types) -> Result<
             if s.contains(['(', ')', '$', '[', ']', '+', '.', '-']) {
                 return Err(error("expected type name"));
             }
-            let mut g = types.lookup(t, s, suggest)?;
+            let mut g = lookup(s)?;
             if matches!(node(&g), Node::Scalar { .. }) {
                 let root = g.root;
                 g.info_mut().aliases.insert(root, s.into());

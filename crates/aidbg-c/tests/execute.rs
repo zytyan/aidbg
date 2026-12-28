@@ -685,6 +685,16 @@ fn format_flags_stream_identity_and_counts(){
     }
     let oversized=format!("int main(){{puts(\"{}\");}}","a".repeat(4097));
     assert_eq!(compile(&oversized,&Definitions::default()).unwrap_err().code,"C_FORMAT");
+    for (src,hint) in [
+        (r#"int main(){printf("%u",123UL);}"#,"%lu"),
+        (r#"int main(){printf("%d",(long)-42);}"#,"%ld"),
+        (r#"int main(){printf("%x",sizeof(int));}"#,"%lx"),
+        (r#"int main(){printf("%ld",42);}"#,"%d"),
+    ]{
+        let e=compile(src,&Definitions::default()).unwrap_err();
+        assert_eq!(e.code,"C_FORMAT");
+        assert!(e.message.contains(&format!("Use {hint} ")), "{e:?}");
+    }
     h.out.clear();
     assert_eq!(run(&mut h,r#"int main(){return printf("%.0s",(char*)0);}"#).unwrap(),0);
     assert!(h.reads.is_empty() && h.out.is_empty());
@@ -909,6 +919,7 @@ fn qualified_types_work_in_declarations_and_expressions(){
 mod debugger {
     use super::*;
     use aidbg_c::Control::*;
+    fn execution(s:&str)->Site{Site::Break{kind:BreakKind::Hardware,location:Location::Name(s.into())}}
     struct Frames;
     impl Types for Frames {
         fn frame_local(&mut self,name:&str,site:Option<&str>,siblings:&[&str])->Result<(u32,u64)> {
@@ -946,6 +957,11 @@ mod debugger {
             assert_eq!(op,want);
             assert_eq!(args,expected_args);
             match op {
+                Item(kind)=>{
+                    let mut data=vec![0;kind.size() as usize];
+                    data[..8].copy_from_slice(&value.to_le_bytes());
+                    vm.resume_capture(data)?;
+                }
                 Capture{size,..}=>{
                     let data=(0..size/4).flat_map(|i|(i+value as u32).to_le_bytes()).collect();
                     vm.resume_capture(data)?;
@@ -954,6 +970,101 @@ mod debugger {
             }
         }
         finish(&mut vm,&mut host)
+    }
+
+    #[test]
+    fn frame_fields_only_pay_for_requested_symbolization(){
+        for (expr,names,source) in [
+            ("f.index + f.pc + f.sp",false,false),
+            ("f.function[0] + f.module[0]",true,false),
+            ("f.line",true,true),
+            ("f.file[0]",true,true),
+            ("f.truncated",true,true),
+            ("((const unsigned char *)&f)[0]",true,true),
+        ] {
+            let src=format!(r#"int main(void){{
+                aidbg_breakpoint("A",20){{aidbg_iter(f in aidbg_frames(4)){{return {expr};}}}}
+                return 0;
+            }}"#);
+            let p=program(&src).unwrap();
+            let walk=p.controls().find_map(|(c,_)|if let Control::Frames{names,source}=c{
+                Some((*names,*source))
+            }else{None});
+            assert_eq!(walk,Some((names,source)),"{expr}");
+        }
+    }
+
+    #[test]
+    fn thread_frame_iterator_scopes_and_single_evaluation(){
+        let src=r#"int main(void){
+            int i=2, n=0;
+            aidbg_pause(all,40){
+                aidbg_iter(t in aidbg_threads()){
+                    if(t.tid==1)continue;
+                    aidbg_thread(t.tid){
+                        aidbg_iter(f in aidbg_frames(i++)){
+                            aidbg_frame(f.index,"B"){target_local tag; n=t.tid+tag;}
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            return i==3?n:-1;
+        }"#;
+        assert_eq!(exercise(src,vec![
+            (Pause(PauseScope::All),vec![40],0),(Threads,vec![],1),
+            (Item(Info::Thread),vec![],1),(Advance,vec![],1),(Item(Info::Thread),vec![],2),(Select,vec![2],0),
+            (Control::Frames{names:false,source:false},vec![2],1),(Item(Info::Frame),vec![],1),(Frame(Some("B".into())),vec![1],0),
+            (Capture{name:"tag".into(),key:101,size:4},vec![],40),
+            (Unframe,vec![],0),(EndIter,vec![],0),(Unselect,vec![],0),(EndIter,vec![],0),(Leave,vec![],0),
+        ]).unwrap(),42);
+    }
+
+    #[test]
+    fn dynamic_locations_and_event_arms(){
+        let src=r#"#include <signal.h>
+        #include <sys/syscall.h>
+        int main(){
+            const char *name="libdemo.so!site"; uintptr_t pc=4096;
+            aidbg_wait(40){
+                aidbg_breakpoint(pc++){return -1;}
+                aidbg_software_breakpoint(name){return -2;}
+                aidbg_watchpoint((int*)0x2000,4,AIDBG_WRITE){return aidbg_watch_info()->after;}
+                target_signal(SIGUSR1){return aidbg_siginfo()->si_signo + pc-4096;}
+                aidbg_catch_syscall(SYS_openat,AIDBG_EXIT){ return aidbg_syscall_info()->result; }
+            }
+            return 0;
+        }"#;
+        let wait=Wait{sites:vec![Site::Break{kind:BreakKind::Hardware,location:Location::Address},
+            Site::Break{kind:BreakKind::Software,location:Location::Name("libdemo.so!site".into())},
+            Site::Watch,Site::Signal,Site::Syscall]};
+        assert_eq!(exercise(src,vec![
+            (wait,vec![40,4096,8192,4,1,10,257,2],1),
+            (Hit(0),vec![],0),(Hit(1),vec![],0),(Hit(2),vec![],0),(Hit(3),vec![],1),
+            (Item(Info::Signal),vec![],10),
+        ]).unwrap(),11);
+        let arm=Compiler::new(Arch::Aarch64,PAGE).compile(
+            "#include <sys/syscall.h>\n_Static_assert(SYS_openat==56);int main(void){return SYS_gettid;}",&mut Frames,&Definitions::default());
+        assert!(arm.is_ok(),"{:?}",arm.err());
+    }
+
+    #[test]
+    fn iterator_and_event_misuse_is_local(){
+        for stmt in [
+            "aidbg_iter(t in aidbg_threads()){} return t.tid;",
+            "aidbg_iter(t in aidbg_threads()){t.tid=1;}",
+            "aidbg_iter(f in aidbg_frames(2)){}",
+            "aidbg_frame(0){}",
+            "aidbg_pause(one(1),10){aidbg_sleep_ms(2);}",
+            "aidbg_breakpoint(\"work\",10){aidbg_siginfo();}",
+            "aidbg_gdb((char*)1);",
+            "aidbg_gdb(\"p/x $pc\");",
+        ] {assert!(program(&format!("int main(){{ {stmt} return 0;}}")).is_err(),"{stmt}")}
+        let bad=program("int main(void){return __builtin_return_address(0)!=0;}").err().unwrap();
+        assert!(bad.message.contains("aidbg_reg") && bad.message.contains("aidbg_frames"),"{bad:?}");
+        let bad="int main(){int x=7;aidbg_watchpoint(&x,4,AIDBG_WRITE,10){}return 9;}";
+        assert_eq!(exercise(bad,vec![]).unwrap_err().code,"C_LOCATION_INVALID");
     }
 
     #[test]
@@ -996,8 +1107,8 @@ mod debugger {
                 return -1;
             }"#;
         assert_eq!(exercise(src,vec![
-            (Wait{symbols:vec!["A".into(),"B".into()]},vec![123],1),
-            (Hit("A".into()),vec![],1),(Next,vec![],1),(Hit("A".into()),vec![],0),
+            (Wait{sites:vec![execution("A"),execution("B")]},vec![123],1),
+            (Hit(0),vec![],1),(Next,vec![],1),(Hit(0),vec![],0),
             (Capture{name:"tag".into(),size:4,key:101},vec![],41),
         ]).unwrap(),42);
     }
@@ -1015,9 +1126,9 @@ mod debugger {
                 }
                 return ms==51 ? sum : -1;
             }"#;
-        let a=Hit("A".into());
+        let a=Hit(0);
         assert_eq!(exercise(src,vec![
-            (Wait{symbols:vec!["A".into(),"B".into()]},vec![50],1),
+            (Wait{sites:vec![execution("A"),execution("B")]},vec![50],1),
             (a.clone(),vec![],1),(Capture{name:"payload".into(),size:12,key:201},vec![],20),
             (Next,vec![],1),(a,vec![],0),(Capture{name:"payload".into(),size:4,key:202},vec![],21),
             (Leave,vec![],0),
@@ -1040,11 +1151,11 @@ mod debugger {
             }
             return n;
         }"#;
-        let a=Hit("A".into());
-        let b=Hit("B".into());
+        let a=Hit(0);
+        let b=Hit(1);
         let tag=Capture{name:"tag".into(),size:4,key:101};
         assert_eq!(exercise(src,vec![
-            (Wait{symbols:vec!["A".into(),"B".into(),"C".into()]},vec![100],1),
+            (Wait{sites:vec![execution("A"),execution("B"),execution("C")]},vec![100],1),
             (a.clone(),vec![],0),(b.clone(),vec![],1),(tag.clone(),vec![],21),(Next,vec![],1),
             (a.clone(),vec![],0),(b.clone(),vec![],0),(Next,vec![],1),
             (a,vec![],0),(b,vec![],1),(tag,vec![],1),(Leave,vec![],0),
@@ -1062,13 +1173,13 @@ mod debugger {
                 return 0;
             }"#;
         assert_eq!(exercise(src,vec![
-            (Wait{symbols:vec!["A".into()]},vec![50],1),(Tid,vec![],12),(Leave,vec![],0),
-            (Wait{symbols:vec!["B".into()]},vec![60],1),
+            (Wait{sites:vec![execution("A")]},vec![50],1),(Tid,vec![],12),(Leave,vec![],0),
+            (Wait{sites:vec![execution("B")]},vec![60],1),
             (Capture{name:"tag".into(),size:4,key:101},vec![],30),
         ]).unwrap(),42);
         assert_eq!(exercise(src,vec![
-            (Wait{symbols:vec!["A".into()]},vec![50],0),
-            (Wait{symbols:vec!["C".into()]},vec![70],1),
+            (Wait{sites:vec![execution("A")]},vec![50],0),
+            (Wait{sites:vec![execution("C")]},vec![70],1),
         ]).unwrap(),5);
     }
 
@@ -1085,7 +1196,7 @@ mod debugger {
             }
             return sum;
         }"#;
-        let wait=Wait{symbols:vec!["B".into()]};
+        let wait=Wait{sites:vec![execution("B")]};
         let tag=Capture{name:"tag".into(),size:4,key:101};
         assert_eq!(exercise(src,vec![(wait.clone(),vec![10],0)]).unwrap(),0);
         assert_eq!(exercise(src,vec![(wait.clone(),vec![10],1),
@@ -1106,7 +1217,7 @@ mod debugger {
             return -1;
         }"#;
         let result=exercise(src,vec![
-            (Wait{symbols:vec!["B".into()]},vec![10],1),
+            (Wait{sites:vec![execution("B")]},vec![10],1),
             (Capture{name:"tag".into(),size:4,key:101},vec![],41),(Next,vec![],1),
         ]);
         assert_eq!(result.unwrap_err().code,"C_BOUNDS");
@@ -1125,7 +1236,7 @@ mod debugger {
             r#"aidbg_pause(one(2),10){aidbg_breakpoint("B",10){}}"#,
             r#"aidbg_wait(10){int count=0; aidbg_breakpoint("B"){count++;}}"#,
             r#"aidbg_breakpoint("",10){}"#,r#"aidbg_breakpoint("B",2.5){}"#,
-            r#"const char *name="B";aidbg_breakpoint(name,10){}"#,
+            r#"aidbg_breakpoint(0.5,10){}"#,
             r#"aidbg_breakpoint("A",0){}"#,r#"aidbg_breakpoint("A",10001){}"#,
         ] {
             assert!(program(&format!("int main(void){{{body}return 0;}}")).is_err(),"{body}");

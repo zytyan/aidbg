@@ -25,6 +25,7 @@ import urllib.request
 TOOLS = {"attach", "docs", "c_run", "script_wait", "script_cancel", "c_clear", "status", "gdb"}
 MODEL = "deepseek-flash"
 LOCAL = "qwen4-35b-a3b-ud-iq4_xs"
+TRAFFIC={"breakpoint":"h","frames":"h"}
 
 # Public part of each service. The private setup and vendor implementations
 # remain behind the declarations. Live values must come from debugger output.
@@ -101,14 +102,14 @@ def driver():
         print(json.dumps(obj,ensure_ascii=False),flush=True)
     send({"intro":client.instructions,"tools":client.rpc("tools/list")["tools"],
           "pid":app.pid,"rva":app.word-app.base})
-    active=threading.Event()
+    traffic=b"?"
     finish=threading.Event()
     metrics={"replies":0,"max_gap_ms":0,"error":None,"status":app.status,"initial":app.status}
     def work_loop():
         last=time.monotonic()
         try:
             while not finish.wait(.045):
-                state=app.send(b"h" if active.is_set() else b"?")
+                state=app.send(traffic)
                 now=time.monotonic()
                 metrics.update(replies=metrics["replies"]+1, status=state,
                                max_gap_ms=max(metrics["max_gap_ms"],round((now-last)*1000,2)))
@@ -123,11 +124,11 @@ def driver():
             if data.get("finish"):
                 break
             if data.get("activate"):
-                active.set()
+                traffic=data["activate"].encode("ascii")
             res=client.rpc("tools/call",name=data["name"],arguments=data["arguments"])
             send({"reply":res,"monitor":metrics})
     finally:
-        active.clear()
+        traffic=b"?"
         finish.set()
         progress.join(5.5)
         control={}
@@ -211,7 +212,7 @@ def call(proc,init,name,arguments,case):
     if name in ("c_run","script_wait"):
         arguments["result_wait_ms"]=min(int(arguments.get("result_wait_ms",5000)),8000)
     proc.stdin.write(json.dumps({"name":name,"arguments":arguments,
-        "activate":case in ("breakpoint","frames") and name=="c_run"}).encode()+b"\n")
+        "activate":TRAFFIC.get(case) if name=="c_run" else None}).encode()+b"\n")
     proc.stdin.flush()
     row=receive(proc)
     reply=row["reply"]
@@ -482,7 +483,7 @@ def trial(args,key,case,examples=smoke_calls):
     sources=[a["args"].get("src","") for a in scripts]
     result["frame_submissions"]=sum("target_local" in s for s in sources)
     result["pause_submissions"]=sum("aidbg_pause" in s for s in sources)
-    result["wait_submissions"]=sum("aidbg_breakpoint" in s or "aidbg_wait" in s for s in sources)
+    result["wait_submissions"]=sum(bool(re.search(r"\b(?:aidbg_(?:breakpoint|wait|watchpoint|return|software_breakpoint|catch_syscall)|target_signal)\s*\(",s)) for s in sources)
     result["first_c_success"]=not issue(scripts[0]) if scripts else None
     result["first_tool"]=next((a["tool"] for a in actions),None)
     result["first_entry"]=next(("C" if a["tool"]=="c_run" else "GDB" for a in actions

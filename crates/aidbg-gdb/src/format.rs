@@ -1,5 +1,5 @@
 use aidbg_model::{Frame, VarValue};
-pub(crate) fn variables(row: &Frame, args: bool, pattern: Option<&regex::Regex>) -> String {
+pub fn variables(row: &Frame, args: bool, pattern: Option<&regex::Regex>) -> String {
     let (label, groups) = if args {
         ("Arguments:", [&row.parameters, &row.unavailable_parameters])
     } else {

@@ -176,7 +176,7 @@ impl offline::DwarfImage {
 
 
 // At -O0 a formal often describes its future spill slot even at the first
-// instruction. For an exact C entry, classify the *whole* prototype
+// instruction. For an exact C/C++ entry, classify the *whole* prototype
 // before using an incoming register. No aggregate returns, hidden arguments,
 // variadic or alternate conventions, partial locations, or interior PCs.
 fn incoming_register(image:&offline::DwarfImage,recipe:Recipe,link:u64,deadline:Instant,
@@ -184,7 +184,8 @@ fn incoming_register(image:&offline::DwarfImage,recipe:Recipe,link:u64,deadline:
     let owner=recipe.frame_base_owner?;
     let dwarf=image.data.borrow();
     let unit=dwarf.unit(dwarf.unit_header(recipe.unit).ok()?).ok()?;
-    if !cache::c_unit(&unit).ok()? || unit.encoding().address_size!=8 {return None}
+    let cpp=cache::cpp_unit(&unit).ok()?;
+    if (!cpp && !cache::c_unit(&unit).ok()?) || unit.encoding().address_size!=8 {return None}
     let arg=unit.entry(recipe.die).ok()?;
     if arg.tag()!=gimli::DW_TAG_formal_parameter {return None}
     let AttributeValue::Exprloc(expr)=arg.attr_value(gimli::DW_AT_location)? else{return None};
@@ -194,7 +195,7 @@ fn incoming_register(image:&offline::DwarfImage,recipe:Recipe,link:u64,deadline:
     let function=children.next_dfs().ok()??;
     let level=function.depth();
     if function.tag()!=gimli::DW_TAG_subprogram
-        || !matches!(function.attr_value(gimli::DW_AT_prototyped),Some(AttributeValue::Flag(true)))
+        || (!cpp && !matches!(function.attr_value(gimli::DW_AT_prototyped),Some(AttributeValue::Flag(true))))
         || !matches!(function.attr_value(gimli::DW_AT_calling_convention),None|Some(AttributeValue::CallingConvention(gimli::DW_CC_normal)))
         || [gimli::DW_AT_entry_pc,gimli::DW_AT_abstract_origin,gimli::DW_AT_specification,gimli::DW_AT_ranges]
             .iter().any(|&attr|function.attr_value(attr).is_some())
@@ -229,7 +230,9 @@ fn incoming_register(image:&offline::DwarfImage,recipe:Recipe,link:u64,deadline:
         let base=if floating {A::V0} else {A::X0};
         gimli::Register(base.0+slot as u16)
     };
-    let code=if !external {
+    // C++ omits DW_AT_prototyped even on extern "C" functions. Always
+    // require instruction evidence there, including for exported symbols.
+    let code=if cpp || !external {
         let Direct::FrameOffset(offset)=recipe.direct? else{return None};
         if offset>=0 || floating {return None}
         spill::evidence(process.0,process.1,range.end.checked_sub(range.begin)?,offset,width,register)?
@@ -290,7 +293,7 @@ impl CFramePlan {
     pub(super) fn add(&mut self,image:&offline::DwarfImage,cu:DebugInfoOffset,die:Offset,ty:Offset,graph:type_graph::Graph)->Result<()> {
         if let Some((_,_,_,_,first))=self.alternatives.first()
             && (!first.same_layout(&graph) || first.is_reference(first.root)!=graph.is_reference(graph.root)) {
-            return Err(error(format!("C_LOCAL_AMBIGUOUS: incompatible declarations of {:?} in {} and {}. Use the matching aidbg_breakpoint branch or group visible target_local declarations together.",
+            return Err(error(format!("C_LOCAL_AMBIGUOUS: incompatible declarations of {:?} in {} and {}. Use the matching aidbg_breakpoint or name the caller in aidbg_frame(1, \"caller_function\").",
                 self.name,first.module.display(),graph.module.display())));
         }
         if self.alternatives.len()>=256 {return Err(error("C_LOCAL_AMBIGUOUS: too many frame declarations, select an entry with aidbg_breakpoint"))}
@@ -311,7 +314,9 @@ impl CFramePlan {
         Ok(true)
     }
     pub(super) fn layout(&self)->Result<type_graph::Graph> {
-        let mut g=self.alternatives.first().ok_or_else(||error(format!("C_LOCAL_NAME: no matching frame declaration for {:?}. Use the original parameter or local name.",self.name)))?.4.clone();
+        let mut g=self.alternatives.first().ok_or_else(||error(format!(
+            "C_LOCAL_NAME: no matching frame declaration for {0:?}. Check names with 'info scope FUNCTION' in gdb. For a caller, check aidbg_bt(6) and select its frame first, e.g. aidbg_frame(1) {{ target_local {0}; }}.",
+            self.name)))?.4.clone();
         if g.is_reference(g.root) {
             let type_graph::Node::Pointer{element}=g.nodes[g.root] else{return Err(error("invalid DWARF reference"))};
             g.root=element; g.identity=None;
