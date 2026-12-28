@@ -168,10 +168,29 @@ pub(super) fn may_contain_name(dwarf: &Dwarf<Reader<'_>>, name: &str) -> bool {
     {
         return true;
     }
-    let find = memchr::memmem::Finder::new(name.as_bytes());
+    let terminated = format!("{name}\0");
+    let find = memchr::memmem::Finder::new(terminated.as_bytes());
+    let strings = dwarf.debug_str.reader().slice();
+    let info = dwarf.debug_info.reader().slice();
+    for (i, offset) in find.find_iter(strings).enumerate() {
+        // A linker may share the suffix of a longer string. A reference to
+        // that suffix must contain its offset in .debug_info (strp) or
+        // .debug_str_offsets (strx). Bound the extra searches for common
+        // suffixes and let the ordinary lookup resolve any uncertainty.
+        if offset == 0 || strings[offset - 1] == 0 || i >= 2 {
+            return true;
+        }
+        let Ok(offset) = u32::try_from(offset) else { return true };
+        // DWARF64 offsets also contain these four bytes on our LE targets.
+        let bytes = offset.to_le_bytes();
+        if memchr::memmem::find(info, &bytes).is_some()
+            || memchr::memmem::find(dwarf.debug_str_offsets.reader().slice(), &bytes).is_some()
+        {
+            return true;
+        }
+    }
     let contains = |section: &Reader<'_>| find.find(section.slice()).is_some();
-    contains(dwarf.debug_str.reader()) || contains(dwarf.debug_info.reader())
-        || contains(dwarf.debug_line_str.reader())
+    contains(dwarf.debug_info.reader()) || contains(dwarf.debug_line_str.reader())
         || dwarf.sup().is_some_and(|sup| contains(sup.debug_str.reader()))
 }
 
@@ -1039,6 +1058,33 @@ mod tests {
             assert!(may_contain_name(&dwarf, name), "{name}");
         }
         assert!(!may_contain_name(&dwarf, "LookupFixtureType"));
+        Ok(())
+    }
+
+    #[test]
+    fn cold_lookup_distinguishes_substrings_from_shared_suffixes() -> Result<()> {
+        // The source-step fixture has a global "seen". libc debug strings
+        // include all three longer names even when no DIE references "seen".
+        let strings = b"seen_initialized\0colon_seen\0xdigits_seen\0";
+        let suffix = b"seen_initialized\0colon_".len() as u32;
+        for (direct, indexed) in [(false, false), (true, false), (false, true)] {
+            let sections = DwarfSections::load(|section| -> Result<_> {
+                Ok(match section {
+                    gimli::SectionId::DebugInfo => {
+                        let mut bytes = vec![0; MAX_DIES];
+                        if direct { bytes.extend(suffix.to_le_bytes()); }
+                        bytes
+                    }
+                    gimli::SectionId::DebugStr => strings.to_vec(),
+                    gimli::SectionId::DebugStrOffsets if indexed => (suffix as u64).to_le_bytes().to_vec(),
+                    _ => vec![],
+                })
+            })?;
+            let dwarf = sections.borrow(|bytes| EndianSlice::new(bytes, LittleEndian));
+            assert_eq!(may_contain_name(&dwarf, "seen"), direct || indexed);
+            assert!(may_contain_name(&dwarf, "colon_seen"));
+            assert!(!may_contain_name(&dwarf, "colon"));
+        }
         Ok(())
     }
 
