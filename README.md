@@ -187,13 +187,17 @@ int main(void) {
 
 ## 测试
 
+日常回归用 `fast-release`，保留优化和增量编译，关闭 LTO。首次构建会单独编译依赖，之后复用 `target/fast-release`。只检查代码可以先跑 `cargo check --workspace --locked`。
+
 ```sh
 cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
-cargo test --locked -p aidbg-engine shared_backends -- --ignored
+cargo test --workspace --locked --profile fast-release
+cargo test --workspace --locked --profile fast-release shared_backends -- --ignored
 bash tests/run.sh --lease
 ```
 
-集成测试使用本机 Unix 套接字和自建测试进程，需要 ptrace。可用 `AIDBG_TEST_BIN_DIR=target/debug bash tests/run.sh` 验证已有构建。ARM64 musl 可用 `cargo build --locked --bins --target aarch64-unknown-linux-musl`。
+集成测试使用本机 Unix 套接字和自建测试进程，需要 ptrace。`tests/run.sh` 默认执行 `cargo build --locked --bins --profile fast-release`。用 `AIDBG_TEST_PROFILE=dev` 切换到 `target/debug`。正式性能基线、体积和发版验收用 `--release`，对应 `AIDBG_TEST_PROFILE=release bash tests/run.sh --lease`。指定 `AIDBG_TEST_BIN_DIR` 会直接使用该目录下的客户端和服务端，跳过构建。
+
+ARM64 musl 可用 `cargo build --locked --bins --profile fast-release --target aarch64-unknown-linux-musl`。
 
 设计资料见[子系统](docs/subsystem-design.md)、[GDB 命令与步进](docs/gdb-crate-design.md)及[表达式与目标调用](docs/expr-design.md)。

@@ -868,6 +868,22 @@ int main(){int n=0; target_signal(SIGUSR2,1500){n=aidbg_siginfo()->si_signo;} re
     assert_eq!(r["hits"]["retained_signals"],1,"{r}");
     let status=request(&w,Command::Status).await?;
     assert!(status.as_str().unwrap().contains("SIGUSR2 (sequence 1)"),"{status}");
+    // The C result must leave the retained signal and its diagnostic intact.
+    // The next debugger reply receives the summary once for that same stop.
+    for expected in [1,0] {
+        let query=w.request(Command::Gdb(GdbRequest{command:"info signals SIGUSR2".into(),interactive:false}))?;
+        let reply=tokio::time::timeout(Duration::from_secs(8),query.receive()).await??;
+        assert!(reply.error.is_none() && reply.paused_threads.contains(&pid),"{:?}",reply.error);
+        let rows=reply.session_output.iter().map(|r|serde_json::from_slice::<Value>(&r.json))
+            .collect::<std::result::Result<Vec<_>,_>>()?;
+        let summaries=rows.iter().filter(|r|r["kind"]=="stop_summary").collect::<Vec<_>>();
+        assert_eq!(summaries.len(),expected,"{rows:?}");
+        for row in summaries {
+            assert_eq!(row["sequence"],1);
+            assert_eq!(row["tid"],pid);
+            assert!(row["text"].as_str().unwrap().contains("SIGUSR2"),"{row}");
+        }
+    }
     let discard=|sequence|Command::DecideSignal(SignalRequest{tid:pid,sequence,action:signal_request::Action::DiscardResume.into()});
     assert!(request(&w,discard(99)).await.is_err());
     request(&w,discard(1)).await?;

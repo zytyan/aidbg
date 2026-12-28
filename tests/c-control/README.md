@@ -3,14 +3,16 @@
 [服务夹具](service.cc)和[任务](trials.py)使用当前的 `c_run`、`script_wait`、`script_cancel` 与 GDB。构建只编译被调试的进程。使用仓库里的正式客户端和服务端，调试 API 的示例取自客户端默认帮助。
 
 ```sh
-cargo build --locked --release --bins
+cargo build --locked --profile fast-release --bins
 python3 tests/c-control/build.py
 out=$(mktemp -d)
-python3 tests/c-control/trials.py target/release target/c-control/fixture "$out/run" \
+python3 tests/c-control/trials.py target/fast-release target/c-control/fixture "$out/run" \
   --engine smoke --cases table trim ingress cadence combined quote tariff \
   layout writer software caller returned delivery opened
 python3 tests/c-control/summarize.py "$out/run"
 ```
+
+日常回归可复用上述产物。发版验收用 `cargo build --locked --release --bins`，把传给 `trials.py` 的目录换成 `target/release`。
 
 `ingress` 和 `quote` 直接运行[设计文档](../../docs/c-script-design.md)与[语言指南](../../docs/extended-c.md)里的单点示例。`combined` 运行设计文档里的双入口示例，按业务顺序核对样本与被过滤的命中，确认只安装了一组断点。
 

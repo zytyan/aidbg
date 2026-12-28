@@ -3,14 +3,17 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 tests/test_benchmark.py
 
-profile=${AIDBG_TEST_PROFILE:-debug}
-binaries=${AIDBG_TEST_BIN_DIR:-"${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$profile"}
-if [[ -z ${AIDBG_TEST_BIN_DIR:-} ]]; then
-  if [[ $profile == release ]]; then
-    cargo build --locked --release --bins
-  else
-    cargo build --locked --bins
-  fi
+if [[ -n ${AIDBG_TEST_BIN_DIR:-} ]]; then
+  binaries=$AIDBG_TEST_BIN_DIR
+else
+  profile=${AIDBG_TEST_PROFILE:-fast-release}
+  case "$profile" in
+    dev|debug) profile=dev; directory=debug ;;
+    fast-release|release) directory=$profile ;;
+    *) printf 'Unknown AIDBG_TEST_PROFILE %q. Use dev, fast-release or release.\n' "$profile" >&2; exit 2 ;;
+  esac
+  cargo build --locked --bins --profile "$profile"
+  binaries="${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$directory"
 fi
 fixtures=$(mktemp -d)
 trap 'rm -rf -- "$fixtures"' EXIT

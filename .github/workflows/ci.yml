@@ -23,8 +23,8 @@ jobs:
           cargo tree --locked -p aidbg-client -e normal > client-deps.txt
           if grep -E 'aidbg-ts |tsrs_|aidbg-oxc |oxc_parser |rquickjs|aidbg-c |cranelift-' client-deps.txt; then exit 1; fi
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: cargo test --locked -p aidbg-engine shared_backends -- --ignored
+      - run: cargo test --workspace --locked --profile fast-release
+      - run: cargo test --workspace --locked --profile fast-release shared_backends -- --ignored
       - run: bash tests/run.sh --lease
   arm64:
     runs-on: ubuntu-24.04-arm
@@ -35,8 +35,8 @@ jobs:
         run: |
           python3 -m pip --disable-pip-version-check install --target "$RUNNER_TEMP/zig" ziglang==0.15.2
           echo "$RUNNER_TEMP/zig/ziglang" >> "$GITHUB_PATH"
-      - run: cargo test --locked -p aidbg-c
-      - run: cargo test --locked -p aidbg-engine shared_backends -- --ignored
+      - run: cargo test --locked --profile fast-release -p aidbg-c
+      - run: cargo test --locked --profile fast-release -p aidbg-engine shared_backends -- --ignored
       - run: bash tests/run.sh
   windows:
     runs-on: windows-2022

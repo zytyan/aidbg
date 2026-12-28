@@ -312,6 +312,8 @@ int main(void) {
 
 [会话输出](../crates/aidbg-server/src/script/session/output.rs)保留目标自己的输出、停点摘要和 GDB 回包。C 任务使用[独立日志和结果历史](../crates/aidbg-server/src/script/session/c/journal.rs)，由 [send_observation](../crates/aidbg-server/src/script/session/reply.rs) 返回。`status`、其他任务的返回和 Web 刷新不会消耗本任务的结果。
 
+收到需要保留的信号时，[会话线程](../crates/aidbg-server/src/script/session/worker.rs)立即登记停点和序号。若 C 正持有临时暂停，自动摘要中的栈回溯和源码查询等到 C 归还控制权后再做，避免冷启动的 DWARF 查询耗尽命中预算。生成摘要前重新核对线程和停点序号，过期则跳过。信号本身继续按原策略保留，摘要完成不会恢复线程。
+
 - 每份脚本维护单调 `seq` 和有界日志，记录 `armed`、stdout、stderr、诊断、结束等。`next` 是本页最后一个已交付序号，无新记录时保持原值。`more` 只指已有的后续页。终态与未取完的输出可以同时存在。`fflush` 只提交本脚本的字节，不等待网络确认。
 - 游标由读者持有。掉线、分页重试、两个观察者和审计转发均不得改变别人的游标。保留有界的终态摘要和去重记录，活跃脚本的控制与清理记录单独留量。淘汰按已结束任务优先，明示缺失区间或 `RESULT_EXPIRED`。目标自己的 stdout、信号和进程事件单独编号，不能算进某份 C 脚本的输出。
 - 慢客户端不产生目标背压。内存满先丢可淘汰的历史并标明缺失，单份脚本超过输出预算则令它失败并清理。暂停期间只写有界缓冲，字符处理和 RPC 分页不得拖住恢复。

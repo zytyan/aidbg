@@ -18,11 +18,12 @@ pub(super) fn run(
         reported_signals:VecDeque::new(),dropped_signals:0,
     };
     let mut opening=None::<core_open::Opening>;
+    let mut deferred_summaries=VecDeque::new();
     loop {
         wake.clear()?;
         let closing=cancelled.load(Ordering::Acquire);
         if closing {state.c.cancel_all("C_CANCELLED: session ending")}
-        if let Err(e)=state.tick(){
+        if let Err(e)=state.tick(&mut deferred_summaries){
             let reason=e.to_string();
             state.c.fault(&reason);
             state.target_error=Some(reason);
@@ -35,6 +36,9 @@ pub(super) fn run(
         }
         state.advance_c();
         if !state.c.defer_waiters(){state.notify_waiters()}
+        if !closing && !deferred_summaries.is_empty() && !state.c.held(){
+            for row in deferred_summaries.drain(..){state.signal_summary(&row)}
+        }
         if closing && !state.calling.load(Ordering::Acquire) && state.c.shutdown_ready(){
             state.replace(None);
             return Ok(())
@@ -146,7 +150,16 @@ impl State {
         if let Some(tid)=tid && let Some(Target::Live(live))=&mut self.target{live.track_stop(tid,sequence)}
     }
 
-    fn tick(&mut self)->Result<()>{
+    fn signal_summary(&mut self,row:&StopEvent){
+        let (Some(Target::Live(live)),Some(tid),Some(seq))=(&self.target,row.tid,row.sequence) else{return};
+        if live.holds_stop(tid,seq) && let Some(text)=live.stop_summary(tid,row) {
+            Self::push_output(&mut self.output,&mut self.output_size,&mut self.output_dropped,
+                QueuedOutput::encoded(SessionOutput{control:true,
+                    json:json!({"kind":"stop_summary","text":text,"sequence":seq,"tid":tid}).to_string().into_bytes()}));
+        }
+    }
+
+    fn tick(&mut self,deferred_summaries:&mut VecDeque<StopEvent>)->Result<()>{
         let Some(Target::Live(live))=&mut self.target else{return Ok(())};
         live.drain_io()?;
         let result=live.tick();
@@ -223,11 +236,16 @@ impl State {
                     row.sequence=Some(seq);
                     let live=self.target_mut()?.live()?;
                     live.track_stop(tid,seq);
-                    if let Some(text)=live.stop_summary(tid,&row) {
-                        Self::push_output(&mut self.output,&mut self.output_size,&mut self.output_dropped,
-                            QueuedOutput::encoded(SessionOutput{control:true,
-                                json:json!({"kind":"stop_summary","text":text,"sequence":seq,"tid":tid}).to_string().into_bytes()}));
-                    }
+                    // A retained signal already has its own hold. Cold DWARF
+                    // lookups for its debugger display can outlast a C hit.
+                    // Record the stop now and only format it after C cleanup.
+                    if self.c.held(){
+                        if deferred_summaries.len()>=events::QUEUE_LIMIT {
+                            deferred_summaries.pop_front();
+                            self.output_dropped=true;
+                        }
+                        deferred_summaries.push_back(row.clone());
+                    }else{self.signal_summary(&row)}
                     if self.reported_signals.len()>=events::QUEUE_LIMIT{self.reported_signals.pop_front();self.dropped_signals+=1}
                     self.reported_signals.push_back(row);
                     if !claimed{self.c.fault("C_SIGNAL: target signal retained. Inspect status before continuing.");}
