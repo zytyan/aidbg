@@ -16,10 +16,19 @@ pub trait Types {
     fn selected_local(&mut self,name:&str,function:Option<&str>,siblings:&[&str])->Result<(u32,u64)> {
         self.frame_local(name,function,siblings)
     }
+    /// A missing frame name may be a global. Ambiguity is always an error.
+    /// The optional key denotes a checked frame capture, not a target address.
+    fn query_variable(&mut self,name:&str,site:Option<&str>,frame:bool,selected:bool)->Result<Option<(u32,Option<u64>)>> {
+        if !frame {return Ok(None)}
+        let (ty,key)=if selected{self.selected_local(name,site,&[])}else{self.frame_local(name,site,&[])}?;
+        Ok(Some((ty,Some(key))))
+    }
     fn lookup(&mut self,kind:TypeName,name:&str)->Result<Option<u32>>;
+    /// File-scope DWARF enumerators may span the full i64 and u64 ranges.
+    fn enumerator(&mut self,_name:&str)->Result<Option<i128>> {Ok(None)}
     fn shape(&mut self,ty:u32)->Result<(Shape,Qualifiers)>;
     fn field(&mut self,record:u32,member:&str)->Result<Option<Field>>;
-    /// Complete, direct declaration order, only when a C initializer needs it.
+    /// Direct declaration order for a C initializer or whole-record print.
     fn initializer_names(&mut self,_record:u32)->Result<Option<Vec<String>>> {Ok(None)}
     fn alignment(&mut self,record:u32)->Result<Option<u32>>;
     /// True only when *all* bytes can be prefetched, including the members
@@ -154,13 +163,32 @@ impl Parse<'_> {
                     "unknown record alignment, provide an explicit C layout"))?;
             }
             7 => f.flags=u32::from(self.types.may_batch(id)),
-            8|9 => {
+            8|9|11..=13 => {
                 let mut fields=name.split('\0');
                 let site=fields.next().filter(|v| !v.is_empty());
                 let name=fields.next().ok_or_else(||Error::internal("missing local name"))?;
+                if op>=11 {
+                    let Some((ty,key))=self.types.query_variable(name,site,op!=11,op==13)
+                        .map_err(|mut e|{e.position=id;e})? else {return Ok(None)};
+                    f.id=ty;
+                    f.flags=u32::from(key.is_some());
+                    f.offset=key.unwrap_or_default();
+                    return Ok(Some(f))
+                }
                 let siblings=fields.collect::<Vec<_>>();
                 let local=if op==9{self.types.selected_local(name,site,&siblings)}else{self.types.frame_local(name,site,&siblings)};
                 (f.id,f.offset)=local.map_err(|mut e|{e.position=id;e})?;
+            }
+            10 => {
+                self.tree.timings.names+=1;
+                let Some(value)=self.types.enumerator(name).map_err(|mut e|{e.position=id;e})? else {
+                    return Ok(None);
+                };
+                if !(i64::MIN as i128..=u64::MAX as i128).contains(&value) {
+                    return Err(Error::unsupported(id,"enum constant exceeds 64 bits"));
+                }
+                f.offset=value as u64;
+                f.flags=u32::from(value<0);
             }
             _=>return Err(Error::internal("unexpected Aro type query")),
         }
@@ -177,6 +205,35 @@ impl Parse<'_> {
             Err(_)=>{self.error=Some(Error::internal("Aro bridge failed"));fail}
         }
     }
+}
+
+// Passing source ranges keeps the decoded C string owned by Aro. A frame
+// change affects only subsequent commands in this one literal.
+#[repr(C)]
+struct QueryRange { start:u32,end:u32,formatted:u32,frame:u32 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aidbg_gdb_operands(ctx:&mut Parse<'_>,pos:u32,data:*const u8,len:usize,out:&mut [QueryRange;16])->u32 {
+    use crate::gdb::Command;
+    ctx.guard(u32::MAX,|_|{
+        let input=Bytes{data,len};
+        let text=str::from_utf8(unsafe{input.view()})
+            .map_err(|_|Error::new("C_GDB",pos,"Use a UTF-8 query literal."))?;
+        let mut count=0;
+        let mut frame=0;
+        for op in crate::gdb::commands(text,pos)? {
+            let (expr,formatted)=match op {
+                Command::Control(_)=>continue,
+                Command::Frame(index)=>{frame=index;continue}
+                Command::Print{expr,..}|Command::Examine{expr,..}=>(expr,0),
+                Command::Printf(args)=>(args,1),
+            };
+            let start=expr.as_ptr() as usize-text.as_ptr() as usize;
+            out[count]=QueryRange{start:start as u32,end:(start+expr.len()) as u32,formatted,frame};
+            count+=1;
+        }
+        Ok(count as u32)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -236,7 +293,7 @@ unsafe extern "C" fn aidbg_c_node(ctx:&mut Parse<'_>, w:&Wire)->u32 {
         let tag=str::from_utf8(unsafe{w.tag.view()}).map_err(|_|Error::internal("invalid C node"))?;
         // Aro leaves the call and its implicit function-to-pointer conversion
         // without a token. Keep the source location of the function use.
-        let pos=if w.pos==0 && matches!(tag,"call"|"function_address") {
+        let pos=if w.pos==0 && matches!(tag,"call"|"target_call"|"function_address") {
             kids.first().map_or(0,|&child|ctx.tree[child].pos)
         } else {w.pos};
         if tag=="root" {ctx.tree.roots.push(id);}
@@ -262,8 +319,10 @@ unsafe extern "C" fn aidbg_c_error(ctx:&mut Parse<'_>,pos:u32,msg:Bytes) {
     }
     let msg=String::from_utf8_lossy(unsafe{msg.view()});
     let (code,detail)=if let Some(m)=msg.strip_prefix("C_MAIN_SIGNATURE: ") {("C_MAIN_SIGNATURE",m)}
+        else if let Some(m)=msg.strip_prefix("C_GDB: ") {("C_GDB",m)}
         else if let Some(m)=msg.strip_prefix("C_LOCAL_DECL: ") {("C_LOCAL_DECL",m)}
         else if let Some(m)=msg.strip_prefix("C_CONTROL: ") {("C_CONTROL",m)}
+        else if let Some(m)=msg.strip_prefix("C_TARGET_CALL: ") {("C_TARGET_CALL",m)}
         else if let Some(m)=msg.strip_prefix("C_UNSUPPORTED: ") {("C_UNSUPPORTED",m)}
         else if msg=="InvalidQualifiedType" {("C_TYPE","Use an existing qualified type such as demo::Node or std::vector<int> in a C declaration or cast.")}
         else if msg=="InvalidExtension" {("C_LOCATION_INVALID","Declare one object per extern. Use extern unsigned item@libapp.so+0x1234; or extern \"C++\" std::vector<int> items;")}

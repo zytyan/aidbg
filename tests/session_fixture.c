@@ -21,6 +21,10 @@
 #include <time.h>
 #include "session_connections.h"
 
+enum fixture_state fixture_initial_state = conn_listening;
+enum { fixture_repeated=7, fixture_ambiguous=2 } fixture_second_enum;
+int fixture_states[] = {conn_listening,conn_bad,conn_closed};
+
 fixture_conn **fixture_connections;
 struct fixture_conflict { struct fixture_queue *queue; int value; };
 struct fixture_conflict partial_conflict;

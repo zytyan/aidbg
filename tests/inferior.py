@@ -42,7 +42,7 @@ def verify(client, server, binary):
 
     probe = """#include <aidbg.h>
     int main(void) {
-        aidbg_breakpoint("svc_site", 2000) { return aidbg_tid(); }
+        aidbg_listen { aidbg_breakpoint("svc_site") { return aidbg_tid(); } aidbg_timeout(2000ms) { break; } }
         return -1;
     }"""
     for mode in ("pid","sleep"):

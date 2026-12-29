@@ -22,6 +22,15 @@ fn validate_name(name: &str) -> Result<()> {
 }
 
 impl TypeSource {
+    pub(crate) fn query_global_type(&self,name:&str,types:&cdef::Namespace)->Result<Option<api::Graph>> {
+        match self.resolve_global(name) {
+            Ok(var) if var.graph.is_reference(var.graph.root)=>Err(error("Use an explicit C declaration for a reference global.")),
+            Ok(var)=>Ok(Some(types.prefer(var.graph))),
+            Err(e) if e.is::<MissingVariable>()=>Ok(None),
+            Err(e)=>Err(e),
+        }
+    }
+
     pub fn resolve_global(&self, qualified: &str) -> Result<api::GlobalVariable> {
         validate_name(qualified)?;
         let (module, name) = qualified_name(qualified);

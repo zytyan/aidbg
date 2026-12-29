@@ -4,6 +4,12 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) fn aux_value(auxv:&[u8],kind:u64)->u64 {
+    auxv.as_chunks::<16>().0.iter()
+        .find(|entry|entry[..8]==kind.to_le_bytes())
+        .map_or(0,|entry|u64::from_le_bytes(entry[8..].try_into().unwrap()))
+}
+
 #[derive(Default, Serialize, serde::Deserialize)]
 pub struct Signals {
     pub thread_pending: Option<String>,

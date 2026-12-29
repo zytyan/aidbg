@@ -155,6 +155,41 @@ fn c_diagnostics_survive_both_reply_formats() {
 }
 
 #[test]
+fn c_listening_time_is_separate_from_a_single_hit_pause() {
+    for hits in [0,7] {
+        let page=document(json!({"result":{
+            "script_id":4,"phase":"completed","terminal":true,"restored":true,
+            "hits":{"observed":hits,"delivered":hits,"listen_us":291032,"longest_us":1689}
+        }}));
+        let reply=Presentation::default().render(page,"script_wait",None,false,None);
+        let text=&reply.content[0].as_text().unwrap().text;
+        assert!(text.contains("listening time 291.032 ms"),"{text}");
+        assert_eq!(text.contains("longest hit pause 1689 µs"),hits>0,"{text}");
+        assert_eq!(text.contains("0 hits"),hits==0,"{text}");
+    }
+}
+
+#[test]
+fn c_summary_reports_actual_native_calls_even_with_a_thread_selected() {
+    for (tid,dispatched,hits,expected,hint) in [
+        (None,0,0,"0 target calls",false),
+        (Some(13),0,0,"0 target calls",true),
+        (Some(13),0,1,"0 target calls",false),
+        (Some(13),1,0,"target calls 1/1 returned",false),
+    ]{
+        let page=document(json!({"result":{
+            "script_id":1,"phase":"completed","terminal":true,"restored":true,"rc":0,"tid":tid,
+            "calls":{"dispatched":dispatched,"returned":dispatched},
+            "hits":{"observed":hits,"delivered":hits,"longest_us":0},"pauses":{"requests":0}
+        }}));
+        let reply=Presentation::default().render(page,"c_run",None,false,None);
+        let text=&reply.content[0].as_text().unwrap().text;
+        assert!(text.contains(expected),"{text}");
+        assert_eq!(text.contains("aidbg_run_in_target"),hint,"{text}");
+    }
+}
+
+#[test]
 fn c_event_summary_includes_unmatched_and_retained_stops() {
     let page=document(json!({"result":{
         "script_id":5,"phase":"completed","terminal":true,"restored":true,"rc":0,

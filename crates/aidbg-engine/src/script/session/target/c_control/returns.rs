@@ -17,7 +17,7 @@ pub struct ReturnCounts {
 
 #[derive(Default)]
 pub(super) struct State {
-    requested:BTreeSet<u64>,
+    pub(super) requested:BTreeSet<u64>,
     hidden:BTreeSet<u64>,
     execution:BTreeSet<u64>,
     frames:BTreeMap<Thread,Vec<Invocation>>,
@@ -49,9 +49,11 @@ impl State {
         Ok(())
     }
 
-    fn guards(&self,key:Thread)->BTreeSet<u64>{
+    fn guards(&self,key:Thread,filters:&PointThreads)->BTreeSet<u64>{
         self.frames.get(&key).into_iter().flatten().map(|f|f.pc)
-            .filter(|pc|!self.execution.contains(pc)).collect()
+            .filter(|pc|!self.execution.contains(pc) ||
+                !self.requested.contains(pc) && filters.get(pc).is_some_and(|(kind,tids)|
+                    *kind==Kind::Hardware && !tids.contains(&key))).collect()
     }
 }
 
@@ -63,7 +65,7 @@ impl Live {
     pub(in crate::script::session::target) fn c_return_slots(&self,tid:i32,identity:u64,slots:&mut Vec<(u32,Point)>){
         let key=(tid,identity);
         let Some(g)=&self.c_group else{return};
-        for pc in g.returns.guards(key){
+        for pc in g.returns.guards(key,&g.point_threads){
             slots.push((GUARD,Point{owner:g.owner,kind:Kind::Hardware,native_gdb:false,
                 thread:Some(key),temporary:false,active:true,address:pc,hits:0}));
         }
@@ -86,7 +88,7 @@ impl Live {
         if !entry && !guard{return}
         let observed=self.trace.threads[&tid].observation.1;
         let deadline=observed+Duration::from_millis(40);
-        let before=g.returns.guards(key);
+        let before=g.returns.guards(key,&g.point_threads);
         let caller=entry.then(||self.c_return_site(tid,deadline));
         let sp=guard.then(||self.step_position(tid).map(|(_,sp)|sp));
         let g=self.c_group.as_mut().unwrap();
@@ -120,11 +122,11 @@ impl Live {
             frames.push(Invocation{entry:entry_pc,pc,sp});
         }
         if frames.is_empty(){state.frames.remove(&key);}
-        if state.guards(key)!=before{
+        if state.guards(key,&g.point_threads)!=before{
             let layout:Vec<_>=self.slots(tid).iter().map(|(_,p)|(p.address,p.kind)).collect();
             if self.program(tid).and_then(|_|breakpoint::check_bank(tid,&layout,true)).is_err(){
                 let g=self.c_group.as_mut().unwrap();
-                g.failure=Some("C_SLOTS: cannot install a verified return guard. Reduce simultaneous hardware points or use aidbg_software_breakpoint for entry.");
+                g.failure=Some("C_SLOTS: cannot install a verified return guard. Reduce simultaneous hardware points or use aidbg_breakpoint(location, software) for entry.");
                 g.returns.frames.remove(&key);
                 self.queue_hardware_restore(Some(key));
                 let _=self.restore_hardware();

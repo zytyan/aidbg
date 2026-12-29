@@ -5,17 +5,18 @@ const Parser = @import("Parser.zig");
 const Symbols = @import("SymbolStack.zig");
 const Str = @import("StringInterner.zig");
 const Type = @import("Type.zig");
+const Value = @import("Value.zig");
 const Tree = @import("Tree.zig");
 const PP = @import("Preprocessor.zig");
 const Error = @import("Compilation.zig").Error;
 const eq = std.mem.eql;
 pub const header = @import("headers.zig").get;
-pub const output = @import("headers.zig").output;
+pub const output = @import("headers.zig").output ++ "#include <stdint.h>\n" ++ @import("headers.zig").builtins;
 
 const Pending = struct {
     id: u32,
     fields: std.ArrayList(Type.Record.Field) = .empty,
-    initializer: ?*Type.Record = null,
+    ordered: ?*Type.Record = null,
     batch: ?bool = null,
 };
 pub threadlocal var refs: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -25,13 +26,22 @@ threadlocal var records: std.AutoHashMapUnmanaged(*const Type.Record, Pending) =
 threadlocal var names: std.StringHashMapUnmanaged(?u32) = .empty;
 threadlocal var cpp: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
 pub threadlocal var bindings: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
-pub const Scope = enum { pause_one, pause_some, pause_all, member, bp_group, bp_single, bp_site, iter_threads, iter_frames, select_frame };
+pub const Scope = enum { pause_one, pause_some, pause_all, member, bp_group, bp_single, bp_site, bp_timeout, iter_threads, iter_frames, select_frame };
 pub const Block = struct { kind: Scope, entry: []const u8 = "", op: []const u8 = "" };
 pub threadlocal var blocks: std.AutoHashMapUnmanaged(Tree.NodeIndex, Block) = .empty;
+pub threadlocal var target_calls: std.AutoHashMapUnmanaged(Tree.NodeIndex, void) = .empty;
 pub threadlocal var locals: std.AutoHashMapUnmanaged(u32, u64) = .empty;
 pub threadlocal var site: []const u8 = "";
 pub threadlocal var selected_frame: bool = false;
-pub const Failure = enum { local, control, probe, iter, frame };
+pub threadlocal var has_frame: bool = false;
+pub threadlocal var query_pos: ?u32 = null;
+pub threadlocal var query_sources: std.AutoHashMapUnmanaged(@import("Source.zig").Id,u32) = .empty;
+pub const Query = struct { values:[]const Tree.NodeIndex, formatted:bool };
+pub threadlocal var query_operands: std.AutoHashMapUnmanaged(Tree.NodeIndex,[]const Query) = .empty;
+const Binding = struct { ty:Type, key:?u64 = null, reg:bool = false };
+pub threadlocal var query_refs: std.AutoHashMapUnmanaged(u32,Binding) = .empty;
+pub threadlocal var query_names: std.StringHashMapUnmanaged(Binding) = .empty;
+pub const Failure = enum { local, control, probe, options, timeout, duration, iter, frame, target_call, query_literal, query_write, query_expr };
 pub threadlocal var failure: ?Failure = null;
 pub threadlocal var bad_offset: u32 = 0;
 pub threadlocal var failed_alignment = false;
@@ -49,9 +59,16 @@ pub fn reset(ctx: ?*anyopaque) void {
     cpp = .empty;
     bindings = .empty;
     blocks = .empty;
+    target_calls = .empty;
     locals = .empty;
     site = "";
     selected_frame = false;
+    has_frame = false;
+    query_pos = null;
+    query_sources = .empty;
+    query_operands = .empty;
+    query_refs = .empty;
+    query_names = .empty;
     failure = null;
     bad_offset = 0;
     failed_alignment = false;
@@ -114,8 +131,33 @@ fn query(op: u32, id: u32, name: []const u8) Error!?Fact {
 
 pub fn invalid(p: *Parser, reason: @TypeOf(failure)) error{FatalError} {
     failure = reason;
-    bad_offset = p.pp.tokens.get(p.tok_i).loc.byte_offset;
+    bad_offset = query_pos orelse p.pp.tokens.get(p.tok_i).loc.byte_offset;
     return error.FatalError;
+}
+
+pub const QueryRange = extern struct { start:u32, end:u32, formatted:u32, frame:u32 };
+extern fn aidbg_gdb_operands(ctx:*anyopaque, pos:u32, data:[*]const u8, len:usize, offsets:*[16]QueryRange) u32;
+pub fn operands(input:[]const u8, offsets:*[16]QueryRange) Error![]QueryRange {
+    const n = aidbg_gdb_operands(context.?,query_pos.?,input.ptr,input.len,offsets);
+    if (n > offsets.len) return error.FatalError;
+    return offsets[0..n];
+}
+
+// Only ordinary, unresolved expression names reach this hook. Field names,
+// typedefs, script locals and explicit target_local declarations keep C scope.
+pub fn queryName(p:*Parser,tok:u32) Error!?Type {
+    const name = p.tokSlice(tok);
+    const binding:Binding = query_names.get(name) orelse blk: {
+        if (name[0] == '$') break :blk .{ .ty=.{ .specifier=.ulong }, .reg=true };
+        const request = try std.mem.concat(p.arena,u8,&.{site,"\x00",name});
+        const op:u32 = if (!has_frame) 11 else if (selected_frame) 13 else 12;
+        const fact = try query(op,query_pos.?,request) orelse return null;
+        const item = Binding{ .ty=try resolve(p,fact.id,0,""), .key=if (fact.flags!=0) fact.offset else null };
+        try query_names.put(p.arena,name,item);
+        break :blk item;
+    };
+    try query_refs.put(p.gpa,tok,binding);
+    return binding.ty;
 }
 
 pub fn frameType(p: *Parser, tok: u32) Error!Type {
@@ -145,6 +187,21 @@ pub fn frameType(p: *Parser, tok: u32) Error!Type {
 
 pub fn qualified(tok: u32) bool {
     return cpp.contains(tok);
+}
+
+pub fn enumerator(p: *Parser, tok: u32) Error!?struct { ty: Type, val: Value } {
+    bad_offset = p.pp.tokens.get(tok).loc.byte_offset;
+    const fact = try query(10, bad_offset, p.tokSlice(tok)) orelse return null;
+    // An ordinary C enumerator has type int when its value fits. Preserve
+    // larger target constants on both supported LP64 architectures.
+    const n = fact.offset;
+    if (fact.flags != 0) {
+        const signed: i64 = @bitCast(n);
+        return .{ .ty = .{ .specifier = if (signed >= std.math.minInt(i32)) .int else .long },
+            .val = try Value.int(signed, p.comp) };
+    }
+    return .{ .ty = .{ .specifier = if (n <= std.math.maxInt(i32)) .int else if (n <= std.math.maxInt(u32)) .uint else .ulong },
+        .val = try Value.int(n, p.comp) };
 }
 pub fn declSpelling(tok: u32, token: []const u8) []const u8 {
     return cpp.get(tok) orelse token;
@@ -276,18 +333,17 @@ pub fn field(p: *Parser, record: *const Type.Record, tok: u32) Error!bool {
 
 // An earlier expression may have requested the last field first. Never
 // reorder that table: already parsed member expressions hold indices into it.
-// Give brace conversion its own ordered view, cached for this translation unit.
-pub fn initializer(p: *Parser, ty: Type) Error!?Type {
+// Brace conversion and whole-record printing share a separate ordered view.
+fn orderedView(p: *Parser, ty: Type) Error!?Type {
     const record = ty.getRecord() orelse return null;
     const info = records.get(record) orelse return null;
     const tok = p.tok_i;
     bad_offset = p.pp.tokens.get(tok).loc.byte_offset;
     var view = ty.canonicalize(.standard);
-    if (info.initializer) |ready| {
+    if (info.ordered) |ready| {
         view.data.record = ready;
         return view;
     }
-    errdefer failed_initializer = true;
     if (!ty.is(.@"struct")) return error.FatalError;
     const buf = try p.arena.alloc(u8,16384);
     const n = aidbg_initializer_names(context.?,info.id,buf.ptr,buf.len);
@@ -298,18 +354,44 @@ pub fn initializer(p: *Parser, ty: Type) Error!?Type {
     while (labels.next()) |label| {
         const f = try query(5,info.id,label) orelse return error.FatalError;
         const item = try member(p,record,tok,label,f);
-        if (!item.ty.isScalar() or item.ty.qual.atomic or item.layout.offset_bits < end)
-            return error.FatalError;
+        if (item.layout.offset_bits < end) return error.FatalError;
         end = item.layout.offset_bits + item.layout.size_bits;
         try fields.append(p.arena,item);
     }
     const copy = try p.arena.create(Type.Record);
     copy.* = record.*;
     copy.fields = fields.items;
-    records.getPtr(record).?.initializer = copy;
+    records.getPtr(record).?.ordered = copy;
     view.data.record = copy;
     return view;
 }
+
+pub fn initializer(p:*Parser,ty:Type) Error!?Type {
+    errdefer failed_initializer = true;
+    const view = try orderedView(p,ty) orelse return null;
+    for (view.getRecord().?.fields) |item|
+        if (!item.ty.isScalar() or item.ty.qual.atomic) return error.FatalError;
+    return view;
+}
+
+pub fn queryRecord(rec:*const Type.Record) *const Type.Record {
+    const info = records.get(rec) orelse return rec;
+    return info.ordered orelse rec;
+}
+
+// Fetch declaration order only for an aggregate explicitly printed by value.
+// A pointer or a single requested field still pays only for its own type.
+pub fn queryLayout(p:*Parser,ty:Type,depth:u8,budget:*usize) Error!void {
+    if (!ty.isArray() and !ty.isRecord()) return;
+    if (depth >= 8 or budget.* == 0) return invalid(p,.query_expr);
+    budget.* -= 1;
+    if (ty.isArray()) return queryLayout(p,ty.elemType(),depth+1,budget);
+    const view = try orderedView(p,ty) orelse ty;
+    const rec = view.getRecord().?;
+    if (rec.isIncomplete()) return invalid(p,.query_expr);
+    for (rec.fields) |item| try queryLayout(p,item.ty,depth+1,budget);
+}
+
 
 fn text(pp: *PP, i: usize) []const u8 {
     const tok = pp.tokens.get(i);

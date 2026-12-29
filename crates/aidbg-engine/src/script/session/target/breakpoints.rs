@@ -22,6 +22,7 @@ impl Live {
                 point.active
                     && point.kind != Kind::Software
                     && point.thread.is_none_or(|thread| thread == (tid, identity))
+                    && self.c_group.as_ref().is_none_or(|g|g.programs(point.address,(tid,identity)))
             })
             .map(|(&id, &point)| (id, point))
             .collect();
@@ -164,7 +165,8 @@ impl Live {
                 .points
                 .values()
                 .any(|p| p.kind != Kind::Software
-                    && p.thread.is_none_or(|scope|scope==(tid,identity)))
+                    && p.thread.is_none_or(|scope|scope==(tid,identity))
+                    && self.c_group.as_ref().is_none_or(|g|g.programs(p.address,(tid,identity))))
         {
             self.program(tid)?;
         }
@@ -868,6 +870,12 @@ impl Live {
                     self.trace.threads.get_mut(&tid).unwrap().control.handled = true;
                     if self.c_group.is_some() && matches!(stop, Stop::Breakpoint{..}|Stop::Software{..}){
                         self.route_returns(tid,identity,&mut new_events);
+                        // Software traps are process-wide. Filter after routing
+                        // any shared return trap and before claiming the stop.
+                        if let Some(g)=&self.c_group {
+                            new_events.retain(|event|!matches!(event,Event::Breakpoint{address,..}
+                                if !g.visible(*address,(tid,identity))));
+                        }
                     }
                 }
                 if !new_events.is_empty() {

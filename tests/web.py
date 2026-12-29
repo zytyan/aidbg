@@ -235,7 +235,7 @@ def test_standalone_web(client_bin: Path, server_bin: Path):
             assert any(s["status"]=="failed" and s.get("error") for s in state["scripts"])
             assert any(o["stream"]=="C stdout" and "web-C" in o["text"] for o in state["outputs"])
             assert any(o["stream"]=="C stderr" and "err" in o["text"] for o in state["outputs"])
-            assert "script_run" not in html and "/api/c_run" in html and "aidbg_wait" in html
+            assert "script_run" not in html and "/api/c_run" in html and "aidbg_listen" in html and "aidbg_foreach" in html
             assert "aidbg_breakpoint" in html and "aidbg_hit" not in html
             code, body = http_req(base,"POST","/api/signal",{"tid":1,"sequence":0,"action":"discard"})
             assert not json.loads(body)["ok"] and "expired" in body, body

@@ -1,7 +1,7 @@
 //! Session-local C task admission and lifecycle. The ptrace worker alone
 //! commits compiled plans, changes the target and settles cleanup obligations.
 use super::*;
-use aidbg_c::{Control,Info,Location,Site,BreakKind,PauseScope,Definitions,Program,Step};
+use aidbg_c::{Control,Info,Location,Site,Window,BreakKind,PauseScope,Definitions,Program,Step};
 use aidbg_engine::script::session::inferior::{CWindow,BeforeDispatch,CallValue,scalar_width};
 use aidbg_model::{Bytes,VAddr};
 use crate::audit::{self,Event};
@@ -180,6 +180,8 @@ struct Task {
     audit:Option<Arc<str>>,
     phase:&'static str,
     since:Instant,
+    work_until:Instant,
+    waiting_since:Option<Instant>,
     cancel:Arc<AtomicBool>,
     failure:Option<(&'static str,&'static str,String)>,
     retry:Option<Instant>,
@@ -211,6 +213,10 @@ struct Task {
 impl Task {
     fn phase(&mut self,phase:&'static str) {
         if self.phase==phase{return}
+        // Idle listening has its own deadline. Charge compilation, handlers
+        // and all other work against the original task budget.
+        if let Some(start)=self.waiting_since.take(){self.work_until+=start.elapsed();}
+        if phase=="waiting"{self.waiting_since=Some(Instant::now());}
         self.phase=phase;
         audit::record(||Event::Script{script:self.id,state:phase});
     }
@@ -229,7 +235,7 @@ impl Task {
             "calls":{"dispatched":self.dispatched,"returned":self.completed,
                 "pending":self.native.as_ref().map(|n|&n.name),"unknown":self.unknown},
             "restored":self.finished && !self.unknown,"recovery":self.recovery,
-            "pauses":self.scope.pauses,"hits":self.scope.hits,
+            "pauses":self.scope.pauses,"hits":self.scope.hit_summary(),
             "compile_us":self.compile_us,"bind_us":self.bind_us,"map_us":self.map_us,
             "vm_us":stats.elapsed.as_micros() as u64,"reads":stats.remote_reads,"bytes":stats.remote_bytes,
             "shared_read":stats.shared_read,"shared_written":stats.shared_written,
@@ -349,7 +355,7 @@ impl State {
         self.c.requests.insert(req.request_id.clone(),(id,hash));
         let mut task=Task{
             id,request_id:req.request_id,tid,identity,stamp:Stamp::current(self),revision:self.c.revision,attempt:self.c.admission(),
-            role:None,phase:"accepted",since,cancel,timing:None,checking:Some(rx),file,audit:audit::current_call(),failure:None,
+            role:None,phase:"accepted",since,work_until:since+TASK_LIMIT,waiting_since:None,cancel,timing:None,checking:Some(rx),file,audit:audit::current_call(),failure:None,
             retry:None,recovery:None,text:String::new(),plan:None,reader:None,window:None,vm:None,jobs:Default::default(),native:None,
             output:Default::default(),journal:Default::default(),scope:Default::default(),round:0,published:vec![],
             dispatched:0,completed:0,unknown:false,bind_us:0,map_us:0,compile_us:0,rc:None,finished:false,

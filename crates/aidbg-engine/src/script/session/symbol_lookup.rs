@@ -15,6 +15,17 @@ pub enum SymbolLookup<'a> {
 }
 
 impl SymbolLookup<'_> {
+    pub fn extern_functions(&self,root:&Path,name:&str)->Result<Vec<SymbolInfo>> {
+        // Allow a default IFUNC, its compatibility version and an internal
+        // loader definition. A fourth candidate remains ambiguous.
+        const LIMIT:u32=4;
+        let mode=SymbolMatch::Exact;
+        let Self::Live(pid,linked)=self else{return self.rows(name,mode,None,LIMIT)};
+        let mut report=symbols::search(*pid,name,mode,None,LIMIT,&[])?;
+        report.omit_loader_locals(root);
+        live_rows(report,linked,name,mode,None,LIMIT)
+    }
+
     pub fn rows(
         &self,
         pattern: &str,

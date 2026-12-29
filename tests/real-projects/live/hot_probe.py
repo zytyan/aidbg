@@ -25,9 +25,12 @@ def check(client, lab):
         src=f'''#include <aidbg.h>
             int main(void){{
                 int seen=0;
-                aidbg_breakpoint("process_command_ascii", 3000) {{
-                    printf("worker=%d\\n",aidbg_tid());
-                    if (++seen == {n}) return 0;
+                aidbg_listen {{
+                    aidbg_breakpoint("process_command_ascii") {{
+                        printf("worker=%d\\n",aidbg_tid());
+                        if (++seen == {n}) return 0;
+                    }}
+                    aidbg_timeout(3000ms) {{ break; }}
                 }}
                 return 1;
             }}'''

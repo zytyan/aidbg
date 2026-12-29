@@ -12,10 +12,10 @@ pub struct CStop {
     pub observed:Instant,
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub enum CProbe{
     Return{entry:u64},
-    Point{address:u64,kind:Kind},
+    Point{address:u64,kind:Kind,tids:Vec<i32>},
     Signal(i32),
     Syscall{number:u64,phase:u8},
 }
@@ -34,7 +34,14 @@ pub struct SyscallCounts {
     pub filtered_us:u64,
 }
 
+// A numeric TID is bound to its current incarnation at installation.
+type PointThreads=BTreeMap<u64,(Kind,BTreeSet<(i32,u64)>)>;
+
 pub(super) struct Group{
+    point_threads:PointThreads,
+    // None includes future threads. A finite set lets us leave unrelated
+    // threads and their debug registers alone during install and rollback.
+    hardware_threads:Option<BTreeSet<(i32,u64)>>,
     owner:u32,
     filter:Option<(i32,u64)>,
     signals:BTreeSet<i32>,
@@ -48,6 +55,17 @@ pub(super) struct Group{
     returns:returns::State,
 }
 impl Group {
+    pub(super) fn visible(&self,address:u64,key:(i32,u64))->bool {
+        self.point_threads.get(&address).is_none_or(|(_,threads)|threads.contains(&key))
+    }
+    // An unfiltered return observer can share a filtered entry trap.
+    pub(super) fn programs(&self,address:u64,key:(i32,u64))->bool {
+        self.visible(address,key) || self.returns.requested.contains(&address)
+    }
+    fn stop_members(&self)->Option<&BTreeSet<(i32,u64)>> {
+        if self.software || (!self.filters.is_empty() && self.filter.is_none()){return None}
+        self.hardware_threads.as_ref()
+    }
     fn accepts(&self,tid:i32,identity:u64)->bool{self.filter.is_none_or(|scope|scope==(tid,identity))}
 }
 
@@ -112,10 +130,15 @@ impl Live {
         let mut signals=BTreeSet::new();
         let mut addresses=BTreeSet::new();
         let mut filters=BTreeMap::new();
-        for &site in sites {
-            match site {
+        let mut point_threads=PointThreads::new();
+        for site in sites {
+            match *site {
                 CProbe::Return{entry}=>returns.request(entry)?,
-                CProbe::Point{address,kind}=>{
+                CProbe::Point{address,kind,ref tids}=>{
+                    if !tids.is_empty(){
+                        let threads=tids.iter().map(|&tid|self.identity(tid).map(|id|(tid,id))).collect::<Result<_>>()?;
+                        point_threads.insert(address,(kind,threads));
+                    }
                     if !addresses.insert(address){return Err(error("C_SITE_ALIAS: use one block per distinct address"))}
                     physical.push((address,kind));
                     if kind==Kind::Software {
@@ -137,9 +160,13 @@ impl Live {
             }
         }
         returns.add_entries(&mut physical,&mut hardware)?;
-        let mut capacity=hardware.clone();
-        // Require headroom for at least one live caller per thread.
-        if let Some(pc)=returns.first(){capacity.push((pc,Kind::Hardware));}
+        let hardware_threads=if let Some(key)=filter {
+            Some(BTreeSet::from([key]))
+        }else if !hardware.is_empty() && returns.first().is_none() && hardware.iter().all(|(pc,_)|point_threads.contains_key(pc)){
+            Some(hardware.iter().flat_map(|(pc,_)|point_threads[pc].1.iter().copied()).collect())
+        }else{None};
+        let group=Group{owner,filter,signals,filters,point_threads,hardware_threads,software,hardware:!hardware.is_empty(),failure:None,returns,
+            internal:Duration::ZERO,pairs:Default::default(),counts:Default::default()};
         let stopped=self.stopped_before();
         let transaction=(|| {
             let check=|| {
@@ -149,32 +176,42 @@ impl Live {
             };
             let interrupts=software || !hardware.is_empty() || syscalls;
             if interrupts {
-                match selected {
-                    Some(tid) if !software=>self.trace.stop_thread_checked(tid,deadline,&check)?,
-                    _=>self.trace.freeze_checked(deadline,&check)?,
+                if let Some(members)=group.stop_members(){
+                    for &(tid,_) in members {self.trace.stop_thread_checked(tid,deadline,&check)?;}
+                }else{
+                    self.trace.freeze_checked(deadline,&check)?;
                 }
             }
-            let tids=self.original_tids(selected);
+            let tids=match group.stop_members(){
+                Some(members)=>members.iter().map(|&(tid,_)|tid).collect(),
+                None=>self.original_tids(selected),
+            };
             if tids.is_empty() || filter.is_some_and(|(t,i)|self.identity(t).ok()!=Some(i)) {
                 return Err(error("C_THREAD_STALE: selected thread exited while installing probes"))
             }
+            if group.point_threads.values().any(|(_,threads)|threads.iter().any(|&(t,i)|self.identity(t).ok()!=Some(i))) {
+                return Err(error("C_THREAD_STALE: a tid(...) member changed while installing probes"))
+            }
             if interrupts{
-                for tid in self.original_tids(if software{None}else{selected}) {
+                for tid in if software{self.original_tids(None)}else{tids.clone()} {
                     check()?;
                     let stop=self.trace.threads.get(&tid).and_then(|t|t.stop);
                     if !matches!(stop,Some(Stop::Interrupt|Stop::ExecBoundary)) {
                         return Err(error(format!("C_CONTROL_BUSY: thread {tid} has a pending event")))
                     }
-                    if !capacity.is_empty() && selected.is_none_or(|t|t==tid) {
-                        breakpoint::check_bank(tid,&capacity,false)?;
+                    if !hardware.is_empty() && selected.is_none_or(|t|t==tid) {
+                        let key=(tid,self.identity(tid)?);
+                        let mut capacity:Vec<_>=hardware.iter().copied().filter(|&(pc,_)|group.programs(pc,key)).collect();
+                        // Require headroom for at least one live caller per thread.
+                        if let Some(pc)=group.returns.first(){capacity.push((pc,Kind::Hardware));}
+                        if !capacity.is_empty(){breakpoint::check_bank(tid,&capacity,false)?;}
                     }
                 }
                 bindings.validate_maps(&modules::map_entries(&self.root)?)?;
             }
             if syscalls{super::super::syscalls::verify_supported(tids[0])?;}
             check()?;
-            self.c_group=Some(Group{owner,filter,signals,filters,software,hardware:!capacity.is_empty(),failure:None,returns,internal:Duration::ZERO,
-                pairs:Default::default(),counts:Default::default()});
+            self.c_group=Some(group);
             for (i,&(address,kind)) in physical.iter().enumerate() {
                 let id=if i==0{owner}else{u32::MAX-physical.len() as u32+i as u32};
                 check()?;
@@ -189,8 +226,10 @@ impl Live {
             if !hardware.is_empty(){
                 for &tid in &tids {
                     check()?;
+                    let slots:Vec<_>=self.slots(tid).into_iter().map(|(_,p)|(p.address,p.kind)).collect();
+                    if slots.is_empty(){continue}
                     self.program(tid)?;
-                    breakpoint::check_bank(tid,&hardware,true)?;
+                    breakpoint::check_bank(tid,&slots,true)?;
                 }
             }
             if syscalls {
@@ -293,16 +332,18 @@ impl Live {
                 if self.trace.has_patch(point.address){self.trace.unpatch(point.address)?;}
             }
         }
-        let hardware=group.hardware;
-        let filter=group.filter;
+        let group=self.c_group.take().unwrap();
         self.points.retain(|id,p|{
             if p.owner!=owner{return true}
             self.watch_values.remove(id);
             false
         });
-        self.c_group=None;
-        if hardware && !replace {
-            self.queue_hardware_restore(filter);
+        if group.hardware && !replace {
+            if let Some(members)=group.hardware_threads {
+                self.cleanup.hardware.extend(members);
+            }else{
+                self.queue_hardware_restore(None);
+            }
             self.restore_hardware()?;
         }
         Ok(())
@@ -315,8 +356,12 @@ impl Live {
         let deadline=Instant::now()+DEADLINE;
         let interrupt=group.hardware || group.software || !group.filters.is_empty();
         let freeze=if !interrupt || self.trace.exec_observed() || self.trace.threads.is_empty(){Ok(())}
-            else if let Some((tid,identity))=group.filter && !group.software{
-                if self.identity(tid).ok()==Some(identity) {self.trace.stop_thread(tid,deadline)}else{Ok(())}
+            else if let Some(members)=group.stop_members(){
+                members.iter().try_for_each(|&(tid,identity)|{
+                    if self.trace.threads.get(&tid).is_some_and(|t|t.identity==identity){
+                        self.trace.stop_thread(tid,deadline)
+                    }else{Ok(())}
+                })
             }else{self.trace.freeze(deadline)};
         let restore=if freeze.is_ok(){self.remove_c_sites(owner)}else{Ok(())};
         let release=self.restore_temporary_stops(&stopped);
@@ -367,8 +412,8 @@ mod tests {
         let address=modules::map_entries(&live.root).unwrap().into_iter()
             .find(|(b,m)|b.inode!=0 && m.perms=="r-xp").unwrap().1.start;
         let original=live.trace.read_word(address,8).unwrap();
-        let points=[CProbe::Point{address,kind:Kind::Software},
-                    CProbe::Point{address:address+8,kind:Kind::Hardware}];
+        let points=[CProbe::Point{address,kind:Kind::Software,tids:vec![]},
+                    CProbe::Point{address:address+8,kind:Kind::Hardware,tids:vec![]}];
         live.cleanup.fail_program=1;
         let issue=live.arm_c_group(11,&points,None,&CDependencies::default(),
             Instant::now()+DEADLINE,&||false).unwrap_err();

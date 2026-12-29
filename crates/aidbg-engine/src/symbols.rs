@@ -464,7 +464,7 @@ impl RuntimeImports {
     }
 }
 
-pub(crate) use imports::runtime_imports;
+pub(crate) use imports::{runtime_imports, resolved_ifunc};
 
 struct ElfImports {
     slots: BTreeMap<u64, String>,
@@ -594,18 +594,37 @@ mod imports;
 
 use crate::script::session::target::api;
 impl Search {
+    /// Separate debug files expose the interpreter's own private memcpy,
+    /// strlen, etc. They cannot satisfy an external C call. Never drop a
+    /// user module's local, or choose between multiple exported definitions.
+    pub(crate) fn omit_loader_locals(&mut self,root:&Path) {
+        if self.truncated || self.matches.len()<2
+            || !self.matches.iter().any(|m|m.symbol.binding=="local")
+            || !self.matches.iter().any(|m|m.symbol.kind=="text"
+                && matches!(m.symbol.binding,"global"|"weak")
+                && matches!(m.symbol.visibility,"default"|"protected")
+                && m.symbol.sources.iter().any(|s|s.table==".dynsym")) {return}
+        let Ok(auxv)=fs::read(root.join("auxv")) else{return};
+        let base=crate::procfs::aux_value(&auxv,libc::AT_BASE);
+        if base==0 {return}
+        let loader=hex(base);
+        self.matches.retain(|m|m.symbol.binding!="local" || m.load_bias!=loader);
+    }
+
     pub(crate) fn into_rows(self) -> Result<Vec<api::SymbolInfo>> {
         self.matches
             .into_iter()
             .map(|m| {
-                api::SymbolInfo::new(
+                let mut row=api::SymbolInfo::new(
                     m.symbol.name,
                     aidbg_model::VAddr::parse_hex_or_dec(&m.runtime_address)?,
                     m.symbol.size,
                     m.module.path,
                     Some(m.symbol.kind),
                     m.symbol.names.demangled_name,
-                )
+                )?;
+                row.ifunc=m.symbol.elf_type==object::elf::STT_GNU_IFUNC.0;
+                Ok(row)
             })
             .collect()
     }

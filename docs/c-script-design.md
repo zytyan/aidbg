@@ -8,7 +8,7 @@
 
 - 唯一脚本入口为 `c_run`。删除用户 TS、QuickJS、Promise、回调注册和脚本结束后继续存活的处理器。GDB 命令继续由独立的 Rust 路径提供。
 - 一次提交有一个 `script_id`，有入口的程序只运行一次 `main`。等待只挂起这份程序。下次命中从原来的程序位置继续，保留其局部状态。无 `main` 的提交只登记定义。
-- 单点用 `aidbg_breakpoint("name", ms) { ... }`。多点在 `aidbg_wait(ms)` 内并列写各个 `aidbg_breakpoint("name") { ... }`。每次命中只执行对应块。块末尾和 `continue` 释放本次停止并继续等，`break` 或退出所在函数时撤掉整组。
+- 在 `aidbg_listen` 中并列写事件分支。块末尾和 `continue` 释放本次停止并继续等待，`break` 退出监听，`return` 退出所在函数。`aidbg_listen(once)` 处理完首个事件就撤组。
 - `aidbg_pause(one(tid), 50) { ... }` 暂停一个线程，`some(t1, t2)` 暂停列出的线程，`all` 暂停当前进程的全部线程。第二个参数是整块共用的毫秒预算。所有指定线程停妥后执行块一次，离开时自动释放。未能停齐、超时或取值失败就清理并报错。不能暂停等模型决策。
 - `target_local name;` 按源码名字读取当前帧的形参或局部变量。自然命中和 `one` 已确定线程。在 `some`、`all` 内用 `aidbg_thread(tid) { ... }` 明确选择已停成员。编译器从 DWARF 确定类型，执行器在本次停止取只读快照。标量、指针、数组和聚合值使用同一种声明。
 - 恢复责任在 server。只释放自己取得的停止原因，保留已有暂停和待交付信号。无法确认目标调用是否完成时，禁止重放、强行恢复寄存器或复用相关存储。
@@ -60,13 +60,16 @@ DWARF 提供字段和位域布局。普通循环允许合并读取，运行中�
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
-    aidbg_breakpoint("admit", 1500) {
-        target_local pkt;
-        if (!pkt || pkt->key != 731) continue;
-        target_local lane;
-        printf("key=%u zone=%u size=%d lane=%u\n", pkt->key, pkt->zone, pkt->size, lane);
-        aidbg_bt(3);
-        return 0;
+    aidbg_listen {
+        aidbg_breakpoint("admit") {
+            target_local pkt;
+            if (!pkt || pkt->key != 731) continue;
+            target_local lane;
+            printf("key=%u zone=%u size=%d lane=%u\n", pkt->key, pkt->zone, pkt->size, lane);
+            aidbg_bt(3);
+            return 0;
+        }
+        aidbg_timeout(1500ms) { break; }
     }
     puts("timeout");
     return 1;
@@ -82,7 +85,7 @@ int main(void) {
 #include <stdio.h>
 int main(void) {
     unsigned admitted = 0, n = 0, rejected = 0;
-    aidbg_wait(5000) {
+    aidbg_listen {
         aidbg_breakpoint("admit") {
             ++admitted;
         }
@@ -94,6 +97,7 @@ int main(void) {
             if ((tag & 7) == 6) ++rejected;
             if (++n == 4) break;
         }
+        aidbg_timeout(5s) { break; }
     }
     printf("admit=%u samples=%u rejected=%u\n", admitted, n, rejected);
     if (n < 4) { puts("timeout"); return 1; }
@@ -270,7 +274,7 @@ int main(void) {
 | `status` | 列出目标身份、活动任务、最近结果摘要、阶段、所有者、当前等待组、剩余预算、取消和恢复状态。不会为查询临时抓栈 |
 | `c_clear` | 显式清理本目标的脚本定义、持久对象及依赖，返回被移除的名字和新代次。只在确认所有使用者已结束后执行，不负责释放业务堆 |
 
-`connect`、`attach`、`run`、`core_open`、`gdb`、`docs` 和 `shell` 仍为独立工具。移除 `script_run`、`reply_to_ask`、`reject_ask`、等待输入、`$.name`、`dbg.evalC` 和 `t.evalC`。不给同一份源码增加语言选择或兼容入口。首版去掉 TS 参数表及 `aidbg_arg`，现场输入通过 `target_local` 和停点内建操作获得，已知的阈值和常量用 C 自身表示。
+`connect`、`attach`、`run`、`core_open`、`gdb`、`docs` 和 `shell` 仍为独立工具。移除 `script_run`、`reply_to_ask`、`reject_ask`、等待输入、`$.name`、`dbg.evalC` 和 `t.evalC`。不给同一份源码增加语言选择或兼容入口。现场输入优先用 `target_local`。在函数入口还可用 `void *aidbg_arg(unsigned i)` 按从零开始的序号读取整数或指针参数寄存器，不再需要 TS 参数表。已知的阈值和常量用 C 自身表示。
 
 **暂停范围写在 C 里。** `c_run.tid` 用于过滤自然命中，以及指定原生调用所借用的线程。脚本存储与线程筛选相互独立。读取、显式暂停、帧取值或单纯读写脚本全局时用 `c_run({src})`。即使另传 `tid`，也不会代填 `one`、缩小 `some` 或 `all` 的集合、替组选择当前帧。暂停块内的原生调用还要满足 8.4 的身份约束。
 
@@ -339,7 +343,7 @@ int       aidbg_bt(int frames);
 
 ### 5.2 固定入口和运行时过滤
 
-1. `aidbg_breakpoint("work", 1500) { ... }` 和 `aidbg_wait(1500) { ... }` 是带花括号的语句，没有表达式值。独立断点必须带时限。组内只列 1 至 16 个直接的事件块，时限只写在组上。可用的事件见[脚本指南](extended-c.md)。
+1. `aidbg_listen` 和 `aidbg_listen(once)` 直接包含 1 至 16 个事件块，可另写一个 `aidbg_timeout(2s) { break; }`。断点只允许作为直接分支。`tid(t1, t2)` 和 `hardware` 或 `software` 顺序不限，重复、冲突或空列表报错。硬件容量逐线程检查，失败时不会改写代码。可用事件见[脚本指南](extended-c.md)。
 2. 位置可写成函数名、`module!symbol`、`file:line`、`module+0xRVA`、字符串表达式或目标地址。字面量在准备阶段解析，动态位置在进入语句时按源码顺序各求值一次。字符串最多 1,024 字节。编译时必须能确定帧变量类型，存在歧义时用字面量或命名的 `aidbg_frame` 限定。组内禁止嵌套观察、条件安装或重复条目。
 3. 服务端在布点前核对当前目标、映射和槽位。缺符号、地址有歧义或同一组的不同执行点解析到同一地址都会失败。入口和返回可共享函数入口。执行到语句时才安装这一组，时限表达式只求值一次。未走到的观察语句不会安装断点。
 4. 命中时只执行对应的入口块。共享的计数器、业务键和阶段标志写在组外。需要先看到 A 再处理 B 时，A 里记下业务键，B 里用 `if (!seen || key != saved) continue;` 过滤。组内的 B 从开始就生效，跳过的事件仍有一次短停并计入命中预算。
@@ -349,26 +353,26 @@ int       aidbg_bt(int frames);
 
 - Aro 把观察块、迭代和选帧解析为语句。字节码 `Wait` 保存固定的事件描述和位置操作数。`Hit` 按组内序号分派，`Next` 交付同一次停止的剩余事件或释放并等待下一次，退出作用域时 `Leave` 统一回收。`break`、`continue`、函数返回和错误路径都要处理迭代项、帧选择和当前停止的生命周期。
 - 解析、ELF 和 DWARF 预绑定、`aidbg_gdb` 的静态查询在检查或读取线程完成。会话线程短停受影响的线程，重查映射和硬件资源，在同一事务内安装。硬件槽位不足不会改写代码。软件点要求私有可执行映射，x86 还要从已知入口校验指令边界。即使指定了 TID，补丁写入、越点和恢复也要考虑其他线程。
-- 每组有独立所有者。命中同时绑定 Linux TID、线程身份、停止序号。寄存器和栈只在同次停止内复用。`aidbg_frame` 以调用点 PC 和恢复的寄存器检查 DWARF 位置，具名选择还核对函数。`aidbg_iter` 只读取 PC、SP 和序号时略过符号化。读取函数名时只补 ELF 信息，访问文件、行号或复制整个元素时再查源码。
+- 每组有独立所有者。命中同时绑定 Linux TID、线程身份、停止序号。寄存器和栈只在同次停止内复用。`aidbg_frame` 以调用点 PC 和恢复的寄存器检查 DWARF 位置，具名选择还核对函数。`aidbg_foreach` 只读取 PC、SP 和序号时略过符号化。读取函数名时只补 ELF 信息，访问文件、行号或复制整个元素时再查源码。
 - `aidbg_return` 为每个线程记录目标入口、返回 PC 和调用者 SP。相同返回 PC 共享硬件槽，递归通过 SP 区分。超时或异常展开后缺失的返回计入 `hits.unreturned`。无法核实调用者、超过每线程 64 层或槽位耗尽时退出并清理。观察点报告配置模式、是否确定读写、采样来源和观察 PC。
 - 信号块仅观察实际交付，正常信号按原策略送达。脚本退出或出错都不替用户处置保留故障。`status` 显示停止序号。系统调用入口和出口按订阅组与线程身份配对。出口缺少入口时记录未配对，避免伪造参数或返回值。过滤发生在用户态，内核停止总数和过滤时间单独计量。信号和系统调用块内禁止目标调用。
-- 迭代器、事件数据和帧变量以只读值进入 VM，元素离开作用域即失效。调试器侧 `aidbg_monotonic_ms()` 和可取消的 `aidbg_sleep_ms(ms)` 支持两次观察间的采样间隔，持有暂停时拒绝睡眠。
+- `aidbg_foreach` 将元素名绑定到当前快照行的只读地址，字段直接用点号读取，`&t` 只在本轮有效。事件数据和帧变量也使用只读快照。调试器侧 `aidbg_monotonic_ms()` 和可取消的 `aidbg_sleep_ms(ms)` 支持两次观察间的采样间隔，持有暂停时拒绝睡眠。
 
 ### 5.3 每条控制流边都规定释放点
 
 | 写法或事件 | 运行语义 |
 |---|---|
-| `aidbg_breakpoint("name", ms) { ... }` | 一处入口，命中一次执行一次块。到达块尾或 `continue` 先释放本次停止，再等下次命中。只取一次可直接 `return` 或 `break` |
-| `aidbg_wait(ms) { aidbg_breakpoint("a") { ... } aidbg_breakpoint("b") { ... } }` | 一次安装整组，共用一个窗口。一次事件进入一个块。同次停止触发多个槽位时按条目交付，共用一次恢复。块尾和 `continue` 继续等待整组。`break` 退出整组。再次从外层进入才开启新窗口 |
+| `aidbg_listen(once) { aidbg_breakpoint("name") { ... } }` | 完成首个分支后撤组。`continue` 同样消耗这次命中。已知入口的整数或指针参数寄存器可以用 `aidbg_arg(i)` 读取 |
+| `aidbg_listen { aidbg_breakpoint("a") { ... } aidbg_breakpoint("b") { ... } }` | 一次安装整组，共用一个窗口。一次事件进入一个块。同次停止触发多个槽位时按条目交付，共用一次恢复。块尾和 `continue` 继续等待整组。`break` 退出整组。窗口由显式超时分支或默认保护管理 |
 | `aidbg_pause(scope, timeout_ms) { ... }` | 取得全部指定线程后执行块一次。正常落到右花括号时释放本块取得的控制权，再执行下一条语句。申请失败或超时直接清理并报错，无真假值或自带的 `else` |
 | `aidbg_thread(tid) { ... }` | 只在 `some` 或 `all` 内选择已停成员。离开时结束这次帧访问，外层仍持有整组。若同时跳出暂停块，再按外层规则释放整组 |
 | 停止范围内的普通循环、`switch`、辅助函数 | 按 C 的实际跳转目标判断是否越界。内层 `break`、`continue` 或辅助函数返回后仍在本块时保留现场 |
 | 离开显式暂停块的 `break`、`continue`、`return` | 暂停块和成员块都不引入循环。先求返回表达式，再从内到外使绑定失效，释放本块取得的暂停，最后跳往原本的外层目标或返回。外层循环下一次进入暂停块是一次新申请 |
 | 离开观察范围的 `break`、`return` | 先计算返回值等需要现场的表达式，再禁止新交付、撤整组、结清已有停止，最后执行范围外代码或交付返回值 |
-| 单点或整组的观察窗口截止 | 不再接收本轮新事件。已经交付的块在短停预算内完成，撤组后从观察语句之后继续。未能交付的已接纳事件按采集不完整处理 |
+| 监听窗口截止 | 先处理已交付的事件。默认撤组并执行后续语句。显式超时分支没有停止帧，`break` 撤组。持续模式下自然结束或 `continue` 保留整组并重新计时 |
 | 取消、指令超限、找不到现场值、目标退出、装点失败 | 进入统一清理路径。以诊断结束，不伪装成正常超时，不执行脚本的超时分支 |
 
-单点与多点共用同一套限制。每个窗口 1 至 10,000 ms，从整组就绪起计时，包含处理命中和等下一次的时间。安装和回滚另有独立安全预算。每份脚本从创建任务时起最多 30 秒，含编译时间，合计最多交付 4,096 次命中，包含被 C 条件过滤的事件。时钟用 server 单调时钟。总上限先到按资源耗尽报错。显式暂停另按 5.4 计时。
+默认窗口是 60 秒，服务端环境变量 `AIDBG_LISTEN_TIMEOUT_MS` 可配置。显式超时表达式以纳秒计，支持 `ns/us/ms/s/min/h` 整数后缀。组就绪后用单调时钟计时，命中不重置窗口。脚本工作预算 30 秒，含编译和处理时间，排除监听等待。最多交付 4,096 次命中，包含在 C 中过滤的命中。安装、回滚和显式暂停仍有各自的安全预算。
 
 <a id="frame-locals"></a>
 ### 5.4 暂停范围、超时和当前线程
@@ -536,7 +540,11 @@ done    print summary, return
 - 引用结构体时可省略 `struct`，包括脚本声明、定义单元导出的结构体和按需解析的调试类型。`struct Pair { int a, b; };` 后可写 `Pair p = {1, 2};`。Aro 先查普通名字，再查可见的结构体标签。变量或别名遮蔽标签时用 `struct Pair`。查询外部类型时先找真实 typedef，未命中才按结构体查询，保留原有歧义检查。
 - 现有调试类型直接作为 `extern Circuit lines[73];`、`extern demo::Node ports[343];` 或 `extern "C++" std::vector<int> ids;` 使用。C++ 名字只选中已有的调试类型，不实例化模板，不解析方法调用或重载。没有可靠布局时允许写完整 C 声明。
 - 已核实映像和偏移后可写 `extern unsigned some_var@libxxx.so+0x1234;`。相对地址按唯一模块实例的映像基址计算，检查范围、权限、溢出和装载身份。带 `@` 的声明只绑定目标对象。
-- `printf`、`puts`、`putchar`、`fputs`、`fprintf`、`fflush` 复用[输出适配](../crates/aidbg-c/src/output.rs)。`memcpy`、`memmove`、`memset`、`memcmp` 走 VM 有界操作。普通赋值和内存函数的写端只允许可写脚本对象。原始地址、未证明的指针和从目标读回的数值不能绕过写权限。原生函数自身可能修改业务状态。
+- `printf`、`puts`、`putchar`、`fputs`、`fprintf`、`fflush` 和 `snprintf` 复用[输出适配](../crates/aidbg-c/src/output.rs)。[本地 C 库](../crates/aidbg-c/src/library.rs)按函数名和调用类型检查，字符串、字节序、数值、数学和时间操作在 VM 中执行。`sleep`、`usleep`、`nanosleep` 和 `aidbg_sleep_ms` 统一换算成纳秒，由调度器挂起脚本，单次至多 10 秒。持有暂停或在事件块内时拒绝等待。`time` 和 `clock_gettime` 读取服务端时钟。
+- 普通赋值和库函数的写端只允许可写脚本对象。自动 `const` 对象在初始化完成后只读。字符串查找保留对象、快照和作用域信息。原始地址、未证明的指针和从目标读回的数值不能绕过写权限。原生函数自身可能修改业务状态。
+- `aidbg_run_in_target(f(args))` 在 Aro 检查的最外层直接调用上标记强制目标绑定。参数仍按普通绑定各求值一次，返回类型不变。复用 `Action::Native`、预绑定、显式线程、共享页、停止归属和派发审计。没有额外的代码块或执行器。传 `tid` 不会改变 VM 函数的执行位置。ABI 或符号检查失败时禁止回退。
+- GNU IFUNC 的符号地址是解析器入口。绑定时读取目标加载器写入的 `IRELATIVE` 或已绑定导入槽，要求唯一实现位于同一映像实例的可执行映射，排除 PLT 和解析器地址。未能验证就拒绝调用。不会为了取址额外执行解析器。
+- 解析未限定模块的外部函数时，只有确认存在公开导出，才按目标 `AT_BASE` 排除动态加载器的同名局部符号。遇到 `memcpy` 这样的兼容版本，校验同一实例的默认版本和隐藏版本。库函数在编译时检查已知原型。能确定 IFUNC 所选实现的符号名时，再用实现的 DWARF 校验 ABI。解析器自身的返回类型不参与这项校验。
 - core 复用文件、符号、类型和内存读取。拒绝布点、显式暂停、借线程、共享页和目标调用。未映射的内存给出地址和请求大小，不能用零填充掩盖证据缺失。
 
 ### 8.2 帧快照、脚本存储与两种栈
@@ -661,9 +669,9 @@ int main(void) {
 | 原使用意图 | 切换后的处理 |
 |---|---|
 | TS `Value`、`m.globalVar`、`m.fromDwarf`、`$read`、临时 `cdef` | 按目标类型写 C 声明、指针与字段访问。类型发现可用独立 GDB 或 `aidbg_gdb("ptype /o Packet; info scope work")`。保留类型图、BTF、手写布局及 [cdef 解析](../crates/aidbg-engine/src/script/session/target/cdef.rs) 中 GDB 仍使用的部分。已有持久类型规则单独检查兼容性，禁止默默丢弃或自动执行旧 TS 文件 |
-| `waitHit`、`createCompletion`、多断点闭包、跨请求收集 | `aidbg_breakpoint`、`aidbg_wait`、组外局部状态、`script_wait`。不保留探针句柄和结束后运行的代码 |
+| `waitHit`、`createCompletion`、多断点闭包、跨请求收集 | `aidbg_breakpoint`、`aidbg_listen`、组外局部状态、`script_wait`。不保留探针句柄和结束后运行的代码 |
 | `withPauseThis`、`withPauseSome`、`withPauseAll` | 分别写 `aidbg_pause(one(tid), 50)`、`aidbg_pause(some(a, b), 50)`、`aidbg_pause(all, 50)`，后接花括号。用 `aidbg_thread(a)` 选择已知的组内成员，退出成员块不释放暂停。首版不向 C 暴露 TS 回调收到的线程数组，`all` 不隐式遍历线程执行块 |
-| 读取寄存器、当前帧实参和调用栈 | 在命中块、`one` 或组内明确选择的成员中用 `target_local name;`、`aidbg_reg`、`aidbg_tid`、`aidbg_bt`。用 `aidbg_iter(f in aidbg_frames(n))` 读栈，`aidbg_frame(1, "caller")` 选择帧。`aidbg_iter(t in aidbg_threads())` 列出线程或当前暂停成员 |
+| 读取寄存器、当前帧实参和调用栈 | 在命中块、`one` 或组内明确选择的成员中用 `target_local name;`、`aidbg_reg`、`aidbg_tid`、`aidbg_bt`。用 `aidbg_foreach(f in aidbg_frames(n))` 读栈，`aidbg_frame(1, "caller")` 选择帧。`aidbg_foreach(t in aidbg_threads())` 列出线程或当前暂停成员 |
 | 调目标函数、局部缓冲区、持久对象 | C 原型、`&local`、`static`、`extern` 与 `c_clear`。原生目标调用为切换前必需能力 |
 | GDB 常规查询、反汇编、历史、便利变量、core | 保留独立 `gdb` 与 `core_open`。GDB 的 `$p` 和值历史按原语义保留，与已删除的 TS `$.name` 分离 |
 | 步进、`finish`、到返回点取值、硬件观察点、延迟装载、信号及系统调用订阅 | 有界观察用 `aidbg_return`、`aidbg_watchpoint`、`target_signal` 和 `aidbg_catch_syscall`。信号处置沿用既有策略和保留停止的序号校验。手动步进、延迟装载仍受执行控制限制 |
@@ -793,7 +801,7 @@ int main(void) {
 
 | 典型错误 | 建议提示内容 |
 |---|---|
-| `C_CONTROL` 等待 | `aidbg_breakpoint("foo", 1000) { aidbg_bt(4); break; }`。多点只在 `aidbg_wait` 上写超时，组内只列入口，把过滤移到对应入口块里 |
+| `C_CONTROL` 等待 | `aidbg_listen { aidbg_breakpoint("foo") { aidbg_bt(4); break; } aidbg_timeout(1s) { break; } }`。组内直接列事件和超时，把过滤放在对应入口块内 |
 | `C_CONTROL` 显式暂停 | `Use aidbg_pause(one(tid), 50) { aidbg_bt(4); } with a verified Linux TID. The second argument is the whole block's timeout in ms.` 缺少选择器、缺花括号、嵌套或条件误用时只展示对应修法 |
 | `C_PAUSE_SCOPE` / `C_PAUSE_MEMBER` | 指明无效或重复的 TID、时限超出 1 至 750 ms、未选成员或成员不在组内。组内示范 `aidbg_thread(a) { aidbg_bt(4); }`，不建议另停一次或随便选择首线程 |
 | `C_PAUSE_TIMEOUT` | 报范围、请求时限、实际耗时、超时阶段、哪些线程已取得和哪些仍待结清。建议缩小范围或把计算移到块外，禁止自动重试 |

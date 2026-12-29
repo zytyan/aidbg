@@ -84,8 +84,10 @@ pub(crate) fn print(
         }
         Err(e) => return Err(e),
     };
-    // A printed function also starts with '{', but has a scalar address.
-    if fmt.is_some() && (v.int_value.is_some() || !v.text.starts_with('{')) {
+    // Arrays carry their base address as well as the rendered elements.
+    // A function's "{signature} 0x... <name>" still needs scalar formatting.
+    let aggregate = v.text.starts_with('{') && v.text.ends_with('}');
+    if fmt.is_some() && !aggregate {
         Ok(crate::examine::number(
             h,
             v.int_value.ok_or_else(overflow)?,

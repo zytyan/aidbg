@@ -315,6 +315,9 @@ pub struct Location {
 pub struct SymbolInfo {
     pub address: VAddr,
     pub name: String,
+    /// This address is a resolver, not a function with the declared ABI.
+    #[serde(skip)]
+    pub(crate) ifunc: bool,
     pub size: Option<JsInt>,
     pub module: Option<String>,
     pub kind: Option<String>,
@@ -698,6 +701,7 @@ impl SymbolInfo {
         Ok(Self {
             name,
             address,
+            ifunc: false,
             size: Some(JsInt::try_from(i64::try_from(size)?)?),
             module: Some(module),
             kind,

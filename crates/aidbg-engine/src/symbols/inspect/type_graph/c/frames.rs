@@ -50,17 +50,30 @@ impl Image {
     }
 }
 impl CTypes<'_> {
-    pub fn frame_local(&mut self,name:&str,site:Option<u64>,siblings:&[&str])->Result<(u32,CFramePlan)> {
-        self.frame_plan(name,site,None,siblings)
+    /// Only a genuine lexical miss permits lookup in the global namespace.
+    /// A read failure at the eventual stop must never change the binding.
+    pub fn query_variable(&mut self,name:&str,pc:Option<u64>,frame:bool,selected:bool)->Result<Option<(u32,Option<CFramePlan>)>> {
+        if frame {
+            let plan=self.frame_plan(name,pc,&[],selected)?;
+            if !plan.is_empty() {
+                return Ok(Some((self.frame_type(&plan)?,Some(plan))))
+            }
+        }
+        let Some(source)=self.source else{return Ok(None)};
+        self.check()?;
+        Ok(source.query_global_type(name,self.namespace)?.map(|g|(self.graph(g),None)))
+    }
+
+    pub fn frame_local(&mut self,name:&str,pc:Option<u64>,siblings:&[&str],selected:bool)->Result<(u32,CFramePlan)> {
+        let plan=self.frame_plan(name,pc,siblings,selected)?;
+        Ok((self.frame_type(&plan)?,plan))
     }
     /// A caller is stopped at a call site, not its prologue. Restrict the
     /// declarations to the requested function but resolve their locations
     /// using the unwinder's actual lookup PC at execution time.
-    pub fn selected_local(&mut self,name:&str,function:Option<u64>,siblings:&[&str])->Result<(u32,CFramePlan)> {
-        self.frame_plan(name,None,function,siblings)
-    }
-    fn frame_plan(&mut self,name:&str,site:Option<u64>,function:Option<u64>,siblings:&[&str])->Result<(u32,CFramePlan)> {
+    fn frame_plan(&mut self,name:&str,pc:Option<u64>,siblings:&[&str],selected:bool)->Result<CFramePlan> {
         self.check()?;
+        let (site,function)=if selected{(None,pc)}else{(pc,None)};
         let Some(TypeSource::Live{root,dwarf,pid,..})=self.source else{return Err(error("C_LOCAL_SCOPE: target_local needs a live stopped frame"))};
         let mut plan=CFramePlan::new(name);
         let deadline=self.deadline;
@@ -102,7 +115,21 @@ impl CTypes<'_> {
                 }
             }
         }
+        Ok(plan)
+    }
+    fn frame_type(&mut self,plan:&CFramePlan)->Result<u32> {
         let graph=plan.layout()?;
-        Ok((self.graph(graph),plan))
+        let id=if matches!(graph.nodes[graph.root],Node::Aggregate{..}|Node::Pointer{..}|Node::Array{..})
+            && let Some((data,cu,ty))=plan.type_origin() {
+            // A known entry needs no cold search through unrelated images.
+            let image=self.images.iter().position(|image|Arc::ptr_eq(&image.data,data)).unwrap_or_else(||{
+                self.images.push(Image{data:data.clone(),path:graph.module.clone(),bias:0});
+                self.images.len()-1
+            });
+            self.id(Key::Die(image,cu,ty))
+        } else {
+            self.graph(graph)
+        };
+        Ok(id)
     }
 }

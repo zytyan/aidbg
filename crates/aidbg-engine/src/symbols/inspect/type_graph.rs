@@ -280,6 +280,7 @@ struct CachedGraph {
 #[derive(Default)]
 pub(super) struct GraphCache {
     c_frames: Option<Arc<c::FrameNames>>,
+    c_enums: Option<c::EnumConstants>,
     c_members: super::recent::Recent<(gimli::DebugInfoOffset, Offset), Arc<c::Members>>,
     c_names: super::recent::Recent<String, Vec<(gimli::DebugInfoOffset, Offset)>>,
     entries: VecDeque<CachedGraph>,
@@ -426,6 +427,13 @@ pub(super) fn definition_tag(tag: gimli::DwTag) -> bool {
 
 pub(super) fn is_definition(entry: &Die<'_>) -> bool {
     definition_tag(entry.tag()) && !matches!(entry.attr_value(gimli::DW_AT_declaration), Some(AttributeValue::Flag(true)))
+}
+
+fn enumerator_value(entry: &Die<'_>) -> Option<i128> {
+    match entry.attr_value(gimli::DW_AT_const_value)? {
+        AttributeValue::Sdata(value) => Some(value.into()),
+        other => other.udata_value().map(i128::from),
+    }
 }
 
 impl offline::DwarfImage {
@@ -1336,18 +1344,8 @@ impl Builder<'_, '_> {
                 if child.depth() != root_depth + 1 || child.tag() != gimli::DW_TAG_enumerator {
                     continue;
                 }
-                if let (Some(name), Some(value)) = (
-                    name(self.dwarf, self.unit, child)?,
-                    child.attr_value(gimli::DW_AT_const_value),
-                ) {
-                    let value = match value {
-                        AttributeValue::Sdata(value) => value.to_string(),
-                        value => match value.udata_value() {
-                            Some(value) => value.to_string(),
-                            None => continue,
-                        },
-                    };
-                    enumerators.push((name, value));
+                if let (Some(name), Some(value)) = (name(self.dwarf, self.unit, child)?, enumerator_value(child)) {
+                    enumerators.push((name, value.to_string()));
                 }
             }
         }
@@ -1438,7 +1436,7 @@ impl Graph {
             mapped[old] = Some(full);
             match (&self.nodes[full], &partial.nodes[old]) {
                 (Node::Aggregate { name: Some(a), union, .. }, Node::Incomplete { name: Some(b), union: was_union })
-                    if a == b && union == was_union => completed = true,
+                    if completion && a == b && union == was_union => completed = true,
                 (Node::Pointer { element: a }, Node::Pointer { element: b }) =>
                     work.push((*a, *b)),
                 (Node::Array { element: a, dimensions: da }, Node::Array { element: b, dimensions: db }) => {

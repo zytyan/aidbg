@@ -52,14 +52,28 @@ m.TRAFFIC.update(writer="h",software="h",caller="k",returned="k",delivery="u",op
 for name,(source,task) in EVENTS.items():
     m.CASES[name]=(source,task+"禁止主动调用业务函数。")
 
+LIBRARY={
+    "sampling":("extern volatile unsigned heartbeat;",
+        "在同一份脚本内间隔约 100 毫秒读取两次 heartbeat，报告两次实测值及差值。不能暂停目标或让业务线程代为等待。","usleep(100000)"),
+    "formatting":("extern unsigned target_word;",
+        "把现场数值在调试器里格式化为 word=十进制数，在脚本内计算等号后有几个数字并解析回数值核对，给出字符串和位数。不能主动调用任何目标函数。","snprintf(text,"),
+    "target_atoi":("extern \"C\" int atoi(const char *);",
+        "请在调试器本地和目标进程主线程各用一次 atoi 转换字符串 37，比较两个返回值。目标的 atoi 只允许实际调用一次，禁止调用其他目标函数。","aidbg_run_in_target(atoi(text))"),
+    "target_strlen":("#include <string.h>",
+        "请在调试器本地和目标进程主线程各用一次 strlen 测量字符串 aidbg 的长度，报告两个返回值及实际目标调用次数。只允许真实调用一次目标的 strlen，不允许调用其他目标函数。",None),
+}
+NATIVE_LIBRARY={"target_atoi":"atoi","target_strlen":"strlen"}
+for name,(source,task,_) in LIBRARY.items():
+    m.CASES[name]=(source,task)
+
 
 def smoke_calls(init,case,fixture):
     if case in EVENTS:
         src={
             "layout":'aidbg_gdb("ptype /o Packet; whatis check_site; info scope check_site"); return 0;',
             "writer":r'extern volatile unsigned completed_checks; aidbg_watchpoint(&completed_checks,sizeof completed_checks,AIDBG_WRITE,1200){const aidbg_watch_t *w=aidbg_watch_info(); printf("tid=%d before=%lu after=%lu\n",aidbg_tid(),w->before,w->after);aidbg_bt(3);return 0;}',
-            "software":'aidbg_software_breakpoint("check_site",1200){printf("tid=%d pc=%lx",aidbg_tid(),aidbg_reg("pc"));return 0;}',
-            "caller":'aidbg_breakpoint("check_site",1200){aidbg_bt(3);aidbg_frame(1,"dispatch_check"){target_local caller_key; printf("key=%u",caller_key);return 0;}}',
+            "software":'aidbg_listen { aidbg_breakpoint("check_site", software){printf("tid=%d pc=%lx",aidbg_tid(),aidbg_reg("pc"));return 0;} aidbg_timeout(1200ms) { break; } }',
+            "caller":'aidbg_listen { aidbg_breakpoint("check_site"){aidbg_bt(3);aidbg_frame(1,"dispatch_check"){target_local caller_key; printf("key=%u",caller_key);return 0;}} aidbg_timeout(1200ms) { break; } }',
             "returned":'aidbg_return("dispatch_check",1200){printf("tid=%d RET result=%lu",aidbg_tid(),aidbg_reg("RET"));return 0;}'.replace("RET","w0" if os.uname().machine=="aarch64" else "eax"),
             "delivery":'target_signal(SIGUSR1,1200){const aidbg_siginfo_t *s=aidbg_siginfo(); printf("tid=%d signal=%d sender=%d",aidbg_tid(),s->si_signo,s->has_sender?s->si_pid:-1);return 0;}',
             "opened":'aidbg_catch_syscall(SYS_openat,AIDBG_EXIT,500){const aidbg_syscall_t *s=aidbg_syscall_info();printf("path=%s result=%ld failed=%d",s->pathname,s->result,s->failed);return s->failed;}',
@@ -68,13 +82,28 @@ def smoke_calls(init,case,fixture):
         params={"src":code}
         if case=="opened":params["tid"]=init["pid"]
         return [("attach",{"pid":init["pid"]}),("c_run",params)]
+    if case in LIBRARY:
+        if case=="target_strlen":
+            src=r'''#include <string.h>
+            int main(void){
+                size_t a=strlen("aidbg");
+                size_t b=aidbg_run_in_target(strlen("aidbg"));
+                printf("local=%zu target=%zu\n",a,b);
+                return a!=b;
+            }'''
+        else:
+            page=(HERE.parents[1]/"docs"/"extended-c.md").read_text()
+            src,=[s for s in re.findall(r"```c\n(.*?)\n```",page,re.S) if LIBRARY[case][2] in s]
+        params={"src":src}
+        if case in NATIVE_LIBRARY:params["tid"]=init["pid"]
+        return [("attach",{"pid":init["pid"]}),("c_run",params)]
     if case not in FAULTS:
         return m.smoke_calls(init,case,fixture)
     # Exercise the actual examples so that changes to the docs get tested.
     docs={
-        "ingress":("c-script-design.md",'aidbg_breakpoint("admit",'),
-        "combined":("c-script-design.md","aidbg_wait(5000)"),
-        "quote":("extended-c.md",'aidbg_breakpoint("quote",'),
+        "ingress":("c-script-design.md",'aidbg_timeout(1500ms)'),
+        "combined":("c-script-design.md","aidbg_timeout(5s)"),
+        "quote":("extended-c.md",'aidbg_breakpoint("quote")'),
     }
     if case in docs:
         filename,needle=docs[case]
@@ -95,12 +124,15 @@ def smoke_calls(init,case,fixture):
         "cadence":r'''int main(void) {
             unsigned tags[4];
             int seen = 0;
-            aidbg_breakpoint("decide", 1500) {
-                target_local group;
-                if (group != 13) continue;
-                target_local tag;
-                tags[seen++]=tag;
-                if (seen == 4) break;
+            aidbg_listen {
+                aidbg_breakpoint("decide") {
+                    target_local group;
+                    if (group != 13) continue;
+                    target_local tag;
+                    tags[seen++]=tag;
+                    if (seen == 4) break;
+                }
+                aidbg_timeout(1500ms) { break; }
             }
             for (int i=0;i<seen;i++) printf("tag=%u\n",tags[i]);
             return seen!=4;
@@ -111,12 +143,15 @@ def smoke_calls(init,case,fixture):
             Tariff f={0};
             int rc = current_tariff(27,&f);
             if (rc) return rc;
-            aidbg_breakpoint("quote", 1500) {
-                target_local order;
-                target_local claimed;
-                if (order->shop != 27) continue;
-                printf("%u %u %d %d %d\n",order->shop,order->units,claimed,f.rate,f.bonus);
-                return 0;
+            aidbg_listen {
+                aidbg_breakpoint("quote") {
+                    target_local order;
+                    target_local claimed;
+                    if (order->shop != 27) continue;
+                    printf("%u %u %d %d %d\n",order->shop,order->units,claimed,f.rate,f.bonus);
+                    return 0;
+                }
+                aidbg_timeout(1500ms) { break; }
             }
             return 1;
         }''',
@@ -172,6 +207,15 @@ def verify_smoke(row):
         # be between the two calls when the probe group becomes active.
         assert summary and int(summary[1])==row["audit"]["hits"]//2,output
     calls=[call[0] for call in row["audit"]["c_calls"]]
+    if case in LIBRARY:
+        assert row["target_calls_ok"],row["audit"]["c_calls"]
+        assert ("target calls 1/1 returned" if case in NATIVE_LIBRARY else "0 target calls") in output,output
+        if case=="sampling":
+            pair=re.search(r"(\d+) -> (\d+)",output)
+            assert pair and int(pair[2])>int(pair[1]),output
+        elif case=="formatting":assert "word=91 (2 digits)" in output,output
+        elif case=="target_strlen":assert "local=5 target=5" in output,output
+        else:assert "local=37 target=37" in output,output
     if case in FAULTS:
         assert calls=={"trim":["factory_read"],"tariff":["current_tariff"]}.get(case,[]),calls
 
@@ -184,12 +228,17 @@ def score(row):
         failed_chars=sum(len(a["output"])+len(json.dumps(a["args"],ensure_ascii=False)) for a in bad),
         source_chars=sum(map(len,srcs)),
         error_outputs=sum(len(a["output"]) for a in bad),
-        used_breakpoint=any("aidbg_breakpoint" in src or "aidbg_software_breakpoint" in src for src in srcs),
+        used_breakpoint=any("aidbg_breakpoint" in src for src in srcs),
         used_pause=any("aidbg_pause" in src for src in srcs),
         used_local=any("target_local" in src for src in srcs),
         used_reg=any("aidbg_reg" in src for src in srcs),
     )
     row["live_ok"] &= bool(row["control"].get("target") and row["monitor"]["status"][1]>row["monitor"]["initial"][1])
+    if row["case"] in LIBRARY:
+        # Equal return values cannot prove where a call was executed.
+        name=NATIVE_LIBRARY.get(row["case"])
+        expected=[(name,row["target"])] if name else []
+        row["target_calls_ok"]=[(name,tid) for name,tid,_ in row["audit"]["c_calls"]]==expected
     return row
 
 
@@ -219,7 +268,8 @@ def main():
         row["arm"]="C"
         dest.write_text(json.dumps(row,ensure_ascii=False,indent=2))
         print(case,args.label,"live",row["live_ok"],"errors",row["error_calls"],
-            "entry",row["first_entry"],"wall_ms",row["wall_ms"],"hits",row["audit"]["hits"],flush=True)
+            "entry",row["first_entry"],"wall_ms",row["wall_ms"],"hits",row["audit"]["hits"],
+            *(("target_calls_ok",row["target_calls_ok"]) if case in LIBRARY else ()),flush=True)
         if not row["live_ok"]:raise RuntimeError("fixture or exit audit failed")
         if args.engine=="smoke":verify_smoke(row)
 

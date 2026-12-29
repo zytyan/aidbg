@@ -175,17 +175,23 @@ impl Lower<'_, '_> {
                 let v=self.expr(n.child())?;
                 self.convert(v,t[n.child()].ty,n.ty,pos)
             }
+            "gdb_register"=>{
+                self.frame_required(n)?;
+                self.effect(Action::Control(crate::Control::Reg(n.name()[1..].into())),pos,&[])
+            }
+            "read" if t[n.child()].tag()=="gdb_register"=>self.expr(n.child()),
             "read"=>{
                 let place=self.place(n.child())?;
                 self.load(place,t[n.child()].ty,pos)
             }
             "addr_of_expr"|"decay"=>self.address(n.child(),pos),
-            "decl_ref_expr"|"member_access_ptr_expr"|"member_access_expr"|"array_access_expr"|"deref_expr"=>{
+            "decl_ref_expr"|"extern_var"|"gdb_local"|"member_access_ptr_expr"|"member_access_expr"|"array_access_expr"|"deref_expr"=>{
                 if n.ty.kind==Kind::Array {return self.address(id,pos);}
                 let p=self.place(id)?;
                 self.load(p,n.ty,pos)
             }
-            "call"=>self.call(n),
+            "call"|"target_call"=>self.call(n),
+            "builtin"=>self.builtin(n),
             "comma_expr"=>{self.expr(n.child())?;self.expr(n.kids[1])}
             "cond_expr"|"bool_or_expr"|"bool_and_expr"=>self.conditional(n),
             "pre_inc_expr"|"post_inc_expr"|"pre_dec_expr"|"post_dec_expr"|"assign_expr"=>self.assignment(n),

@@ -226,7 +226,7 @@ impl Task {
             let kind=ty.name();
             Ok(target::api::Argument{kind:kind.to_owned(),bytes:Bytes(word.to_le_bytes()[..scalar_width(kind)?].to_vec())})
         }).collect::<Result<Vec<_>>>()?;
-        let deadline=self.scope.work_deadline().unwrap_or(self.since+TASK_LIMIT).min(self.since+TASK_LIMIT);
+        let deadline=self.scope.work_deadline().unwrap_or(self.work_until).min(self.work_until);
         let started=Arc::new(AtomicBool::new(false));
         let permit=aidbg_engine::script::session::inferior::CDispatch {
             cancel:self.cancel.clone(), shutdown:s.cancelled.clone(), deadline, started:started.clone(),
@@ -272,7 +272,7 @@ impl Task {
     fn check_limits(&self,s:&State)->Result<()>{
         self.stamp.check(s)?;
         self.scope.check()?;
-        if self.since.elapsed()>=TASK_LIMIT{return Err(error("C_LIMIT: task exceeded 30 seconds"))}
+        if self.waiting_since.is_none() && Instant::now()>=self.work_until{return Err(error("C_LIMIT: task exceeded 30 seconds excluding idle listening"))}
         Ok(())
     }
     // Returns true only after all outstanding obligations are settled.
@@ -339,7 +339,7 @@ impl State {
             let next=if task.retry.is_some(){task.retry}
                 else if task.failure.is_some(){None}
                 else{
-                    let cap=task.since+TASK_LIMIT;
+                    let cap=if task.waiting_since.is_some(){heartbeat}else{task.work_until};
                     let cap=if task.role!=Some(Role::Reader){cap.min(heartbeat)}else{cap};
                     Some(task.scope.deadline().map_or(cap,|t|t.min(cap)))
                 };

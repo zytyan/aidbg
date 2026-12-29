@@ -14,10 +14,13 @@ from extended_c import events
 PROBE="""#include <aidbg.h>
 int main(void) {
     int sum=0;
-    aidbg_breakpoint("fixture_stop", 3000) {
-        target_local argument;
-        sum+=argument->length;
-        if (sum>=6) break;
+    aidbg_listen {
+        aidbg_breakpoint("fixture_stop") {
+            target_local argument;
+            sum+=argument->length;
+            if (sum>=6) break;
+        }
+        aidbg_timeout(3000ms) { break; }
     }
     return sum;
 }"""

@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 from statistics import median
-from trials import EVENTS, score
+from trials import EVENTS, LIBRARY, score
 
 OBSERVATIONS={"table","trim","ingress","cadence","combined","quote","tariff"}
 GENERAL={"array","file","struct","async","breakpoint","timeout"}
@@ -44,6 +44,7 @@ def metric(row):
         "max_gap_ms":row["monitor"]["max_gap_ms"],"replies":row["monitor"]["replies"],
         "calls_counter":row["control"]["before_detach"][2],
         "target_calls":"+".join(i[0] for i in a["c_calls"]),
+        "target_calls_ok":int(row["target_calls_ok"]) if "target_calls_ok" in row else "",
         "fixture":row["fixture_hash"][:12],"task":row["source_hash"][:12],
         "instructions":row["help_hash"][:12],"tools_hash":row["tools_hash"][:12],
         "client":row["binary_hashes"]["aidbg"][:12],"server":row["binary_hashes"]["aidbg-server"][:12],
@@ -52,7 +53,7 @@ def metric(row):
 
 def show(data):
     print("set arm n answered live errors clean submissions peak_med growth_med wall_med_ms total_hits longest_us")
-    for name,cases in [("faults",OBSERVATIONS),("common",GENERAL),("events",EVENTS),("transfer",TRANSFER)]:
+    for name,cases in [("faults",OBSERVATIONS),("common",GENERAL),("events",EVENTS),("library",LIBRARY),("transfer",TRANSFER)]:
         for arm in sorted(set(r["arm"] for r in data)):
             rr=[r for r in data if r["arm"]==arm and r["case"] in cases]
             if not rr:continue
@@ -60,6 +61,9 @@ def show(data):
             print(name,arm,len(rr),sum(col("answer")),sum(col("live")),sum(col("errors")),
                 col("errors").count(0),sum(col("submissions")),median(col("peak_input")),
                 median(col("peak_growth")),median(col("wall_ms")),sum(col("hits")),max(col("longest_us")))
+            for r in rr:
+                if str(r.get("target_calls_ok"))=="0":
+                    print("Unexpected target calls",r["label"],r["case"],r["target_calls"] or "none")
 
 
 if __name__=="__main__":

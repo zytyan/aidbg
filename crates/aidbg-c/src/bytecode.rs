@@ -31,11 +31,14 @@ pub(crate) enum Action {
     DropCapture,
     Object(usize),
     Enter(usize),
+    Seal(usize),
     Leave(usize),
     Offset{stride:u32,negative:bool,signed:bool},
     Load(Access),
     Store(Access),
     Bulk(Bulk,[Option<Arc<[u8]>>;2]),
+    Library(crate::library::Library),
+    Snprintf(Output),
     Initialize(usize,Arc<[u8]>),
     Cast(Ty,Ty),
     Float(Math,Ty),
@@ -52,7 +55,7 @@ pub enum BreakKind { Hardware, Software, Return }
 /// location is resolved by the checker. Only the ordinal crosses a hit.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Site {
-    Break{kind:BreakKind,location:Location},
+    Break{kind:BreakKind,location:Location,tids:usize},
     Watch,
     Signal,
     Syscall,
@@ -60,8 +63,8 @@ pub enum Site {
 impl Site {
     pub fn operands(&self)->usize{
         match self {
-            Self::Break{location:Location::Name(_),..}=>0,
-            Self::Break{..}|Self::Signal=>1,
+            Self::Break{location,tids,..}=>tids+usize::from(!matches!(location,Location::Name(_))),
+            Self::Signal=>1,
             Self::Syscall=>2,
             Self::Watch=>3,
         }
@@ -78,11 +81,20 @@ impl Info {
     }
 }
 
+/// Non-breakpoint events also support their existing standalone millisecond window.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Window { Default{once:bool}, Timeout{once:bool}, Milliseconds }
+impl Window {
+    pub fn once(self)->bool {
+        matches!(self,Self::Default{once:true}|Self::Timeout{once:true})
+    }
+}
+
 /// Synchronous debugger operations, never inferior calls. A stop has one
 /// lexical owner. Next releases an iteration but keeps the same deadline.
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum Control {
-    Wait{sites:Vec<Site>},
+    Wait{sites:Vec<Site>,window:Window},
     Hit(u32),
     Pause(PauseScope),
     Select,
@@ -91,6 +103,7 @@ pub enum Control {
     Leave,
     Tid,
     Reg(String),
+    Arg,
     Capture{name:String,key:u64,size:u32},
     Backtrace,
     Gdb(String),
@@ -98,10 +111,9 @@ pub enum Control {
     ShowSignals(Option<String>),
     ShowVariables{arguments:bool},
     ShowRegisters(Vec<String>),
-    PrintRegister{name:String,hex:bool},
     ShowTrace(u32),
     Monotonic,
-    Sleep,
+    Sleep, // one checked nanosecond duration, regardless of source units
     Threads,
     Frames{names:bool,source:bool},
     Item(Info),
@@ -340,8 +352,9 @@ impl crate::Program {
         // Restrict straight-line lookahead to small objects and never widen
         // a single scalar inspection into an array or large record scan.
         for import in &mut self.imports {
-            import.batchable=!import.volatile && !import.mixed && import.size!=0 &&
-                if import.stride!=0 {repeated} else {import.size<=64 && (loads>1 || repeated)};
+            // An extern array may acquire a checked byte extent at bind time.
+            import.batchable=!import.volatile && !import.mixed &&
+                if import.stride!=0 {repeated} else {(1..=64).contains(&import.size) && (loads>1 || repeated)};
         }
     }
 
@@ -349,8 +362,9 @@ impl crate::Program {
     // finds aliases that have passed through local SSA variables, loop phis,
     // inlined C helpers, member offsets and array-to-pointer decay.
     pub(crate) fn mark_stores(&mut self)->Result<()> {
+        use crate::library::Library::*;
         use crate::module::Region;
-        if self.first_store().is_none(){return Ok(())}
+        if !self.effects.iter().any(|e|e.action.store_operand().is_some()){return Ok(())}
         let mut edges=vec![Vec::new();self.code.registers];
         let mut work=Vec::new();
         let mut origins=Vec::new();
@@ -358,14 +372,13 @@ impl crate::Program {
             match ins {
                 Instruction::Effect{dst,index,args}=>{
                     let effect=&self.effects[index as usize];
+                    if let Some((operand,_))=effect.action.store_operand() {
+                        work.push(self.code.args[args as usize+operand]);
+                    }
                     match effect.action{
-                        Action::Store(_)=>work.push(self.code.args[args as usize]),
-                        Action::Bulk(ref op,_) if op.writes()=>{
-                            let destination=self.code.args[args as usize];
-                            work.push(destination);
-                            edges[dst as usize].push(destination);
-                        }
-                        Action::Offset{..}=>edges[dst as usize].push(self.code.args[args as usize]),
+                        Action::Bulk(Bulk::Copy|Bulk::Fill|Bulk::Move,_)
+                        |Action::Library(Strcpy|Strncpy|Strcat|Strchr|Strrchr|Strstr|Memchr)
+                        |Action::Offset{..}=>edges[dst as usize].push(self.code.args[args as usize]),
                         Action::Object(i)=>origins.push((dst,i)),
                         _=>()
                     }
@@ -388,10 +401,22 @@ impl crate::Program {
     }
 
     pub fn first_store(&self)->Option<u32>{
-        self.effects.iter().find(|e|match &e.action{
-            Action::Store(_)=>true,
-            Action::Bulk(op,_)=>op.writes(),
-            _=>false,
-        }).map(|e|e.position)
+        self.effects.iter().find(|e|matches!(e.action.store_operand(),Some((_,true)))).map(|e|e.position)
+    }
+}
+
+impl Action {
+    // Optional destinations (NULL endptr, time(NULL), snprintf(NULL,0,...))
+    // participate in alias checking but do not require a storage grant.
+    fn store_operand(&self)->Option<(usize,bool)>{
+        use crate::library::Library::*;
+        match self {
+            Self::Store(_)|Self::Library(Strcpy|Strcat)=>Some((0,true)),
+            Self::Bulk(op,_) if op.writes()=>Some((0,true)),
+            Self::Library(Clock)=>Some((1,true)),
+            Self::Library(Time|Strncpy)|Self::Snprintf(_)=>Some((0,false)),
+            Self::Library(Strtol|Strtoul)=>Some((1,false)),
+            _=>None,
+        }
     }
 }

@@ -144,7 +144,7 @@ pub(super) fn check_bank(tid:i32,sites:&HardwareSlots,installed:bool)->Result<()
     for (note,kind,requested) in [(EXEC,"execution",exec),(WATCH,"watch",watch)]{
         let bank=Bank::read(tid,note)?;
         if requested.len()>bank.capacity{
-            return Err(error(format!("C_SLOTS: thread {tid} has {} {kind} slots for {} requested sites. Reduce the group or choose aidbg_software_breakpoint for code.",bank.capacity,requested.len())))
+            return Err(error(format!("C_SLOTS: thread {tid} has {} {kind} slots for {} requested sites. Reduce the group or choose aidbg_breakpoint(location, software) for code.",bank.capacity,requested.len())))
         }
         for i in 0..bank.capacity {
             let ctrl=bank.words[2+2*i];

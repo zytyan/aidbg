@@ -167,9 +167,9 @@ struct CArgs {
     client: Option<PathBuf>,
     /// A UTF-8 .c file on the debugger server. Relative to the server working directory.
     server: Option<String>,
-    /// Linux TID required for target function calls. Also restricts all event blocks to this thread. Omit for reads, script storage and all-thread observation. Write the pause scope in C.
+    /// Select the Linux thread for native calls or filter events. Even with tid, atoi(s) runs in the VM. Use aidbg_run_in_target(atoi(s)) for the target's atoi. Omit tid for reads and per-breakpoint tid(...) filters.
     tid: Option<i32>,
-    /// done waits for completion. For an external trigger, armed waits for the first event block or group to be installed or the program to end.
+    /// Omit for normal service traffic. The default waits for completion. Use armed only if you must trigger the event in a separate action after installation.
     until: Option<String>,
     /// How long to wait for a reply. 0 returns a script_id immediately. Timeout leaves execution running.
     result_wait_ms: Option<u32>,
@@ -453,7 +453,7 @@ impl rmcp::ServerHandler for Mcp {
                 "c_run" => args.keys().find(|k| !matches!(k.as_str(), "src"|"client"|"server"|"result_wait_ms"|"tid"|"until"))
                     .map(|key| {
                         let key = &key[..key.floor_char_boundary(128.min(key.len()))];
-                        format!(r#"unknown field `{key}`. Use c_run({{src: "int main(void){{return 42;}}"}}). For a file use client or server instead of src."#)
+                        format!(r#"unknown field `{key}`. Use c_run({{src: "extern unsigned target_word; int main(void){{return target_word;}}"}}) with a real symbol. For a file use client or server instead of src."#)
                     }),
                 _ => None,
             };
@@ -569,7 +569,7 @@ impl rmcp::ServerHandler for Mcp {
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Quick Start with docs({}). Use section c for DWARF, aidbg_gdb, target_local, threads, frames, breakpoints, watchpoints, returns, signals, syscalls, aidbg_pause and target calls. Use guide for worked examples, core_dump for offline inspection or all for the full guide."
+        description = "Quick Start with docs({}). Use section c for VM library functions, sleep, aidbg_run_in_target, DWARF, aidbg_gdb, target_local, threads, frames, breakpoints, watchpoints, returns, signals, syscalls, aidbg_pause and target calls. Use guide for worked examples, core_dump for offline inspection or all for the full guide."
     )]
     async fn docs(&self, Parameters(args): Parameters<DocsArgs>) -> CallToolResult {
         #[derive(serde::Serialize, Default)]

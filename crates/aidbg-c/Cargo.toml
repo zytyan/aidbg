@@ -9,6 +9,8 @@ publish = false
 aidbg-expr = { path = "../aidbg-expr" }
 cranelift-codegen = { version = "=0.139.1", default-features = false, features = ["std", "host-arch"] }
 cranelift-frontend = { version = "=0.139.1", default-features = false, features = ["std"] }
+memchr = "2"
+rustix = { version = "1", features = ["time"] }
 target-lexicon = "0.13"
 
 [build-dependencies]

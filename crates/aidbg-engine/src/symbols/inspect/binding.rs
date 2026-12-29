@@ -290,10 +290,11 @@ impl CFramePlan {
     }
 
     pub(super) fn new(name:&str)->Self { Self {name:name.into(),entry:None,code:vec![],alternatives:vec![]} }
+    pub(super) fn is_empty(&self)->bool {self.alternatives.is_empty()}
     pub(super) fn add(&mut self,image:&offline::DwarfImage,cu:DebugInfoOffset,die:Offset,ty:Offset,graph:type_graph::Graph)->Result<()> {
         if let Some((_,_,_,_,first))=self.alternatives.first()
             && (!first.same_layout(&graph) || first.is_reference(first.root)!=graph.is_reference(graph.root)) {
-            return Err(error(format!("C_LOCAL_AMBIGUOUS: incompatible declarations of {:?} in {} and {}. Use the matching aidbg_breakpoint or name the caller in aidbg_frame(1, \"caller_function\").",
+            return Err(error(format!("C_LOCAL_AMBIGUOUS: incompatible declarations of {:?} in {} and {}. Use a literal function name in aidbg_breakpoint(\"function\") or name the caller in aidbg_frame(1, \"caller_function\").",
                 self.name,first.module.display(),graph.module.display())));
         }
         if self.alternatives.len()>=256 {return Err(error("C_LOCAL_AMBIGUOUS: too many frame declarations, select an entry with aidbg_breakpoint"))}
@@ -322,6 +323,14 @@ impl CFramePlan {
             g.root=element; g.identity=None;
         }
         Ok(g)
+    }
+    /// A frame's graph is still needed to validate the runtime binding. For
+    /// C declarations retain its exact origin so a field reached via the frame
+    /// and the same type named in the script can share one compiler record.
+    pub(super) fn type_origin(&self)->Option<(&Arc<cache::Data>,DebugInfoOffset,Offset)> {
+        let (data,cu,_,ty,graph)=self.alternatives.first()?;
+        if graph.is_reference(graph.root) {return None}
+        Some((data,*cu,*ty))
     }
     pub fn floating(&self)->bool {
         self.alternatives.iter().any(|(_,_,_,_,graph)| graph.nodes.iter().any(|n|

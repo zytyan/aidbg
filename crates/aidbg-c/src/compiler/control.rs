@@ -2,15 +2,15 @@
 //! Expanding a helper may require a frame, but returning from the helper
 //! never releases the caller's stop.
 use super::*;
-use crate::{BreakKind,Control,Info,Location,PauseScope,Site};
+use crate::{BreakKind,Control,Info,Location,PauseScope,Site,Window};
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Lifetime { Object(usize), Capture, Hit, Single, Group, Member, Iterator, Frame, Event(Info,Value) }
+pub(super) enum Lifetime { Object(usize), Capture, Query(u64,Value), Hit, Entry, Timer, Single, Group, Member, Iterator, Frame, Event(Info,Value) }
 impl Lifetime {
     pub(super) fn cleanup(self)->Action {
         match self {
             Self::Object(id)=>Action::Leave(id),
-            Self::Capture|Self::Event(..)=>Action::DropCapture,
+            Self::Capture|Self::Query(..)|Self::Event(..)=>Action::DropCapture,
             Self::Iterator=>Action::Control(Control::EndIter),
             Self::Frame=>Action::Control(Control::Unframe),
             Self::Member=>Action::Control(Control::Unselect),
@@ -64,116 +64,109 @@ fn arm<'a>(t:&frontend::Tree,n:&'a Node)->Result<Arm<'a>> {
         op=>{
             let kind=match op{
                 "aidbg_breakpoint"=>BreakKind::Hardware,
-                "aidbg_software_breakpoint"=>BreakKind::Software,
+                "software"=>BreakKind::Software,
                 "aidbg_return"=>BreakKind::Return,
                 _=>return Err(bad(n,crate::PROBE_HELP)),
             };
-            let [loc]=operands else{return Err(bad(n,crate::PROBE_HELP))};
+            let [loc,tids @ ..]=operands else{return Err(bad(n,crate::PROBE_HELP))};
+            let mut known=std::collections::BTreeSet::new();
+            for &id in tids {
+                if let Some(tid)=check_tid(t,id)? && !known.insert(tid){
+                    return Err(bad(&t[id],"List each thread once in tid(...)."))
+                }
+            }
             let location=if let Some(bytes)=module::literal(t,*loc){
                 let name=std::str::from_utf8(bytes).ok().map(str::trim)
                     .filter(|s|!s.is_empty() && s.len()<=1024 && !s.contains('\0'))
                     .ok_or_else(||bad(n,"Expected a nonempty UTF-8 location of at most 1024 bytes."))?;
-                operands=&[];
+                operands=tids;
                 Location::Name(name.to_owned())
             }else if t[*loc].ty.byte_pointer(){Location::StringPointer}
             else{Location::Address};
-            Site::Break{kind,location}
+            Site::Break{kind,location,tids:tids.len()}
         }
     };
     if operands.len()!=site.operands(){return Err(bad(n,crate::PROBE_HELP))}
     Ok(Arm{site,operands,statement:*body})
 }
 
-// The group is a list of entries. Never walk arbitrary C expressions or
-// helper bodies to infer which event subscriptions should be installed.
-fn group_sites(t:&frontend::Tree,id:Id)->Result<Vec<Arm<'_>>> {
-    let body=&t[id];
-    let mut sites=Vec::new();
-    let mut names=std::collections::BTreeSet::new();
-    if body.tag()!="block" {return Err(bad(body,"Expected a block of aidbg_breakpoint entries."))}
-    for &k in &body.kids {
-        if k==0 || t[k].tag()=="null_stmt" {continue}
-        let site=&t[k];
-        if site.tag()=="bp_single" {
-            return Err(bad(site,"Set the timeout once on aidbg_wait. Inside it write aidbg_breakpoint(\"work\") { ... } without another timeout."));
-        }
-        if site.tag()!="bp_site" {
-            return Err(bad(site,"Use aidbg_wait(1500) { aidbg_breakpoint(\"work\") { ... } }. Put filters inside a breakpoint. Put shared variables before aidbg_wait."));
-        }
-        let entry=arm(t,site)?;
-        if let Site::Break{location:Location::Name(name),kind}=&entry.site
-            && !names.insert((name.clone(),*kind==BreakKind::Return)) {
-            return Err(bad(site,"Use one block per distinct entry in this wait."))
-        }
-        sites.push(entry);
-    }
-    Ok(sites)
-}
-
 impl Lower<'_, '_> {
-    fn scope(&self)->Option<Lifetime> {
-        self.active.iter().rev().copied().find(|k|!matches!(k,Lifetime::Object(_)|Lifetime::Capture|Lifetime::Iterator|Lifetime::Frame|Lifetime::Event(..)))
+    pub(super) fn scope(&self)->Option<Lifetime> {
+        self.active.iter().rev().copied().find(|k|!matches!(k,Lifetime::Object(_)|Lifetime::Capture|Lifetime::Query(..)|Lifetime::Iterator|Lifetime::Frame|Lifetime::Event(..)))
     }
     pub(super) fn in_group(&self)->bool { matches!(self.scope(),Some(Lifetime::Group|Lifetime::Member)) }
     fn standalone(&self)->bool {
         self.scope().is_none() && self.nesting.first()!=self.program.unit.main.map(|id|(self.program.unit.id,id)).as_ref()
     }
-    fn frame_required(&self,n:&Node)->Result<()> {
+    pub(super) fn frame_required(&self,n:&Node)->Result<()> {
         match self.scope() {
             Some(Lifetime::Group)=>Err(Error::new("C_PAUSE_MEMBER",n.pos,"Choose a paused member first: aidbg_thread(tid) { aidbg_bt(4); }")),
-            None if !self.standalone()=>Err(Error::new("C_LOCAL_SCOPE",n.pos,"Read this inside aidbg_breakpoint or aidbg_pause(one(tid), 50) { ... }.")),
+            Some(Lifetime::Timer)|None if !self.standalone()=>Err(Error::new("C_LOCAL_SCOPE",n.pos,"Read this inside aidbg_breakpoint or aidbg_pause(one(tid), 50) { ... }.")),
             _=>Ok(())
         }
     }
-    pub(super) fn local(&mut self,n:&Node)->Result<()> {
+    fn capture(&mut self,n:&Node)->Result<Value> {
         self.frame_required(n)?;
         if !(1..=65536).contains(&n.ty.size) {
             return Err(Error::new("C_LOCAL_TYPE",n.pos,"A frame value needs a known size of 1 to 65536 bytes."));
         }
         let op=Control::Capture{name:n.name().into(),key:n.value,size:n.ty.size};
-        let ptr=self.effect(Action::Control(op),n.pos,&[])?;
+        self.effect(Action::Control(op),n.pos,&[])
+    }
+    pub(super) fn query_capture(&mut self,n:&Node)->Result<Place> {
+        // Reuse a snapshot only if it is still live on this control-flow path.
+        for lifetime in self.active.iter().rev() {
+            if let Lifetime::Query(key,ptr)=lifetime && *key==n.value {
+                return Ok(Place::Memory(Address::new(*ptr)))
+            }
+        }
+        let ptr=self.capture(n)?;
+        self.active.push(Lifetime::Query(n.value,ptr));
+        Ok(Place::Memory(Address::new(ptr)))
+    }
+    pub(super) fn local(&mut self,n:&Node)->Result<()> {
+        let ptr=self.capture(n)?;
         self.active.push(Lifetime::Capture);
         self.frame.bindings.insert(n.key,Place::Memory(Address::new(ptr)));
         Ok(())
     }
     fn query(&mut self,n:&Node,query:&str)->Result<Value>{
-        // Give the checker every static command before publishing the
-        // group. Print in source order, including the stop-dependent parts.
-        let mut ops=vec![];
-        for (i,part) in query.split([';','\n']).map(str::trim).filter(|p|!p.is_empty()).enumerate(){
-            if i>=16{return Err(bad(n,"Use at most 16 queries per aidbg_gdb call."))}
-            let words=part.split_whitespace().collect::<Vec<_>>();
-            let op=match words.as_slice(){
-                ["info"|"i","threads"]=>Control::ShowThreads,
-                ["info"|"i","signal"|"signals"]=>Control::ShowSignals(None),
-                ["info"|"i","signal"|"signals",name]=>Control::ShowSignals(Some((*name).into())),
-                ["info"|"i",what @ ("args"|"locals")]=>Control::ShowVariables{arguments:*what=="args"},
-                ["info"|"i","registers"|"reg"|"r",names @ ..]=>Control::ShowRegisters(names.iter().map(|s|(*s).to_owned()).collect()),
-                [cmd @ ("p"|"print"|"p/x"|"print/x"|"p/u"|"print/u"),reg]
-                    if reg.starts_with('$') && reg.len()>1 && reg[1..].bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_')=>{
-                    let name=reg[1..].to_owned();
-                    let hex=cmd.ends_with("/x") || (!cmd.contains('/') && matches!(name.as_str(),"pc"|"sp"|"rip"|"rsp"));
-                    Control::PrintRegister{name,hex}
+        use crate::gdb::{Command,commands};
+        let mark=self.mark();
+        let unit=self.frame.unit.clone();
+        let mut operands=n.kids[2..].iter();
+        let mut next=|tag:&str|operands.next().copied()
+            .filter(|&id|unit.tree[id].tag()==tag && !unit.tree[id].kids.is_empty())
+            .ok_or_else(||bad(n,"Use aidbg_gdb directly with a string literal."));
+        for op in commands(query,n.pos)? {
+            match op {
+                Command::Print{format,..}=>self.print_value(next("gdb_value")?,format,n.pos)?,
+                Command::Examine{count,width,format,..}=>self.examine(next("gdb_value")?,count,width,format,n.pos)?,
+                Command::Printf(_)=>{
+                    let args=&unit.tree[next("gdb_printf")?];
+                    self.library(n,"printf",&args.kids,false)?;
                 }
-                ["bt"|"backtrace",rest @ ..]=>{
-                    let count=match rest{[]=>Some(16),[n]=>n.parse().ok(),_=>None};
-                    Control::ShowTrace(count.filter(|v|(1..=64).contains(v)).ok_or_else(||bad(n,"Use aidbg_gdb(\"bt 8\") or aidbg_bt(8) with 1..64 frames."))?)
-                }
-                _=>{
-                    if let Some(Control::Gdb(batch))=ops.last_mut(){
-                        batch.push(';');
-                        batch.push_str(part);
-                        continue
+                Command::Frame(index)=>{
+                    self.frame_required(n)?;
+                    // Finish outstanding snapshots before changing frames. The
+                    // outer C scope (including its explicit locals) survives.
+                    self.restore(mark,n.pos)?;
+                    if self.active.contains(&Lifetime::Frame){return Err(bad(n,"Leave aidbg_frame before using frame N."))}
+                    if index!=0 {
+                        let id=self.imm(u64::from(index));
+                        self.effect(Action::Control(Control::Frame(None)),n.pos,&[id])?;
+                        self.active.push(Lifetime::Frame);
                     }
-                    Control::Gdb(part.into())
                 }
-            };
-            if !matches!(op,Control::Gdb(_)|Control::ShowThreads|Control::ShowSignals(_)){self.frame_required(n)?}
-            ops.push(op);
+                Command::Control(op)=>{
+                    if !matches!(op,Control::Gdb(_)|Control::ShowThreads|Control::ShowSignals(_)){self.frame_required(n)?}
+                    self.effect(Action::Control(op),n.pos,&[])?;
+                }
+            }
         }
-        let mut value=None;
-        for op in ops{value=Some(self.effect(Action::Control(op),n.pos,&[])?);}
-        value.ok_or_else(||bad(n,"Use a nonempty query such as aidbg_gdb(\"ptype Packet\")."))
+        if operands.next().is_some(){return Err(bad(n,"aidbg_gdb takes one string literal."))}
+        self.restore(mark,n.pos)?;
+        Ok(self.imm(0))
     }
     pub(super) fn control_call(&mut self,n:&Node,name:&str)->Result<Option<Value>> {
         let unit=self.frame.unit.clone();
@@ -181,20 +174,22 @@ impl Lower<'_, '_> {
         let int=n.ty.signed() && n.ty.size==4;
         let (op,arg)=match (name,n.kids.as_slice()){
             ("aidbg_tid",[_]) if int=>(Control::Tid,None),
+            ("aidbg_arg",[_,index]) if n.ty.ptr() && t[*index].ty.integer()=>{
+                if !self.standalone() && (self.scope()!=Some(Lifetime::Entry) || self.active.contains(&Lifetime::Frame)){
+                    return Err(bad(n,"Use aidbg_arg(0) in an aidbg_breakpoint at function entry. For a named parameter use target_local name;"))
+                }
+                (Control::Arg,Some(*index))
+            }
             ("aidbg_reg",[_,_]) if n.ty.kind==Kind::Unsigned && n.ty.size==8=>
                 (Control::Reg(literal(t,n,"Use a literal register name, e.g. aidbg_reg(\"pc\").")?),None),
-            ("aidbg_gdb",[_,_]) if int=>{
+            ("aidbg_gdb",[_,_,..]) if int=>{
                 let query=literal(t,n,"Use a literal query, e.g. aidbg_gdb(\"ptype /o Packet\").")?;
                 return self.query(n,&query).map(Some)
             }
             ("aidbg_monotonic_ms",[_]) if n.ty.kind==Kind::Unsigned && n.ty.size==8=>
                 return self.effect(Action::Control(Control::Monotonic),n.pos,&[]).map(Some),
-            ("aidbg_sleep_ms",[_,ms]) if int && t[*ms].ty.integer()=>{
-                if self.scope().is_some(){return Err(bad(n,"Leave the pause or event block before aidbg_sleep_ms(ms)."))}
-                if module::constant(t,*ms).is_some_and(|v|v>10000){return Err(bad(n,"Choose 0..10000 ms for aidbg_sleep_ms."))}
-                let arg=self.expr(*ms)?;
-                return self.effect(Action::Control(Control::Sleep),n.pos,&[arg]).map(Some)
-            }
+            ("aidbg_sleep_ms",[_,ms]) if int && t[*ms].ty.kind==Kind::Unsigned && t[*ms].ty.size==4=>
+                return self.delay(n,*ms,1_000_000).map(Some),
             ("aidbg_sleep_ms"|"aidbg_monotonic_ms",_)=>return Err(bad(n,"Include <aidbg.h> and use aidbg_monotonic_ms() or aidbg_sleep_ms(10).")),
             ("aidbg_watch_info"|"aidbg_siginfo"|"aidbg_syscall_info",[_]) if n.ty.ptr()=>{
                 let (kind,entry)=match name {
@@ -213,8 +208,8 @@ impl Lower<'_, '_> {
                 if module::constant(t,*count).is_some_and(|x| !(1..=64).contains(&x)) {return Err(bad(n,"Use aidbg_bt(1) through aidbg_bt(64)."))}
                 (Control::Backtrace,Some(*count))
             }
-            ("aidbg_breakpoint"|"aidbg_wait"|"aidbg_hit"|"aidbg_return"|"aidbg_software_breakpoint"|"aidbg_watchpoint"|"target_signal"|"aidbg_catch_syscall",_)=>return Err(bad(n,crate::PROBE_HELP)),
-            ("aidbg_frame"|"aidbg_iter"|"aidbg_frames"|"aidbg_threads"|"aidbg_pause"|"aidbg_thread"|"aidbg_tid"|"aidbg_reg"|"aidbg_bt"|"aidbg_local"|"aidbg_arg"|"aidbg_gdb",_)=>{
+            ("aidbg_breakpoint"|"aidbg_listen"|"aidbg_timeout"|"aidbg_hit"|"aidbg_wait"|"aidbg_software_breakpoint"|"aidbg_return"|"aidbg_watchpoint"|"target_signal"|"aidbg_catch_syscall",_)=>return Err(bad(n,crate::PROBE_HELP)),
+            ("aidbg_frame"|"aidbg_foreach"|"aidbg_frames"|"aidbg_threads"|"aidbg_pause"|"aidbg_thread"|"aidbg_tid"|"aidbg_reg"|"aidbg_bt"|"aidbg_local"|"aidbg_arg"|"aidbg_gdb",_)=>{
                 return Err(bad(n,"Use <aidbg.h>. Write aidbg_pause(one(tid), 50) { target_local name; } as a statement."));
             }
             _=>return Ok(None),
@@ -257,40 +252,72 @@ impl Lower<'_, '_> {
         self.restore(mark,n.pos)
     }
 
-    pub(super) fn observe_stmt(&mut self,n:&Node)->Result<()> {
+    pub(super) fn observe_stmt(&mut self,id:Id)->Result<()> {
         let unit=self.frame.unit.clone();
         let t=&unit.tree;
+        let n=&t[id];
         if self.scope().is_some(){return Err(bad(n,"Leave this stop before waiting again."))}
-        let [..,ms,body]=n.kids.as_slice() else{return Err(bad(n,"Expected a timeout and a breakpoint block."))};
-        if !t[*ms].ty.integer() || module::constant(t,*ms).is_some_and(|x|!(1..=10000).contains(&x)){
-            return Err(bad(&t[*ms],"Use 1 to 10000 ms for the entire window. Try 1500."));
+        // Evaluate every operand once in lexical order. The VM receives the
+        // window first, then each site's location and optional TIDs.
+        let mut args=vec![self.imm(0)];
+        let mut sites=vec![];
+        let mut names=std::collections::BTreeSet::new();
+        let mut timer=None;
+        let once=n.detail=="once";
+        let mut window=Window::Default{once};
+        let single=n.tag()=="bp_single";
+        let arms=if single{std::slice::from_ref(&id)}else{&n.kids};
+        for &arm_id in arms {
+            let entry=&t[arm_id];
+            if entry.tag()=="bp_timeout" {
+                let [ns,body]=entry.kids[..] else{return Err(bad(entry,crate::PROBE_HELP))};
+                let signed=t[ns].ty.signed();
+                if module::constant(t,ns).is_some_and(|x|x==0 || signed && (x as i64)<0) {
+                    return Err(bad(&t[ns],"Use a positive duration, e.g. aidbg_timeout(2s) { break; }."))
+                }
+                let value=self.expr(ns)?;
+                args[0]=if signed {
+                    let positive=self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan,value,0);
+                    let zero=self.imm(0);
+                    self.b.ins().select(positive,value,zero)
+                }else{value};
+                window=Window::Timeout{once};
+                timer=Some(body);
+                continue
+            }
+            let site=arm(t,entry)?;
+            if let Site::Break{location:Location::Name(name),kind,..}=&site.site
+                && !names.insert((name.clone(),*kind==BreakKind::Return)) {
+                return Err(bad(entry,"Use one block per distinct location in aidbg_listen."))
+            }
+            for &id in site.operands {args.push(self.expr(id)?);}
+            sites.push(site);
         }
-        let sites=if n.tag()=="bp_single" {
-            vec![arm(t,n)?]
-        }else{group_sites(t,*body)?};
-        if sites.is_empty(){return Err(bad(n,"Write aidbg_breakpoint(\"work\",1500) { ... } for one function."))}
-        if sites.len()>16{return Err(bad(n,"Use at most 16 entries per wait. Hardware capacity also depends on the target."))}
-        // Evaluate in source order. The wire representation always starts
-        // with the timeout, followed by the entry operands in lexical order.
-        let mut args=Vec::new();
-        let timeout=if n.tag()=="bp_group"{Some(self.expr(*ms)?)}else{None};
-        for arm in &sites {for &id in arm.operands {args.push(self.expr(id)?);}}
-        args.insert(0,match timeout{Some(v)=>v,None=>self.expr(*ms)?});
+        if single{
+            let ms=n.kids[n.kids.len()-2];
+            if module::constant(t,ms).is_some_and(|x|!(1..=10000).contains(&x)){
+                return Err(bad(&t[ms],"Use 1 to 10000 ms for this event, or aidbg_listen with aidbg_timeout(2s)."));
+            }
+            args[0]=self.expr(ms)?;
+            window=Window::Milliseconds;
+        }
+        if sites.is_empty(){return Err(bad(n,crate::PROBE_HELP))}
+        if sites.len()>16{return Err(bad(n,"Use at most 16 entries per listener. Hardware capacity also depends on the target."))}
         let yes=self.b.create_block();
         let end=self.b.create_block();
-        let ready=self.effect(Action::Control(Control::Wait{sites:sites.iter().map(|a|a.site.clone()).collect()}),n.pos,&args)?;
+        let ready=self.effect(Action::Control(Control::Wait{sites:sites.iter().map(|a|a.site.clone()).collect(),window}),n.pos,&args)?;
         self.branch(ready,yes,end);
         self.switch(yes);
         let outer=self.mark();
         self.active.push(Lifetime::Hit);
         let mark=self.mark();
-        let step=self.b.create_block();
         let close=self.b.create_block();
+        let step=if once{close}else{self.b.create_block()};
         self.frame.loops.push((close,Some(step),mark.0));
         // A delivered hit belongs to exactly one entry in this fixed group.
         // The final (or only) entry needs no additional trip through the VM.
         for (i,site) in sites.iter().enumerate() {
-            let next=if i+1<sites.len(){
+            let next=if i+1<sites.len() || timer.is_some(){
                 let hit=self.effect(Action::Control(Control::Hit(i as u32)),t[site.statement].pos,&[])?;
                 let handle=self.b.create_block();
                 let other=self.b.create_block();
@@ -298,6 +325,10 @@ impl Lower<'_, '_> {
                 self.switch(handle);
                 Some(other)
             }else{None};
+            self.active[outer.0]=match site.site {
+                Site::Break{kind:BreakKind::Hardware|BreakKind::Software,..}=>Lifetime::Entry,
+                _=>Lifetime::Hit,
+            };
             if let Some(info)=site.site.info(){
                 let ptr=self.effect(Action::Control(Control::Item(info)),n.pos,&[])?;
                 self.active.push(Lifetime::Event(info,ptr));
@@ -307,10 +338,18 @@ impl Lower<'_, '_> {
             self.jump(step);
             if let Some(block)=next {self.switch(block);}
         }
+        if let Some(body)=timer {
+            self.active[outer.0]=Lifetime::Timer;
+            self.statement(body)?;
+            self.restore(mark,n.pos)?;
+            self.jump(step);
+        }
         self.frame.loops.pop();
-        self.switch(step);
-        let again=self.effect(Action::Control(Control::Next),n.pos,&[])?;
-        self.branch(again,yes,end);
+        if !once {
+            self.switch(step);
+            let again=self.effect(Action::Control(Control::Next),n.pos,&[])?;
+            self.branch(again,yes,end);
+        }
         self.switch(close);
         self.restore(outer,n.pos)?;
         self.jump(end);
@@ -346,7 +385,7 @@ impl Lower<'_, '_> {
                 }
                 (frame_fields(t,*body,t[*item].key),Info::Frame,*item,*body,vec![self.expr(*count)?])
             }
-            _=>return Err(bad(n,"Use aidbg_iter(t in aidbg_threads()) { ... }.")),
+            _=>return Err(bad(n,"Use aidbg_foreach(t in aidbg_threads()) { ... }.")),
         };
         let decl=&t[item];
         if decl.ty.size!=kind.size(){return Err(bad(n,"Use the iterator item declarations from <aidbg.h>."))}

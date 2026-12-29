@@ -68,6 +68,11 @@ impl Lower<'_, '_> {
             let zero=self.imm(0);
             self.b.def_var(var,zero);
         }
+        // Const automatic objects need to accept their initializer, including
+        // a runtime aggregate copy, then reject writes through cast aliases.
+        if n.ty.constant() && let Place::Memory(Address{object:Some(i),..})=place {
+            self.effect(Action::Seal(i),n.pos,&[])?;
+        }
         Ok(place)
     }
 
@@ -150,7 +155,8 @@ impl Lower<'_, '_> {
                 if let Some(&i)=unit.globals.get(n.name()) {return self.object(i);}
                 Err(Error::new("C_BIND",n.pos,format!("no object declaration for {}",n.name())))
             }
-            "string_literal_expr"=>self.object(id),
+            "string_literal_expr"|"extern_var"=>self.object(id),
+            "gdb_local"=>self.query_capture(n),
             "compound_literal_expr"=>self.automatic(n,None),
             "deref_expr"=>{
                 let ptr=self.expr(n.child())?;
@@ -181,7 +187,7 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn member(&self,mut a:Address,n:&Node)->Result<Address> {
+    pub(super) fn member(&self,mut a:Address,n:&Node)->Result<Address> {
         let offset=u32::try_from(n.value/8).map_err(|_|Error::limit("large member offset"))?;
         a.offset=a.offset.checked_add(offset).ok_or_else(||Error::limit("member offset overflow"))?;
         a.shift=(n.value%8) as u8;

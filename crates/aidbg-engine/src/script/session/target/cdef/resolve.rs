@@ -144,13 +144,21 @@ impl TypeSource {
             Self::Core(core) => SymbolLookup::Core(core),
             Self::File(_) => return Err(error("symbol binding needs a process or core")),
         };
-        let rows = lookup.rows(name, SymbolMatch::Exact, filter, 2)?;
+        let rows = if kind=="text" && filter.is_none() && let Self::Live{root,..}=self {
+            lookup.extern_functions(root,name)?
+        }else{lookup.rows(name, SymbolMatch::Exact, filter, 2)?};
         let [symbol] = rows.as_slice() else {
             return Err(error(format!("expected a unique {kind} symbol {qualified:?}; use module!name")));
         };
         if symbol.kind.as_deref() != Some(kind) {
             return Err(error(format!("{qualified:?} is not a {kind} symbol")));
         }
+        let mut address=symbol.address;
+        let implementation=if symbol.ifunc {
+            let (entry,implementation)=self.function_entry(symbol,None)?;
+            address.0=entry;
+            implementation
+        }else{Some(name.to_string())};
         let graph = if let Some(graph) = declared {
             graph
         } else {
@@ -160,12 +168,15 @@ impl TypeSource {
                 Self::Live { dwarf, .. } if dwarf.is_empty() => symbol.module.as_deref(),
                 _ => filter,
             };
+            let Some(name)=implementation.as_deref() else {
+                return Err(error(format!("no DWARF name for the IFUNC implementation of {qualified:?}. Use c_run with tid and a C prototype.")))
+            };
             let mut matches = self.type_graphs(name, TypeNameMatch::Exact, true, 0, 2, module)?;
             if matches.len() != 1 || !matches!(matches[0].1.nodes[matches[0].1.root], Node::Function { .. }) {
                 return Err(error(format!("no unique DWARF function declaration for {qualified:?}. Use c_run with tid and a C prototype.")));
             }
             types.prefer(matches.pop().unwrap().1)
         };
-        Ok(api::GlobalVariable { graph, address: symbol.address })
+        Ok(api::GlobalVariable { graph, address })
     }
 }

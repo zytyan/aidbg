@@ -3,6 +3,8 @@ use std::ops::Range;
 mod parser;
 mod syntax;
 mod plan;
+mod examine;
+pub use examine::ExamineSpec;
 pub mod bytecode;
 pub use plan::Plan;
 pub use syntax::{Prepared, Syntax, syntax, syntax_with_types, needs_frame};

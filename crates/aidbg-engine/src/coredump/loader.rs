@@ -18,13 +18,7 @@ fn debug_record(
     const PROGRAM_HEADER_SIZE: u64 = 56;
     const MAX_DYNAMIC_BYTES: u64 = 64 * 1024;
     let auxv = fs::read(root.join("auxv"))?;
-    let aux = |kind: libc::c_ulong| {
-        auxv.as_chunks::<16>()
-            .0
-            .iter()
-            .find(|entry| word(entry.as_slice(), 0) == kind)
-            .map_or(0, |entry| word(entry, 8))
-    };
+    let aux = |kind| crate::procfs::aux_value(&auxv,kind);
     if aux(libc::AT_BASE) == 0 {
         return Ok(None);
     }

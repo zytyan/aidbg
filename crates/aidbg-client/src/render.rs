@@ -38,8 +38,16 @@ impl Presentation {
             if let Some(names)=result["definitions"].as_array().filter(|a|!a.is_empty()){
                 write!(heading,"  definitions {}",names.iter().map(scalar).collect::<Vec<_>>().join(", ")).unwrap()
             }
-            if result["calls"]["dispatched"].as_u64().unwrap_or_default()>0 {
-                write!(heading,"  calls {}/{} returned",result["calls"]["returned"],result["calls"]["dispatched"]).unwrap()
+            if let Some(count)=result["calls"]["dispatched"].as_u64() {
+                if count>0 {
+                    write!(heading,"  target calls {}/{count} returned",result["calls"]["returned"]).unwrap()
+                }else if result["terminal"]==true {
+                    heading.push_str("  0 target calls");
+                    if result["tid"].is_number() && result["rc"].is_number()
+                        && result["hits"]["observed"]==0 && result["pauses"]["requests"]==0 {
+                        heading.push_str("  VM functions stay local with tid. To call one in the target use aidbg_run_in_target(fn(args)).");
+                    }
+                }
             }
             if result["pauses"]["requests"].as_u64().unwrap_or_default()>0 {
                 let p=&result["pauses"];
@@ -47,8 +55,13 @@ impl Presentation {
                     scalar(&p["scope"]),p["timeout_ms"],p["entered"],p["new_stops"],p["total_us"],p["longest_us"],p["outstanding"]).unwrap()
             }
             let h=&result["hits"];
+            if let Some(us)=h["listen_us"].as_u64().filter(|&us|us>0) {
+                write!(heading,"  listening time {}.{:03} ms",us/1000,us%1000).unwrap()
+            }
             if h["observed"].as_u64().unwrap_or_default()>0 {
-                write!(heading,"  hits {}/{} delivered, {} µs max",h["delivered"],h["observed"],h["longest_us"]).unwrap()
+                write!(heading,"  hits {}/{} delivered, longest hit pause {} µs",h["delivered"],h["observed"],h["longest_us"]).unwrap()
+            }else if h["listen_us"].as_u64().is_some_and(|us|us>0) && result["terminal"]==true {
+                heading.push_str("  0 hits")
             }
             match h["watch_pc"].as_str(){
                 Some("after_access")=>heading.push_str("  Watch PC points after the access. 'before' is the previous sample."),

@@ -33,9 +33,15 @@ pub(crate) fn flush_stream(t:&Tree,n:&Node,local:impl Fn(u32)->bool)->Result<Opt
 }
 
 impl Output {
-    pub(super) fn prepare(name:&str,t:&Tree,n:&Node,local:impl Fn(u32)->bool)->Result<(Self,Vec<Id>)> {
-        let mut args=&n.kids[1..];
-        let pos=n.pos;
+    /// The query compiler supplies the conversions, including exact scalar
+    /// widths. No part of the command text is used as a printf format.
+    pub(crate) fn inspection(fmt:&str,count:usize)->Result<Self> {
+        let (parts,slots)=parse(fmt).map_err(Error::internal)?;
+        if slots!=count {return Err(Error::internal("inconsistent inspection layout"))}
+        Ok(Self{stream:Stream::Out,parts,literals:vec![None;count],putchar:false})
+    }
+
+    pub(super) fn prepare(name:&str,t:&Tree,pos:u32,mut args:&[Id],local:impl Fn(u32)->bool)->Result<(Self,Vec<Id>)> {
         let stream_id=match name {
             "fprintf"=>args.split_off_first(),
             "fputs"=>args.split_off_last(),
@@ -48,7 +54,7 @@ impl Output {
             "puts"=>"%s\n","fputs"=>"%s","putchar"=>"%c",
             _=>{
                 let Some(&id)=args.split_off_first() else{return Err(invalid(pos,"missing format string"));};
-                let text=literal(t,id).ok_or_else(||invalid(pos,"printf needs a literal format string"))?;
+                let text=literal(t,id).ok_or_else(||invalid(pos,format!("{name} needs a literal format string")))?;
                 std::str::from_utf8(text.split(|c|*c==0).next().unwrap()).map_err(|_|invalid(pos,"invalid UTF-8 format"))?
             }
         };

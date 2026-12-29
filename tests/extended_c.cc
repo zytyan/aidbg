@@ -34,6 +34,9 @@ struct __attribute__((packed, aligned(2))) Packet {
     unsigned id;
     Port *port;
 } packet{'P', 123, ports};
+enum ConnectionState { conn_open, conn_closed };
+struct Connection { ConnectionState state; } last_conn{conn_closed};
+Connection *current_conn = &last_conn;
 std::vector<int> ids;
 struct OptIf { unsigned package_type, panel_port, lane_bit_map; };
 struct Mixed { unsigned id; volatile unsigned flag; } mixed[343];
@@ -92,6 +95,17 @@ API double mix_fp(double a, float b, double c, float d, double e, double f,
 API unsigned record_count() { return ++calls; }
 API int running_tid() { return (int)syscall(SYS_gettid); }
 
+// Two resolvers with different lifecycles. Calling either resolver as an
+// ordinary function would return an address instead of the expected value.
+#if defined(__GLIBC__) && defined(__ELF__)
+API int chosen_sum(int x) {return x+17;}
+API int chosen_unused(int x) {return x-5;}
+API auto resolve_sum() -> int (*)(int) {return chosen_sum;}
+API auto resolve_unused() -> int (*)(int) {return chosen_unused;}
+extern "C" int fixture_sum(int) __attribute__((ifunc("resolve_sum")));
+extern "C" int fixture_unused(int) __attribute__((ifunc("resolve_unused")));
+#endif
+
 // Two live frames of the same function. Keep all the variables observable
 // at every instruction in the loop without stopping in a library function.
 struct MeterRow {
@@ -133,6 +147,13 @@ API unsigned add_to(unsigned *p, unsigned n) {
     last_pointer = (uintptr_t)p;
     ++calls;
     return *p += n;
+}
+struct PortLimits { unsigned max; };
+API int read_limits(unsigned id, PortLimits *out) {
+    ++calls;
+    if (id != 42) return -1;
+    out->max = 4;
+    return 0;
 }
 API unsigned start_async(unsigned *p) {
     unsigned *empty = nullptr;
@@ -232,6 +253,14 @@ extern "C" void run_operations(char, unsigned);
 #endif
 
 int main(int argc, char **argv) {
+#if defined(__GLIBC__) && defined(__ELF__)
+    if (fixture_sum(25)!=42) return 71;
+    // Some AArch64 libcs have no internal IRELATIVE slot for memcpy.
+    // Bind our import normally so the debugger has a real loader choice.
+    auto *volatile copy=&std::memcpy;
+    char result[4];
+    if (copy(result,"abc",sizeof result)!=result || result[1]!='b') return 72;
+#endif
     const rlimit limit{0,0};
     setrlimit(RLIMIT_CORE,&limit);
     if (argc > 1) prctl(PR_SET_PTRACER, std::atoi(argv[1]), 0,0,0);

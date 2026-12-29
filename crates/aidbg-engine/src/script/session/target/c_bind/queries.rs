@@ -3,8 +3,6 @@
 use super::*;
 use std::fmt::Write;
 
-const VALUE_HELP:&str=r#"For values in a hit use C expressions, aidbg_reg("pc") or aidbg_gdb("p/x $pc"). In aidbg_watchpoint use aidbg_watch_info()->before, ->after and ->pc. Use the separate gdb tool for x and general print expressions."#;
-
 fn words(s:&str)->(&str,&str) {
     let s=s.trim();
     s.split_once(char::is_whitespace).map_or((s,""),|(a,b)|(a,b.trim()))
@@ -14,7 +12,7 @@ impl CResolver<'_> {
     pub fn prepare_query(&mut self,query:&str,namespace:&cdef::Namespace)->Result<String>{
         let mut output=String::new();
         let mut count=0;
-        for part in query.split([';','\n']).map(str::trim).filter(|p|!p.is_empty()){
+        for part in aidbg_expr::split_commands(query).map_err(error)? {
             count+=1;
             if count>16{return Err(error("use at most 16 metadata queries per aidbg_gdb call"))}
             let (cmd,arg)=words(part);
@@ -34,8 +32,6 @@ impl CResolver<'_> {
                     };
                     writeln!(output,"The target architecture is \"{}\".",arch.gdb_name())?;
                 }
-                "p"|"print"|"x" if !arg.is_empty()=>return Err(error(VALUE_HELP)),
-                other if other.starts_with("x/") || other.starts_with("p/")=>return Err(error(VALUE_HELP)),
                 "ptype"|"ptype/o"|"whatis" if !arg.is_empty()=>{
                     let name=if cmd=="ptype" && sub=="/o"{rest}else{arg};
                     let text=expression::prepared_type(self.source,namespace,name,cmd!="whatis")?;

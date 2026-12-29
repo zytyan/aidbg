@@ -82,7 +82,7 @@ pub(crate) fn session_program(tid: i32, slots: &[Option<(u64, Kind)>]) -> Result
 /// Afterwards verify the exact addresses, widths and access modes written.
 pub(crate) fn check_bank(tid:i32,sites:&[(u64,Kind)],installed:bool)->Result<()>{
     let slots:Vec<_>=sites.iter().copied().map(Some).collect();
-    if sites.len()>SLOTS{return Err(error(format!("C_SLOTS: thread {tid} has {SLOTS} shared hardware slots for {} requested sites. Use fewer sites or explicitly choose aidbg_software_breakpoint for code.",sites.len())))}
+    if sites.len()>SLOTS{return Err(error(format!("C_SLOTS: thread {tid} has {SLOTS} shared hardware slots for {} requested sites. Use fewer sites or explicitly choose aidbg_breakpoint(location, software) for code.",sites.len())))}
     hardware::check_bank(tid,&hardware_layout(&slots)?,installed)
 }
 

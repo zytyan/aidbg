@@ -3,6 +3,8 @@
 mod expression;
 mod flow;
 mod control;
+mod inspect;
+mod library;
 use control::Lifetime;
 mod place;
 
@@ -220,31 +222,45 @@ impl Lower<'_, '_> {
         let t=&unit.tree;
         let id=module::callee(t,n).ok_or_else(||Error::unsupported(n.pos,"indirect call, declare a named function with a prototype"))?;
         let name=t[id].name();
-        if let Some(value)=self.control_call(n,name)? {return Ok(value);}
-        if name=="fflush" {
-            let stream=crate::output::flush_stream(t,n,|key|self.frame.bindings.contains_key(&key))?;
-            return self.effect(Action::Flush(stream),n.pos,&[]);
+        let forced=n.tag()=="target_call";
+        let ids=&n.kids[1..];
+        if forced {
+            if (module::RESERVED.contains(&name) && (name.starts_with("aidbg_") || name=="target_signal"))
+                || name.starts_with("__builtin_") {
+                return Err(Error::new("C_TARGET_CALL",n.pos,"Debugger operations and compiler builtins cannot run in the target. Use an ordinary named function."));
+            }
+            if matches!(name,"sleep"|"usleep"|"nanosleep") && self.scope().is_some() {
+                return Err(Error::new("C_CONTROL",n.pos,"Leave the pause or event block before sleeping."));
+            }
+            // The target may lack DWARF for its libc. Keep the same ABI
+            // checks even when the user explicitly selects the native call.
+            if let Some(op)=Bulk::named(name) { self.bulk_arguments(n,&op,ids)?; }
+            else { self.checked_library(n,name,ids,false)?; }
+        } else {
+            if let Some(value)=self.control_call(n,name)? {return Ok(value);}
+            if name=="fflush" {
+                let stream=crate::output::flush_stream(t,n,|key|self.frame.bindings.contains_key(&key))?;
+                return self.effect(Action::Flush(stream),n.pos,&[]);
+            }
+            if !unit.functions.contains_key(name) && self.env.helper(name).is_none()
+                && let Some(v)=self.library(n,name,ids,false)? {return Ok(v);}
         }
-        if matches!(name,"printf"|"puts"|"fputs"|"putchar"|"fprintf") {
-            let (plan,ids)=crate::output::Output::prepare(name,t,n,|key|self.frame.bindings.contains_key(&key))?;
-            let args=ids.into_iter().map(|a|self.expr(a)).collect::<Result<Vec<_>>>()?;
-            return self.effect(Action::Print(plan),n.pos,&args);
-        }
-        if let Some(op)=Bulk::named(name) && !unit.functions.contains_key(name) && self.env.helper(name).is_none() {
-            return self.bulk(n,op);
-        }
-        let args=n.kids[1..].iter().map(|a|self.expr(*a)).collect::<Result<Vec<_>>>()?;
-        if let Some(&f)=unit.functions.get(name) {return self.invoke(unit.clone(),f,&args);}
-        if let Some((other,f))=self.env.helper(name) {
-            self.program.dependencies.insert(name.into(),other.id);
-            return self.invoke(other.clone(),*f,&args);
+        // Lower each operand once with normal binding. Forcing the outer
+        // call must never redirect a nested helper or a debugger operation.
+        let args=ids.iter().map(|a|self.expr(*a)).collect::<Result<Vec<_>>>()?;
+        if !forced {
+            if let Some(&f)=unit.functions.get(name) {return self.invoke(unit.clone(),f,&args);}
+            if let Some((other,f))=self.env.helper(name) {
+                self.program.dependencies.insert(name.into(),other.id);
+                return self.invoke(other.clone(),*f,&args);
+            }
         }
         if self.in_group() {
             return Err(Error::new("C_CONTROL",n.pos,"Call the target after leaving the group pause. Other held threads may own locks."));
         }
         if name=="main" {return Err(Error::unsupported(n.pos,"the target main cannot be the script entry"));}
         if t[id].bits&1!=0 {return Err(Error::unsupported(n.pos,"variadic target call"));}
-        if t[id].bits&2!=0 && !args.is_empty() {return Err(Error::unsupported(n.pos,"provide an exact function prototype before calling the target"));}
+        if t[id].bits&2!=0 && (forced || !args.is_empty()) {return Err(Error::unsupported(n.pos,"provide an exact function prototype before calling the target"));}
         let params=n.kids[1..].iter().map(|i|Abi::of(t[*i].ty,n.pos)).collect::<Result<Vec<_>>>()?;
         let returns=Abi::of(n.ty,n.pos)?;
         let index=self.program.functions.len();
@@ -252,15 +268,21 @@ impl Lower<'_, '_> {
         self.effect(Action::Native(index),n.pos,&args)
     }
 
-    fn bulk(&mut self,n:&Node,op:Bulk)->Result<Value> {
-        let unit=self.frame.unit.clone();
-        let t=&unit.tree;
+    fn bulk_arguments(&self,n:&Node,op:&Bulk,ids:&[Id])->Result<[Id;3]> {
+        let t=&self.frame.unit.tree;
         let bad=||Error::new("C_ABI",n.pos,"Use the standard prototype from <string.h> for this memory operation.");
-        let &[_,a,b,len]=n.kids.as_slice() else{return Err(bad())};
+        let &[a,b,len]=ids else{return Err(bad())};
         let int=|ty:Ty|ty.kind==Kind::Signed && ty.size==4;
         if !t[a].ty.ptr() || t[len].ty.kind!=Kind::Unsigned || t[len].ty.size!=8
             || !(if matches!(op,Bulk::Fill){int(t[b].ty)}else{t[b].ty.ptr()})
             || !(if op.writes(){n.ty.void_pointer()}else{int(n.ty)}) {return Err(bad());}
+        Ok([a,b,len])
+    }
+
+    fn bulk(&mut self,n:&Node,op:Bulk,ids:&[Id])->Result<Value> {
+        let [a,b,len]=self.bulk_arguments(n,&op,ids)?;
+        let unit=self.frame.unit.clone();
+        let t=&unit.tree;
         let mut literals=[None,None];
         let mut args=vec![];
         for (i,id) in [a,b].into_iter().enumerate() {

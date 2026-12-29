@@ -103,7 +103,27 @@ const Lower = struct {
     }
     fn posOf(self: *const Lower, i: Index) u32 {
         const loc = self.tree.tokens.items(.loc)[self.tree.nodeTok(i) orelse return 0];
-        return if (loc.id == self.source) loc.byte_offset else 0;
+        return if (loc.id == self.source) loc.byte_offset else inject.query_sources.get(loc.id) orelse 0;
+    }
+
+    // The first child is the expression. Subsequent children describe its
+    // fields (or one array element), never a second evaluation of the base.
+    fn queryFields(self:*Lower,ty:Type,pos:u32,kids:*std.ArrayList(u32)) anyerror!void {
+        if (ty.isArray()) {
+            const elem = ty.elemType();
+            var nested:std.ArrayList(u32) = .empty;
+            try self.queryFields(elem,pos,&nested);
+            try kids.append(self.alloc,try self.push(.{ .tag=Bytes.of("gdb_field"), .ty=self.describe(elem,false), .pos=pos },nested.items));
+        } else if (ty.getRecord()) |rec| {
+            for (inject.queryRecord(rec).fields) |field| {
+                if (field.name == .empty) continue;
+                var nested:std.ArrayList(u32) = .empty;
+                try self.queryFields(field.ty,pos,&nested);
+                try kids.append(self.alloc,try self.push(.{ .tag=Bytes.of("gdb_field"), .pos=pos, .ty=self.describe(field.ty,false),
+                    .text=Bytes.of(self.mapper.lookup(field.name)), .value=field.layout.offset_bits,
+                    .bits=field.bit_width orelse 0 },nested.items));
+            }
+        }
     }
 
     fn initField(self: *Lower, pos: u32, rec: *const Type.Record, index: usize, child: Index) !u32 {
@@ -237,6 +257,18 @@ const Lower = struct {
             .decl_ref_expr => {
                 node.key = inject.refs.get(data.decl_ref) orelse data.decl_ref;
                 node.text = Bytes.of(t.tokSlice(data.decl_ref));
+                if (inject.query_refs.get(data.decl_ref)) |binding| {
+                    if (binding.reg) {
+                        node.tag = Bytes.of("gdb_register");
+                    } else if (binding.key) |key| {
+                        node.tag = Bytes.of("gdb_local");
+                        node.value = key;
+                    } else {
+                        node.tag = Bytes.of("extern_var");
+                        node.detail = try self.spelling(ty,"");
+                        if (ty.isArray() and !mayBatch(ty,0)) node.ty.flags |= 64;
+                    }
+                }
                 if (ty.is(.var_args_func)) node.bits |= 1;
                 if (ty.is(.old_style_func)) node.bits |= 2;
             },
@@ -277,7 +309,7 @@ const Lower = struct {
             .array_init_expr_two, .array_init_expr, .struct_init_expr_two, .struct_init_expr => {
                 node.tag = Bytes.of(switch (n.tag) {
                     .compound_stmt_two, .compound_stmt => "block",
-                    .call_expr, .call_expr_one => "call",
+                    .call_expr, .call_expr_one => if (inject.target_calls.contains(i)) "target_call" else "call",
                     else => "init",
                 });
                 if (inject.blocks.get(i)) |block| {
@@ -291,6 +323,16 @@ const Lower = struct {
                     const id = if (rec) |r| try self.initField(pos,r,j,child) else try self.lower(child);
                     if (id != 0) try kids.append(self.alloc,id);
                 }
+                if (inject.query_operands.get(i)) |operands| for (operands) |query| {
+                    const operand = query.values[0];
+                    const result_ty = t.nodes.items(.ty)[@intFromEnum(operand)];
+                    const at = self.posOf(operand);
+                    var values:std.ArrayList(u32) = .empty;
+                    for (query.values) |arg| try values.append(self.alloc,try self.lower(arg));
+                    if (!query.formatted) try self.queryFields(result_ty,at,&values);
+                    try kids.append(self.alloc,try self.push(.{ .tag=Bytes.of(if (query.formatted) "gdb_printf" else "gdb_value"), .pos=at,
+                        .ty=self.describe(result_ty,false) },values.items));
+                };
                 return self.push(node,kids.items);
             },
             .union_init_expr => {
@@ -321,8 +363,19 @@ const Lower = struct {
             .builtin_call_expr_one, .builtin_call_expr => {
                 const name = t.tokSlice(if (n.tag == .builtin_call_expr_one) data.decl.name else @intFromEnum(t.data[data.range.start]));
                 if (std.mem.eql(u8, name, "__builtin_return_address") or std.mem.eql(u8, name, "__builtin_frame_address"))
-                    return self.fail(pos,"C_UNSUPPORTED: inside a hit use aidbg_reg(\"pc\") for the current PC and aidbg_iter(f in aidbg_frames(2)) for caller PC and SP. In a write observation use aidbg_watch_info()->pc.");
-                return self.fail(pos,try std.fmt.allocPrint(self.alloc,"C_UNSUPPORTED: builtin {s} is unavailable in the debugger VM",.{name}));
+                    return self.fail(pos,"C_UNSUPPORTED: for the caller use aidbg_bt(3); inside the matching hit. Use aidbg_reg(\"pc\") for the current PC and aidbg_foreach(f in aidbg_frames(2)) for caller PC and SP. In a write observation use aidbg_watch_info()->pc.");
+                // Builtins have a token instead of a callee expression. Keep
+                // them distinct from user declarations and target symbols.
+                node.tag = Bytes.of("builtin");
+                node.text = Bytes.of(name);
+                if (n.tag == .builtin_call_expr_one) {
+                    if (data.decl.node == .none) return self.push(node,&.{});
+                    return self.push(node,&.{try self.lower(data.decl.node)});
+                }
+                var args: std.ArrayList(u32) = .empty;
+                for (t.data[data.range.start + 1 .. data.range.end]) |arg|
+                    try args.append(self.alloc,try self.lower(arg));
+                return self.push(node,args.items);
             },
             else => return self.fail(pos,try std.fmt.allocPrint(self.alloc,"C_UNSUPPORTED: {s}",.{@tagName(n.tag)})),
         }
@@ -369,6 +422,10 @@ fn errors(ctx: *anyopaque, comp: *aro.Compilation, src: aro.Source.Id) bool {
                 pos = msg.loc.byte_offset;
                 break;
             }
+            if (inject.query_sources.get(msg.loc.id)) |call| {
+                pos = call;
+                break;
+            }
         }
     }
     if (!found) return false;
@@ -399,7 +456,7 @@ fn parse(alloc: Allocator, ctx: *anyopaque, src: []const u8, prelude: []const u8
     comp.diagnostics.options.@"incompatible-pointer-types-discards-qualifiers" = .@"error";
     const builtins = try comp.generateBuiltinMacros(.include_system_defines);
     const source = try comp.addSourceFromBuffer("eval.c",src);
-    const stdio = try comp.addSourceFromBuffer("<output>",inject.output ++ "#include <stdint.h>\n#include <stddef.h>\n");
+    const stdio = try comp.addSourceFromBuffer("<output>",inject.output ++ "#include <stddef.h>\n");
     const env = try comp.addSourceFromBuffer("<session>",prelude);
     var pp = try aro.Preprocessor.initDefault(&comp);
     defer pp.deinit();
@@ -432,9 +489,16 @@ export fn aidbg_c_parse(ctx: *anyopaque, src: Bytes, prelude: Bytes, arm64: bool
     defer inject.reset(null);
     parse(scratch.allocator(),ctx,src.data[0..src.len],prelude.data[0..prelude.len],arm64) catch |err| {
         const detail = if (inject.failure) |reason| switch (reason) {
+            .query_literal => "C_GDB: Use one string literal, e.g. aidbg_gdb(\"p item->id; p/x $pc\").",
+            .query_write => "C_GDB: Queries are read-only. Use p item->id without calls, assignments or increments.",
+            .query_expr => "C_GDB: Use a read-only C expression such as p item->id or p/x $pc. For a large record, select a field.",
+            .target_call => "C_TARGET_CALL: use aidbg_run_in_target(function(args)) with one direct call and a fixed C prototype.",
             .local => "C_LOCAL_DECL: Inside a stopped frame write target_local name; without a type, initializer or frame number.",
-            .probe => "C_CONTROL: Use aidbg_breakpoint(\"work\", 1500) { ... } or aidbg_breakpoint(pc, 1500) { ... }. In aidbg_wait(1500) { aidbg_breakpoint(\"work\") { ... } } put the timeout on the group only. Other entries include aidbg_return(\"work\"), aidbg_software_breakpoint(\"file.c:42\"), aidbg_watchpoint(&x, sizeof x, AIDBG_WRITE), target_signal(SIGUSR1), aidbg_catch_syscall(SYS_read, AIDBG_ENTRY).",
-            .iter => "C_CONTROL: Include <aidbg.h>. Use aidbg_iter(t in aidbg_threads()) { ... } or, in a stopped thread, aidbg_iter(f in aidbg_frames(8)) { ... }.",
+            .probe => "C_CONTROL: Inside main use aidbg_listen(once) { aidbg_breakpoint(\"work\") { ... } } or aidbg_listen { aidbg_breakpoint(pc, software) { ... } aidbg_timeout(2s) { break; } }. Put shared variables before aidbg_listen.",
+            .options => "C_CONTROL: Use aidbg_breakpoint(\"work\", tid(t1, t2), hardware). Choose hardware or software once, and at most one nonempty tid(...). Put the timeout in aidbg_timeout(2s) { break; }.",
+            .timeout => "C_CONTROL: Use at most one aidbg_timeout(2s) { break; } inside aidbg_listen. The expression is an integer number of nanoseconds.",
+            .duration => "Duration literal overflows uint64_t nanoseconds. Use a smaller integer with ns, us, ms, s, min or h.",
+            .iter => "C_CONTROL: Include <aidbg.h>. Use aidbg_foreach(t in aidbg_threads()) printf(\"%d\\n\", t.tid); or, in a stopped thread, aidbg_foreach(f in aidbg_frames(8)) { ... }.",
             .frame => "C_CONTROL: Choose a stopped frame with aidbg_frame(1) { ... } or aidbg_frame(1, \"caller\") { target_local name; ... }.",
             .control => "C_CONTROL: Use aidbg_pause(one(tid), 50) { ... }, aidbg_pause(some(a, b), 50) { ... } or aidbg_pause(all, 50) { ... }. Choose a member with aidbg_thread(tid) { ... }.",
         } else if (inject.failed_initializer)

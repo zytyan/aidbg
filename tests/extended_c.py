@@ -229,7 +229,7 @@ def check_abi(c,app):
     assert not app.maps()
     for site,cmd in [("canary_site",b"z"),("low_stack_site",b"s")]:
         src = '#include <aidbg.h>\n' + ABI.replace("return "+ON_STACK+";",
-            f'aidbg_breakpoint("{site}",3000){{return {ON_STACK};}}return -1;')
+            f'aidbg_listen {{ aidbg_breakpoint("{site}"){{return {ON_STACK};}} aidbg_timeout(3000ms) {{ break; }} }}return -1;')
         probe=c.c(src,tid=app.pid,until="armed")
         assert probe["status"]=="armed",probe
         assert app.send(cmd)[2]==start+3
@@ -301,12 +301,17 @@ def main():
         try:
             if not args.abi:
                 with tempfile.TemporaryDirectory(prefix="aidbg-private-") as trial:
-                    with session(bins,executable,Path(trial),scratch=False) as (c,app):
+                    env=dict(os.environ,AIDBG_LISTEN_TIMEOUT_MS="80")
+                    with session(bins,executable,Path(trial),scratch=False,env=env) as (c,app):
+                        quiet=c.c('int main(){aidbg_listen(once){aidbg_breakpoint("check_site"){return -1;}}return 42;}')
+                        assert_rc(quiet,42)
+                        assert quiet["records"][0]["remaining_ms"]==80 and quiet["elapsed_ms"]>=80,quiet
                         check_private(c,app)
             with session(bins,executable,root) as (c,app):
                 check_abi(c,app)
                 if not args.abi:
                     check_live(c,app)
+                    check_library(c,app)
 
                     check_debug_init(c,app)
                     check_controls(c,app)
@@ -345,14 +350,21 @@ def check_private(c,app):
         int main(void) {
             unsigned seq[2]={0};
             int n=0;
-            aidbg_breakpoint("check_site", 4000) {
-                target_local sequence;
-                seq[n++]=sequence;
-                if (n==2) return seq[0]+seq[1];
+            aidbg_listen {
+                aidbg_breakpoint("check_site") {
+                    target_local item;
+                    target_local sequence;
+                    Port *next=item->next;
+                    if (!next || next->id!=sequence+1) return -2;
+                    seq[n++]=sequence;
+                    if (n==2) return seq[0]+seq[1];
+                }
+                aidbg_timeout(4000ms) { break; }
             }
             return -1;
         }''',until="armed")
     assert watch["status"]=="armed" and watch["role"]=="observer",watch
+    assert watch["records"][0]["remaining_ms"]==4000,watch
     reader=c.c(src)
     assert_rc(reader,165)
     assert reader["role"]=="reader" and output(reader)=="above 123\n",reader
@@ -365,11 +377,84 @@ def check_private(c,app):
         assert not page["calls"]["dispatched"] and page["restored"],page
     c.eval("int main(){char x[8]={0};return *x;}",0,thread=False)
     c.eval(src,165,"above 123\n",thread=True)
+    # A thread filter must never turn local operations into real libc calls.
+    for kwargs in ({},{"tid":app.pid}):
+        local=c.c(r'''#include <string.h>
+            #include <stdio.h>
+            #include <unistd.h>
+            #include <time.h>
+            #include <stdlib.h>
+            extern unsigned target_word;
+            int main(void) {
+                char buf[12];
+                struct timespec now, interval={0,1000000};
+                if(clock_gettime(CLOCK_MONOTONIC,&now) || nanosleep(&interval,0))return -1;
+                if(sleep(0) || usleep(5000) || time(NULL)<=0)return -2;
+                int n=snprintf(buf,sizeof buf,"x=%u",target_word);
+                if(n!=4 || strlen(buf)!=4 || strcmp(buf,"x=91") || strncmp(buf,"x",1))return -3;
+                return atoi(strchr(buf,'=')+1);
+            }''',**kwargs)
+        assert_rc(local,91)
+        assert local["role"]=="reader" and local["elapsed_ms"]>=6,local
+        assert local["shared_read"]==local["shared_written"]==local["map_us"]==0,local
+        assert not local["calls"]["dispatched"] and not local["pauses"]["new_stops"],local
+    c.rejects('#include <stdlib.h>\nint main(){return aidbg_run_in_target(atoi("37"));}',"C_THREAD_REQUIRED")
     c.rejects("int main(){static int keep=1;return keep;}","C_SHARED_UNAVAILABLE")
     c.rejects(FILENAME,"C_THREAD_REQUIRED")
     assert not app.maps() and app.send()[2]==count
     app.progress()
     print("Private reader and all-thread observer ran together without a scratchpad or mapping")
+
+
+def check_library(c,app):
+    count=app.send()[2]
+    # A local result can be a pointer into shared script storage. The C
+    # argument and the explicit outer target call each run exactly once.
+    page=c.c(r'''#include <string.h>
+        #include <stdlib.h>
+        extern int take_literal(const char *);
+        int main(void) {
+            char text[]="name=aidbg"; int i=0;
+            if (!aidbg_run_in_target(take_literal(strchr(text+i++,'=')+1)))return -1;
+            return i+atoi("4")+aidbg_run_in_target(atoi("37"));
+        }''',tid=app.pid)
+    assert_rc(page,42)
+    assert page["calls"]["dispatched"]==page["calls"]["returned"]==2,page
+    if platform.libc_ver()[0]=="glibc":
+        # Exercise the loader's actual choice, never call an IFUNC resolver as
+        # the declared function. A definition with no bound slot must fail.
+        page=c.c('extern int fixture_sum(int); int main(){return aidbg_run_in_target(fixture_sum(25));}',tid=app.pid)
+        assert_rc(page,42)
+        assert page["calls"]["dispatched"]==page["calls"]["returned"]==1,page
+        # The selected implementation, chosen_sum(int), has DWARF.
+        c.rejects("extern double fixture_sum(double); int main(){return fixture_sum(1.0);}","C_ABI",thread=True)
+        c.rejects("extern int fixture_unused(int); int main(){return fixture_unused(1);}","IFUNC",thread=True)
+        page=c.c(r'''#include <string.h>
+            int main(void){
+                char buf[8]={0};
+                if (aidbg_run_in_target(memcpy(buf,"abc",4))!=buf) return 1;
+                if (aidbg_run_in_target(strlen(buf))!=3) return 2;
+                if (aidbg_run_in_target(strcmp(buf,"abc"))) return 3;
+                return aidbg_run_in_target(strncmp(buf,"ab!",2));
+            }''',tid=app.pid)
+        assert_rc(page,0)
+        assert page["calls"]["dispatched"]==page["calls"]["returned"]==4,page
+    for body in ['snprintf((char *)&target_word,4,"abc");',
+                 'strcpy((char *)&target_word,"ab");',
+                 'clock_gettime(CLOCK_MONOTONIC,(struct timespec *)&target_word);']:
+        src='#include <stdio.h>\n#include <string.h>\n#include <time.h>\nextern unsigned target_word; extern unsigned record_count(void); int main(){char tmp[8]; record_count();'+body+'return tmp[0];}'
+        c.rejects(src,"C_WRITE_DENIED",thread=True)
+    c.rejects('extern int missing_forced(int); int main(){return aidbg_run_in_target(missing_forced(1));}',"C_BIND",thread=True)
+    c.rejects('#include <unistd.h>\nint main(){volatile unsigned n=11;return sleep(n);}',"C_LIMIT")
+    sid=c.c('#include <unistd.h>\nint main(){sleep(9);return 1;}',result_wait_ms=0)["script_id"]
+    await_phase(c,sid,"sleeping")
+    app.progress()
+    c.tool("script_cancel",script_id=sid)
+    result=c.wait(sid,result_wait_ms=2000)
+    assert result["phase"]=="cancelled" and result["restored"] and not result["calls"]["dispatched"],result
+    assert app.send()[2]==count
+    app.progress()
+    print("VM libc, cancellable sleep, checked destinations and per-call target binding passed")
 
 
 def check_debug_init(c,app):
@@ -381,6 +466,7 @@ def check_debug_init(c,app):
         return tail+item.kind+item.flags+item.ready+item.id+partial.kind+partial.id+partial.ready;
     }''',72)
     c.eval('int main(){struct OptIf p={15u,1u,0xffffffffu};return p.package_type+p.panel_port+(p.lane_bit_map==~0u);}',17)
+    c.eval('int main(){OptIf zero{}, p{15u,1u,0xffffffffu};return zero.package_type+p.package_type+p.panel_port+(p.lane_bit_map==~0u);}',17,thread=False)
     c.eval('int main(){struct OptIf p; p.package_type=15; p.panel_port=1; return p.package_type+p.panel_port;}',16)
     c.eval("int main(){struct Packet p={'A',42,0};return p.tag+p.id;}",107)
     c.eval("int main(){static OptIf p={.panel_port=2}; return p.panel_port;}",2,thread=False)
@@ -441,11 +527,14 @@ def check_live(c,app):
         extern unsigned first_total;
         int main(void) {
             int first=0;
-            aidbg_breakpoint("check_site", 4000) {
-                target_local sequence;
-                first_total+=sequence;
-                if (first) return first==aidbg_tid() ? -2 : first_total;
-                first=aidbg_tid();
+            aidbg_listen {
+                aidbg_breakpoint("check_site") {
+                    target_local sequence;
+                    first_total+=sequence;
+                    if (first) return first==aidbg_tid() ? -2 : first_total;
+                    first=aidbg_tid();
+                }
+                aidbg_timeout(4000ms) { break; }
             }
             return -1;
         }''',until="armed")
@@ -502,47 +591,74 @@ def check_controls(c,app):
     app.progress()
     print("Permission, signature, location, control and capacity refusals with no user calls")
 
+def c_example(text,key):
+    matches=[src for src in re.findall(r'```c\n(.*?)```',text,re.S) if key in src]
+    assert len(matches)==1,(key,len(matches))
+    return matches[0]
+
 def check_workflow(c,app):
     intro=c.instructions
     assert "c_run" in intro and "script_run" not in intro
-    blocks=re.findall(r'```c\n(.*?)```',intro,re.S)
-    assert len(blocks)==5, intro
-    c.eval("extern unsigned target_word; int main(void){return target_word;}",91,thread=False)
-    c.eval(blocks[0],0,"ready=229\n",thread=False)
+    assert 'until:"armed"' not in intro and 'aidbg_bt(3)' in intro
+    assert "C++" not in intro and "PortLimits limits = {0};" in intro
+    assert 'extern Port ports[];' in intro and 'c->state == conn_closed' in intro
+    # Keep at least 70% of the default help in copyable examples.
+    blocks=re.findall(r'^```(?:c)?\n(.*?)^```',intro,re.M|re.S)
+    assert sum(len(block.encode()) for block in blocks)*10 >= len(intro.encode())*7
+    assert all("int main(void)" in src for src in re.findall(r'```c\n(.*?)```',intro,re.S))
+    [first]=re.findall(r'^c_run\(\{src:"([^"]+)"\}\)$',blocks[0],re.M)
+    c.eval(first,123,thread=False)
+    c.eval(c_example(intro,"extern Port ports[];"),0,"ready=229\n",thread=False)
+    c.eval(c_example(intro,"conn_closed"),1,thread=False)
+    c.rejects("extern Port ports[]; int main(void){return ports[343].id;}","C_BOUNDS")
+    c.rejects("extern Port ports[]; int main(void){return sizeof ports;}","C_CHECK")
     before=app.send()[0]
-    watch=c.c(blocks[1],until="armed")
+    match=c_example(intro,"target_local sequence;")
+    watch=c.c(match,until="armed")
     assert watch["status"]=="armed",watch
     sid=watch["script_id"]
     assert c.wait(sid,after=0,result_wait_ms=0)["records"][0]["kind"]=="armed"
     c.eval(ARRAY,0,"sum=39066\n",thread=False)
     app.send(b"h")
+    if before%343 >= 2 and before%343%3 == 0:
+        before+=1
+        app.send(b"h")
     got=c.wait(sid)
     assert_rc(got,0)
+    assert got["hits"]["listen_us"]>=got["hits"]["longest_us"]>0,got
     assert f"tid={app.pid} seq={before} id=" in output(got) and "timeout" not in output(got),got
     assert c.wait(sid)==got
-    wrong_width=blocks[2].replace("before=%lu after=%lu","before=%u after=%u")
+    writer=c_example(intro,"aidbg_watchpoint(")
+    wrong_width=writer.replace("before=%lu after=%lu","before=%u after=%u")
     refused=c.c(wrong_width,until="armed",invalid=True)
     assert "Use %lu" in refused["error"] and refused["pauses"]["install_us"]==0,refused
     before=app.send()[0]
-    watch=c.c(blocks[2],until="armed")
+    watch=c.c(writer,until="armed")
     assert watch["status"]=="armed",watch
     app.send(b"h")
     sample=c.wait(watch["script_id"])
     assert_rc(sample,0)
     assert f"before={before} after={before+1}" in output(sample) and "timeout" not in output(sample),sample
-    for block in blocks[1:3]:
+    for block in (match,writer):
         # A quiet service should follow only the timeout branch.
-        src=re.sub(r", (3000|1000)\) \{", ", 75) {",block)
+        src=re.sub(r", (3000|1000)\) \{", ", 75) {",block).replace("aidbg_timeout(3s)", "aidbg_timeout(75ms)")
         armed=c.c(src,until="armed")
         assert armed["status"]=="armed",armed
         page=c.wait(armed["script_id"])
         assert_rc(page,1)
         assert output(page)=="timeout\n" and page["restored"] and not page["hits"]["delivered"],page
-    c.eval(blocks[3].replace("3142",str(app.pid)),0,thread=False)
-    c.eval(blocks[4],0,"result=42 value=42\n")
+        assert page["hits"]["listen_us"]>=70000 and page["hits"]["longest_us"]==0,page
+    c.eval(c_example(intro,"aidbg_pause(one(").replace("3142",str(app.pid)),0,thread=False)
+    limits=c_example(intro,"PortLimits limits")
+    calls=app.send()[2]
+    c.eval(limits,0,"index=1 value=5 max=4 over=1\n")
+    c.eval(limits.replace("!= 42","!= 9999"),1,"no match\n")
+    assert app.send()[2]==calls+1
     for section,count in [("guide",2),("c",3)]:
         text=c.text("docs",section=section)
-        [src]=[s for s in re.findall(r'```c\n(.*?)```',text,re.S) if "aidbg_wait(" in s]
+        if section=="guide":
+            assert limits in text
+        src=c_example(text,'aidbg_breakpoint("ready")')
         group=c.c(src,until="armed")
         assert group["active"]["sites"]==["check_site","ready"],group
         for _ in range(count):
@@ -568,6 +684,9 @@ def check_event_examples(c,app,reference):
     assert match and c.gdb("p/x $").strip()==match[1],printed
     assert match[1] in c.gdb("info address check_site")
     assert c.gdb("p/x &check_site").strip()==match[1]
+    assert c.gdb("p/x check_site").strip()==match[1]
+    words=c.gdb("p/x status_words").strip()
+    assert words.startswith("{") and words.endswith("}") and len(words.split(","))==47,words
     code=c.gdb("x/3i dispatch_check")
     rows=re.findall(r"(0x[0-9a-f]+) <dispatch_check(?:\+(0x[0-9a-f]+))?>",code)
     assert len(rows)==3 and not rows[0][1],code
@@ -602,18 +721,29 @@ def check_event_examples(c,app,reference):
         else:
             app.progress()
 
-    # Execute the single-statement recipes copied from the MCP instructions.
+    # Use both real TIDs. One dispatch calls check_site, then a direct call
+    # to check_site finishes the group.
+    peer=next(t.name for t in Path(f"/proc/{app.pid}/task").iterdir() if t.name!=str(app.pid))
+    src=c_example(c.instructions,"++dispatches").replace("3142, 3143",f"{app.pid}, {peer}")
+    group=c.c(src,until="armed")
+    assert group["active"]["sites"]==["dispatch_check","check_site"],group
+    app.send(b"k")
+    app.send(b"h")
+    page=c.wait(group["script_id"])
+    assert_rc(page,0)
+    assert output(page)=="checks=2 dispatches=1\n" and page["hits"]["delivered"]==3,page
+    check_progress(page)
+
+    # Submit each complete Quick Start program as printed.
     reg="w0" if platform.machine()=="aarch64" else "eax"
-    for op,site,trigger,fields in [
-        ("aidbg_software_breakpoint","check_site",b"h",(f"tid={app.pid} pc=",)),
-        ("aidbg_return","dispatch_check",b"k",(f"tid={app.pid} {reg}=42",)),
-        ("target_signal","",b"u",("signo=10",f"sender={app.pid}")),
-        ("aidbg_catch_syscall","",b"o",("/dev/null rc=","failed=0")),
+    sequence=app.send()[0]
+    for key,trigger,fields in [
+        ("aidbg_arg(0)",b"h",(f"tid={app.pid} pc=",f"seq={sequence}\n","id=")),
+        ("aidbg_return(",b"k",(f"tid={app.pid} {reg}=42",)),
+        ("target_signal(",b"u",("signo=10",f"sender={app.pid}")),
+        ("aidbg_catch_syscall(",b"o",("/dev/null rc=","failed=0")),
     ]:
-        [recipe]=[s for s in c.instructions.split("`") if s.startswith(op+"(")]
-        body=recipe.replace('"work"',f'"{site}"').replace('eax',reg)
-        include="#include <sys/syscall.h>\n" if op=="aidbg_catch_syscall" else ""
-        src="#include <aidbg.h>\n"+include+"int main(void){"+body+" return 1;}"
+        src=c_example(c.instructions,key).replace("eax",reg)
         armed=c.c(src,until="armed",tid=app.pid)
         assert armed["status"]=="armed",armed
         app.send(trigger)
@@ -621,19 +751,31 @@ def check_event_examples(c,app,reference):
         assert_rc(page,0)
         assert all(s in output(page) for s in fields) and page["restored"],page
         check_progress(page)
-    blocks=re.findall(r'```c\n(.*?)```',c.text("docs",section="c"),re.S)
+    reference_text=c.text("docs",section="c")
     def example(key):
-        [src]=[s for s in blocks if key in s]
-        return src
+        return c_example(reference_text,key)
+    # These complete examples appear in both documents. Run each only once.
+    for key in ("p ports[i].id","usleep(100000)","snprintf(text,","aidbg_run_in_target(atoi(text))",
+                "aidbg_foreach(t in aidbg_threads()","aidbg_frame(1,"):
+        assert c_example(c.instructions,key)==example(key),key
+    c.eval(example("p ports[i].id"),0,"42\n37\n91\n",thread=False)
+    sample=c.c(example("usleep(100000)"))
+    assert_rc(sample,0)
+    first,last=map(int,output(sample).strip().split(" -> "))
+    assert last>first and not sample["calls"]["dispatched"] and not sample["pauses"]["new_stops"],sample
+    c.eval(example("snprintf(text,"),0,"word=91 (2 digits)\n",thread=False)
+    c.eval(example("aidbg_run_in_target(atoi(text))"),0,"local=37 target=37\n")
     for key,fields in [
         ('aidbg_gdb("ptype /o Packet',("total size","tag","port","unsigned int","argument item","argument sequence")),
-        ("aidbg_iter(t in aidbg_threads()", (f"tid={app.pid} ",)),
+        ("x/1uw &target_word",(": 91\n",'"ready"\n123\n0x')),
+        ("aidbg_foreach(t in aidbg_threads()", (f"tid={app.pid} ",)),
     ]:
         page=c.c(example(key))
         assert_rc(page,0)
         assert not page["pauses"]["new_stops"] and all(f in output(page) for f in fields),page
     for key,trigger,rc,expected in [
-        ("aidbg_software_breakpoint(site",b"h",0,"pc="),
+        ("aidbg_breakpoint(site, software)",b"h",0,"pc="),
+        ("frame 1; info locals; p caller_key",b"k",0,"caller_key"),
         ("aidbg_frame(1,",b"k",42,"caller_key"),
         ("aidbg_watchpoint(",b"h",0," -> "),
         ("aidbg_return(",b"k",42,""),
@@ -656,11 +798,12 @@ def check_event_examples(c,app,reference):
 def check_breakpoint_scopes(c,app):
     header="#include <aidbg.h>\n"
     for body,code,hint in [
-        ('if(aidbg_wait(100)){if(aidbg_hit("check_site"))return 1;}',"C_CHECK","aidbg_breakpoint"),
-        ('while(aidbg_wait(100)){if(aidbg_hit("check_site"))break;}',"C_CHECK","aidbg_breakpoint"),
-        ('aidbg_wait(100){aidbg_breakpoint("ready",100){break;}}',"C_CONTROL","timeout once"),
-        ('aidbg_wait(100){if(1)aidbg_breakpoint("ready"){break;}}',"C_CONTROL","filters inside"),
-        ('aidbg_wait(100){aidbg_breakpoint("ready"){}aidbg_breakpoint("ready"){}}',"C_CONTROL","distinct"),
+        ('if(aidbg_wait(100)){if(aidbg_hit("check_site"))return 1;}',"C_CHECK","aidbg_listen"),
+        ('while(aidbg_wait(100)){if(aidbg_hit("check_site"))break;}',"C_CHECK","aidbg_listen"),
+        ('aidbg_breakpoint("ready",100){break;}',"C_CONTROL","aidbg_listen"),
+        ('aidbg_listen{if(1)aidbg_breakpoint("ready"){break;}}',"C_CONTROL","aidbg_listen"),
+        ('aidbg_listen{aidbg_breakpoint("ready"){}aidbg_breakpoint("ready"){}}',"C_CONTROL","distinct"),
+        ('aidbg_listen{aidbg_breakpoint("ready",hardware,software){}}',"C_CONTROL","hardware or software"),
     ]:
         page=c.rejects(header+"int main(void){"+body+"return 0;}",code)
         assert hint in page["error"] and not page["hits"]["observed"],page
@@ -671,19 +814,23 @@ def check_breakpoint_scopes(c,app):
     src=header+'''extern volatile unsigned target_word;
         int main(void) {
             unsigned first=0;
-            if(target_word!=91) aidbg_breakpoint("on_stack", 1000){return -1;}
-            aidbg_breakpoint("check_site", 2000){
-                target_local sequence;
-                first=sequence;
-                break;
+            if(target_word!=91) aidbg_listen { aidbg_breakpoint("on_stack"){return -1;} aidbg_timeout(1000ms) { break; } }
+            aidbg_listen {
+                aidbg_breakpoint("check_site"){
+                    target_local sequence;
+                    first=sequence;
+                    break;
+                }
+                aidbg_timeout(2000ms) { break; }
             }
-            aidbg_wait(2000){
+            aidbg_listen {
                 aidbg_breakpoint("ready"){return -2;}
                 aidbg_breakpoint("check_site"){
                     target_local sequence;
                     if(sequence==first+1)continue;
                     return sequence==first+2 ? 0 : -3;
                 }
+                aidbg_timeout(2000ms) { break; }
             }
             return -4;
         }'''
@@ -891,12 +1038,13 @@ def check_observers(c,app):
     # A fault inside a two-site hit must remove the whole group, without
     # taking the concurrent reader's output or affecting its ownership.
     src=r'''int main(void){
-        aidbg_wait(4000){
+        aidbg_listen {
             aidbg_breakpoint("ready"){return 2;}
             aidbg_breakpoint("check_site"){
                 puts("inside");
                 return printf("%s",(char*)1);
             }
+            aidbg_timeout(4000ms) { break; }
         }
         return -1;
     }'''
@@ -934,11 +1082,14 @@ def check_observers(c,app):
     for cmd,count in ((b"B",2),(b"H",5)):
         sid=arm(f'''int main(void){{
             int seen=0, sum=0;
-            aidbg_breakpoint("check_site", 3000) {{
-                target_local sequence;
-                sum+=sequence;
-                for(int j=0;j<8;++j) if(!aidbg_tid()) return -2;
-                if(++seen=={count}) return sum;
+            aidbg_listen {{
+                aidbg_breakpoint("check_site") {{
+                    target_local sequence;
+                    sum+=sequence;
+                    for(int j=0;j<8;++j) if(!aidbg_tid()) return -2;
+                    if(++seen=={count}) return sum;
+                }}
+                aidbg_timeout(3000ms) {{ break; }}
             }}
             return -1;
         }}''')

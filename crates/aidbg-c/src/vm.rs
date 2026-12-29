@@ -3,6 +3,7 @@
 use crate::{Abi,Definitions,Error,Program,Result,Stream,
     bytecode::{Access,Action,Bulk,Instruction},module::Key,numeric};
 use std::{collections::BTreeSet,sync::Arc,time::{Duration,Instant}};
+mod library;
 
 const WINDOW:usize=65536;
 const MAX_INSTRUCTIONS:u64=8_000_000;
@@ -210,7 +211,7 @@ impl Execution {
             let i=id as usize;
             let o=&self.program.objects[i];
             let b=self.objects[i];
-            if !b.active || b.generation!=ptr.generation || addr<b.base || o.size!=0 && end>range(b.base,o.size)? {
+            if !b.active || b.generation!=ptr.generation || addr<b.base || b.size!=0 && end>range(b.base,b.size)? {
                 return Err(bounds(&o.name));
             }
             if b.local {return Ok(Some(i));}
@@ -250,7 +251,7 @@ impl Execution {
 
     fn prefetch(&mut self,i:usize,addr:u64,n:usize,mem:&mut impl Memory)->Result<()> {
         let object=self.objects[i];
-        let size=self.program.objects[i].size;
+        let size=object.size;
         let offset=(addr-object.base) as usize;
         let epoch=mem.epoch();
         let step=object.stride;
@@ -349,42 +350,6 @@ impl Execution {
         self.write_local(addr,&data[..n],mem)
     }
 
-    fn string(&mut self,ptr:Register,precision:Option<usize>,mem:&mut impl Memory)->Result<Vec<u8>> {
-        let limit=precision.unwrap_or(4096);
-        let mut bytes=Vec::new();
-        while bytes.len()<limit {
-            let addr=range(ptr.word,bytes.len())?;
-            if ptr.capture.is_some() {
-                let byte=self.snapshot(ptr,addr,1)?[0];
-                if byte==0{return Ok(bytes)}
-                bytes.push(byte);
-                continue
-            }
-            let local=self.check(ptr,addr,1)?;
-            let mut n=(limit-bytes.len()).min(64).min(4096-(addr as usize % 4096));
-            if let Some(i)=local.or_else(||ptr.object.map(|x|x as usize)) {
-                let object=self.objects[i];
-                let length=object.size;
-                if length!=0 {n=n.min((range(object.base,length)?-addr) as usize);}
-                if object.volatile {n=1;}
-            }
-            let chunk=if local.is_some() {
-                let mut tmp=vec![0;n];
-                self.read_local(addr,&mut tmp,mem)?;
-                tmp
-            } else {
-                self.remote(addr,n,mem)?
-            };
-            if let Some(end)=chunk.iter().position(|v|*v==0) {
-                bytes.extend_from_slice(&chunk[..end]);
-                return Ok(bytes);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if precision.is_none() {return Err(Error::new("C_STRING",0,"missing string terminator within 4096 bytes, use a bounded %.Ns conversion"));}
-        Ok(bytes)
-    }
-
     fn block_read(&mut self,ptr:Register,n:usize,literal:Option<&[u8]>,mem:&mut impl Memory)->Result<Vec<u8>> {
         if let Some(bytes)=literal {
             return bytes.get(..n).map(<[u8]>::to_vec).ok_or_else(||bounds("string literal"));
@@ -409,12 +374,7 @@ impl Execution {
             return Ok(Register::raw(a.cmp(&b) as i32 as u64));
         }
         if n==0 {return Ok(dst);}
-        let Some(i)=self.check(dst,dst.word,n)? else {
-            return Err(Error::new("C_WRITE_DENIED",0,"memory operations can only write script-owned objects"));
-        };
-        if self.objects[i].constant {
-            return Err(Error::new("C_WRITE_DENIED",0,"constant C object"));
-        }
+        self.writable(dst,n)?;
         let bytes=if matches!(op,Bulk::Fill) {vec![src.word as u8;n]}else{
             if matches!(op,Bulk::Copy) && lit[1].is_none() && dst.word.abs_diff(src.word)<n as u64 {
                 return Err(Error::new("C_BOUNDS",0,"overlapping memcpy ranges. Use memmove."));
@@ -438,6 +398,7 @@ impl Execution {
                 if b.active {return Err(Error::internal("C object already active"));}
                 b.generation=b.generation.checked_add(1).ok_or_else(||Error::limit("frame generations"))?;
                 b.active=true;
+                b.constant=false;
                 let size=self.program.objects[*i].size;
                 // Never expose bytes from a previous activation through a local.
                 let base=b.base;
@@ -449,6 +410,7 @@ impl Execution {
                 self.captures.pop().ok_or_else(||Error::internal("unbalanced frame release"))?;
                 0
             }
+            Action::Seal(i)=>{self.objects[*i].constant=true;0}
             Action::Leave(i)=>{self.objects[*i].active=false;0}
             Action::Initialize(i,data)=>{
                 let object=&self.objects[*i];
@@ -470,6 +432,7 @@ impl Execution {
                 self.store(arg(0),*a,arg(1).word,mem)?;0
             }
             Action::Bulk(op,lit)=>return self.bulk(op,lit,[arg(0),arg(1),arg(2)],mem),
+            Action::Library(op)=>return self.library(*op,args,mem),
             Action::Cast(from,to)=>numeric::cast(arg(0).word,*from,*to)?,
             Action::Float(op,ty)=>op.float(arg(0).word,arg(1).word,*ty)?,
             Action::Native(_)|Action::Control(_)=>return Err(Error::internal("suspension outside dispatch")),
@@ -479,11 +442,22 @@ impl Execution {
                 self.stats.output_time+=start.elapsed();
                 0
             }
-            Action::Print(plan)=>{
+            Action::Print(plan)|Action::Snprintf(plan)=>{
                 let start=Instant::now();
+                let buffer=matches!(action,Action::Snprintf(_)).then(||(arg(0),arg(1).word as usize));
+                let args=if buffer.is_some() {&args[2..]}else{args};
                 let inputs:Vec<_>=args.iter().map(|r|self.regs[*r as usize]).collect();
                 let words:Vec<_>=inputs.iter().map(|r|r.word).collect();
-                let (bytes,ret)=plan.render(&words,|i,limit|self.string(inputs[i],limit,mem))?;
+                let (mut bytes,ret)=plan.render(&words,|i,limit|self.string(inputs[i],limit,mem))?;
+                if let Some((dst,n))=buffer {
+                    if n!=0 {
+                        self.writable(dst,n)?;
+                        bytes.truncate(n-1);
+                        bytes.push(0);
+                        self.write_local(dst.word,&bytes,mem)?;
+                    }
+                    return Ok(Register::raw(ret))
+                }
                 self.stats.output_bytes+=bytes.len() as u64;
                 if self.stats.output_bytes>MAX_OUTPUT {return Err(Error::limit("C output exceeds 1 MiB"));}
                 mem.output(plan.stream,&bytes)?;
@@ -546,7 +520,7 @@ impl Execution {
                         match &mut op {
                             crate::Control::Capture{size,..}=>self.expected_capture=Some(*size),
                             crate::Control::Item(kind)=>self.expected_capture=Some(kind.size()),
-                            crate::Control::Wait{sites}=>{
+                            crate::Control::Wait{sites,..}=>{
                                 use crate::{Location,Site};
                                 let mut at=1;
                                 // Read runtime strings with the same bounds and provenance

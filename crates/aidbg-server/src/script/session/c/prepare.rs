@@ -56,6 +56,10 @@ impl Types for Layouts<'_>{
         if self.cancel.load(Ordering::Relaxed){return Err(Error::new("C_CANCELLED",0,"script cancelled"))}
         self.types.lookup(kind,name).map_err(type_error)
     }
+    fn enumerator(&mut self,name:&str)->aidbg_c::Result<Option<i128>> {
+        if self.cancel.load(Ordering::Relaxed){return Err(Error::new("C_CANCELLED",0,"script cancelled"))}
+        self.types.enumerator(name).map_err(type_error)
+    }
     fn shape(&mut self,ty:u32)->aidbg_c::Result<(Shape,Qualifiers)>{self.types.shape(ty).map_err(type_error)}
     fn field(&mut self,ty:u32,name:&str)->aidbg_c::Result<Option<Field>>{self.types.field(ty,name).map_err(type_error)}
     fn initializer_names(&mut self,ty:u32)->aidbg_c::Result<Option<Vec<String>>>{
@@ -69,19 +73,29 @@ impl Types for Layouts<'_>{
     fn selected_local(&mut self,name:&str,function:Option<&str>,siblings:&[&str])->aidbg_c::Result<(u32,u64)> {
         self.local(name,function,siblings,true)
     }
+    fn query_variable(&mut self,name:&str,site:Option<&str>,frame:bool,selected:bool)->aidbg_c::Result<Option<(u32,Option<u64>)>> {
+        let pc=self.pc(site)?;
+        let binding=self.types.query_variable(name,pc,frame,selected).map_err(at("C_GDB",0))?;
+        Ok(binding.map(|(ty,plan)|(ty,plan.map(|p|self.save(p)))))
+    }
 }
 impl Layouts<'_>{
-    fn local(&mut self,name:&str,site:Option<&str>,siblings:&[&str],selected:bool)->aidbg_c::Result<(u32,u64)> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let pc=site.map(|symbol| {
+    fn pc(&self,site:Option<&str>)->aidbg_c::Result<Option<u64>> {
+        site.map(|symbol| {
             let src=self.source.ok_or_else(||Error::new("C_BIND",0,"target_local needs a live process"))?;
             CResolver::new(src).and_then(|mut r|r.site(symbol)).map_err(at("C_BIND",0))
-        }).transpose()?;
-        let (ty,plan)=if selected{self.types.selected_local(name,pc,siblings)}else{self.types.frame_local(name,pc,siblings)}
-            .map_err(at("C_FRAME_TYPE",0))?;
+        }).transpose()
+    }
+    fn save(&mut self,plan:target::CFramePlan)->u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let key=NEXT.fetch_add(1,Ordering::Relaxed);
         self.frames.insert(key,Arc::new(plan));
-        Ok((ty,key))
+        key
+    }
+    fn local(&mut self,name:&str,site:Option<&str>,siblings:&[&str],selected:bool)->aidbg_c::Result<(u32,u64)> {
+        let pc=self.pc(site)?;
+        let (ty,plan)=self.types.frame_local(name,pc,siblings,selected).map_err(at("C_FRAME_TYPE",0))?;
+        Ok((ty,self.save(plan)))
     }
 }
 
@@ -121,7 +135,7 @@ impl Layouts<'_> {
     fn compile(&mut self,defs:&Definitions,namespace:&Namespace,text:&str,thread:bool,armed:bool,deadline:Instant)
         ->aidbg_c::Result<(Plan,Definitions)> {
         if self.cancel.load(Ordering::Relaxed){return Err(Error::new("C_CANCELLED",0,"compilation cancelled"))}
-        let p=compiler().compile(text,self,defs)?;
+        let mut p=compiler().compile(text,self,defs)?;
         let resolve=Instant::now();
         if p.instructions()>262144 || Instant::now()>=deadline {
             return Err(Error::new("C_LIMIT",0,"C module is too large or compilation took too long"))
@@ -169,7 +183,7 @@ impl Layouts<'_> {
                 }
             }
             let regs=match op{
-                Control::Reg(name)|Control::PrintRegister{name,..}=>std::slice::from_ref(name),
+                Control::Reg(name)=>std::slice::from_ref(name),
                 Control::ShowRegisters(v)=>v.as_slice(),_=>&[],
             };
             for name in regs {
@@ -178,7 +192,7 @@ impl Layouts<'_> {
                 }
             }
         }
-        if armed && !waits {return Err(Error::new("C_NO_WAIT",0,"until=armed needs an event block such as aidbg_breakpoint or aidbg_wait. Omit until for a normal program."))}
+        if armed && !waits {return Err(Error::new("C_NO_WAIT",0,"until=armed needs an event block such as aidbg_listen(once) { aidbg_breakpoint(\"work\") { ... } }. Omit until for a normal program."))}
         if (waits || pauses) && !matches!(self.source,Some(TypeSource::Live{..})) {
             return Err(Error::new("C_LIVE_REQUIRED",0,"Event blocks and aidbg_pause need a live target"));
         }
@@ -200,13 +214,13 @@ impl Layouts<'_> {
                     if query_bytes>MAX_OUTPUT{return Err(Error::new("C_LIMIT",pos,"prepared query results exceed 1 MiB"))}
                     queries.insert(query.clone(),Arc::<str>::from(result));
                 }
-                if let Control::Wait{sites:entries}=op {
+                if let Control::Wait{sites:entries,..}=op {
                     let mut addresses=BTreeSet::new();
                     for entry in entries {
-                        let Site::Break{location:Location::Name(symbol),kind}=entry else{continue};
+                        let Site::Break{location:Location::Name(symbol),kind,..}=entry else{continue};
                         let address=resolver.as_mut().ok_or_else(||Error::new("C_BIND",pos,"no process"))?
                             .site(symbol).map_err(at("C_BIND",pos))?;
-                        if !addresses.insert((address,*kind==BreakKind::Return)){return Err(Error::new("C_SITE_ALIAS",pos,format!("{} aliases another entry in this wait",symbol)))}
+                        if !addresses.insert((address,*kind==BreakKind::Return)){return Err(Error::new("C_SITE_ALIAS",pos,format!("{} aliases another entry in aidbg_listen",symbol)))}
                         sites.insert(symbol.clone(),address);
                     }
                 }
@@ -230,13 +244,15 @@ impl Layouts<'_> {
                     }
                 }
             }
-            for (import,owner) in p.imports.iter().zip(&owners) {
+            for (import,owner) in p.imports.iter_mut().zip(&owners) {
                 if owner.is_some(){imports.push(None);continue}
                 let r=resolver.as_mut().ok_or_else(||Error::new("C_BIND",import.position,"attach a target or open a core before reading an extern"))?;
                 let loc=import.location.as_ref().map(|(m,rva)|(m.as_str(),*rva));
-                let address=r.object(&import.name,import.size,loc)
+                let declared=(!import.incomplete_array()).then_some(import.size);
+                let address=r.object(&import.name,declared,loc)
                     .map_err(at(if loc.is_some(){"C_LOCATION_INVALID"}else{"C_BIND"},import.position))?;
-                let batch=address.batch && import.batchable
+                import.size=address.size;
+                let batch=address.batch && import.size!=0 && import.batchable
                     && (loc.is_some() || self.types.plain_object(&import.name,address.module.as_deref()));
                 imports.push(Some(External{address:address.address,batch,volatile:import.volatile}));
             }
@@ -277,24 +293,44 @@ pub(super) struct BoundGroup{
     pub symbols:Vec<String>,
     pub entries:Vec<target::CProbe>,
     pub bindings:CDependencies,
-    pub timeout:u64,
+    pub timeout:Duration,
+    pub window:Window,
     pub position:u32,
 }
 impl Plan {
     /// Arguments have already run exactly once in the VM. Resolve any
     /// computed locations off the trace owner and before the first stop.
-    pub fn group(&self,source:TypeSource,sites:Vec<Site>,args:Vec<u64>,position:u32)->Result<BoundGroup>{
+    pub fn group(&self,source:TypeSource,sites:Vec<Site>,window:Window,args:Vec<u64>,position:u32)->Result<BoundGroup>{
         use aidbg_engine::breakpoint::{Kind,WatchAccess};
         use target::CProbe;
         let mut r=CResolver::new(&source)?;
         let mut symbols=vec![];
         let mut entries=vec![];
+        let timeout=match window {
+            Window::Default{..}=>match std::env::var("AIDBG_LISTEN_TIMEOUT_MS") {
+                Ok(value)=>value.parse::<u64>().ok().filter(|v|*v>0).map(Duration::from_millis)
+                    .ok_or("C_WAIT_TIMEOUT: AIDBG_LISTEN_TIMEOUT_MS must be a positive integer")?,
+                Err(std::env::VarError::NotPresent)=>Duration::from_secs(60),
+                Err(_)=>return Err(error("C_WAIT_TIMEOUT: invalid AIDBG_LISTEN_TIMEOUT_MS")),
+            }
+            Window::Timeout{..}=>Duration::from_nanos(args[0]),
+            Window::Milliseconds=>Duration::from_millis(args[0]),
+        };
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(error("C_WAIT_TIMEOUT: use a positive duration such as aidbg_timeout(2s) { break; }"))
+        }
         let mut rest=&args[1..];
         for site in sites{
             let (values,next)=rest.split_at_checked(site.operands()).ok_or("missing event operands")?;
             rest=next;
             let (symbol,entry)=match site{
-                Site::Break{kind,location}=>{
+                Site::Break{kind,location,tids}=>{
+                    let tids=values[values.len()-tids..].iter().map(|&tid|
+                        i32::try_from(tid).ok().filter(|v|*v>0).ok_or("C_THREAD_STALE: tid(...) expects positive Linux TIDs")
+                    ).collect::<std::result::Result<Vec<_>,_>>()?;
+                    if tids.iter().collect::<BTreeSet<_>>().len()!=tids.len() {
+                        return Err(error("C_CONTROL: list each thread once in tid(...)"))
+                    }
                     let (name,address)=match location {
                         Location::Name(name)=>{
                             let address=match self.sites.get(&name){Some(&pc)=>pc,None=>r.site(&name)?};
@@ -310,7 +346,7 @@ impl Plan {
                         let (symbol,kind)=if kind==BreakKind::Software{(format!("software {name}"),Kind::Software)}
                             else{(name,Kind::Hardware)};
                         r.probe(address,kind)?;
-                        (symbol,CProbe::Point{address,kind})
+                        (symbol,CProbe::Point{address,kind,tids})
                     }
                 }
                 Site::Watch=>{
@@ -327,7 +363,7 @@ impl Plan {
                     };
                     let kind=Kind::Watch{length:length as usize,access};
                     r.probe(address,kind)?;
-                    (format!("watch {} 0x{address:x}/{length}",access.name()),CProbe::Point{address,kind})
+                    (format!("watch {} 0x{address:x}/{length}",access.name()),CProbe::Point{address,kind,tids:vec![]})
                 }
                 Site::Signal=>{
                     let n=i32::try_from(values[0]).map_err(|_|error("C_SIGNAL: expected a Linux signal number"))?;
@@ -347,6 +383,6 @@ impl Plan {
         }
         if !rest.is_empty(){return Err(error("unexpected event operands"))}
         let bindings=r.finish().with_program(&self.dependencies)?;
-        Ok(BoundGroup{symbols,entries,bindings,timeout:args[0],position})
+        Ok(BoundGroup{symbols,entries,bindings,timeout,window,position})
     }
 }

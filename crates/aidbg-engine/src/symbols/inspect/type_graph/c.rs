@@ -1,5 +1,5 @@
-//! Demand-driven type facts for the C compiler. The per-image caches contain
-//! offsets only. Handles live for one check, never cross into the C VM.
+//! Demand-driven type facts for the C compiler. Per-image names map to
+//! offsets or integer constants. Type handles live for one check only.
 use super::*;
 use crate::script::session::target::{TypeSource, cdef::Namespace};
 use aidbg_expr::c_types::{Field, Qualifiers, Scalar, Shape, TypeName};
@@ -12,6 +12,24 @@ pub(super) use frames::FrameNames;
 type Location = (Cu,Offset);
 type Image = offline::DwarfImage;
 type Handle = u32;
+
+// File-scope enumerators occupy the ordinary identifier namespace. Include
+// unnamed enums and coalesce repeated header definitions only when they agree.
+#[derive(Default)]
+pub(super) struct EnumConstants(BTreeMap<String,Option<i128>>);
+
+impl EnumConstants {
+    fn get(&self,label:&str)->Result<Option<i128>> {
+        match self.0.get(label) {
+            Some(None)=>Err(ambiguous_enum(label)),
+            value=>Ok(value.copied().flatten()),
+        }
+    }
+}
+
+fn ambiguous_enum(label:&str)->Box<dyn std::error::Error+Send+Sync> {
+    error(format!("ambiguous DWARF enum constant {label:?}. Check its enum with ptype and declare the intended value in C"))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -34,7 +52,8 @@ pub(super) struct Members {
 pub struct CTypes<'a> {
     source: Option<&'a TypeSource>,
     namespace: &'a Namespace,
-    images: Option<Vec<Image>>,
+    images: Vec<Image>,
+    all_images: bool,
     graphs: Vec<Graph>,
     ids: BTreeMap<Key,Handle>,
     keys: Vec<Key>,
@@ -53,7 +72,7 @@ struct IndexStats {
 
 impl<'a> CTypes<'a> {
     pub fn new(source:Option<&'a TypeSource>, namespace:&'a Namespace, deadline:Instant)->Self {
-        Self { source, namespace, deadline, images:None, graphs:vec![], ids:BTreeMap::new(), keys:vec![],scans:IndexStats::default() }
+        Self { source, namespace, deadline, images:vec![], all_images:false, graphs:vec![], ids:BTreeMap::new(), keys:vec![],scans:IndexStats::default() }
     }
 
     pub fn take_scan_counts(&self)->(u64,u64,u64){
@@ -87,8 +106,10 @@ impl<'a> CTypes<'a> {
     }
 
     fn load(&mut self)->Result<&[Image]> {
-        if self.images.is_none() {
-            let mut images=Vec::new();
+        if !self.all_images {
+            // A frame may already have registered its own image. Preserve
+            // its index when a subsequent name lookup needs other modules.
+            let mut images=self.images.clone();
             let mut push=|image:&Image|{
                 if !images.iter().any(|old:&Image|Arc::ptr_eq(&old.data,&image.data)) {
                     images.push(image.clone());
@@ -116,9 +137,24 @@ impl<'a> CTypes<'a> {
                     for image in core.mapped_debug_images(None)? {push(&image)}
                 }
             }
-            self.images=Some(images);
+            self.images=images;
+            self.all_images=true;
         }
-        Ok(self.images.as_deref().unwrap())
+        Ok(&self.images)
+    }
+
+    pub fn enumerator(&mut self,label:&str)->Result<Option<i128>> {
+        self.check()?;
+        let deadline=self.deadline;
+        self.load()?;
+        let mut found=None;
+        for image in &self.images {
+            if let Some(value)=image.c_enumerator(label,deadline,&self.scans)? {
+                if found.is_some_and(|old|old!=value) {return Err(ambiguous_enum(label))}
+                found=Some(value);
+            }
+        }
+        Ok(found)
     }
 
     pub fn lookup(&mut self,kind:TypeName,label:&str)->Result<Option<Handle>> {
@@ -135,7 +171,7 @@ impl<'a> CTypes<'a> {
         }
         let deadline=self.deadline;
         self.load()?;
-        let images=self.images.as_deref().unwrap_or_default();
+        let images=&self.images;
         let mut found=Vec::new();
         for (index,image) in images.iter().enumerate() {
             for (cu,die) in image.c_named(kind,label,deadline,&self.scans)? {
@@ -143,19 +179,33 @@ impl<'a> CTypes<'a> {
                 if found.len()>128 {return Err(error(format!("too many declarations of {spelling}")))}
             }
         }
+        let mut chosen=0;
+        let mut records=Vec::new();
         if found.len()>1 {
-            // Multiple CUs frequently include the same header. For these only,
-            // let the existing graph comparison prove equivalence.
-            let mut first:Option<Graph>=None;
-            for &(i,cu,offset) in &found {
+            // Keep the most complete proven layout. A common forward declaration
+            // must never hide a disagreement between two full definitions.
+            let mut best:Option<Graph>=None;
+            for (index,&(i,cu,offset)) in found.iter().enumerate() {
                 let dwarf=images[i].data.borrow();
                 let unit=dwarf.unit(dwarf.unit_header(cu)?)?;
                 let graph=images[i].graph_at(&dwarf,&unit,offset,deadline,false)?;
-                if let Some(old)=&first {
-                    if !old.same_layout(&graph) {
-                        return Err(error(format!("ambiguous C type {spelling:?} in {} and {}. Provide its C declaration",old.module.display(),graph.module.display())));
+                if let Some(old)=&best {
+                    if !old.same_layout(&graph) && !old.completes(&graph) {
+                        if !graph.completes(old) {
+                            return Err(error(format!("ambiguous C type {spelling:?} in {} (CU {:#x}) and {} (CU {:#x}). Provide its C declaration",
+                                old.module.display(),found[chosen].1.0,graph.module.display(),cu.0)));
+                        }
+                        chosen=index;
+                        best=Some(graph);
                     }
-                } else {first=Some(graph)}
+                } else {best=Some(graph)}
+                // Share record identities only. Typedef and qualifier DIEs
+                // keep their own spelling and qualifiers.
+                if let Ok(entry)=underlying(&unit,offset)
+                    && matches!(entry.tag(),gimli::DW_TAG_structure_type|gimli::DW_TAG_union_type|gimli::DW_TAG_class_type)
+                    && let Some(tag)=name(&dwarf,&unit,&entry)? {
+                    records.push((index,Key::Die(i,cu,entry.offset()),entry.tag(),tag));
+                }
             }
         }
         if let Some(TypeSource::Core(core))=self.source
@@ -163,10 +213,19 @@ impl<'a> CTypes<'a> {
             if !found.is_empty(){return Err(error(format!("ambiguous DWARF/BTF type {spelling:?}")))}
             return Ok(Some(self.graph(g)))
         }
-        Ok(found.first().map(|&(i,cu,die)|self.id(Key::Die(i,cu,die))))
+        let Some(&(i,cu,die))=found.get(chosen) else{return Ok(None)};
+        if let Some((_,key,kind,name))=records.iter().find(|r|r.0==chosen) {
+            // A field or target_local may already have exposed a different
+            // CU's copy to Aro. Preserve that handle in either lookup order.
+            let equivalent=||records.iter().filter(|(n,_,k,s)|found[*n].0==i && k==kind && s==name);
+            let known=equivalent().find_map(|(_,key,_,_)|self.ids.get(key).copied());
+            let id=known.unwrap_or_else(||self.id(*key));
+            for (_,other,_,_) in equivalent() {self.ids.entry(*other).or_insert(id);}
+        }
+        Ok(Some(self.id(Key::Die(i,cu,die))))
     }
 
-    fn image(&self,index:usize)->Image { self.images.as_ref().unwrap()[index].clone() }
+    fn image(&self,index:usize)->Image { self.images[index].clone() }
 
     fn array(&mut self,mut element:Handle,dimensions:&[u64])->Result<Shape> {
         let (outer,inner)=dimensions.split_first().ok_or("incomplete array type")?;
@@ -321,7 +380,7 @@ impl<'a> CTypes<'a> {
             if let (Some(TypeSource::Live{root,start,dwarf,..}),Some(path))=(self.source,module)
                 && dwarf.is_empty() {
                 let path=std::path::Path::new(path);
-                if let Some(image)=self.images.as_ref().and_then(|all|all.iter().find(|i|i.path==path)) {
+                if let Some(image)=self.images.iter().find(|i|i.path==path) {
                     return self.plain_in(image,label,deadline)
                 }
                 if start_ticks(root)?!=*start {return Ok(false)}
@@ -337,7 +396,7 @@ impl<'a> CTypes<'a> {
                 return self.plain_in(&image,label,deadline)
             }
             self.load()?;
-            for image in self.images.as_deref().unwrap_or_default() {
+            for image in &self.images {
                 if !self.plain_in(image,label,deadline)? {return Ok(false)}
             }
             Ok(true)
@@ -409,6 +468,58 @@ fn accepts(kind:TypeName,tag:gimli::DwTag)->bool {
 }
 
 impl Image {
+    // Only an unresolved value expression pays for this index. The ordinary
+    // type index deliberately omits enumerator DIEs and anonymous types.
+    fn c_enumerator(&self,label:&str,deadline:Instant,stats:&IndexStats)->Result<Option<i128>> {
+        if let Some(index)=&self.graphs().c_enums {
+            stats.indexed.set(stats.indexed.get()+1);
+            return index.get(label);
+        }
+        let dwarf=self.data.borrow();
+        if !cache::may_contain_name(&dwarf,label) {return Ok(None)}
+        let mut index=EnumConstants::default();
+        let mut units=dwarf.units();
+        let mut scanned=0;
+        let mut bytes=0;
+        while let Some(header)=units.next()? {
+            let unit=dwarf.unit(header)?;
+            if !cache::c_unit(&unit)? && !cache::cpp_unit(&unit)? {continue}
+            let mut entries=unit.entries_raw(None)?;
+            let mut entry=Die::null();
+            let mut visible=false;
+            while !entries.is_empty() {
+                scanned+=1;
+                stats.names.set(stats.names.get()+1);
+                if scanned%128==0 && (scanned>MAX_DIES*8 || Instant::now()>=deadline) {
+                    return Err(error("DWARF enum search exceeded its compilation budget"))
+                }
+                let mut probe=entries.clone();
+                let Some(abbrev)=probe.read_abbreviation()? else {entries=probe;continue};
+                if !matches!(abbrev.tag(),gimli::DW_TAG_enumeration_type|gimli::DW_TAG_enumerator) {
+                    probe.skip_attributes(abbrev.attributes())?;
+                    entries=probe;
+                    continue;
+                }
+                entries.read_entry(&mut entry)?;
+                if entry.tag()==gimli::DW_TAG_enumeration_type {
+                    visible=entry.depth()==1 && is_definition(&entry)
+                        && !matches!(entry.attr_value(gimli::DW_AT_enum_class),Some(AttributeValue::Flag(true)));
+                    continue;
+                }
+                if !visible || entry.depth()!=2 {continue}
+                let Some(key)=name(&dwarf,&unit,&entry)? else {continue};
+                let value=enumerator_value(&entry);
+                let slot=index.0.entry(key).or_insert_with_key(|key|{
+                    bytes+=key.len()+128;
+                    value
+                });
+                if *slot!=value {*slot=None}
+                if bytes>cache::GRAPH_BYTES {return Err(error("DWARF enum index exceeded its size budget"))}
+            }
+        }
+        self.graphs().c_enums.get_or_insert(index).get(label)
+    }
+
     fn c_named(&self,kind:TypeName,label:&str,deadline:Instant,stats:&IndexStats)->Result<Vec<Location>> {
         self.data.schedule();
         let qualified=kind==TypeName::Cpp;
@@ -643,6 +754,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dwarf_enumerator_file_scope_and_duplicates()->Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path();
+        fs::write(root.join("a.cc"),r#"
+            enum { conn_closed=10, bad_state=-3, conflict=5 } first;
+            enum class Scoped { only_scoped=8 }; Scoped scoped;
+            enum Flags : unsigned long long { high=1ULL<<63 }; Flags flags;
+            namespace nested { enum { only_nested=9, conn_closed=7 } other; }
+            int main(){enum { only_local=11 } state=only_local; return state;}
+        "#)?;
+        fs::write(root.join("b.cc"),"enum { conn_closed=10, conflict=6 } second;")?;
+        let file=root.join("enums");
+        assert!(std::process::Command::new("c++").current_dir(root)
+            .args(["-O0","-g","-gdwarf-5","a.cc","b.cc","-o"]).arg(&file).status()?.success());
+        let source=TypeSource::load_file(file.to_str().unwrap())?;
+        let namespace=Namespace::default();
+        let mut types=CTypes::new(Some(&source),&namespace,Instant::now()+Duration::from_secs(5));
+        assert_eq!(types.enumerator("conn_closed")?,Some(10));
+        assert_eq!(types.enumerator("bad_state")?,Some(-3));
+        assert_eq!(types.enumerator("high")?,Some(1i128<<63));
+        assert!(types.enumerator("conflict").unwrap_err().to_string().contains("ambiguous"));
+        for label in ["only_local","only_scoped","only_nested","missing"] {
+            assert_eq!(types.enumerator(label)?,None,"{label}");
+        }
+        assert!(types.take_scan_counts().1>0);
+        let mut again=CTypes::new(Some(&source),&namespace,Instant::now()+Duration::from_secs(5));
+        assert_eq!(again.enumerator("conn_closed")?,Some(10));
+        assert_eq!(again.take_scan_counts().1,0);
+        Ok(())
+    }
+
+    #[test]
     fn lazy_members_and_abi_layout()->Result<()> {
         let dir=tempfile::tempdir()?;
         let input=dir.path().join("types.cc");
@@ -707,6 +850,50 @@ mod tests {
         assert_eq!(types.alignment(packet)?,Some(2));
         assert_eq!(types.field(packet,"id")?.unwrap().bit_offset,8);
         assert_eq!(types.initializer_names(packet)?.unwrap(),["tag","id","port"]);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_record_identity_and_forward_pointee_in_either_order()->Result<()> {
+        let dir=tempfile::tempdir()?;
+        let path=dir.path();
+        let header="struct Queue; typedef struct Conn { struct Queue *queue; int n; } Conn;\n";
+        fs::write(path.join("partial.c"),format!("{header}
+            struct Envelope {{ struct Conn *conn; }} env;
+            Conn first; int main(void){{return 0;}}"))?;
+        fs::write(path.join("full.c"),format!("{header}struct Queue {{ int count; }}; Conn second;"))?;
+        fs::write(path.join("conflict.c"),format!("{header}struct Queue {{ float count; }}; Conn third;"))?;
+        let namespace=Namespace::default();
+        for (n,files) in [vec!["partial.c","full.c"],vec!["full.c","partial.c"],
+                vec!["partial.c","full.c","conflict.c"],vec!["conflict.c","partial.c","full.c"]].iter().enumerate() {
+            let file=path.join(format!("types{n}"));
+            assert!(std::process::Command::new("cc").current_dir(path).args(["-O0","-g","-gdwarf-5"])
+                .args(files).arg("-o").arg(&file).status()?.success());
+            let source=TypeSource::load_file(file.to_str().unwrap())?;
+            for first in [true,false] {
+                let mut types=CTypes::new(Some(&source),&namespace,Instant::now()+Duration::from_secs(5));
+                if files.len()>2 {
+                    let err=types.lookup(TypeName::Struct,"Conn").unwrap_err().to_string();
+                    assert!(err.contains("ambiguous C type") && err.contains("CU 0x"),"{err}");
+                    continue;
+                }
+                let nested=|types:&mut CTypes<'_>|->Result<u32>{
+                    let envelope=types.lookup(TypeName::Struct,"Envelope")?.unwrap();
+                    let field=types.field(envelope,"conn")?.unwrap();
+                    let Shape::Pointer(conn)=types.shape(field.ty)?.0 else{panic!()};
+                    Ok(conn)
+                };
+                let before=first.then(||nested(&mut types)).transpose()?;
+                let alias=types.lookup(TypeName::Typedef,"Conn")?.unwrap();
+                let Shape::Alias(conn)=types.shape(alias)?.0 else{panic!()};
+                assert_eq!(before.unwrap_or(nested(&mut types)?),conn);
+                assert_eq!(types.lookup(TypeName::Struct,"Conn")?,Some(conn));
+                let queue=types.field(conn,"queue")?.unwrap().ty;
+                let Shape::Pointer(mut queue)=types.shape(queue)?.0 else{panic!()};
+                if let Shape::Alias(q)=types.shape(queue)?.0 {queue=q;}
+                assert_eq!(types.field(queue,"count")?.unwrap().bit_offset,0);
+            }
+        }
         Ok(())
     }
 

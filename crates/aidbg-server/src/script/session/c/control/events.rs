@@ -32,7 +32,7 @@ impl Cause<'_>{
                 out.address=address;
                 let index=p.entries.iter().position(|site|matches!(site,CProbe::Point{address:pc,..} if *pc==address));
                 if let Some(w)=watch{
-                    let Some(CProbe::Point{kind:Kind::Watch{access,..},..})=index.map(|i|p.entries[i]) else{
+                    let Some(CProbe::Point{kind:Kind::Watch{access,..},..})=index.map(|i|&p.entries[i]) else{
                         return Err(error("C_CAPTURE: unexpected watchpoint"))
                     };
                     let mut data=vec![0;Info::Watch.size() as usize];

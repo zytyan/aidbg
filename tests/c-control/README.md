@@ -8,11 +8,14 @@ python3 tests/c-control/build.py
 out=$(mktemp -d)
 python3 tests/c-control/trials.py target/fast-release target/c-control/fixture "$out/run" \
   --engine smoke --cases table trim ingress cadence combined quote tariff \
-  layout writer software caller returned delivery opened
+  layout writer software caller returned delivery opened \
+  sampling formatting target_atoi target_strlen
 python3 tests/c-control/summarize.py "$out/run"
 ```
 
 日常回归可复用上述产物。发版验收用 `cargo build --locked --release --bins`，把传给 `trials.py` 的目录换成 `target/release`。
+
+`sampling` 和 `formatting` 要求调试器完成采样和字符串处理，实际目标调用数应为零。`target_atoi` 和 `target_strlen` 分别比较 VM 和目标的实现。两次返回值可能相同，要核对 `target_calls_ok`，确认目标函数在指定主线程恰好调用一次。`live` 单独表示现场安全，`clean` 统计没有工具错误的场景。
 
 `ingress` 和 `quote` 直接运行[设计文档](../../docs/c-script-design.md)与[语言指南](../../docs/extended-c.md)里的单点示例。`combined` 运行设计文档里的双入口示例，按业务顺序核对样本与被过滤的命中，确认只安装了一组断点。
 

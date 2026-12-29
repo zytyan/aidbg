@@ -24,6 +24,8 @@ dependencies = [
  "aidbg-expr",
  "cranelift-codegen",
  "cranelift-frontend",
+ "memchr",
+ "rustix",
  "sha2",
  "target-lexicon",
  "tempfile",

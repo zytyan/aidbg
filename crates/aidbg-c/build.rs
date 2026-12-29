@@ -38,6 +38,14 @@ fn replace_body(s: &mut String, name: &str, body: &str) {
 
 fn patch(root: &Path) {
     let dir = &root.join("aro");
+    // UZi/UWi (e.g. bswap32/64) must preserve the unsigned prefix when
+    // choosing a native width. The pinned frontend overwrites it with int.
+    let mut builtins=source(dir,"Builtins.zig","4d9a30ec9f699a7c67c1724a171fee05d04eda47b261cf2fb33ecf7c33781377");
+    for width in [32,64] {
+        edit(&mut builtins,&format!("builder.specifier = specForSize(comp, {width});"),
+            &format!("builder.combine(undefined, specForSize(comp, {width}), 0) catch unreachable;"));
+    }
+    fs::write(dir.join("Builtins.zig"),builtins).unwrap();
     let mut syms = source(dir, "SymbolStack.zig", "25da0a117baa39178bc7165bd713268f2fc832f4ef147e8dc2a7dab6554345df");
     edit(&mut syms,"fn lookup(s: *SymbolStack,","pub fn lookup(s: *SymbolStack,");
     edit(&mut syms,
@@ -55,9 +63,21 @@ fn patch(root: &Path) {
             @import("inject.zig").lookup(p, name_tok, if (kind == .keyword_struct) .@"struct" else .@"union");"#);
     fs::write(dir.join("SymbolStack.zig"), syms).unwrap();
     let mut parser = source(dir,"Parser.zig","fa07f30f9677fb46b00759672c443002538dea3eb21e3a211ceb991245cd2829");
+    // extern T a[] names the array itself. Let the expression parser apply
+    // array-to-pointer conversion at each use, just as for a sized array.
+    edit(&mut parser, ".incomplete_array => {\n                init_d.d.ty.decayArray();\n                break :incomplete;\n            },",
+        ".incomplete_array => break :incomplete,");
     edit(&mut parser, "if (record_ty.hasField(field_name)) return;",
         r#"if (record_ty.hasField(field_name)) return;
     if (try @import("inject.zig").field(p, record_ty, field_name_tok)) return;"#);
+    // After an object declarator, let the normal C initializer consume the
+    // braces with or without '='. Never consume a function definition here.
+    edit(&mut parser, "if (p.eatToken(.equal)) |eq| init: {",
+        r#"const direct_list = p.tok_ids[p.tok_i] == .l_brace and
+        decl_spec.storage_class != .typedef and decl_spec.storage_class != .@"extern" and
+        !init_d.d.ty.isFunc() and !c23_auto and !auto_type;
+    const initializer_tok = if (direct_list) p.tok_i else p.eatToken(.equal);
+    if (initializer_tok) |eq| init: {"#);
     edit(&mut parser, "init_d.initializer = init_list_expr;",
         "init_d.initializer = init_list_expr;\n        try init_list_expr.saveValue(p);");
     edit(&mut parser,"_ = try p.initializerItem(&il, init_ty);",
@@ -120,9 +140,50 @@ fn compoundLiteralTail(p: *Parser, l_paren: TokenIndex, tag: Tree.Tag, ty: Type)
         "fn decl(p: *Parser) Error!bool {\n    _ = try p.pragma();\n    if (try p.debugLocal()) return true;");
     edit(&mut parser, "fn stmt(p: *Parser) Error!NodeIndex {",
         "fn stmt(p: *Parser) Error!NodeIndex {\n    if (try p.debugBlock()) |node| return node;");
+    edit(&mut parser, "fn primaryExpr(p: *Parser) Error!Result {",
+        "fn primaryExpr(p: *Parser) Error!Result {\n    if (p.tok_ids[p.tok_i] == .identifier and std.mem.eql(u8,p.tokSlice(p.tok_i),\"aidbg_run_in_target\")) return p.debugTargetCall();");
+    // Keep ordinary argument checking, then parse each read-only operand in
+    // the lexical environment of the call, while Aro still has its symbols.
+    edit(&mut parser, "fn callExpr(p: *Parser, lhs: Result) Error!Result {",
+        "fn callExpr(p: *Parser, lhs: Result) Error!Result {\n    if (debugger.query_pos != null) return debugger.invalid(p,.query_write);");
+    edit(&mut parser, "return call_expr.finish(p, ty, list_buf_top, arg_count);",
+        r#"const result = try call_expr.finish(p, ty, list_buf_top, arg_count);
+    if (arg_count == 1 and !p.in_macro and lhs.node != .none) {
+        if (p.getNode(lhs.node,.decl_ref_expr)) |ref| {
+            const tok = p.nodes.items(.data)[@intFromEnum(ref)].decl_ref;
+            if (std.mem.eql(u8,p.tokSlice(tok),"aidbg_gdb"))
+                try p.debugGdb(tok,result.node,p.list_buf.items[list_buf_top+1]);
+        }
+    }
+    return result;"#);
+    // Only an otherwise unbound value can refer to a DWARF enumerator.
+    // Never replace tokens in a declaration, field, macro or function call.
+    let implicit_call = "if (p.tok_ids[p.tok_i] == .l_paren and !p.comp.langopts.standard.atLeast(.c23)) {";
+    edit(&mut parser, implicit_call, &format!(r#"if (!p.in_macro and p.tok_ids[p.tok_i] != .l_paren) {{
+                if (debugger.query_pos != null) {{
+                    if (try debugger.queryName(p,name_tok)) |ty| {{
+                        const node = try p.addNode(.{{ .tag = .decl_ref_expr, .ty = ty,
+                            .data = .{{ .decl_ref = name_tok }}, .loc = @enumFromInt(name_tok) }});
+                        return .{{ .node = node, .ty = ty }};
+                    }}
+                }}
+                if (try debugger.enumerator(p, name_tok)) |item| {{
+                    const node = try p.addNode(.{{ .tag = .enumeration_ref, .ty = item.ty,
+                        .data = .{{ .decl_ref = name_tok }}, .loc = @enumFromInt(name_tok) }});
+                    try p.value_map.put(node, item.val);
+                    return .{{ .node = node, .ty = item.ty, .val = item.val }};
+                }}
+            }}
+            {implicit_call}"#));
     // Do not discard a constant sizeof when an enclosing expression isn't folded.
     edit(&mut parser, "try res.un(p, .sizeof_expr, tok);",
         "try res.un(p, .sizeof_expr, tok);\n            if (!p.in_macro and res.val.opt_ref != .none) try p.value_map.put(res.node, res.val);");
+    // Like 0UL, 0s is a complete zero followed by a suffix. Aro would
+    // otherwise consume the only digit as an octal prefix.
+    edit(&mut parser, "const prefix = NumberPrefix.fromString(buf);",
+        "const prefix: NumberPrefix = if (buf[0] == '0' and debugUnits.has(buf[1..])) .decimal else NumberPrefix.fromString(buf);");
+    edit(&mut parser, "const is_float = (exponent.len > 0 or frac.len > 0);",
+        "const is_float = (exponent.len > 0 or frac.len > 0);\n    if (!is_float) { if (debugUnits.get(suffix_str)) |scale| return p.debugDuration(prefix, int_part, scale, tok_i); }");
     parser.push_str(include_str!("aro/control.zig.inc"));
     fs::write(dir.join("Parser.zig"), parser).unwrap();
     for [file, hash, marker] in [

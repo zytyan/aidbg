@@ -6,6 +6,8 @@ aidbg 是面向 Agent 的 Linux 调试器。客户端通过 MCP stdio 接收请�
 
 脚本统一用 `c_run` 提交 C 源码。详见[纯 C 脚本设计](docs/c-script-design.md)和[跨架构验证记录](docs/c-script-validation.md)。Aro 解析并检查类型，Cranelift 优化后生成 aidbg 字节码，在调试器的 VM 中解释执行。`int main(void)` 是入口，没有 `main` 就只登记定义。读取现有进程时从 `attach({pid})` 和运行中全局变量查询开始。
 
+`strlen`、`snprintf`、`atoi` 等[常用 C 函数](docs/extended-c.md#work-with-c-data-in-the-debugger)在 VM 中执行。两次采样之间可用 `<unistd.h>` 的 `usleep(100000)` 等待 100 毫秒。调用目标业务函数时提供核实过的原型和 `c_run.tid`，直接写 `factory_read(64, &out)`。要特意调用目标进程的同名实现，用 `aidbg_run_in_target(atoi(text))`，仅指定最外层这一次调用。
+
 ## 会话审计和动作反馈
 
 使用 `aidbg mcp --audit-log ./case.jsonl` 记录一次调试，用 `aidbg audit report ./case.jsonl` 离线查看回包、暂停和异常摘要。默认关闭。请使用新文件，分享前检查源码、目标内存和进程输出中的敏感信息。完整格式、关联方式和缺口处理见[审计说明](docs/audit.md)。
@@ -81,6 +83,8 @@ gdb({command:"p target_word; info threads"})
 
 `rc` 是 `main` 的有符号 32 位返回值。用 `printf` 输出大整数、指针和多项结果。DWARF 提供目标类型和布局。引用结构体时可以省略 `struct`，例如 `extern Packet packet;`。脚本自己声明 `struct Pair { int a, b; };` 后也能直接写 `Pair p;`。命名空间类型可写 `extern demo::Node ports[343];`，已知模块相对位置时可写 `extern unsigned word@libxxx.so+0x1234;`。普通数组循环由执行器自动合并读取，必须逐次取值的字段用 `volatile`。
 
+目标是数组时可以写 `extern Port ports[];`，用已知元素个数遍历。使用 `sizeof ports` 时应写明长度，例如 `extern Port ports[343];`。目标是指针变量时才写 `extern Port *ports;`。DWARF 中的文件作用域枚举常量可以直接用于 `if (c->state == conn_closed) continue;` 和 `case conn_closed:`，脚本内的声明优先。
+
 ## 观察函数入口
 
 在运行中的服务上用 `c_run({src:...})` 提交完整程序。替换函数和参数名。下面的例子跳过不匹配的请求，取到第一笔匹配的请求就退出。1500 ms 覆盖整个观察窗口。
@@ -89,26 +93,29 @@ gdb({command:"p target_word; info threads"})
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
-    aidbg_breakpoint("quote", 1500) {
-        target_local order;
-        target_local claimed;
-        if (order->shop != 27) continue;
-        printf("units=%u claimed=%d\n", order->units, claimed);
-        return 0;
+    aidbg_listen {
+        aidbg_breakpoint("quote") {
+            target_local order;
+            target_local claimed;
+            if (order->shop != 27) continue;
+            printf("units=%u claimed=%d\n", order->units, claimed);
+            return 0;
+        }
+        aidbg_timeout(1500ms) { break; }
     }
     puts("timeout");
     return 1;
 }
 ```
 
-多点同时监听时，把超时只写在外层 `aidbg_wait` 上。执行到这条语句时安装整组，每次只执行命中入口的代码。把跨命中共享的变量放在组外。
+只取一次用 `aidbg_listen(once) { aidbg_breakpoint("work") { aidbg_bt(3); } }`。持续监听用 `aidbg_listen`，各分支共享外层局部变量。断点在整个监听期间只装一次。默认 60 秒退出，可在服务端设置 `AIDBG_LISTEN_TIMEOUT_MS`。显式 `aidbg_timeout` 覆盖默认值。时间字面量支持 `ns/us/ms/s/min/h`，结果为 `uint64_t` 纳秒。
 
 ```c
 #include <aidbg.h>
 #include <stdio.h>
 int main(void) {
     unsigned samples = 0;
-    aidbg_wait(3000) {
+    aidbg_listen {
         aidbg_breakpoint("check_site") {
             target_local item;
             target_local sequence;
@@ -118,6 +125,7 @@ int main(void) {
         aidbg_breakpoint("ready") {
             puts("ready");
         }
+        aidbg_timeout(3s) { break; }
     }
     if (samples < 2) { puts("timeout"); return 1; }
     return 0;
@@ -126,17 +134,19 @@ int main(void) {
 
 `continue` 和自然到达块尾都会释放本次命中并继续等待。`break` 离开最近的循环、`switch` 或观察块。退出观察、超时、取消或执行失败时由服务端撤点和清理。
 
-在 `main` 中用 `aidbg_gdb("ptype /o Packet; info scope check_site");` 直接输出类型与作用域。下面这些写法都放在包含 `<aidbg.h>` 的 C 脚本里。[C 指南](docs/extended-c.md)有可运行的完整示例。
+在 `main` 中用 `aidbg_gdb("ptype /o Packet; p packet.id");` 直接输出类型与字段值。断点内用 `aidbg_gdb("p item->id; p sequence; p/x $pc");` 读取当前帧参数和寄存器。命令须为字符串字面量。下面这些写法都放在包含 `<aidbg.h>` 的 C 脚本里。[C 指南](docs/extended-c.md)有可运行的完整示例。
 
 | 需要的证据 | 写法 |
 |---|---|
-| 运行中的线程 | `aidbg_iter(t in aidbg_threads()) { printf("%d %s\n",t.tid,t.name); }` |
-| 命中时的调用者 | `aidbg_iter(f in aidbg_frames(6)) { printf("%u %s\n",f.index,f.function); }`，确认函数后用 `aidbg_frame(1,"dispatch") { target_local key; }` |
-| 指定代码位置 | `aidbg_breakpoint("worker.c:42",1500)`，也接受 `"lib.so!work"`、`"lib.so+0x1234"`、字符串变量或目标地址。默认硬件，显式使用 `aidbg_software_breakpoint` 才会临时改写私有代码 |
+| 运行中的线程 | `aidbg_foreach(t in aidbg_threads()) printf("%d %s\n",t.tid,t.name);` |
+| 命中时的调用者 | `aidbg_foreach(f in aidbg_frames(6)) { printf("%u %s\n",f.index,f.function); }`，确认函数后用 `aidbg_frame(1,"dispatch") { target_local key; }` |
+| 指定代码位置 | 在监听内写 `aidbg_breakpoint("worker.c:42", tid(t1,t2), hardware)`，也接受 `"lib.so!work"`、`"lib.so+0x1234"`、字符串变量或目标地址。默认硬件，显式写 `software` 才会临时改写私有代码 |
 | 写入现场 | `aidbg_watchpoint(&count,sizeof count,AIDBG_WRITE,1000) { const aidbg_watch_t *w=aidbg_watch_info(); printf("%lu -> %lu\n",w->before,w->after); return 0; }`。x86-64 的 `before` 是上次采样值 |
 | 未来一次调用返回的 32 位整数 | `aidbg_return("work",1000) { return aidbg_reg("eax"); }`。AArch64 用 `w0` |
 | 信号交付 | 用 `info signals SIGUSR1` 查当前策略。包含 `<signal.h>` 后用 `target_signal(SIGUSR1,1000) { printf("tid=%d signal=%d\n",aidbg_tid(),aidbg_siginfo()->si_signo); return 0; }`。保留原有交付策略 |
 | 系统调用出口 | 包含 `<sys/syscall.h>` 后用 `aidbg_catch_syscall(SYS_openat,AIDBG_EXIT,500) { const aidbg_syscall_t *s=aidbg_syscall_info(); printf("%s rc=%ld\n",s->pathname,s->result); return 0; }`。优先限定 `tid` 和短窗口 |
+
+在线服务已有流量时直接用 `c_run({src:...})` 等结果。`hits.listen_us` 是累计监听时间，`hits.longest_us` 是最长单次命中暂停，单位均为微秒。筛选首条匹配记录用持续监听和 `continue`，`once` 在首个事件后就结束。
 
 需要自行触发业务时，用 `c_run({src:...,until:"armed"})` 提交。
 
@@ -166,7 +176,7 @@ int main(void) {
 
 `some`、`all` 取得整组后只执行一次，需显式选择成员才能取寄存器、帧变量或栈。暂停时限为 1–750 ms，包含取得线程和块内工作，累计预算可能更紧。取得失败时跳过块体并归还本次取得的停止权。
 
-目标调用须核对函数原型、线程和副作用。将下段保存为 `call.c`，用 `c_run({client:"call.c",tid:3142})` 提交。
+目标调用须核对函数原型、线程和副作用。查找记录、调用一次已确认安全的接口和计算结果可以写进同一个 `main`，参见[完整示例](docs/quick-start-summary.md#inspect-a-selected-thread-or-call-a-real-function)。将下段保存为 `call.c`，用 `c_run({client:"call.c",tid:3142})` 提交。
 
 ```c
 #include <stdio.h>

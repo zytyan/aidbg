@@ -5,12 +5,12 @@ fn backend(e: Box<dyn std::error::Error + Send + Sync>) -> g::Error {
 }
 fn ai_command_error(name: &str) -> Option<String> {
     let sample = match name {
-        "break" | "tbreak" | "hbreak" => r#"In c_run use a function, "file.c:42", "module!function", "module+0x1234" or a target address. Hardware is the default. Use aidbg_software_breakpoint explicitly to patch code temporarily. The probe is removed on exit or timeout.
+        "break" | "tbreak" | "hbreak" => r#"In c_run use a function, "file.c:42", "module!function", "module+0x1234" or a target address. Hardware is the default. Use aidbg_breakpoint("target_fn", software) inside the listener to patch code temporarily. The probe is removed on exit or timeout.
 #include <aidbg.h>
 int main(void) {
-    aidbg_breakpoint("target_fn",1000) {
-        aidbg_bt(6);
-        return 0;
+    aidbg_listen(once) {
+        aidbg_breakpoint("target_fn") { aidbg_bt(6); return 0; }
+        aidbg_timeout(1s) { break; }
     }
     return 1;
 }"#,

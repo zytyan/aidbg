@@ -66,6 +66,13 @@ pub struct Import {
     pub mixed:bool,
 }
 
+impl Import {
+    /// Keep the C type incomplete even when the runtime binding supplies a bound.
+    pub fn incomplete_array(&self)->bool {
+        self.size==0 && self.stride!=0 && self.ty.contains("[]")
+    }
+}
+
 #[derive(Debug,Clone)]
 pub(crate) enum Region {
     Frame(usize),
@@ -108,9 +115,9 @@ pub(crate) struct Unit {
     definitions:Vec<Definition>,
 }
 
-const RESERVED:&[&str]=&["aidbg_breakpoint","aidbg_wait","aidbg_pause","aidbg_tid","aidbg_reg","aidbg_thread","aidbg_bt",
+pub(crate) const RESERVED:&[&str]=&["aidbg_run_in_target","aidbg_breakpoint","aidbg_listen","aidbg_timeout","aidbg_arg","aidbg_pause","aidbg_tid","aidbg_reg","aidbg_thread","aidbg_bt",
     "target_local","aidbg_gdb","aidbg_monotonic_ms","aidbg_sleep_ms",
-    "aidbg_iter","aidbg_frames","aidbg_threads","aidbg_frame","aidbg_software_breakpoint","aidbg_watchpoint",
+    "aidbg_foreach","aidbg_frames","aidbg_threads","aidbg_frame","aidbg_watchpoint",
     "target_signal","aidbg_catch_syscall","aidbg_watch_info","aidbg_siginfo","aidbg_syscall_info","aidbg_return",
     "printf","fprintf","puts","fputs","putchar","fflush","stdout","stderr"];
 impl Unit {
@@ -424,7 +431,14 @@ impl Definitions {
         if import.location.is_some() {return Ok(None);}
         let Some(key)=self.0.names.get(&import.name) else {return Ok(None)};
         let slot=&self.0.slots[key];
-        if slot.def.linkage!=Linkage::Global || slot.def.ty!=import.ty || slot.def.initial.len()!=import.size {
+        let bytes=slot.def.initial.len();
+        let compatible=if import.incomplete_array() {
+            // Only complete the outer dimension. Preserve the existing exact
+            // checks for the element type, qualifiers and inner dimensions.
+            bytes.is_multiple_of(import.stride) &&
+                slot.def.ty==import.ty.replacen("[]",&format!("[{}]",bytes/import.stride),1)
+        }else{slot.def.ty==import.ty && bytes==import.size};
+        if slot.def.linkage!=Linkage::Global || !compatible {
             return Err(Error::new("C_DECLARATION",import.position,format!("incompatible or private script global {}",import.name)));
         }
         Ok(Some(slot))
@@ -490,8 +504,8 @@ impl Definitions {
                             return Err(Error::new("C_WRITE_DENIED",import.position,format!("cannot assign to target object {}",o.name)));
                         }
                         let ext=bindings.imports.get(i).copied().flatten().ok_or_else(||Error::new("C_BIND",import.position,format!("unresolved extern {}",o.name)))?;
-                        let batch=ext.batch && import.batchable && !ext.volatile;
-                        objects.push(Bound::remote(ext.address,o.size,import.stride,batch,ext.volatile||import.volatile));
+                        let batch=ext.batch && import.batchable && import.size!=0 && !ext.volatile;
+                        objects.push(Bound::remote(ext.address,import.size,import.stride,batch,ext.volatile||import.volatile));
                         continue;
                     }
                 }
@@ -517,7 +531,7 @@ impl Definitions {
                 let s=shared.ok_or_else(||Error::internal("missing static storage"))?;
                 let address=s.statics.checked_add(slot.offset as u64).ok_or_else(||Error::limit("static address overflow"))?;
                 if !slot.initialized { initialize.insert(slot.def.key); }
-                objects.push(Bound::local(address,o.size,true,o.constant || slot.def.constant));
+                objects.push(Bound::local(address,slot.def.initial.len(),true,o.constant || slot.def.constant));
             }
         }
         // A persisted pointer may be the only reference to its pointee in

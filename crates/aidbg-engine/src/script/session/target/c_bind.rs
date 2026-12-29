@@ -6,6 +6,7 @@ mod queries;
 
 pub struct CAddress {
     pub address:u64,
+    pub size:usize,
     pub batch:bool,
     /// The symbol's actual ELF, also for an object in anonymous BSS.
     pub module:Option<String>,
@@ -75,6 +76,14 @@ impl CDependencies {
     }
 }
 
+impl TypeSource {
+    pub(super) fn function_entry(&self,row:&api::SymbolInfo,compat:Option<u64>)->Result<(u64,Option<String>)>{
+        if !row.ifunc {return Ok((row.address.0,Some(row.name.clone())))}
+        let TypeSource::Live{pid,..}=self else{return Err(error("resolving an IFUNC requires a live target"))};
+        symbols::resolved_ifunc(*pid,&row.name,row.address.0,compat)
+    }
+}
+
 impl<'a> CResolver<'a> {
     pub fn new(source:&'a TypeSource)->Result<Self> {
         let mut dependencies=CDependencies::default();
@@ -107,7 +116,10 @@ impl<'a> CResolver<'a> {
     fn rows(&self,name:&str,data:bool)->Result<Vec<api::SymbolInfo>> {
         let (module,name)=qualified_name(name);
         let lookup=self.lookup()?;
-        let raw=lookup.rows(name,SymbolMatch::Exact,module,2)?;
+        if !data && module.is_none() && let TypeSource::Live{root,..}=self.source {
+            return lookup.extern_functions(root,name)
+        }
+        let raw=lookup.rows(name,SymbolMatch::Exact,module,if data{2}else{3})?;
         if !data || !raw.is_empty(){return Ok(raw)}
         // On the supported Itanium C++ ABI targets an unqualified file
         // static uses _ZL<length><identifier>. Check that exact spelling
@@ -122,18 +134,22 @@ impl<'a> CResolver<'a> {
 
     pub fn occupied(&self,name:&str)->Result<bool>{Ok(!self.rows(name,true)?.is_empty())}
 
-    fn unique(&self,name:&str,kind:&str)->Result<api::SymbolInfo>{
+    fn unique(&self,name:&str,kind:&str)->Result<(api::SymbolInfo,Option<u64>)>{
         let mut rows=self.rows(name,kind=="data")?;
         if rows.is_empty(){
             let list=if kind=="data"{"info variables"}else{"info functions"};
             return Err(error(format!("no {kind} symbol {name:?} in the current target. Try {list} {name} or info address {name}")))
         }
+        let other=if kind=="text" && rows.len()==2 && rows[0].ifunc!=rows[1].ifunc
+            && rows[0].module==rows[1].module && rows.iter().all(|r|r.kind.as_deref()==Some("text")){
+            Some(rows.remove(usize::from(rows[0].ifunc)).address.0)
+        }else{None};
         if rows.len()!=1{return Err(error(format!("ambiguous {kind} symbol {name:?}. Inspect the loaded modules and use a unique symbol or an explicit object @module+0xRVA")))}
         let row=rows.pop().unwrap();
         if row.kind.as_deref()!=Some(kind) {
             return Err(error(format!("{name:?} is not a {kind} symbol. TLS and indirect functions require a resolved address")));
         }
-        Ok(row)
+        Ok((row,other))
     }
 
     fn range(&mut self,address:u64,size:usize,code:bool)->Result<CAddress> {
@@ -156,7 +172,7 @@ impl<'a> CResolver<'a> {
             }
             cursor=next;
         }
-        Ok(CAddress{address,batch,module:None})
+        Ok(CAddress{address,size,batch,module:None})
     }
 
     fn relative(&self,filter:&str,rva:u64,size:usize)->Result<u64>{
@@ -186,13 +202,17 @@ impl<'a> CResolver<'a> {
         result.ok_or_else(||error(format!("module {filter:?} is not loaded")))
     }
 
-    pub fn object(&mut self,name:&str,size:usize,location:Option<(&str,u64)>)->Result<CAddress> {
+    pub fn object(&mut self,name:&str,declared:Option<usize>,location:Option<(&str,u64)>)->Result<CAddress> {
         if let Some((module,rva))=location {
+            let size=declared.unwrap_or(0);
             return self.range(self.relative(module,rva,size)?,size,false)
         }
-        let row=self.unique(name,"data")?;
-        if let Some(bytes)=row.size.map(|n|n.get()).filter(|&n|n>0)
-            && size as u64>bytes as u64 {
+        let (row,_)=self.unique(name,"data")?;
+        let bytes=row.size.and_then(|n|usize::try_from(n.get()).ok()).filter(|&n|n>0);
+        // For T a[] the ELF symbol size bounds reads without changing sizeof
+        // in C. With no extent, validate the base and read on demand only.
+        let size=declared.or(bytes).unwrap_or(0);
+        if let Some(bytes)=bytes && size>bytes {
             return Err(error(format!("C declaration of {name} spans {size} bytes, symbol size is {bytes}")))
         }
         let mut result=self.range(row.address.0,size,false)?;
@@ -227,7 +247,7 @@ impl<'a> CResolver<'a> {
         }else{
             let row=self.lookup()?.unique(name)?.ok_or_else(||error(format!("no text symbol {name:?} in the current target. Try info functions NAME or module!function")))?;
             if row.kind.as_deref()!=Some("text"){return Err(error(format!("{name:?} is not a text symbol")))}
-            row.address.0
+            self.source.function_entry(&row,None)?.0
         };
         if cfg!(target_arch="aarch64") && address%4!=0{return Err(error("instruction address must be 4-byte aligned on AArch64"))}
         Ok(self.range(address,1,true)?.address)
@@ -278,15 +298,17 @@ impl<'a> CResolver<'a> {
 
     pub fn function(&mut self,name:&str,namespace:&cdef::Namespace)->Result<(u64,Vec<api::Graph>)>{
         use symbols::inspect::type_graph::TypeNameMatch;
-        let row=self.unique(name,"text")?;
-        let address=self.range(row.address.0,1,true)?.address;
+        let (row,compat)=self.unique(name,"text")?;
+        let (entry,implementation)=self.source.function_entry(&row,compat)?;
+        let address=self.range(entry,1,true)?.address;
         let mut signatures=Vec::new();
         if let Some(g)=namespace.declared(aidbg_model::TypeOrigin::Function,name) {signatures.push(g)}
+        let Some(implementation)=implementation else{return Ok((address,signatures))};
         let module=match self.source {
             TypeSource::Live{dwarf,..} if dwarf.is_empty()=>row.module.as_deref(),
             _=>None
         };
-        let mut types=self.source.type_graphs(name,TypeNameMatch::Expression,true,0,3,module)?
+        let mut types=self.source.type_graphs(&implementation,TypeNameMatch::Expression,true,0,3,module)?
             .into_iter().map(|(_,g)|g).filter(|g|matches!(g.nodes[g.root],api::Node::Function{..}));
         if let Some(g)=types.next(){
             if types.next().is_some(){return Err(error(format!("ambiguous DWARF prototype for {name}")))}

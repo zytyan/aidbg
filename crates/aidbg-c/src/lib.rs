@@ -1,14 +1,16 @@
 //! Embedded C frontend and target-independent bytecode. A compilation owns
 //! its tree, constants and positions. Only the session may read or call a target.
 mod frontend;
+mod gdb;
 mod module;
 mod bytecode;
 mod numeric;
+mod library;
 mod output;
 mod compiler;
 mod vm;
 pub use vm::{Bindings,Execution,External,Memory,Shared,Statistics,Step};
-pub use bytecode::{BreakKind,Control,Info,Location,PauseScope,Site};
+pub use bytecode::{BreakKind,Control,Info,Location,PauseScope,Site,Window};
 pub use compiler::Compiler;
 pub use module::{Abi,Definitions,Function,Import,Program,Storage};
 pub use output::Stream;
@@ -17,7 +19,7 @@ pub use frontend::{Types, TypeName, Shape, Scalar, Field, Qualifiers};
 
 pub const SOURCE_LIMIT: usize = 64 * 1024;
 pub type Result<T> = std::result::Result<T, Error>;
-const PROBE_HELP:&str = r#"Inside main write aidbg_breakpoint("work", 1500) { aidbg_bt(3); break; }. For two entries use aidbg_wait(1500) { aidbg_breakpoint("a") { ... } aidbg_breakpoint("b") { ... } }."#;
+const PROBE_HELP:&str = r#"Inside main use aidbg_listen(once) { aidbg_breakpoint("work") { aidbg_bt(3); } }. To keep listening use aidbg_listen { aidbg_breakpoint("work") { ... } aidbg_timeout(2s) { break; } }."#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -45,7 +47,10 @@ impl Error {
         // Aro already includes original locations, notes and excerpts.
         if self.code=="C_CHECK" && self.message.starts_with("eval.c:") {
             let first=self.message.lines().next().unwrap_or_default();
-            if ["aidbg_breakpoint","aidbg_wait","aidbg_hit","aidbg_return","aidbg_software_breakpoint","aidbg_watchpoint","target_signal","aidbg_catch_syscall"]
+            if first.contains("pointer to integer conversion") && self.message.lines().nth(1).is_some_and(|line|line.contains("aidbg_arg")) {
+                return format!("{}\naidbg_arg(i) returns void *. For a named integer use target_local sequence; for an integer register use (unsigned)(uintptr_t)aidbg_arg(1).",self.message);
+            }
+            if ["aidbg_listen","aidbg_timeout","aidbg_breakpoint","aidbg_wait","aidbg_hit","aidbg_return","aidbg_software_breakpoint","aidbg_watchpoint","target_signal","aidbg_catch_syscall"]
                 .iter().any(|name|first.contains(&format!("undeclared function '{name}'"))) {
                 return format!("{}\n{PROBE_HELP}",self.message);
             }

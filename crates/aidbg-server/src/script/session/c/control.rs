@@ -72,9 +72,12 @@ pub(super) struct Pauses {
     install_us:u64,
     remove_us:u64,
 }
-#[derive(Default,serde::Serialize)]
+#[derive(Clone,Default,serde::Serialize)]
 pub(super) struct Hits{
     observed:u64,delivered:u64,discarded:u64,overruns:u64,
+    listen_us:u64,
+    #[serde(skip)]
+    armed_at:Option<Instant>,
     #[serde(skip_serializing_if="Option::is_none")]
     watch_pc:Option<&'static str>,
     register_values:u64,frame_values:u64,
@@ -82,12 +85,24 @@ pub(super) struct Hits{
     syscall_stops:u64,unpaired_syscalls:u64,filtered_us:u64,retained_signals:u64,
     return_entries:u64,returns:u64,unreturned:u64,return_internal_us:u64,
 }
+impl Hits {
+    // An installed group spans many hits and can survive timeout branches.
+    // Account for it once, including a quiet window with no thread stops.
+    fn finish_window(&mut self) {
+        if let Some(start)=self.armed_at.take() {
+            self.listen_us+=start.elapsed().as_micros() as u64;
+        }
+    }
+}
 struct Probe {
     id:u32,
     symbols:Vec<String>,
     entries:Vec<target::CProbe>,
     bindings:target::CDependencies,
     until:Instant,
+    timeout:Duration,
+    window:Window,
+    timed_out:bool,
     initial:Option<CStop>,
     line:u64,
 }
@@ -131,15 +146,20 @@ pub(super) struct Scope {
     registers:Option<Registers>,
     entry_regs:Option<crate::regs::Registers>,
     pub pauses:Pauses,
-    pub hits:Hits,
+    hits:Hits,
 }
 impl Scope {
+    pub fn hit_summary(&self)->Hits {
+        let mut snapshot=self.hits.clone();
+        snapshot.finish_window();
+        snapshot
+    }
     pub fn held(&self)->bool{self.current.is_some() || self.pause.is_some() || !self.queue.is_empty()}
     pub fn owns(&self,tid:i32)->bool {
         self.current.iter().chain(self.queue.iter()).any(|hit|hit.token.tid==tid)
             || self.pause.as_ref().is_some_and(|p|p.token.tids.contains(&tid))
     }
-    pub fn waiting(&self)->bool{self.probe.is_some() && self.current.is_none()}
+    pub fn waiting(&self)->bool{self.probe.as_ref().is_some_and(|p|!p.timed_out) && self.current.is_none()}
     pub fn startup(&self)->Option<CStop>{
         let p=self.probe.as_ref()?;
         if !self.held() && Instant::now()<p.until {p.initial}else{None}
@@ -282,18 +302,30 @@ impl Task {
         self.resume(1)
     }
 
-    fn arm(&mut self,s:&mut State,sites:Vec<Site>,args:Vec<u64>,pos:u32)->Result<()>{
-        if !(1..=10000).contains(&args[0]){return Err(error("C_WAIT_TIMEOUT: choose 1..10000 ms for this group"))}
+    fn arm(&mut self,s:&mut State,sites:Vec<Site>,window:Window,args:Vec<u64>,pos:u32)->Result<()>{
+        if window==Window::Milliseconds && !(1..=10000).contains(&args[0]){return Err(error("C_WAIT_TIMEOUT: choose 1..10000 ms for this group"))}
         if self.scope.probe.is_some() || self.scope.held(){return Err(error("C_CONTROL: nested observation"))}
         self.phase("arming");
         let plan=self.plan.as_ref().ok_or("missing compiled program")?.clone();
         let source=s.target.as_ref().ok_or_else(no_target)?.type_source();
-        self.jobs.submit(move||driver::Reply::Group(plan.group(source,sites,args,pos)))
+        self.jobs.submit(move||driver::Reply::Group(plan.group(source,sites,window,args,pos)))
     }
 
     pub(super) fn install(&mut self,s:&mut State,group:prepare::BoundGroup)->Result<()>{
         self.guard(s)?;
-        let prepare::BoundGroup{symbols,entries,bindings,timeout:ms,position:pos}=group;
+        let prepare::BoundGroup{symbols,entries,bindings,timeout,window,position:pos}=group;
+        for entry in &entries {
+            if let target::CProbe::Point{tids,..}=entry {
+                if !tids.is_empty() && self.tid.is_some_and(|tid|!tids.contains(&tid)){
+                    return Err(error("C_CONTROL: tid(...) excludes the thread selected by c_run.tid"))
+                }
+                for &tid in tids {
+                    let identity=s.target_mut()?.inspect_checked_identity(tid)
+                        .map_err(|_|error(format!("C_THREAD_STALE: thread {tid} is unavailable")))?;
+                    self.scope.remember(tid,identity)?;
+                }
+            }
+        }
         let target=s.target.as_ref().ok_or_else(no_target)?;
         bindings.validate(target)?;
         let id=s.shared.point_id()?;
@@ -305,14 +337,17 @@ impl Task {
         let initial=live.c_initial();
         // Retain the ID before changing hardware. A failed post-commit release
         // must still be followed by removal on the cleanup path.
-        let probe=self.scope.probe.insert(Probe{id,symbols,entries,bindings,until:start,initial,line});
+        let probe=self.scope.probe.insert(Probe{id,symbols,entries,bindings,until:start,timeout,window,timed_out:false,initial,line});
         let result=live.arm_c_group(id,&probe.entries,self.tid,&probe.bindings,deadline.work(),&||self.cancel.load(Ordering::Acquire));
         self.scope.pauses.install_us+=s.c.pauses.finish(start);
         s.c.gate.set(false);
         result.map_err(|e|error(format!("C_ARM: {e}")))?;
         deadline.expired("probe installation")?;
         let p=self.scope.probe.as_mut().unwrap();
-        p.until=Instant::now()+Duration::from_millis(ms);
+        let armed=Instant::now();
+        self.scope.hits.armed_at=Some(armed);
+        p.until=armed.checked_add(timeout).ok_or("C_WAIT_TIMEOUT: duration too large")?;
+        let ms=timeout.as_nanos().div_ceil(1_000_000) as u64;
         self.round+=1;
         audit::record(||Event::Action{script:self.id,line,action:"armed",tid:self.tid,probe:Some(id.into()),detail:Some(p.symbols.join(", "))});
         self.journal.event(json!({"kind":"armed","sites":p.symbols,"round":self.round,"tid":self.tid,"remaining_ms":ms}))?;
@@ -406,6 +441,7 @@ impl Task {
                 self.scope.probe=Some(p);
                 return result
             }
+            self.scope.hits.finish_window();
             if let Some((counts,ret))=counts{
                 self.scope.hits.return_entries+=ret.entered;
                 self.scope.hits.returns+=ret.returned;
@@ -436,9 +472,15 @@ impl Task {
             self.resume(0)?;
         }
         if self.scope.waiting() {
-            let probe=self.scope.probe.as_ref().unwrap();
-            if Instant::now()<probe.until {
-                return Ok(false)
+            let probe=self.scope.probe.as_mut().unwrap();
+            if Instant::now()<probe.until {return Ok(false)}
+            if matches!(probe.window,Window::Timeout{..}) {
+                // No active thread belongs to the timeout arm. Keep the
+                // probes installed until the block breaks or returns.
+                probe.timed_out=true;
+                self.phase("running");
+                self.resume(1)?;
+                return Ok(true)
             }
             self.close(s)?;
             self.phase("running");
@@ -447,22 +489,26 @@ impl Task {
         Ok(true)
     }
     fn next(&mut self,s:&mut State)->Result<()>{
-        if self.scope.probe.is_none() || self.scope.current.is_none(){return Err(error("C_HIT_SCOPE: no active breakpoint hit"))}
-        // Multiple debug registers can fire on one physical stop. Consume
-        // those observations in order before the one owning resume.
-        let active=self.scope.current.as_mut().unwrap();
-        if active.event.retained{
-            self.close(s)?;
-            self.phase("running");
-            return self.resume(0)
+        let probe=self.scope.probe.as_mut().ok_or("C_HIT_SCOPE: no active listener")?;
+        if probe.timed_out {
+            probe.timed_out=false;
+            probe.until=Instant::now().checked_add(probe.timeout).ok_or("C_WAIT_TIMEOUT: duration too large")?;
+        }else{
+            // Multiple debug registers can fire on one physical stop.
+            let active=self.scope.current.as_mut().ok_or("C_HIT_SCOPE: no active hit")?;
+            if active.event.retained{
+                self.close(s)?;
+                self.phase("running");
+                return self.resume(0)
+            }
+            if let Some(event)=active.concurrent.pop_front(){
+                active.event=event;
+                active.delivered=false;
+                let hit=self.scope.current.take().unwrap();
+                return self.deliver(s,hit)
+            }
+            self.release_current(s)?;
         }
-        if let Some(event)=active.concurrent.pop_front(){
-            active.event=event;
-            active.delivered=false;
-            let hit=self.scope.current.take().unwrap();
-            return self.deliver(s,hit)
-        }
-        self.release_current(s)?;
         let until=self.scope.probe.as_ref().unwrap().until;
         if let Some(hit)=self.scope.queue.pop_front_if(|hit|hit.token.observed<until){return self.deliver(s,hit)}
         s.c.gate.set(self.scope.held());
@@ -480,10 +526,10 @@ impl Task {
             }
             Control::Sleep=>{
                 if self.scope.held() || self.scope.probe.is_some() || self.scope.releasing.is_some(){
-                    return Err(error("C_CONTROL: leave the pause or event block before aidbg_sleep_ms(ms)"))
+                    return Err(error("C_CONTROL: leave the pause or event block before sleeping"))
                 }
-                if args[0]>10000{return Err(error("C_LIMIT: choose 0..10000 ms for aidbg_sleep_ms"))}
-                self.scope.sleeping=Some(Instant::now()+Duration::from_millis(args[0]));
+                if args[0]>10_000_000_000{return Err(error("C_LIMIT: maximum debugger sleep is 10 seconds"))}
+                self.scope.sleeping=Some(Instant::now()+Duration::from_nanos(args[0]));
                 self.phase("sleeping");
                 Ok(())
             }
@@ -491,7 +537,7 @@ impl Task {
                 let text=self.plan.as_ref().and_then(|p|p.queries.get(&query)).ok_or("missing prepared query")?.clone();
                 self.print_result(&text,0)
             }
-            Control::Wait{sites}=>self.arm(s,sites,args,pos),
+            Control::Wait{sites,window}=>self.arm(s,sites,window,args,pos),
             Control::Threads=>self.threads(s,false),
             Control::ShowThreads=>self.threads(s,true),
             Control::ShowSignals(filter)=>{
@@ -517,6 +563,7 @@ impl Task {
             Control::Next=>self.next(s),
             Control::Leave=>{self.close(s)?;self.phase("running");self.resume(0)}
             Control::Hit(index)=>{
+                if self.scope.probe.as_ref().is_some_and(|p|p.timed_out){return self.resume(0)}
                 let hit=self.scope.current.as_ref().ok_or("C_HIT_SCOPE: no active hit")?;
                 self.resume((hit.event.index==index) as u64)
             }
@@ -533,15 +580,20 @@ impl Task {
                     }
                     Control::Frame(name)=>self.walk(s,tid,deadline,Walk::Select{index:args[0] as usize,name}),
                     Control::ShowRegisters(names)=>self.show_registers(s,tid,names),
-                    Control::PrintRegister{name,hex}=>{
-                        let word=self.scope.register(s,tid,&name)?;
-                        let text=if hex{format!("0x{word:x}\n")}else{format!("{word}\n")};
-                        self.print_result(&text,0)
-                    }
                     Control::ShowVariables{arguments}=>{
                         let frame=self.scope.selected_frame(s,tid,true,deadline)?;
                         let query=s.target_mut()?.live()?.c_frame_values(frame,deadline);
                         self.jobs.submit(move||driver::Reply::Variables(query().map(|f|aidbg_gdb::format_variables(&f,arguments,None)+"\n")))
+                    }
+                    Control::Arg=>{
+                        #[cfg(target_arch="x86_64")]
+                        let names=["rdi","rsi","rdx","rcx","r8","r9"];
+                        #[cfg(target_arch="aarch64")]
+                        let names=["x0","x1","x2","x3","x4","x5","x6","x7"];
+                        let name=names.get(args[0] as usize).ok_or_else(||error(format!(
+                            "C_REGISTER: aidbg_arg expects an integer/pointer argument register index in 0..{}. Use target_local for named arguments.",names.len()-1)))?;
+                        let word=self.scope.register(s,tid,name)?;
+                        self.resume(word)
                     }
                     Control::Reg(name)=>{
                         let word=self.scope.register(s,tid,&name)?;
@@ -581,6 +633,7 @@ impl Task {
 
 impl Scope {
     fn forget(&mut self) {
+        self.hits.finish_window();
         self.probe=None;self.current=None;self.queue.clear();self.pause=None;self.releasing=None;
         self.select(None);self.clear_frame();self.pauses.outstanding=0;
     }
@@ -593,7 +646,10 @@ impl State {
         let mut task=self.c.tasks.remove(&id).unwrap();
         let _call=audit::enter(task.audit.clone());
         let p=task.scope.probe.as_ref().unwrap();
-        let eligible=stop.observed<p.until && task.failure.is_none();
+        // Once the single requested event is being handled, any other
+        // simultaneous stops are owned only for release, never for delivery.
+        let consumed=p.window.once() && task.scope.current.is_some();
+        let eligible=!consumed && stop.observed<p.until && !p.timed_out && task.failure.is_none();
         task.scope.hits.observed+=1;
         self.c.gate.set(true);
         let limit=self.c.pauses.deadline(stop.observed,HIT_LIMIT);
@@ -611,8 +667,8 @@ impl State {
             Err(issue)
         }else if !eligible {
             // The rest of this physical stop can include more debug slots.
-            // Keep ownership until the whole batch is claimed and close()
-            // releases the late stop once, without running the block.
+            // Keep ownership through cleanup, or until a continuous
+            // timer branch starts another window.
             task.scope.queue.push_back(hit);
             Ok(())
         }else if let Err(e)=limit {

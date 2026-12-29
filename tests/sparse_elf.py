@@ -168,9 +168,20 @@ def validate_core_scripts(client, directory, core):
         """)
         assert local["rc"]==size*100+7 and local["role"]=="reader",local
         assert local["map_us"]==local["shared_read"]==local["shared_written"]==0,local
+        local=client.c(f"""#include <string.h>
+            #include <stdlib.h>
+            int main(void) {{
+                const node *p = (const node *){hex(marker)}UL;
+                char buf[16];
+                snprintf(buf,sizeof buf,"val=%u",(unsigned)p->flags);
+                return strncmp(buf,"val=",4) ? -1 : atoi(strchr(buf,'=')+1);
+            }}""")
+        assert local["rc"]==6 and not local["calls"]["dispatched"] and not local["map_us"],local
+        forced=client.c('#include <stdlib.h>\nint main(void){return aidbg_run_in_target(atoi("37"));}',invalid=True)
+        assert "C_CORE_READ_ONLY" in forced["error"] and not forced["calls"]["dispatched"],forced
         query=client.c("""#include <aidbg.h>
             int main(void) {
-                aidbg_iter(t in aidbg_threads()) { return 1; }
+                aidbg_foreach(t in aidbg_threads()) { return 1; }
                 return aidbg_gdb("show architecture; info types ^node$; ptype /o struct node");
             }""")
         assert query["rc"]==0 and not query["pauses"]["new_stops"],query

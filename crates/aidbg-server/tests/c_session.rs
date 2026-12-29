@@ -146,7 +146,7 @@ async fn live_c_control_and_recovery()->Result<()>{
 #include <stdio.h>
 int main(void) {
     unsigned n=0;
-    aidbg_wait(2000) {
+    aidbg_listen {
         aidbg_breakpoint("check_site") {
             target_local item;
             target_local sequence;
@@ -154,6 +154,7 @@ int main(void) {
             if (++n==2) break;
         }
         aidbg_breakpoint("ready") { return -1; }
+        aidbg_timeout(2000ms) { break; }
     }
     return n;
 }"#;
@@ -181,7 +182,7 @@ int main(void) {
     assert_eq!(cancelled["restored"],true);
     f.send(b"h")?;
     f.line()?;
-    let timeout="#include <aidbg.h>\nint main(){aidbg_breakpoint(\"check_site\",10){return 1;}return 7;}";
+    let timeout="#include <aidbg.h>\nint main(){aidbg_listen { aidbg_breakpoint(\"check_site\"){return 1;} aidbg_timeout(10ms) { break; } }return 7;}";
     rc(&request(&w,run(timeout,None)).await?,7);
     let pause=format!("#include <aidbg.h>\nint main(){{aidbg_pause(one({pid}),50){{return aidbg_tid()=={pid};}}return -1;}}");
     let data=request(&w,run(&pause,None)).await?;
@@ -259,13 +260,23 @@ int main(void){
         assert!(text.contains(expected),"expected {expected} in {text}");
     }
     assert_eq!(r["pauses"]["new_stops"],0);
+    let values=r#"#include <aidbg.h>
+int main(void){
+    int i=1;
+    return aidbg_gdb("p ports[i].id; p packet.port->id; p target_word; p conn_closed; p packet.id+i");
+}"#;
+    let r=request(&w,run(values,None)).await?;
+    rc(&r,0);
+    assert_eq!(stdout(&r),"42\n37\n91\n1\n124\n","{r}");
+    assert_eq!(r["pauses"]["new_stops"],0,"{r}");
     let bad=r#"#include <aidbg.h>
-int main(void){aidbg_breakpoint("check_site",500){aidbg_gdb("ptype Packet; continue");break;}return 0;}"#;
+int main(void){aidbg_listen { aidbg_breakpoint("check_site"){aidbg_gdb("ptype Packet; continue");break;} aidbg_timeout(500ms) { break; } }return 0;}"#;
     let r=request(&w,armed(bad)).await?;
     assert_eq!(r["phase"],"failed","{r}");
     assert!(r["error"].as_str().unwrap().contains("C_GDB"),"{r}");
     assert_eq!(r["pauses"]["install_us"],0,"{r}");
-    for (cmd,hint) in [("p/x $unknown","C_REGISTER"),("x/1uw $sp; p $pc","aidbg_watch_info"),("info signals SIGINVALID","C_GDB")]{
+    for (cmd,hint) in [("p/x $unknown","C_REGISTER"),("x/1i $pc","aidbg_watch_info"),("info signals SIGINVALID","C_GDB"),
+        ("p sequence; p item->id++","C_GDB"),("p item->no_such_field","no_such_field"),("p item; p nonexistent","nonexistent")]{
         let r=request(&w,armed(&bad.replace("ptype Packet; continue",cmd))).await?;
         assert!(r["error"].as_str().unwrap().contains(hint),"{r}");
         assert_eq!(r["pauses"]["install_us"],0,"{r}");
@@ -278,6 +289,40 @@ int main(void){aidbg_breakpoint("check_site",500){aidbg_gdb("ptype Packet; conti
     rc(&observed,0);
     assert!(stdout(&observed).contains("total size"));
     f.line()?;
+    let auto=r#"#include <aidbg.h>
+int main(void){
+    int extra=5;
+    aidbg_listen(once) {
+        aidbg_breakpoint("check_site") {
+            aidbg_gdb("p item->id; p sequence; p item->id + extra; p *item; p/x $pc; p $sp != 0");
+            { int sequence=-8; aidbg_gdb("p sequence; p target_word"); }
+            aidbg_gdb("frame 1; printf \"caller=%u\\n\", caller_key; frame 0; p item->id; frame 1; p caller_key");
+            aidbg_gdb("p sequence; p item->id");
+            aidbg_frame(1,"dispatch_check") {
+                aidbg_gdb("p caller_key; p caller_key + extra");
+            }
+            return 0;
+        }
+        aidbg_timeout(1500ms){break;}
+    }
+    return -1;
+}"#;
+    let observed=observe(&w,&mut f,auto,b"k").await?;
+    rc(&observed,0);
+    let text=stdout(&observed);
+    assert!(text.starts_with("37\n1\n42\n{kind = 0, flags = 0, ready = 4, id = 37, next = 0x"),"{text}");
+    assert!(text.contains("}\n0x") && text.ends_with("\n1\n-8\n91\ncaller=42\n37\n42\n1\n37\n42\n47\n"),"{text}");
+    assert_eq!(observed["calls"]["dispatched"],0);
+    let fault=bad.replace("ptype Packet; continue","p item->id; p *(unsigned *)0");
+    let failed=observe(&w,&mut f,&fault,b"h").await?;
+    assert_eq!(failed["phase"],"failed","{failed}");
+    assert!(failed["error"].as_str().is_some_and(|e|e.contains("C_READ")),"{failed}");
+    assert_eq!(failed["restored"],true,"{failed}");
+    assert_eq!(failed["calls"]["dispatched"],0,"{failed}");
+    let again=bad.replace("ptype Packet; continue","p item->id");
+    let recovered=observe(&w,&mut f,&again,b"h").await?;
+    rc(&recovered,0);
+    assert_eq!(stdout(&recovered),"2\n");
     w.shutdown();
     assert!(f.heartbeat()?>before);
     Ok(())
@@ -293,6 +338,145 @@ async fn observe(w:&Worker,f:&mut Fixture,src:&str,trigger:&[u8])->Result<Value>
 }
 
 #[tokio::test]
+async fn c_listen_once_arguments_and_thread_filters()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let pid=f.child.id() as i32;
+    let w=Worker::start(dir.path().into(),"c-listen".into())?;
+    request(&w,Command::Attach(pid,None)).await?;
+    let before=f.heartbeat()?;
+    // The first hit finishes once without an explicit break, including
+    // when the target immediately calls the same function again.
+    let once=r#"int main(void){
+        unsigned id=0;
+        aidbg_listen(once){
+            aidbg_breakpoint("check_site"){
+                Port *item=aidbg_arg(0);
+                id=item->id;
+            }
+        }
+        return id;
+    }"#;
+    let first=observe(&w,&mut f,once,b"hh").await?;
+    rc(&first,37);
+    assert_eq!(first["hits"]["delivered"],1);
+    if std::env::var_os("AIDBG_LISTEN_TIMEOUT_MS").is_none(){
+        assert_eq!(first["records"][0]["remaining_ms"],60_000);
+    }
+    // Only one of five simultaneous hits needs a handler. The remaining
+    // stops must be released without overflowing the delivery queue.
+    let burst=observe(&w,&mut f,&once.replace("id=item->id;","id=item->id!=0;continue;"),b"H").await?;
+    rc(&burst,1);
+    assert_eq!(burst["hits"]["delivered"],1);
+    assert_eq!(burst["hits"]["overruns"],0);
+    assert_eq!(burst["hits"]["discarded"].as_u64().unwrap()+1,burst["hits"]["observed"]);
+
+    // The main thread reaches dispatch_check, which is selected only
+    // on a worker. Newly-created threads also cross check_site.
+    for kind in ["hardware","software"]{
+        let src=r#"#include <aidbg.h>
+int main(void){
+    int main_tid=PID, other=0, hits=0, passes=0;
+    aidbg_foreach(thread in aidbg_threads()){
+        if(thread.tid==main_tid) continue;
+        other=thread.tid;
+        break;
+    }
+    if(!other)return -1;
+    const char *name="dispatch_check";
+    aidbg_listen {
+        aidbg_breakpoint(name, tid(other), KIND){ return -2; }
+        aidbg_breakpoint("check_site", KIND, tid(other, main_tid + passes++)){
+            if(aidbg_tid()!=main_tid)return -3;
+            Port *p=aidbg_arg(0);
+            target_local item;
+            target_local sequence;
+            if(item!=p || p->id!=37)return -4;
+            if(sequence!=(unsigned)(uintptr_t)aidbg_arg(1))return -6;
+            if(++hits==1)continue;
+            break;
+        }
+        aidbg_timeout(2s){return -5;}
+    }
+    return 20*hits+passes+1;
+}"#.replace("PID",&pid.to_string()).replace("KIND",kind);
+        let result=observe(&w,&mut f,&src,b"Bkk").await?;
+        rc(&result,42);
+        assert_eq!(result["hits"]["observed"],2,"{result}");
+        assert_eq!(result["records"].as_array().unwrap().iter().filter(|v|v["kind"]=="armed").count(),1);
+    }
+    // Five distinct code locations fit in the four x86 slots when no
+    // single thread needs more than three of them.
+    let split=r#"int main(){
+        int me=PID, worker=0;
+        aidbg_foreach(t in aidbg_threads()){ if(t.tid!=me){worker=t.tid;break;} }
+        aidbg_listen(once) {
+            aidbg_breakpoint("check_site",tid(me),hardware){return 42;}
+            aidbg_breakpoint("ready",hardware,tid(me)){return -1;}
+            aidbg_breakpoint("on_stack",tid(worker)){return -2;}
+            aidbg_breakpoint("mix_fp",tid(worker)){return -3;}
+            aidbg_breakpoint("dispatch_check",tid(worker)){return -4;}
+            aidbg_timeout(2s){break;}
+        }
+        return 0;
+    }"#.replace("PID",&pid.to_string());
+    rc(&observe(&w,&mut f,&split,b"k").await?,42);
+    let conflict=request(&w,run(&split,Some(pid))).await?;
+    assert!(conflict["error"].as_str().unwrap().contains("excludes"),"{conflict}");
+    assert_eq!(conflict["pauses"]["install_us"],0);
+    let invalid=r#"int main(){int id=PID;
+        aidbg_listen {aidbg_breakpoint("check_site",tid(id,id+0)){}}
+        return 0;
+    }"#.replace("PID",&pid.to_string());
+    for (src,issue) in [(&invalid,"list each thread once"),(&invalid.replace("id,id+0","2147483647"),"C_THREAD_STALE")]{
+        let result=request(&w,run(src,None)).await?;
+        assert!(result["error"].as_str().unwrap().contains(issue),"{result}");
+        assert_eq!(result["pauses"]["install_us"],0);
+        assert_eq!(result["restored"],true);
+    }
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn c_listener_deadline_rearms_without_reinstalling()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut f=Fixture::start(dir.path()).await?;
+    let w=Worker::start(dir.path().into(),"c-timers".into())?;
+    request(&w,Command::Attach(f.child.id() as i32,None)).await?;
+    let before=f.heartbeat()?;
+    let src=r#"int main(void){
+        int tick=0, evaluations=0;
+        uint64_t timeout=10ms;
+        aidbg_listen {
+            aidbg_breakpoint("check_site",software){return -1;}
+            aidbg_timeout(timeout + ++evaluations * 500us){
+                if(++tick==1)continue;
+                if(tick==3)break;
+            }
+        }
+        return 10*tick+evaluations;
+    }"#;
+    let page=request(&w,run(src,None)).await?;
+    rc(&page,31);
+    assert_eq!(page["hits"]["observed"],0);
+    assert!(page["elapsed_ms"].as_u64().unwrap()>=30,"{page}");
+    assert_eq!(page["records"].as_array().unwrap().iter().filter(|v|v["kind"]=="armed").count(),1);
+    for value in [0,-1] {
+        let invalid=src.replace("timeout + ++evaluations * 500us",&format!("tick + ({value})"));
+        let refused=request(&w,run(&invalid,None)).await?;
+        assert!(refused["error"].as_str().unwrap().contains("C_WAIT_TIMEOUT"),"{refused}");
+        assert_eq!(refused["pauses"]["install_us"],0);
+    }
+    f.send(b"h")?;
+    f.line()?;
+    w.shutdown();
+    assert!(f.heartbeat()?>before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn c_thread_iteration_and_frame_queries()->Result<()> {
     let dir=tempfile::tempdir()?;
     let mut f=Fixture::start(dir.path()).await?;
@@ -303,7 +487,7 @@ async fn c_thread_iteration_and_frame_queries()->Result<()> {
     let running=r#"#include <aidbg.h>
 int main(void){
     int n=0;
-    aidbg_iter(t in aidbg_threads()){ printf("%d %s\n",t.tid,t.name); ++n; }
+    aidbg_foreach(t in aidbg_threads()){ printf("%d %s\n",t.tid,t.name); ++n; }
     aidbg_gdb("info threads");
     return n;
 }"#;
@@ -314,34 +498,47 @@ int main(void){
     let group=r#"#include <aidbg.h>
 int main(void){
     int n=0; aidbg_pause(all,100){
-        aidbg_iter(t in aidbg_threads()){
+        aidbg_foreach(t in aidbg_threads()){
             aidbg_thread(t.tid) {
                 if(aidbg_tid()!=t.tid || !t.stopped)return -1;
-                aidbg_iter(f in aidbg_frames(1)) { if(f.index || !f.pc || !f.sp)return -2; n++; }
+                aidbg_foreach(f in aidbg_frames(1)) { if(f.index || !f.pc || !f.sp)return -2; n++; }
             }
         }
     }
     return n;
 }"#;
     rc(&request(&w,run(group,None)).await?,2);
+    let first=r#"#include <aidbg.h>
+int main(void){
+    aidbg_pause(one(PID),100){
+        aidbg_foreach(t in aidbg_threads())
+            aidbg_foreach(f in aidbg_frames(1))
+                return t.stopped && t.tid==PID && f.index==0 && f.pc && f.sp;
+    }
+    return -1;
+}"#.replace("PID",&pid.to_string());
+    rc(&request(&w,run(&first,None)).await?,1);
     let frame=r#"#include <aidbg.h>
 int main(void){
-    aidbg_breakpoint("meter!check_site",1500){
-        int count=0;
-        aidbg_iter(f in aidbg_frames(4)){
-            printf("frame #%u %s %s:%u\n",f.index,f.function,f.file,f.line);
-            if(f.index==0 && f.pc!=aidbg_reg("pc"))return -1;
-            count++;
+    aidbg_listen {
+        aidbg_breakpoint("meter!check_site"){
+            int count=0;
+            aidbg_foreach(f in aidbg_frames(4)){
+                printf("frame #%u %s %s:%u\n",f.index,f.function,f.file,f.line);
+                if(f.index==0 && f.pc!=aidbg_reg("pc"))return -1;
+                count++;
+            }
+            if(count<2)return -2;
+            if(aidbg_bt(2)!=2)return -5;
+            if(aidbg_gdb("info registers pc sp; info args; whatis target_word; bt 2"))return -6;
+            aidbg_frame(1,"dispatch_check"){
+                target_local caller_key;
+                aidbg_gdb("info locals");
+                if(!aidbg_reg("sp"))return -3;
+                return caller_key;
+            }
         }
-        if(count<2)return -2;
-        if(aidbg_bt(2)!=2)return -5;
-        if(aidbg_gdb("info registers pc sp; info args; whatis target_word; bt 2"))return -6;
-        aidbg_frame(1,"dispatch_check"){
-            target_local caller_key;
-            aidbg_gdb("info locals");
-            if(!aidbg_reg("sp"))return -3;
-            return caller_key;
-        }
+        aidbg_timeout(1500ms) { break; }
     }
     return -4;
 }"#;
@@ -352,14 +549,14 @@ int main(void){
         assert!(stdout(&r).contains(field),"missing {field} in {r}");
     }
     let wrong=r#"#include <aidbg.h>
-int main(void){aidbg_breakpoint("check_site",1500){target_local caller_key; return caller_key;}return 1;}"#;
+int main(void){aidbg_listen { aidbg_breakpoint("check_site"){target_local caller_key; return caller_key;} aidbg_timeout(1500ms) { break; } }return 1;}"#;
     let r=request(&w,armed(wrong)).await?;
     assert_eq!(r["phase"],"failed","{r}");
     let message=r["error"].as_str().unwrap();
     assert!(message.contains("info scope") && message.contains("aidbg_frame(1) { target_local caller_key; }"),"{message}");
     assert_eq!(r["pauses"]["install_us"],0);
     let mismatch=r#"#include <aidbg.h>
-int main(void){aidbg_breakpoint("check_site",1500){aidbg_frame(1,"on_stack"){return 0;}}return 1;}"#;
+int main(void){aidbg_listen { aidbg_breakpoint("check_site"){aidbg_frame(1,"on_stack"){return 0;}} aidbg_timeout(1500ms) { break; } }return 1;}"#;
     let r=observe(&w,&mut f,mismatch,b"k").await?;
     assert!(r["error"].as_str().is_some_and(|v|v.contains("C_FRAME_MISMATCH")),"{r}");
     assert_eq!(r["restored"],true);
@@ -377,10 +574,13 @@ async fn c_software_prologue_preserves_incoming_arguments()->Result<()> {
     let before=f.heartbeat()?;
     let src=r#"#include <aidbg.h>
 int main(void){
-    aidbg_software_breakpoint("check_site",1500){
-        target_local item;
-        target_local sequence;
-        return item->id+sequence;
+    aidbg_listen {
+        aidbg_breakpoint("check_site", software){
+            target_local item;
+            target_local sequence;
+            return item->id+sequence;
+        }
+        aidbg_timeout(1500ms) { break; }
     }
     return -1;
 }"#;
@@ -452,9 +652,10 @@ async fn c_multiple_data_slots_share_one_stop()->Result<()> {
 extern volatile unsigned completed_checks;
 int main(void){
     int n=0;
-    aidbg_wait(1500){
+    aidbg_listen {
         aidbg_watchpoint(&completed_checks,4,AIDBG_WRITE){n++;}
         aidbg_watchpoint((char*)&completed_checks+1,1,AIDBG_WRITE){return n+41;}
+        aidbg_timeout(1500ms) { break; }
     }
     return -1;
 }"#;
@@ -480,7 +681,7 @@ async fn c_software_filter_replays_nonselected_threads()->Result<()> {
     let before=f.heartbeat()?;
     let src=r#"#include <aidbg.h>
 int main(void){
-    aidbg_software_breakpoint("check_site",2500){return aidbg_tid();}
+    aidbg_listen { aidbg_breakpoint("check_site", software){return aidbg_tid();} aidbg_timeout(2500ms) { break; } }
     return -1;
 }"#;
     let r=request(&w,Command::CRun(CRunRequest{until:"armed".into(),..script(src,Some(pid))},None)).await?;
@@ -510,9 +711,9 @@ async fn c_mixed_software_watch_and_dynamic_locations()->Result<()> {
 extern volatile unsigned completed_checks;
 int main(void){
     unsigned n=0;
-    aidbg_wait(1500){
+    aidbg_listen {
         aidbg_breakpoint("ready"){return -1;}
-        aidbg_software_breakpoint("meter!check_site"){
+        aidbg_breakpoint("meter!check_site", software){
             target_local item;
             n+=item->id;
         }
@@ -523,6 +724,7 @@ int main(void){
                 || aidbg_watch_info()->access!=AIDBG_WRITE || !aidbg_watch_info()->pc)return -5;
             return n+aidbg_watch_info()->after;
         }
+        aidbg_timeout(1500ms) { break; }
     }
     return -4;
 }"#;
@@ -533,13 +735,16 @@ int main(void){
 int main(void){
     const char *name="check_site";
     uintptr_t pc=0;
-    aidbg_breakpoint(name,1500){ pc=aidbg_reg("pc");break; }
+    aidbg_listen { aidbg_breakpoint(name){ pc=aidbg_reg("pc");break; } aidbg_timeout(1500ms) { break; } }
     printf("pc=%lx\n",pc);
-    aidbg_software_breakpoint(pc,1500){
-        if(aidbg_reg("pc")!=pc)return -1;
-        aidbg_gdb("p/x $pc; print/u $sp");
-        printf("%lu\n",aidbg_reg("sp"));
-        return 42;
+    aidbg_listen {
+        aidbg_breakpoint(pc, software){
+            if(aidbg_reg("pc")!=pc)return -1;
+            aidbg_gdb("p/x $pc; print/u $sp");
+            printf("%lu\n",aidbg_reg("sp"));
+            return 42;
+        }
+        aidbg_timeout(1500ms) { break; }
     }
     return 0;
 }"#;
@@ -565,7 +770,7 @@ int main(void){
     assert_eq!(values[2],values[3]);
     f.line()?;
     let bad=r#"#include <aidbg.h>
-int main(void){aidbg_software_breakpoint("check_site",1000){return *(volatile int*)1;}return -1;}"#;
+int main(void){aidbg_listen { aidbg_breakpoint("check_site", software){return *(volatile int*)1;} aidbg_timeout(1000ms) { break; } }return -1;}"#;
     let r=observe(&w,&mut f,bad,b"h").await?;
     assert_eq!(r["phase"],"failed","{r}");
     assert_eq!(r["restored"],true,"{r}");
@@ -603,13 +808,13 @@ int main(void){{return aidbg_gdb("info address check_site; info line extended_c.
     let base=u64::from_str_radix(row.split_once('-').unwrap().0,16)?;
     // Check rejections before deliberately consuming the stop budget.
     for (body,expected) in [
-        (r#"aidbg_wait(500){aidbg_breakpoint("check_site"){} aidbg_software_breakpoint("meter!check_site"){}}"#.into(),"C_SITE_ALIAS"),
-        (format!(r#"aidbg_wait(500){{aidbg_breakpoint("check_site"){{}} aidbg_breakpoint(0x{pc:x}UL){{}}}}"#),"C_SITE_ALIAS"),
-        ("aidbg_breakpoint(0x10000,500){}".into(),"outside the target"),
+        (r#"aidbg_listen { aidbg_breakpoint("check_site"){} aidbg_breakpoint("meter!check_site", software){} aidbg_timeout(500ms) { break; } }"#.into(),"C_SITE_ALIAS"),
+        (format!(r#"aidbg_listen {{ aidbg_breakpoint("check_site"){{}} aidbg_breakpoint(0x{pc:x}UL){{}} aidbg_timeout(500ms) {{ break; }} }}"#),"C_SITE_ALIAS"),
+        ("aidbg_listen { aidbg_breakpoint(0x10000){} aidbg_timeout(500ms) { break; } }".into(),"outside the target"),
         ("aidbg_watchpoint(1,4,AIDBG_WRITE,500){}".into(),"C_WATCH"),
         ("int local=1; aidbg_watchpoint(&local,4,AIDBG_WRITE,500){}".into(),"C_LOCATION_INVALID"),
-        (r#"aidbg_wait(500){target_signal(10){}target_signal(10){}}"#.into(),"C_SIGNAL"),
-        ("aidbg_wait(500){aidbg_catch_syscall(1,AIDBG_ENTRY){}aidbg_catch_syscall(1,AIDBG_BOTH){}}".into(),"C_SYSCALL"),
+        (r#"aidbg_listen { target_signal(10){}target_signal(10){} aidbg_timeout(500ms) { break; } }"#.into(),"C_SIGNAL"),
+        ("aidbg_listen { aidbg_catch_syscall(1,AIDBG_ENTRY){}aidbg_catch_syscall(1,AIDBG_BOTH){} aidbg_timeout(500ms) { break; } }".into(),"C_SYSCALL"),
     ]{
         let src=format!("#include <aidbg.h>\nint main(void){{{body}return 0;}}");
         let r=request(&w,armed(&src)).await?;
@@ -624,7 +829,7 @@ int main(void){{return aidbg_gdb("info address check_site; info line extended_c.
         (format!("\"*0x{pc:x}\""),pc),
     ]{
         let code=format!(r#"#include <aidbg.h>
-int main(void){{aidbg_breakpoint({loc},1500){{return aidbg_reg("pc")==0x{expected:x}UL;}}return -1;}}"#);
+int main(void){{aidbg_listen {{ aidbg_breakpoint({loc}){{return aidbg_reg("pc")==0x{expected:x}UL;}} aidbg_timeout(1500ms) {{ break; }} }}return -1;}}"#);
         rc(&observe(&w,&mut f,&code,b"h").await?,1);
     }
     w.shutdown();
@@ -643,18 +848,19 @@ async fn c_software_install_rollback_cancellation_timeout_and_rearm()->Result<()
     #[cfg(target_arch="x86_64")]
     {
         let slots=r#"#include <aidbg.h>
-int main(void){aidbg_wait(500){
-    aidbg_software_breakpoint("check_site"){}
-    aidbg_breakpoint("on_stack"){} aidbg_breakpoint("mix_fp"){}
+int main(void){aidbg_listen {
+    aidbg_breakpoint("check_site", software){}
+    aidbg_breakpoint("on_stack",hardware){} aidbg_breakpoint("mix_fp",hardware){}
     aidbg_breakpoint("on_signal"){} aidbg_breakpoint("ready"){}
     aidbg_breakpoint("dispatch_check"){}
+    aidbg_timeout(500ms) { break; }
 }return 0;}"#;
         let r=request(&w,armed(slots)).await?;
         assert!(r["error"].as_str().unwrap().contains("C_SLOTS"),"{r}");
         assert_eq!(r["restored"],true);
     }
     let soft=r#"#include <aidbg.h>
-int main(void){aidbg_software_breakpoint("check_site",1200){return 42;}return 0;}"#;
+int main(void){aidbg_listen { aidbg_breakpoint("check_site", software){return 42;} aidbg_timeout(1200ms) { break; } }return 0;}"#;
     let r=request(&w,armed(soft)).await?;
     assert_eq!(r["status"],"armed","{r}");
     let cancel=request(&w,Command::ScriptCancel(r["script_id"].as_u64().unwrap())).await?;
@@ -706,12 +912,13 @@ int main(void){
     let recurse=r#"#include <aidbg.h>
 int main(void){
     int entered=0,returned=0;
-    aidbg_wait(1500){
+    aidbg_listen {
         aidbg_breakpoint("recursive_check"){entered++;}
         aidbg_return("recursive_check"){
             if(entered!=4 || aidbg_reg("RET_REG")!=39+returned)return -2;
             if(++returned==4)return 42;
         }
+        aidbg_timeout(1500ms) { break; }
     }
     return -1;
 }"#.replace("RET_REG",reg);
@@ -806,7 +1013,7 @@ int main(void){
 #include <signal.h>
 int main(void){
     int thread=0;
-    aidbg_wait(1500){
+    aidbg_listen {
         target_signal(SIGUSR1){return -5;}
         aidbg_catch_syscall(SYS_gettid,AIDBG_ENTRY){
             if(aidbg_syscall_info()->phase!=AIDBG_ENTRY)return -1;
@@ -818,6 +1025,7 @@ int main(void){
             if(s->phase!=AIDBG_EXIT || s->number!=SYS_gettid || s->failed)return -2;
             return s->result==thread && thread==aidbg_tid()?42:-3;
         }
+        aidbg_timeout(1500ms) { break; }
     }
     return -4;
 }"#;

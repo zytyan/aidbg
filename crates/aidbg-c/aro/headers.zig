@@ -1,5 +1,5 @@
-//! Freestanding LP64 headers. Builtins include output, debugger queries and
-//! checked memory operations. Other functions need a callable target symbol.
+//! Freestanding LP64 headers. The compiler binds VM functions by name and
+//! prototype. Process-specific functions still require a target symbol.
 const std = @import("std");
 
 // Declare the stream tag here. Otherwise the typedef's first use of a
@@ -7,16 +7,29 @@ const std = @import("std");
 pub const output =
     \\#ifndef __AIDBG_STDIO_H
     \\#define __AIDBG_STDIO_H 1
+    \\#define EOF (-1)
     \\struct __aidbg_stream;
     \\typedef struct __aidbg_stream FILE;
     \\extern FILE *stdout, *stderr;
     \\extern int printf(const char *, ...);
     \\extern int fprintf(FILE *, const char *, ...);
+    \\extern int snprintf(char *, unsigned long, const char *, ...);
     \\extern int puts(const char *);
     \\extern int fputs(const char *, FILE *);
     \\extern int fflush(FILE *);
     \\extern int putchar(int);
     \\#endif
+    \\
+;
+pub const builtins =
+    \\extern void *aidbg_arg(unsigned index);
+    \\typedef struct { int tid, stopped; char name[64]; } aidbg_thread_info;
+    \\typedef struct {
+    \\    unsigned index, line;
+    \\    uintptr_t pc, sp;
+    \\    char function[256], module[256], file[512];
+    \\    int truncated, reserved;
+    \\} aidbg_frame_info;
     \\
 ;
 const stddef =
@@ -81,13 +94,6 @@ const headers = std.StaticStringMap([]const u8).initComptime(.{
         \\extern int aidbg_gdb(const char *query);
         \\extern uint64_t aidbg_monotonic_ms(void);
         \\extern int aidbg_sleep_ms(unsigned ms);
-        \\typedef struct { int tid, stopped; char name[64]; } aidbg_thread_info;
-        \\typedef struct {
-        \\    unsigned index, line;
-        \\    uintptr_t pc, sp;
-        \\    char function[256], module[256], file[512];
-        \\    int truncated, reserved;
-        \\} aidbg_frame_info;
         \\#define AIDBG_WRITE 1
         \\#define AIDBG_READ 2
         \\#define AIDBG_ACCESS 3
@@ -194,22 +200,103 @@ const headers = std.StaticStringMap([]const u8).initComptime(.{
         \\extern void *realloc(void *, size_t);
         \\extern void free(void *);
         \\extern long strtol(const char *, char **, int);
+        \\extern unsigned long strtoul(const char *, char **, int);
+        \\extern long long strtoll(const char *, char **, int);
+        \\extern unsigned long long strtoull(const char *, char **, int);
         \\extern int atoi(const char *);
+        \\extern int abs(int);
+        \\extern long labs(long);
+        \\extern long long llabs(long long);
         \\
     },
     .{ "string.h",
         \\#include <stddef.h>
         \\extern size_t strlen(const char *);
+        \\extern size_t strnlen(const char *, size_t);
         \\extern int strcmp(const char *, const char *);
         \\extern int strncmp(const char *, const char *, size_t);
+        \\extern char *strchr(const char *, int);
+        \\extern char *strrchr(const char *, int);
+        \\extern char *strstr(const char *, const char *);
+        \\extern void *memchr(const void *, int, size_t);
+        \\extern char *strcpy(char *, const char *);
+        \\extern char *strncpy(char *, const char *, size_t);
+        \\extern char *strcat(char *, const char *);
         \\extern void *memcpy(void *, const void *, size_t);
         \\extern void *memmove(void *, const void *, size_t);
         \\extern void *memset(void *, int, size_t);
         \\extern int memcmp(const void *, const void *, size_t);
         \\
     },
-    .{ "unistd.h", "extern int getpid(void);\nextern int getppid(void);\n" },
-    .{ "math.h", "extern double sqrt(double);\nextern double fabs(double);\nextern double sin(double);\nextern double cos(double);\n" },
+    .{ "unistd.h",
+        \\#include <stddef.h>
+        \\extern int getpid(void);
+        \\extern int getppid(void);
+        \\extern unsigned sleep(unsigned);
+        \\extern int usleep(unsigned);
+        \\
+    },
+    .{ "time.h",
+        \\#ifndef __AIDBG_TIME_H
+        \\#define __AIDBG_TIME_H
+        \\#include <stddef.h>
+        \\typedef long time_t;
+        \\typedef int clockid_t;
+        \\struct timespec { time_t tv_sec; long tv_nsec; };
+        \\#define CLOCK_REALTIME 0
+        \\#define CLOCK_MONOTONIC 1
+        \\extern time_t time(time_t *);
+        \\extern int clock_gettime(clockid_t, struct timespec *);
+        \\extern int nanosleep(const struct timespec *, struct timespec *);
+        \\#endif
+        \\
+    },
+    .{ "ctype.h",
+        \\extern int isalnum(int);
+        \\extern int isalpha(int);
+        \\extern int isblank(int);
+        \\extern int iscntrl(int);
+        \\extern int isdigit(int);
+        \\extern int isgraph(int);
+        \\extern int islower(int);
+        \\extern int isprint(int);
+        \\extern int ispunct(int);
+        \\extern int isspace(int);
+        \\extern int isupper(int);
+        \\extern int isxdigit(int);
+        \\extern int toupper(int);
+        \\extern int tolower(int);
+        \\
+    },
+    .{ "arpa/inet.h", "#include <netinet/in.h>\n" },
+    .{ "netinet/in.h",
+        \\#include <stdint.h>
+        \\extern uint16_t htons(uint16_t);
+        \\extern uint16_t ntohs(uint16_t);
+        \\extern uint32_t htonl(uint32_t);
+        \\extern uint32_t ntohl(uint32_t);
+        \\
+    },
+    .{ "math.h",
+        \\#define INFINITY (__builtin_inff())
+        \\#define NAN (__builtin_nanf(""))
+        \\extern double sqrt(double);
+        \\extern double fabs(double);
+        \\extern double floor(double);
+        \\extern double ceil(double);
+        \\extern double round(double);
+        \\extern float sqrtf(float);
+        \\extern float fabsf(float);
+        \\extern float floorf(float);
+        \\extern float ceilf(float);
+        \\extern float roundf(float);
+        \\extern int isnan(double);
+        \\extern int isinf(double);
+        \\extern int isfinite(double);
+        \\extern double sin(double);
+        \\extern double cos(double);
+        \\
+    },
 });
 
 pub fn get(name: []const u8) ?[]const u8 {

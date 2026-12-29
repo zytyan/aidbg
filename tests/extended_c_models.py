@@ -333,19 +333,22 @@ def smoke_script(init,case,fixture):
     if case=="timeout":
         return '''#include <aidbg.h>
             int main(void) {
-                aidbg_breakpoint("on_stack", 200) { return 1; }
+                aidbg_listen { aidbg_breakpoint("on_stack") { return 1; } aidbg_timeout(200ms) { break; } }
                 puts("timeout");
                 return 0;
             }'''
     if case in ("breakpoint","frames"):
         return r'''#include <aidbg.h>
             int main(void) {
-                aidbg_breakpoint("check_site", 2000) {
-                    target_local item;
-                    target_local sequence;
-                    printf("sequence=%u id=%u\n",sequence,item->id);
-                    unsigned j=sequence%343;
-                    return item->id!=(j==0?37:j==1?42:j);
+                aidbg_listen {
+                    aidbg_breakpoint("check_site") {
+                        target_local item;
+                        target_local sequence;
+                        printf("sequence=%u id=%u\n",sequence,item->id);
+                        unsigned j=sequence%343;
+                        return item->id!=(j==0?37:j==1?42:j);
+                    }
+                    aidbg_timeout(2000ms) { break; }
                 }
                 return 1;
             }'''
